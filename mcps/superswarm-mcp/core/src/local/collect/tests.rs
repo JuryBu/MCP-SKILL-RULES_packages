@@ -348,6 +348,58 @@ async fn worker_release_collect_redacts_untrusted_details_and_mentions_only_subm
 }
 
 #[tokio::test]
+async fn platform_transient_and_refused_project_only_safe_release_reasons() -> Result<()> {
+    for (cause, code, reason, preview) in [
+        (
+            json!({"code":"TASK_FAILED","reason_code":"PLATFORM_TRANSIENT","message":"private-error-detail"}),
+            "TASK_FAILED",
+            "PLATFORM_TRANSIENT",
+            "执行方退单：平台暂时故障。未提交文件。",
+        ),
+        (
+            json!({"code":"WORKER_REFUSED","reason_code":"EFFORT_UNSUPPORTED","message":"private-error-detail"}),
+            "WORKER_REFUSED",
+            "EFFORT_UNSUPPORTED",
+            "执行方退单：执行端不支持所选推理强度。未提交文件。",
+        ),
+        (
+            json!({"code":"WORKER_REFUSED","reason_code":"PLATFORM_TRANSIENT","message":"private-error-detail"}),
+            "WORKER_REFUSED",
+            "PLATFORM_TRANSIENT",
+            "执行方退单：平台暂时故障。未提交文件。",
+        ),
+        (
+            json!({"code":"WORKER_REFUSED","reason_code":"AUTH_FAILED private-error-detail"}),
+            "WORKER_REFUSED",
+            "WORKER_REFUSED",
+            "执行方拒绝了任务，已退回，未提交文件。",
+        ),
+    ] {
+        let (_dir, app) = test_app()?;
+        let mut task = fixture(4, now());
+        task["internal_phase"] = json!("failed");
+        task["progress"] = Value::Null;
+        task["manifest"] = json!([]);
+        task["error"] = cause;
+        let id = task["id"].as_str().unwrap();
+        app.write(|tx| tx.save_task(&task))?;
+        let page = rpc(&app, json!({"task_ids":[id],"view":"full"})).await?;
+        let error = &page["result"]["structuredContent"]["tasks"][0]["error"];
+        assert_eq!(
+            error,
+            &json!({"code":code,"reason_code":reason,"stage":"worker_release","message":preview})
+        );
+        assert!(!page.to_string().contains("private-error-detail"));
+        let recent = collect(&app, &json!({"status_filter":"recent"})).await?;
+        assert_eq!(cell(&recent, 0, "task_id"), id);
+        assert_eq!(cell(&recent, 0, "error_code"), code);
+        assert_eq!(cell(&recent, 0, "progress_preview"), preview);
+        assert!(!recent.to_string().contains("private-error-detail"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_views_keep_object_rows_and_share_field_verification_and_activity() -> Result<()> {
     let (_dir, app) = test_app()?;
     let at = now();

@@ -8,7 +8,17 @@ use url::{Host, Url};
 
 pub(super) const PROVIDERS: [&str; 2] = ["dot", "gemini_web"];
 pub(super) const GEMINI_MODELS: [&str; 3] = ["4_hydrogen", "4_neon", "4_carbon"];
-pub(super) const DOT_EFFORTS: [&str; 6] = ["low", "medium", "high", "max", "persistent", "ultra"];
+pub(super) const DOT_EFFORTS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+    "ultra",
+];
+const DOT_LEGACY_EFFORTS: [&str; 6] = ["low", "medium", "high", "max", "persistent", "ultra"];
+const DOT_62_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 pub(super) const GEMINI_MODES: [&str; 2] = ["chat", "task"];
 pub(super) const INGRESS_MAX: usize = 8;
 const INGRESS_FRESH_MS: u64 = 120_000;
@@ -255,6 +265,23 @@ fn normalized(model: &str) -> String {
         .filter(|character| character.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+pub(super) fn validate_dot_effort(model: &str, effort: &str) -> Result<()> {
+    let allowed = if matches!(normalized(model).as_str(), "gpt62astra" | "gpt62sol") {
+        &DOT_62_EFFORTS
+    } else {
+        &DOT_LEGACY_EFFORTS
+    };
+    anyhow::ensure!(
+        DOT_EFFORTS.contains(&effort),
+        "INVALID_ARGUMENT effort 不支持"
+    );
+    anyhow::ensure!(
+        allowed.contains(&effort),
+        "EFFORT_UNSUPPORTED_FOR_MODEL effort"
+    );
+    Ok(())
 }
 
 pub(super) fn valid_model(model: &str) -> bool {
@@ -543,14 +570,16 @@ impl<'config> Pool<'config> {
         let configured = defaults["model"]
             .as_str()
             .and_then(|name| self.resolve("dot", name));
-        if configured.as_deref() != Some(model) {
+        if configured
+            .as_deref()
+            .is_none_or(|configured| !configured.eq_ignore_ascii_case(model))
+        {
             return Ok(None);
         }
         let effort = super::optional_text(defaults, "effort", 16)?;
-        anyhow::ensure!(
-            effort.is_none_or(|value| DOT_EFFORTS.contains(&value)),
-            "INVALID_ARGUMENT effort 默认档位不受支持"
-        );
+        if let Some(value) = effort {
+            validate_dot_effort(model, value)?;
+        }
         Ok(effort)
     }
 
@@ -629,6 +658,23 @@ impl<'config> Pool<'config> {
                         || self.runners.iter().any(|runner| runner.ready(slot)))
             })
             .count()
+    }
+
+    pub(super) fn retain_ready_destinations(&mut self, tx: &Tx<'_>) {
+        self.accounts.retain(|account| {
+            account["provider"] == "gemini_web"
+                && account["principal_id"].as_str().is_some_and(|slot| {
+                    self.runners.iter().any(|runner| {
+                        runner.ready(slot)
+                            && runner.state["admit_new_dispatch"] == true
+                            && slot_state(&runner.state["slots"], slot) == Some("ready")
+                            && runner.state["max_browser_pages"]
+                                .as_u64()
+                                .is_some_and(|limit| runner.active_pages() < limit)
+                            && crate::runner::can_accept_queue_move(tx, slot, &runner.id)
+                    })
+                })
+        });
     }
 
     pub(super) fn choose(&self, candidates: &[(&str, String)], units: u64) -> Result<Value> {
@@ -865,7 +911,13 @@ pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Res
             stats["models"] = json!(models.iter().take(12).map(|model| excerpt(model, 64, false)).collect::<Vec<_>>());
             stats["model_count"] = json!(models.len());
             stats["modes"] = json!(if provider == "gemini_web" { &GEMINI_MODES[..] } else { &[] });
-            stats["efforts"] = json!(if provider == "dot" { &DOT_EFFORTS[..] } else { &[] });
+            stats["efforts"] = json!(if provider == "dot" { &DOT_LEGACY_EFFORTS[..] } else { &[] });
+            if provider == "dot" {
+                stats["model_efforts"] = json!({
+                    "gpt-6.2-astra": DOT_62_EFFORTS,
+                    "gpt-6.2-sol": DOT_62_EFFORTS,
+                });
+            }
         }
         if include_usage {
             response["usage"] = super::collect::usage_totals(tx)?;

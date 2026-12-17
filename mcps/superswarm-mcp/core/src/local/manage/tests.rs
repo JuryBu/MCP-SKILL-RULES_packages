@@ -20,6 +20,31 @@ fn stored(app: &App, slot: &str) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn dot_account_creation_rejects_case_insensitive_model_duplicates() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    let mut args = json!({
+        "action": "add_account", "provider": "dot", "principal_id": "fixture-dot",
+        "queue": "test-queue", "scopes": ["work"],
+        "models": ["gpt-6.2-astra", "GPT-6.2-ASTRA "],
+    });
+    let error = call(&app, "pool_manage", &args).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("INVALID_ARGUMENT models 含重复模型")
+    );
+    assert!(app.read(|tx| tx.get("acct:fixture-dot"))?.is_none());
+
+    args["models"] = json!(["gpt-6.2-sol", "GPT-6.2-ASTRA"]);
+    call(&app, "pool_manage", &args).await?;
+    assert_eq!(
+        stored(&app, "fixture-dot")?["models"],
+        json!(["GPT-6.2-ASTRA", "gpt-6.2-sol"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn model_updates_use_stored_provider_and_are_atomic() -> Result<()> {
     let (_directory, app) = test_app()?;
     add_dot(&app, "first").await?;

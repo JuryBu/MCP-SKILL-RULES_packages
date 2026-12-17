@@ -199,7 +199,7 @@ fn probe_payload_is_small_and_same_slot_holds_take_turns() -> Result<()> {
     let next = fixture.beat(2, NOW + 5000, json!({}))?;
     assert_eq!(next["approval_probes"].as_array().unwrap().len(), 1);
     assert_eq!(next["approval_probes"][0]["task_id"], "remaining_slot");
-    let unlocked = fixture.beat(3, NOW + 30_000, json!({}))?;
+    let unlocked = fixture.beat(3, NOW + 90_000, json!({}))?;
     assert_eq!(unlocked["approval_probes"][0]["task_id"], "same_slot");
     Ok(())
 }
@@ -212,7 +212,7 @@ fn unreported_probe_keeps_the_last_page_until_its_reservation_ends() -> Result<(
     let first = fixture.beat(1, NOW, json!({}))?;
     assert_eq!(first["approval_probes"][0]["task_id"], "first");
     assert!(fixture.beat(2, NOW + 5_000, json!({}))?["approval_probes"].is_null());
-    let next = fixture.beat(3, NOW + 30_000, json!({}))?;
+    let next = fixture.beat(3, NOW + 90_000, json!({}))?;
     assert_eq!(next["approval_probes"][0]["task_id"], "another_slot");
     Ok(())
 }

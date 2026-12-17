@@ -138,6 +138,15 @@ fn models(args: &Value, provider: &str) -> Result<Option<Vec<String>>> {
         };
         ensure!(allowed.insert(model), "INVALID_ARGUMENT models 含重复模型");
     }
+    if provider == "dot" {
+        let mut unique = BTreeSet::new();
+        ensure!(
+            allowed
+                .iter()
+                .all(|name| unique.insert(name.to_ascii_lowercase())),
+            "INVALID_ARGUMENT models 含重复模型（Dot 不区分大小写）"
+        );
+    }
     Ok(Some(allowed.into_iter().collect()))
 }
 
@@ -207,15 +216,6 @@ fn account_models(app: &App, args: &Value) -> Result<Value> {
             let allowed = models(args, provider)?
                 .filter(|items| !items.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT models 须为非空数组"))?;
-            if provider == "dot" {
-                let mut unique = BTreeSet::new();
-                ensure!(
-                    allowed
-                        .iter()
-                        .all(|name| unique.insert(name.to_ascii_lowercase())),
-                    "INVALID_ARGUMENT models 含重复模型（Dot 不区分大小写）"
-                );
-            }
             record["models"] = json!(allowed);
             changes.push((format!("acct:{id}"), record));
         }

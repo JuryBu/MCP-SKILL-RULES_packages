@@ -82,7 +82,8 @@ async fn active_includes_all_five_phases_and_recent_seek_survives_churn() -> Res
     assert_eq!(active["columns"][0], "task_id");
     assert_eq!(active["rows"][0][1], "核对摘要");
     assert_eq!(active["rows"][0][7], 1);
-    assert_eq!(active["rows"][0][10], "已读取输入，正在核对结果");
+    assert_eq!(active["rows"][0][10], "发送结果待核，勿重发；阻塞同槽 1 单");
+    assert_eq!(active["rows"][1][10], "已读取输入，正在核对结果");
     no_private_fields(&active);
     let projected = snapshot(&app, Filter::Active, None, 1, now(), None)?;
     assert!(projected[0].1.get("prompt").is_none());

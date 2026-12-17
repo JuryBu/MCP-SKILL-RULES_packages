@@ -1,6 +1,21 @@
 use super::*;
 use crate::{lifecycle, local, now, text};
 
+#[test]
+fn simultaneous_queued_tasks_preserve_insertion_order_on_pull() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let runner = app.write(|tx| {
+        spawn_task(tx, "z_first", START)?;
+        spawn_task(tx, "a_second", START)?;
+        pair(tx, "fifo_runner", "training")
+    })?;
+    let session = register(&app, &runner, "training", "fifo_boot", START)?;
+    beat(&app, &runner, session, 1, START + 1, 0, json!([]))?;
+    let first = pull(&app, &runner, session, "fifo_pull", START + 2)?;
+    assert_eq!(first["task_id"], "z_first");
+    Ok(())
+}
+
 fn model(app: &App, operation: &str, args: &Value) -> Result<Value> {
     lifecycle::call(app, &json!({"principal_id":SLOT}), operation, args, 0)
 }

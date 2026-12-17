@@ -177,6 +177,13 @@ pub(super) fn task_error(task: &Value) -> Value {
     let mut error = json!({ "code": code, "message": message });
     if code == "UNKNOWN_NEEDS_RECONCILE" {
         error["send_state"] = json!("unknown");
+        if let Some(count) = task["blocked_same_slot"]
+            .as_u64()
+            .filter(|&count| count > 0)
+        {
+            error["blocked_same_slot"] = json!(count);
+            error["message"] = json!(format!("发送结果待核，勿重发；阻塞同槽 {count} 单。"));
+        }
     } else if code == "TASK_FAILED" && has_confirmed_unsent_dispatch(task) {
         error["stage"] = json!("dispatch_failed");
         error["send_state"] = json!("not_sent");
@@ -188,7 +195,7 @@ pub(super) fn task_error(task: &Value) -> Value {
         } else {
             error["message"] = json!("派发失败，首条消息确认未发送到模型。");
         }
-    } else if matches!(code, "TASK_FAILED" | "WORKER_BLOCKED") {
+    } else if matches!(code, "TASK_FAILED" | "WORKER_BLOCKED" | "WORKER_REFUSED") {
         let cause = &task["error"];
         let files = if has_artifacts {
             "可查看已提交产物。"
@@ -198,7 +205,9 @@ pub(super) fn task_error(task: &Value) -> Value {
         if let Some((reason_code, detail)) = StopReason::release_reason(cause) {
             error["stage"] = json!(StopReason::RELEASE_STAGE);
             error["reason_code"] = json!(reason_code);
-            error["message"] = json!(format!("执行方退单：{detail}。{files}"));
+            if reason_code != code {
+                error["message"] = json!(format!("执行方退单：{detail}。{files}"));
+            }
         } else if cause["stage"] == StopReason::RELEASE_STAGE {
             error["stage"] = json!(StopReason::RELEASE_STAGE);
             if code == "TASK_FAILED" {
@@ -511,6 +520,11 @@ fn progress_summary(task: &Value) -> Option<&str> {
 }
 
 pub(super) fn progress_preview(task: &Value, at: u64) -> Option<&str> {
+    if phase(task) == "unknown_needs_reconcile"
+        && let Some(hint) = task["blocked_hint"].as_str()
+    {
+        return Some(hint);
+    }
     if let Some(reason @ StopReason::LeaseExpiredWithArtifacts) = StopReason::from_task(task) {
         return Some(reason.description().1);
     }

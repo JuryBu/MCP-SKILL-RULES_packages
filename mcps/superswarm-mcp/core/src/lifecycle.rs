@@ -12,7 +12,8 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 pub(crate) const MAX_LEASE_SECONDS: u64 = 7200;
-pub(crate) use queued::record_rate_limit;
+const PLATFORM_TRANSIENT_COOLDOWN_MS: u64 = 240_000;
+pub(crate) use queued::record_cooldown as record_rate_limit;
 pub(crate) use queued::reset_unclaimed;
 pub(crate) use recovery::{
     GEMINI_MAX_SUBAGENTS, GeminiParallelism, StopReason, claim_deadline, compare_runtime,
@@ -552,6 +553,10 @@ fn call_at(
             }
             "release_task" => {
                 let cause = &args["error"];
+                let has_output = StopReason::has_release_output(&task)
+                    || args["partial_artifacts"]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty());
                 if !sample && let Some(items) = args.get("partial_artifacts") {
                     ensure!(
                         items
@@ -561,25 +566,39 @@ fn call_at(
                     );
                     task["partial_artifacts"] = items.clone();
                 }
-                let cooldown = cause["code"] == 429
+                let rate_limited = cause["code"] == 429
                     || cause["code"] == "RATE_LIMITED"
                     || cause["code"] == "QUOTA_EXHAUSTED"
                     || cause == "429";
-                if cooldown {
-                    let slot = text(&task, "slot_id")?.to_owned();
-                    let mut account = tx.require(&format!("acct:{slot}"))?;
+                let cooldown_until = if rate_limited {
                     let delay = args["delay_seconds"]
                         .as_u64()
                         .unwrap_or(300)
                         .clamp(60, 86400);
-                    let until = admitted_at.saturating_add(1000 * delay);
-                    queued::record_rate_limit(&mut account, until);
+                    Some(admitted_at.saturating_add(1000 * delay))
+                } else if !sample
+                    && task["provider"] == "dot"
+                    && StopReason::platform_transient_release(cause)
+                    && !has_output
+                    && {
+                        let prefix = format!("workspace_upload:{id}:");
+                        tx.page(&prefix, &prefix, 1)?.is_empty()
+                    }
+                {
+                    Some(admitted_at.saturating_add(PLATFORM_TRANSIENT_COOLDOWN_MS))
+                } else {
+                    None
+                };
+                if let Some(until) = cooldown_until {
+                    let key = format!("acct:{}", text(&task, "slot_id")?);
+                    let mut account = tx.require(&key)?;
+                    queued::record_cooldown(&mut account, until);
                     task["cooldown_until"] = account["cooldown_until"].clone();
-                    tx.put(&format!("acct:{slot}"), &account)?;
+                    tx.put(&key, &account)?;
                 }
                 let tries = task["retry_count"].as_u64().unwrap_or_default();
                 if !sample
-                    && !cooldown
+                    && cooldown_until.is_none()
                     && StopReason::may_retry_release(cause)
                     && args["retry"] == true
                     && task["provider"] == "dot"
@@ -607,7 +626,7 @@ fn call_at(
                     task["completed_at"] = json!(now());
                 }
                 task["error"] = if sample {
-                    json!({"code":if cooldown { "RATE_LIMITED" } else { "SAMPLE_FAILED" }})
+                    json!({"code":if rate_limited { "RATE_LIMITED" } else { "SAMPLE_FAILED" }})
                 } else {
                     StopReason::release_record(cause)
                 };
@@ -645,11 +664,16 @@ pub fn maintain(app: &App) -> Result<()> {
 }
 
 fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
+    let assignment_lane = app.try_assignment_lane();
     app.write(|tx| {
         runner::tick(app, tx)?;
         let epoch = clock();
         crate::sampling::expire(tx, epoch)?;
-        for mut task in tx.active_tasks()? {
+        let mut tasks = tx.active_tasks()?;
+        if assignment_lane.is_some() {
+            crate::local::reroute::redistribute(app, tx, &mut tasks)?;
+        }
+        for mut task in tasks {
             if tx.file_busy(&task) {
                 continue;
             }

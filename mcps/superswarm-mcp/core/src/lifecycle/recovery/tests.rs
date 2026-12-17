@@ -143,13 +143,21 @@ async fn refused_or_blocked_reports_safe_handoff_and_does_not_requeue() -> Resul
             "report_progress",
             json!({"task_id":id,"lease_token":lease,"summary":"缺少输入文件，补充后可以继续"}),
         )?;
-        worker(
+        let released = worker(
             &app,
             "release_task",
             json!({"task_id":id,"lease_token":lease,"error":{"code":code,"message":"private-error-detail"},"retry":true,"partial_artifacts":[{"note":"原文件已留存"}]}),
         )?;
         let result = collect(&app, &id).await?;
         assert_eq!(result["error"]["code"], code);
+        if code == "WORKER_REFUSED" {
+            assert_eq!(
+                released["task"]["error"],
+                json!({"code":"WORKER_REFUSED","reason_code":"WORKER_REFUSED","stage":"worker_release"})
+            );
+            assert_eq!(result["error"]["reason_code"], "WORKER_REFUSED");
+            assert_eq!(result["error"]["stage"], "worker_release");
+        }
         assert_eq!(result["progress"], "缺少输入文件，补充后可以继续");
         assert_eq!(
             result["reported_partial_artifacts"][0]["note"],
@@ -176,7 +184,11 @@ async fn refusal_in_detail_cannot_requeue_a_transient_outer_code() -> Result<()>
         }),
     )?;
     assert_eq!(released["task"]["internal_phase"], "failed");
-    assert_eq!(collect(&app, &id).await?["error"]["code"], "WORKER_REFUSED");
+    let result = collect(&app, &id).await?;
+    let error = &result["error"];
+    assert_eq!(error["code"], "WORKER_REFUSED");
+    assert_eq!(error["reason_code"], "MODEL_UNAVAILABLE");
+    assert_eq!(error["stage"], "worker_release");
     Ok(())
 }
 
@@ -198,6 +210,12 @@ async fn worker_release_classifies_permanent_failures_without_requeue() -> Resul
         (
             json!({"code":"WORKER_BLOCKED","reason_code":"EFFORT_UNSUPPORTED"}),
             "WORKER_BLOCKED",
+            "EFFORT_UNSUPPORTED",
+            "不支持所选推理强度",
+        ),
+        (
+            json!({"code":"WORKER_REFUSED","reason_code":"EFFORT_UNSUPPORTED"}),
+            "WORKER_REFUSED",
             "EFFORT_UNSUPPORTED",
             "不支持所选推理强度",
         ),
@@ -291,5 +309,269 @@ async fn worker_release_unknown_reason_is_not_inferred_from_free_text() -> Resul
         result["error"],
         json!({"code":"TASK_FAILED","stage":"worker_release","message":"执行方已退单，原因不详。未提交文件。"})
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn platform_transient_dot_release_uses_fixed_cooldown_without_requeueing() -> Result<()> {
+    for (cause, remaining_ms) in [
+        (json!("PLATFORM_TRANSIENT"), 0_u64),
+        (
+            json!({"code":"PLATFORM_TRANSIENT","message":"private transient detail"}),
+            90_000,
+        ),
+        (
+            json!({"code":"TASK_FAILED","reason_code":"PLATFORM_TRANSIENT"}),
+            600_000,
+        ),
+        (json!({"reason_code":"PLATFORM_TRANSIENT"}), 0),
+    ] {
+        let (_root, app) = setup().await?;
+        let id = post(&app).await?;
+        let granted = worker(&app, "claim_task", json!({"task_id":id}))?;
+        let at = now();
+        app.write(|tx| {
+            let mut account = tx.require("acct:worker")?;
+            account["cooldown_until"] = json!(at + remaining_ms);
+            if remaining_ms > 0 {
+                account["cooldown_reason"] = json!("auto_unclaimed_cooldown");
+            }
+            tx.put("acct:worker", &account)
+        })?;
+        let released = lifecycle::call_with_clock(
+            &app,
+            &json!({"principal_id":"worker"}),
+            "release_task",
+            &json!({
+                "task_id":id,"lease_token":granted["lease_token"],"error":cause,
+                "retry":true,"delay_seconds":7200,"partial_artifacts":[]
+            }),
+            128,
+            || at,
+        )?;
+        assert_eq!(released["task"]["internal_phase"], "failed");
+        let safe_error = json!({
+            "code":"TASK_FAILED","reason_code":"PLATFORM_TRANSIENT","stage":"worker_release"
+        });
+        assert_eq!(released["task"]["error"], safe_error);
+        assert_eq!(
+            worker(&app, "get_task", json!({"task_id":id}))?["task"]["error"],
+            safe_error
+        );
+        app.read(|tx| {
+            let cutoff = at + remaining_ms.max(240_000);
+            let account = tx.require("acct:worker")?;
+            let task = tx.require(&format!("task:{id}"))?;
+            assert_eq!(account["cooldown_until"], cutoff);
+            assert_eq!(task["cooldown_until"], cutoff);
+            assert_eq!(task["retry_count"].as_u64().unwrap_or_default(), 0);
+            if remaining_ms > 240_000 {
+                assert_eq!(account["cooldown_reason"], "auto_unclaimed_cooldown");
+            } else {
+                assert!(account.get("cooldown_reason").is_none());
+            }
+            Ok(())
+        })?;
+        let result = collect(&app, &id).await?;
+        assert_eq!(result["error"]["reason_code"], "PLATFORM_TRANSIENT");
+        assert!(!result.to_string().contains("private transient detail"));
+        terminated_once(&app, &id)?;
+        assert!(worker(&app, "claim_task", json!({"task_id":id})).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn platform_transient_release_never_cools_a_task_with_output() -> Result<()> {
+    for output in [
+        "committed",
+        "staged",
+        "reported",
+        "previously_reported",
+        "count_only",
+    ] {
+        let (_root, app) = setup().await?;
+        let id = post(&app).await?;
+        let granted = worker(&app, "claim_task", json!({"task_id":id}))?;
+        let lease = &granted["lease_token"];
+        let mut args = json!({
+            "task_id":id,"lease_token":lease,"retry":true,"error":{"code":"PLATFORM_TRANSIENT"}
+        });
+        match output {
+            "committed" | "staged" => {
+                let content = b"draft";
+                let common = json!({"task_id":id,"lease_token":lease,"rel_path":"draft.txt","file_id":"draft"});
+                let mut chunk = common.clone();
+                chunk["offset"] = json!(0);
+                chunk["data_base64"] = json!(STANDARD.encode(content));
+                chunk["chunk_sha256"] = json!(sha(content));
+                worker(&app, "workspace_write_chunk", chunk)?;
+                if output == "committed" {
+                    let mut commit = common;
+                    commit["total_bytes"] = json!(content.len());
+                    commit["file_sha256"] = json!(sha(content));
+                    worker(&app, "workspace_commit_artifact", commit)?;
+                }
+            }
+            "reported" => args["partial_artifacts"] = json!([{"rel_path":"draft.txt"}]),
+            "previously_reported" => {
+                change(&app, &id, |task| {
+                    task["partial_artifacts"] = json!([{"rel_path":"draft.txt"}]);
+                })?;
+                args["partial_artifacts"] = json!([]);
+            }
+            "count_only" => change(&app, &id, |task| task["artifact_count"] = json!(1))?,
+            _ => unreachable!(),
+        }
+        let released = worker(&app, "release_task", args)?;
+        assert_eq!(released["task"]["internal_phase"], "failed", "{output}");
+        assert_eq!(
+            released["task"]["error"]["reason_code"],
+            "PLATFORM_TRANSIENT"
+        );
+        app.read(|tx| {
+            assert_eq!(tx.require("acct:worker")?["cooldown_until"], 0, "{output}");
+            let task = tx.require(&format!("task:{id}"))?;
+            assert!(task["cooldown_until"].is_null(), "{output}");
+            assert_eq!(task["retry_count"].as_u64().unwrap_or_default(), 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn platform_transient_requires_an_unambiguous_structured_reason() -> Result<()> {
+    for (cause, code, reason) in [
+        (
+            json!({"code":"AUTH_FAILED","reason_code":"PLATFORM_TRANSIENT"}),
+            "TASK_FAILED",
+            json!("AUTH_FAILED"),
+        ),
+        (
+            json!({"code":"PLATFORM_TRANSIENT","reason_code":"MODEL_UNAVAILABLE"}),
+            "TASK_FAILED",
+            json!("MODEL_UNAVAILABLE"),
+        ),
+        (
+            json!({"code":"WORKER_REFUSED","reason_code":"PLATFORM_TRANSIENT"}),
+            "WORKER_REFUSED",
+            json!("PLATFORM_TRANSIENT"),
+        ),
+        (
+            json!({"code":"ARTIFACT_CONFLICT","reason_code":"PLATFORM_TRANSIENT"}),
+            "ARTIFACT_CONFLICT",
+            Value::Null,
+        ),
+        (
+            json!({"code":"OTHER","reason_code":"PLATFORM_TRANSIENT"}),
+            "TASK_FAILED",
+            Value::Null,
+        ),
+        (
+            json!({"code":"PLATFORM_TRANSIENT\u{200b}","message":"PLATFORM_TRANSIENT"}),
+            "TASK_FAILED",
+            Value::Null,
+        ),
+    ] {
+        let (_root, app) = setup().await?;
+        let id = post(&app).await?;
+        let granted = worker(&app, "claim_task", json!({"task_id":id}))?;
+        let retry =
+            cause["code"] == "PLATFORM_TRANSIENT" || cause["reason_code"] == "PLATFORM_TRANSIENT";
+        let released = worker(
+            &app,
+            "release_task",
+            json!({"task_id":id,"lease_token":granted["lease_token"],"error":cause,"retry":retry}),
+        )?;
+        assert_eq!(released["task"]["internal_phase"], "failed");
+        assert_eq!(released["task"]["error"]["code"], code);
+        assert_eq!(released["task"]["error"]["reason_code"], reason);
+        app.read(|tx| {
+            assert_eq!(tx.require("acct:worker")?["cooldown_until"], 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn platform_transient_does_not_cool_dot_samples_or_gemini() -> Result<()> {
+    for provider in ["dot", "gemini_web"] {
+        let (_root, app) = crate::test_app()?;
+        let sample = provider == "dot";
+        let at = now();
+        let id = if sample {
+            "smp_isolated_release"
+        } else {
+            "gemini-isolated-release"
+        };
+        let mut task = json!({
+            "id":id,"provider":provider,"slot_id":"worker","queue":"sample",
+            "internal_phase":if sample {"queued"} else {"send_permitted_unclaimed"},
+            "created_at":at,"available_at":at,"revision":1,"message_seq":0,"manifest":[],
+            "lease_generation":u64::from(!sample),"claim_token_hint":"hint"
+        });
+        if sample {
+            task["purpose"] = json!("speed_sample");
+            task["sample_id"] = json!(id);
+            task["sample_group_id"] = json!("release-tests");
+            task["sample_kind"] = json!("dot_progress_diff");
+            task["sample_role"] = json!("single");
+            task["sample_order"] = json!("SL");
+            task["target_tokens"] = json!(6000);
+            task["model"] = json!("test-model");
+        }
+        app.write(|tx| {
+            tx.put(
+                "acct:worker",
+                &json!({
+                    "principal_id":"worker","queue":"sample","enabled":true,"provider":provider,
+                    "cooldown_until":0
+                }),
+            )?;
+            tx.save_task(&task)
+        })?;
+        let granted = worker(
+            &app,
+            "claim_task",
+            json!({"task_id":id,"claim_token_hint":"hint"}),
+        )?;
+        let released = worker(
+            &app,
+            "release_task",
+            json!({"task_id":id,"lease_token":granted["lease_token"],"error":"PLATFORM_TRANSIENT","retry":true}),
+        )?;
+        assert_eq!(released["task"]["internal_phase"], "failed", "{provider}");
+        assert_eq!(
+            released["task"]["error"]["code"],
+            if sample {
+                "SAMPLE_FAILED"
+            } else {
+                "TASK_FAILED"
+            }
+        );
+        if sample {
+            assert!(released["task"]["error"].get("reason_code").is_none());
+        } else {
+            assert_eq!(
+                released["task"]["error"]["reason_code"],
+                "PLATFORM_TRANSIENT"
+            );
+        }
+        app.read(|tx| {
+            assert_eq!(
+                tx.require("acct:worker")?["cooldown_until"],
+                0,
+                "{provider}"
+            );
+            assert!(tx.active_tasks()?.is_empty());
+            if sample {
+                assert!(tx.scan("usage:")?.is_empty());
+                assert!(tx.scan("notice-due:")?.is_empty());
+            }
+            Ok(())
+        })?;
+    }
     Ok(())
 }

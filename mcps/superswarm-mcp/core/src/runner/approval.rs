@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 const LEASE_FLOOR_MS: u64 = 120_000;
 const MAX_EXTENSIONS: u64 = 3;
-const PAGE_RESERVATION_MS: u64 = 30_000;
+pub(super) const PAGE_RESERVATION_MS: u64 = 90_000;
 const NUDGE_COOLDOWN_MS: u64 = 180_000;
-const NUDGE_LIMIT: u64 = 2;
+pub(super) const NUDGE_LIMIT: u64 = 2;
 const NUDGE: &str = "原任务尚未收到交卷回执。请沿用当前任务和租约，先检查补充消息；若已完成，请将现有答复或 Canvas 成果按原要求交回并调用 complete_task，不要重做或重复提交。若仍在工作，请汇报进度；若确实受阻，请报告原因并按原规则退回。";
 
 pub(super) fn holds_page(task: &Value, runner: &super::Runner, at: u64) -> bool {
@@ -136,14 +136,15 @@ fn ignored() -> Value {
     json!({"ok":true,"applied":false})
 }
 
-fn nudge(tx: &Tx<'_>, task: &mut Value, at: u64) -> Result<&'static str> {
+pub(super) fn nudge(tx: &Tx<'_>, task: &mut Value, at: u64, retry: bool) -> Result<&'static str> {
     let count = task["auto_nudge_count"].as_u64().unwrap_or_default();
     if count >= NUDGE_LIMIT {
         return Ok("manual_review");
     }
-    if task["last_auto_nudge_at"]
-        .as_u64()
-        .is_some_and(|last| at.saturating_sub(last) < NUDGE_COOLDOWN_MS)
+    if !retry
+        && task["last_auto_nudge_at"]
+            .as_u64()
+            .is_some_and(|last| at.saturating_sub(last) < NUDGE_COOLDOWN_MS)
     {
         return Ok("cooldown");
     }
@@ -206,7 +207,6 @@ pub(super) fn report(
         && (follow_up.is_some()
             || reference.is_none()
             || task["provider"] != "gemini_web"
-            || !holds_page(&task, &runner, at)
             || slot.page_busy()
             || !slot.find(&target).is_some_and(|hold| hold.has_chat_url))
     {
@@ -227,7 +227,7 @@ pub(super) fn report(
         if request.outcome != Outcome::Clear {
             task["approval_blocked_follow_up"] = json!(sequence);
         }
-    } else if !pending_probe(&task, &request, reference, at) {
+    } else if !holds_page(&task, &runner, at) || !pending_probe(&task, &request, reference, at) {
         return Ok(ignored());
     }
     ensure!(!tx.file_busy(&task), "TASK_IO_BUSY");
@@ -240,8 +240,11 @@ pub(super) fn report(
     if request.outcome == Outcome::AutoApproved {
         record_auto(&mut task, request.lease_generation, at, expires);
     } else if finished {
-        let status = nudge(tx, &mut task, at)?;
+        let status = nudge(tx, &mut task, at, false)?;
         task["runner_approval"]["nudge_status"] = json!(status);
+        if status == "queued" {
+            task["last_auto_nudge_session_gen"] = json!(runner.session_gen);
+        }
     }
     lease::save(tx, &mut task)?;
     Ok(json!({"ok":true,"applied":true}))

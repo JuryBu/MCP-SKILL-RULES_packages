@@ -191,6 +191,10 @@ impl Tx<'_> {
 }
 
 impl App {
+    pub(crate) fn try_assignment_lane(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.files.serial.try_lock().ok()
+    }
+
     pub(crate) fn sample_admission<T>(
         &self,
         op: impl FnOnce(&mut Tx<'_>) -> Result<T>,

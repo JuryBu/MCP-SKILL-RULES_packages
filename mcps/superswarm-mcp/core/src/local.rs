@@ -3,6 +3,7 @@ mod collect;
 pub(crate) mod dashboard;
 mod manage;
 pub(crate) mod pool;
+pub(crate) mod reroute;
 mod schema;
 pub(crate) mod tasks;
 

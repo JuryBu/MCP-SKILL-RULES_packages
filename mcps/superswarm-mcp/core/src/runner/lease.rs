@@ -15,6 +15,7 @@ use super::{
 };
 
 pub(super) mod dispatch_failure;
+mod nudge_retry;
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Gate {
@@ -288,7 +289,12 @@ fn find_candidate(
     if let Some(slots) = &request.available_slot_ids {
         tasks.retain(|task| slots.iter().any(|id| task["slot_id"] == id.as_str()));
     }
-    tasks.sort_by_key(|task| task["created_at"].as_u64().unwrap_or(0));
+    tasks.sort_by_key(|task| {
+        (
+            task["created_at"].as_u64().unwrap_or_default(),
+            task["cursor"].as_u64().unwrap_or_default(),
+        )
+    });
     for task in &tasks {
         if phase(task) != "claimed_by_model"
             || lease_elapsed(task, at)
@@ -318,7 +324,9 @@ fn find_candidate(
         }
         if let Some(steer) = next_steer(task)? {
             let sequence = steer["message_seq"].as_u64().unwrap_or(0);
-            if offerable(task, sequence, "follow_up", runner.session_gen, at)? {
+            if nudge_retry::allows_send(task, sequence, runner.session_gen)
+                && offerable(task, sequence, "follow_up", runner.session_gen, at)?
+            {
                 return Ok(Some(Candidate {
                     task: task.clone(),
                     sequence,
@@ -731,7 +739,11 @@ pub(super) fn steer_on_page(
         return Ok(None);
     };
     let sequence = steer["message_seq"].as_u64().unwrap_or(0);
+    if nudge_retry::queued(&task, sequence) && gate(&task, sequence)?.is_some() {
+        return Ok(None);
+    }
     if steer["delivery_mode"] == "auto" && gate(&task, sequence)?.is_none() {
+        nudge_retry::record_unsent(&mut task, sequence, runner.session_gen, None, at);
         route_automatic_steers(&mut task, false)?;
         save(tx, &mut task)?;
         return Ok(None);
@@ -843,9 +855,10 @@ pub(super) fn begin(
         return Ok(deny("slot_fenced"));
     }
     if sequence > 0 && task["last_auto_nudge_seq"] == sequence {
-        let resumed =
-            crate::lifecycle::last_activity_at(&task) > task["last_auto_nudge_at"].as_u64();
-        if resumed || task["message_seq"] != sequence || tx.file_busy(&task) {
+        if !nudge_retry::is_current(&task, sequence)
+            || !nudge_retry::allows_send(&task, sequence, runner.session_gen)
+            || tx.file_busy(&task)
+        {
             return Ok(deny("stale_generation"));
         }
     }
@@ -885,7 +898,9 @@ fn route_automatic_steers(task: &mut Value, model_heartbeat: bool) -> Result<()>
             operation.stage = "heartbeat_pending".to_owned();
             put_gate(task, sequence, &operation)?;
         }
-        if !model_heartbeat && task["last_auto_nudge_seq"] == sequence {
+        if nudge_retry::queued(task, sequence)
+            || !model_heartbeat && task["last_auto_nudge_seq"] == sequence
+        {
             steer["delivery_route"] = json!("nudge_withdrawn");
             if task["runner_approval"]["outcome"] == "finished_without_complete" {
                 task["runner_approval"]["nudge_status"] = json!("not_sent");
@@ -909,9 +924,7 @@ fn automatic(task: &Value, sequence: u64) -> bool {
 fn redirect_unpermitted(task: &mut Value, sequence: u64, op_id: &str) -> Result<()> {
     if task["last_auto_nudge_seq"] == sequence {
         ensure!(
-            task["steers"].as_array().is_some_and(|items| items
-                .iter()
-                .any(|item| { item["message_seq"] == sequence && item["op_id"] == op_id })),
+            nudge_retry::withdraw(task, sequence, Some(op_id)),
             "STALE_GENERATION"
         );
         if task["runner_approval"]["outcome"] == "finished_without_complete" {
@@ -1036,6 +1049,7 @@ pub(super) fn progress(
         if operation.stage == "busy_pending" {
             return Ok(json!({"ok": true}));
         }
+        nudge_retry::record_failure(&mut task, &operation, &request, at);
         if !redirected {
             redirect_unpermitted(&mut task, sequence, &request.attempt.op_id)?;
         }
@@ -1242,6 +1256,7 @@ pub(super) fn tick(tx: &mut Tx<'_>, policy: &Policy, at: u64) -> Result<()> {
                 mark_unknown(tx, &mut task, 0, at)?;
             }
             "claimed_by_model" => {
+                nudge_retry::advance(tx, &mut task, at)?;
                 let Some(sequence) = task["runner_last_dispatch_seq"]
                     .as_u64()
                     .filter(|sequence| *sequence > 0)
@@ -1275,6 +1290,13 @@ pub(super) fn tick(tx: &mut Tx<'_>, policy: &Policy, at: u64) -> Result<()> {
                     let redirected = operation.stage == "heartbeat_pending";
                     let auto = automatic(&task, sequence);
                     if auto && !redirected {
+                        nudge_retry::record_unsent(
+                            &mut task,
+                            sequence,
+                            operation.session_gen,
+                            Some(&operation),
+                            at,
+                        );
                         let op_id = operation
                             .op_id
                             .as_deref()

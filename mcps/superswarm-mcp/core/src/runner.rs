@@ -54,6 +54,11 @@ pub fn tick(app: &App, tx: &mut Tx<'_>) -> Result<()> {
 
 pub(crate) use lease::{page_open, prefer_heartbeat};
 
+pub(crate) fn can_accept_queue_move(tx: &Tx<'_>, slot_id: &str, owner: &str) -> bool {
+    presence::Slot::load(tx, slot_id)
+        .is_ok_and(|slot| !slot.page_busy() && (slot.holds.is_empty() || slot.owned_by(owner)))
+}
+
 pub fn check_follow_up(tx: &Tx<'_>, task: &Value) -> Result<()> {
     lease::check_follow_up(tx, task, now())
 }

@@ -106,9 +106,11 @@ fn snapshot(
     mut verify: Option<&mut Vec<Value>>,
 ) -> Result<Vec<(u64, Value)>> {
     app.read(|tx| {
+        let mut hints = super::reroute::QueueHints::default();
         tx.browse_tasks(matches!(filter, Filter::Active), before, limit)?
             .into_iter()
-            .map(|(seq, task)| {
+            .map(|(seq, mut task)| {
+                hints.annotate(tx, &mut task)?;
                 let projected = project(tx, &task, at)?;
                 if let Some(records) = &mut verify {
                     records.push(task);
@@ -144,22 +146,23 @@ fn project(tx: &Tx<'_>, task: &Value, at: u64) -> Result<Value> {
     };
     let expires_at = task["lease_expires_at"].as_u64();
     let progress = collect::progress_preview(task, at);
-    let failure =
-        (progress.is_none() && internal_phase == Some("failed")).then(|| collect::task_error(task));
-    let summary = progress.or_else(|| {
-        failure.as_ref().and_then(|error| {
-            (error["stage"] == lifecycle::StopReason::RELEASE_STAGE)
-                .then(|| error["message"].as_str())
-                .flatten()
-        })
-    });
+    let failure = (internal_phase == Some("failed")).then(|| collect::task_error(task));
+    let release = failure
+        .as_ref()
+        .filter(|error| error["stage"] == lifecycle::StopReason::RELEASE_STAGE);
+    let summary = progress.or_else(|| release.and_then(|error| error["message"].as_str()));
     let artifact_count = task["manifest"].as_array().map_or(0, Vec::len);
     Ok(json!({
         "id": id, "name": task["name"].as_str(), "provider": provider, "status": status,
         "internal_phase": internal_phase, "progress": {"percent":percent,"summary":summary},
         "revision": task["revision"].as_u64(), "artifact_count": artifact_count,
         "last_heartbeat_at": lifecycle::last_activity_at(task), "lease_expires_at": expires_at,
-        "error": {"code": classified_error_input(task)}, "slot_alias": tx.slot_alias(task)?,
+        "error": {
+            "code": classified_error_input(task),
+            "stage": release.and_then(|error| error["stage"].as_str()),
+            "reason_code": release.and_then(|error| error["reason_code"].as_str())
+        },
+        "slot_alias": tx.slot_alias(task)?,
     }))
 }
 

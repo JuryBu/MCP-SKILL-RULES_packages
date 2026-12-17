@@ -222,6 +222,12 @@ impl<'arg> Selection<'arg> {
                     more
                 }
             };
+            let mut hints = crate::local::reroute::QueueHints::default();
+            for entry in &mut entries {
+                if let Entry::Hit(hit) = entry {
+                    hints.annotate(tx, &mut hit.task)?;
+                }
+            }
             Ok(Snapshot {
                 entries,
                 group,

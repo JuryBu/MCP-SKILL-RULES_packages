@@ -1,4 +1,6 @@
-use super::pool::{DOT_EFFORTS, GEMINI_MODELS, GEMINI_MODES, Pool, valid_model_query};
+use super::pool::{
+    DOT_EFFORTS, GEMINI_MODELS, GEMINI_MODES, Pool, valid_model_query, validate_dot_effort,
+};
 use super::{
     MAX_BATCH, excerpt, flag, idempotency, optional_id, optional_text, remember, replay,
     required_id, revise, size, task, task_ids, uint,
@@ -340,6 +342,11 @@ impl<'arg> SpawnRequest<'arg> {
         }
         if !requires_gemini {
             if let Some(model) = dot {
+                if let Some(effort) = self.effort {
+                    validate_dot_effort(&model, effort)?;
+                } else if models.is_empty() {
+                    pool.default_effort(&model)?;
+                }
                 models.push(("dot", model));
             }
         }

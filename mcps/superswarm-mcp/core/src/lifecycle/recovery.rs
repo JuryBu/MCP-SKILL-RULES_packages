@@ -82,12 +82,41 @@ impl StopReason {
         )
     }
 
+    pub(super) fn has_release_output(task: &Value) -> bool {
+        Self::has_artifacts(task)
+            || task["artifact_count"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+            || task["partial_present"] == true
+            || task["partial_artifacts"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            || !task["result"].is_null()
+    }
+
+    pub(super) fn platform_transient_release(cause: &Value) -> bool {
+        let detail = &cause["reason_code"];
+        match primary_error_code(cause) {
+            Some("PLATFORM_TRANSIENT") => detail.is_null() || detail == "PLATFORM_TRANSIENT",
+            Some("TASK_FAILED") => detail == "PLATFORM_TRANSIENT",
+            None => cause["code"].is_null() && detail == "PLATFORM_TRANSIENT",
+            _ => false,
+        }
+    }
+
     pub(crate) fn release_reason(cause: &Value) -> Option<(&'static str, &'static str)> {
-        ReleaseReason::from_error(cause).map(ReleaseReason::description)
+        ReleaseReason::from_error(cause)
+            .map(ReleaseReason::description)
+            .or_else(|| {
+                matches!(Self::returned(cause), Some(Self::Refused))
+                    .then_some(("WORKER_REFUSED", "执行方拒绝了任务"))
+            })
     }
 
     pub(super) fn may_retry_release(cause: &Value) -> bool {
         Self::returned(cause).is_none()
+            && primary_error_code(cause) != Some("PLATFORM_TRANSIENT")
+            && cause["reason_code"] != "PLATFORM_TRANSIENT"
             && !ReleaseReason::from_error(cause).is_some_and(ReleaseReason::requires_change)
     }
 
@@ -147,10 +176,17 @@ enum ReleaseReason {
     SubagentStartFailed,
     AuthFailed,
     LeaseExpired,
+    PlatformTransient,
 }
 
 impl ReleaseReason {
     fn from_error(cause: &Value) -> Option<Self> {
+        if StopReason::platform_transient_release(cause)
+            || (StopReason::returned(cause).is_some()
+                && cause["reason_code"] == "PLATFORM_TRANSIENT")
+        {
+            return Some(Self::PlatformTransient);
+        }
         let primary = primary_error_code(cause).and_then(Self::parse);
         let detail = cause["reason_code"].as_str().and_then(Self::parse);
         primary
@@ -192,6 +228,7 @@ impl ReleaseReason {
             Self::SubagentStartFailed => ("SUBAGENT_START_FAILED", "子代理未能启动"),
             Self::AuthFailed => ("AUTH_FAILED", "执行端身份验证失败"),
             Self::LeaseExpired => ("LEASE_EXPIRED", "执行方报告任务租约已到期"),
+            Self::PlatformTransient => ("PLATFORM_TRANSIENT", "平台暂时故障"),
         }
     }
 }

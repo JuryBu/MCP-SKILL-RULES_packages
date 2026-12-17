@@ -4,6 +4,8 @@ use std::slice::from_ref;
 use super::*;
 use crate::lifecycle;
 
+use super::super::approval::PAGE_RESERVATION_MS;
+
 mod nudge;
 
 struct ApprovalRunner<'app> {
@@ -413,22 +415,67 @@ fn in_flight_probe_holds_the_slot_for_new_dispatch_until_clear_or_timeout() -> R
             account["hard_cap"] = json!(2);
             tx.put(&format!("acct:{SLOT}"), &account)
         })?;
-        let next = |request: &str, at| {
-            app.write(|tx|lease::pull(tx,&claim.runner.credentials,
-            &serde_json::from_value(json!({"session_gen":claim.runner.session_gen,"request_id":request,"wait_seconds":0}))?,
-            &approval_policy(true),at,true))
+        let next = |claim: &ApprovalClaim, request: &str, at| {
+            app.write(|tx| {
+                let query = json!({"session_gen":claim.runner.session_gen,
+                    "request_id":request,"wait_seconds":0});
+                lease::pull(
+                    tx,
+                    &claim.runner.credentials,
+                    &serde_json::from_value(query)?,
+                    &approval_policy(true),
+                    at,
+                    true,
+                )
+            })
         };
-        assert!(next("during", first + 2)?.unwrap()["lease"].is_null());
+        assert!(next(&claim, "during", first + 2)?.unwrap()["lease"].is_null());
         if clear {
             claim.apply("clear", Value::Null, first + 3)?;
         } else {
-            claim.heartbeat(first + 30_000)?;
+            let last_in_window = first + PAGE_RESERVATION_MS - 1;
+            claim.heartbeat(last_in_window)?;
+            assert!(next(&claim, "still_during", last_in_window)?.unwrap()["lease"].is_null());
+            claim.heartbeat(first + PAGE_RESERVATION_MS)?;
         }
-        let after = if clear { first + 4 } else { first + 30_001 };
-        let assignment=app.write(|tx|lease::pull(tx,&claim.runner.credentials,
-            &serde_json::from_value(json!({"session_gen":claim.runner.session_gen,"request_id":"after","wait_seconds":0}))?,
-            &approval_policy(true),after,true))?;
+        let after = if clear {
+            first + 4
+        } else {
+            first + PAGE_RESERVATION_MS
+        };
+        let assignment = next(&claim, "after", after)?;
         assert_eq!(assignment.unwrap()["lease"]["task_id"], "next-task");
+    }
+    Ok(())
+}
+
+#[test]
+fn slow_probe_report_and_page_reservation_use_the_same_deadline() -> Result<()> {
+    for (outcome, kind) in [
+        ("clear", Value::Null),
+        ("waiting_approval", json!("other_confirmation")),
+        ("auto_approved", json!("sandbox_run_command")),
+        ("finished_without_complete", Value::Null),
+    ] {
+        for elapsed in [PAGE_RESERVATION_MS - 1, PAGE_RESERVATION_MS] {
+            let (_directory, app) = crate::test_app()?;
+            let mut claim = ApprovalClaim::single(&app, 1800)?;
+            let issued = claim.claimed_at + 90_000;
+            claim.expect_probe(issued, claim.claimed_at)?;
+            let request = claim.request(outcome, kind.clone());
+            let at = issued + elapsed;
+            claim.heartbeat(at - 1)?;
+            let before = task(&app)?;
+            assert_eq!(
+                claim.runner.report(request, at)?["applied"],
+                elapsed < PAGE_RESERVATION_MS
+            );
+            if elapsed < PAGE_RESERVATION_MS {
+                assert!(task(&app)?["approval_probe_pending"].is_null());
+            } else {
+                assert_eq!(task(&app)?, before);
+            }
+        }
     }
     Ok(())
 }
