@@ -10,12 +10,21 @@ const conversationId = "11111111-1111-4111-8111-111111111111";
 const childMode = process.argv[2] === "--child";
 const temporaryRoot = childMode ? process.argv[3]! : fs.mkdtempSync(path.join(os.tmpdir(), "codex-compressed-cache-lifecycle-"));
 const originalHome = os.homedir;
+const originalTemp = process.env.TEMP;
+const originalTmp = process.env.TMP;
+const originalTmpdir = process.env.TMPDIR;
+const originalTmpRoot = path.resolve(os.tmpdir());
 const originalDataRoot = process.env.MEMORY_STORE_DATA_ROOT;
 const codexHome = path.join(temporaryRoot, ".codex");
 const sessions = path.join(codexHome, "sessions");
 const rolloutPath = path.join(sessions, `rollout-2026-01-01T00-00-00-${conversationId}.jsonl`);
 const dataRoot = path.join(temporaryRoot, "data");
+const isolatedTemp = path.join(temporaryRoot, "temp");
+fs.mkdirSync(isolatedTemp, { recursive: true });
 os.homedir = () => temporaryRoot;
+process.env.TEMP = isolatedTemp;
+process.env.TMP = isolatedTemp;
+process.env.TMPDIR = isolatedTemp;
 process.env.MEMORY_STORE_DATA_ROOT = dataRoot;
 
 try {
@@ -72,10 +81,16 @@ try {
     cache.setConversationSourceCacheDataRootForTests(undefined);
 } finally {
     os.homedir = originalHome;
+    if (originalTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = originalTemp;
+    if (originalTmp === undefined) delete process.env.TMP;
+    else process.env.TMP = originalTmp;
+    if (originalTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = originalTmpdir;
     if (originalDataRoot === undefined) delete process.env.MEMORY_STORE_DATA_ROOT;
     else process.env.MEMORY_STORE_DATA_ROOT = originalDataRoot;
     if (!childMode) {
-        assert.equal(path.dirname(temporaryRoot), path.resolve(os.tmpdir()));
+        assert.equal(path.dirname(temporaryRoot), originalTmpRoot);
         assert.ok(path.basename(temporaryRoot).startsWith("codex-compressed-cache-lifecycle-"));
         fs.rmSync(temporaryRoot, { recursive: true, force: true });
     }

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
+import { codexTemporaryRoot, holdTemporaryView, pointerIsRetiring, reserveTemporaryView, sweepTemporaryCodexViews, temporaryViewStamp, temporaryViewUnavailable } from "./codex-history-view-retention.js";
 import path from "node:path";
 import { Readable } from "node:stream";
 import * as zlib from "node:zlib";
@@ -470,11 +470,11 @@ function freeSpace(directory: string, required: number): void {
     if (available < BigInt(required)) fail("has insufficient free disk space");
 }
 
-function ownerRoot(options: CodexHistoryArchiveOptions): { root: string; ownerId: string } {
+function ownerRoot(options: CodexHistoryArchiveOptions) {
     const ownerId = options.ownerId ?? "memory-store-codex-history";
     if (!ownerId.trim() || Buffer.byteLength(ownerId) > 1024) fail("requires a bounded ownerId");
-    const dataRoot = process.env.MEMORY_STORE_DATA_ROOT;
-    const cacheRoot = path.resolve(options.cacheRoot ?? (dataRoot ? path.join(dataRoot, "codex-history-views") : path.join(os.tmpdir(), "memory-store-codex-history-views-v1")));
+    const cacheRoot = path.resolve(options.cacheRoot ?? codexTemporaryRoot());
+    const temporary = path.relative(codexTemporaryRoot(), cacheRoot) === "";
     fs.mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
     if (fs.lstatSync(cacheRoot).isSymbolicLink()) fail("cache root must not be a link");
     const root = path.join(fs.realpathSync(cacheRoot), digest(ownerId));
@@ -486,7 +486,7 @@ function ownerRoot(options: CodexHistoryArchiveOptions): { root: string; ownerId
     catch (error: unknown) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     regularFile(marker);
     if (fs.readFileSync(marker, "utf8") !== expected) fail("cache ownership mismatch");
-    return { root, ownerId };
+    return { root, ownerId, temporary };
 }
 
 function cachedView(directory: string, sourcePath: string, source: fs.Stats, sourceSha256: string, ownerId: string, limits: Limits): CodexHistoryArchiveView | undefined {
@@ -494,7 +494,7 @@ function cachedView(directory: string, sourcePath: string, source: fs.Stats, sou
         if (fs.lstatSync(directory).isSymbolicLink()) fail("view directory must not be a link");
         const manifestPath = path.join(directory, "manifest.json");
         if (regularFile(manifestPath).size > 16384) fail("view manifest exceeds its limit");
-        const view = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as CodexHistoryArchiveView;
+        const { temporarySourceStamp: _stamp, ...view } = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as CodexHistoryArchiveView & { temporarySourceStamp?: string };
         const viewPath = path.join(directory, "content.jsonl");
         if (view.format !== FORMAT || view.sourcePath !== sourcePath || view.sourceSha256 !== sourceSha256 || view.sourceSize !== source.size || view.ownerId !== ownerId || view.viewPath !== viewPath || !Number.isSafeInteger(view.logicalSize) || view.logicalSize < 0 || view.logicalSize > limits.logical || !/^[a-f0-9]{64}$/.test(view.logicalSha256)) fail("view manifest mismatch");
         if (regularFile(viewPath).size !== view.logicalSize) fail("view size changed");
@@ -507,7 +507,7 @@ function cachedView(directory: string, sourcePath: string, source: fs.Stats, sou
 
 function prepare(sourcePath: string, options: CodexHistoryArchiveOptions, sourceSha256: string, source: fs.Stats, limits: Limits) {
     if (!sameStat(source, regularFile(sourcePath))) fail("changed before decompression");
-    const { root, ownerId } = ownerRoot(options);
+    const { root, ownerId, temporary } = ownerRoot(options);
     const key = digest(`${sourcePath}\0${sourceSha256}`);
     const pointerPath = path.join(root, `${key}.pointer.json`);
     let cachedDirectory = path.join(root, key);
@@ -523,18 +523,26 @@ function prepare(sourcePath: string, options: CodexHistoryArchiveOptions, source
         cached = cachedView(cachedDirectory, sourcePath, source, sourceSha256, ownerId, limits);
     }
     catch (error: unknown) {
-        if (!(error instanceof CodexHistorySourceMismatchError) && !(error instanceof SyntaxError)) throw error;
+        if (!(error instanceof CodexHistorySourceMismatchError) && !(error instanceof SyntaxError) && !(temporary && temporaryViewUnavailable(error))) throw error;
     }
     const directory = path.join(root, `${key}.${crypto.randomUUID()}`);
-    return { root, ownerId, directory, pointerPath, cached };
+    const reservation = cached && temporary ? reserveTemporaryView(cachedDirectory) : undefined;
+    if (temporary && !reservation) cached = undefined;
+    return { root, ownerId, directory, pointerPath, cached, temporary, reservation };
 }
 
-function startOutput(root: string, limits: Limits) {
+function startOutput({ root, temporary }: ReturnType<typeof prepare>, limits: Limits) {
     freeSpace(root, limits.logical + limits.reserve);
-    const staging = fs.mkdtempSync(path.join(root, ".partial-"));
-    let descriptor: number;
-    try { descriptor = fs.openSync(path.join(staging, "content.jsonl"), "wx", 0o600); }
-    catch (error: unknown) { fs.rmSync(staging, { recursive: true, force: true }); throw error; }
+    const staging = fs.mkdtempSync(path.join(root, temporary ? ".partial-" + process.pid + "-" : ".partial-"));
+    let descriptor = -1;
+    try {
+        descriptor = fs.openSync(path.join(staging, "content.jsonl"), "wx", 0o600);
+        if (temporary && !holdTemporaryView(staging)) fail("temporary output unavailable");
+    } catch (error: unknown) {
+        if (descriptor >= 0) fs.closeSync(descriptor);
+        fs.rmSync(staging, { recursive: true, force: true });
+        throw error;
+    }
     const hash = crypto.createHash("sha256");
     let size = 0;
     let nextSpaceCheck = 8 * 1024 * 1024;
@@ -558,7 +566,8 @@ function startOutput(root: string, limits: Limits) {
 
 function publish(prepared: ReturnType<typeof prepare>, output: ReturnType<typeof startOutput>, sourcePath: string, source: fs.Stats, sourceSha256: string): CodexHistoryArchiveView {
     const view: CodexHistoryArchiveView = { format: FORMAT, ownerId: prepared.ownerId, sourcePath, sourceSize: source.size, sourceMtimeMs: source.mtimeMs, sourceSha256, viewPath: path.join(prepared.directory, "content.jsonl"), ...output.finish(), rebuildable: true, cleanupCondition: "Rebuild from source; remove only after all active readers and persisted history manifests release this view." };
-    fs.writeFileSync(path.join(output.staging, "manifest.json"), JSON.stringify(view), { flag: "wx", mode: 0o600 });
+    const manifest = prepared.temporary ? { ...view, temporarySourceStamp: temporaryViewStamp(output.staging, source) } : view;
+    fs.writeFileSync(path.join(output.staging, "manifest.json"), JSON.stringify(manifest), { flag: "wx", mode: 0o600 });
     fs.renameSync(output.staging, prepared.directory);
     const temporaryPointer = `${prepared.pointerPath}.partial-${crypto.randomUUID()}`;
     let descriptor: number | undefined;
@@ -568,11 +577,15 @@ function publish(prepared: ReturnType<typeof prepare>, output: ReturnType<typeof
         fs.fsyncSync(descriptor);
         fs.closeSync(descriptor);
         descriptor = undefined;
-        fs.renameSync(temporaryPointer, prepared.pointerPath);
+        if (!prepared.temporary || !pointerIsRetiring(prepared.pointerPath)) fs.renameSync(temporaryPointer, prepared.pointerPath);
+    } catch (error) {
+        if (!prepared.temporary || !temporaryViewUnavailable(error)) throw error;
     } finally {
         if (descriptor !== undefined) fs.closeSync(descriptor);
-        fs.rmSync(temporaryPointer, { force: true });
+        try { fs.rmSync(temporaryPointer, { force: true }); }
+        catch (error) { if (!prepared.temporary || !temporaryViewUnavailable(error)) throw error; }
     }
+    if (prepared.temporary) sweepTemporaryCodexViews();
     return view;
 }
 
@@ -592,17 +605,20 @@ export function materializeCodexHistoryArchiveSync(filePath: string, options: Co
     const sourceSha256 = fileHash(sourcePath, options.isCancelled);
     const prepared = prepare(sourcePath, options, sourceSha256, source, limits);
     if (prepared.cached) {
-        if (fileHash(prepared.cached.viewPath, options.isCancelled) !== prepared.cached.logicalSha256) {
-            prepared.cached = undefined;
-        }
-        if (!sameStat(source, regularFile(sourcePath))) fail("changed while validating the cached view");
-        if (prepared.cached) return prepared.cached;
+        try {
+            let matches = false;
+            try { matches = fileHash(prepared.cached.viewPath, options.isCancelled) === prepared.cached.logicalSha256; }
+            catch (error) { if (!prepared.temporary || !temporaryViewUnavailable(error)) throw error; }
+            if (!sameStat(source, regularFile(sourcePath))) fail("changed while validating the cached view");
+            throwIfCodexReadCancelled(options.isCancelled);
+            if (matches && (!prepared.reservation || prepared.reservation.retain())) return prepared.cached;
+        } finally { prepared.reservation?.release(); }
     }
     const input = fs.openSync(sourcePath, "r");
     let output: ReturnType<typeof startOutput> | undefined;
     let outputClosed = false;
     try {
-        output = startOutput(prepared.root, limits);
+        output = startOutput(prepared, limits);
         const buffer = Buffer.allocUnsafe(CHUNK_BYTES);
         for (const frame of frames(input, source.size, limits, options.isCancelled)) {
             if (frame.skippable) continue;
@@ -647,17 +663,20 @@ export async function materializeCodexHistoryArchive(filePath: string, options: 
     const sourceSha256 = await fileHashAsync(sourcePath, options.isCancelled);
     const prepared = prepare(sourcePath, options, sourceSha256, source, limits);
     if (prepared.cached) {
-        if (await fileHashAsync(prepared.cached.viewPath, options.isCancelled) !== prepared.cached.logicalSha256) {
-            prepared.cached = undefined;
-        }
-        if (!sameStat(source, regularFile(sourcePath))) fail("changed while validating the cached view");
-        if (prepared.cached) return prepared.cached;
+        try {
+            let matches = false;
+            try { matches = await fileHashAsync(prepared.cached.viewPath, options.isCancelled) === prepared.cached.logicalSha256; }
+            catch (error) { if (!prepared.temporary || !temporaryViewUnavailable(error)) throw error; }
+            if (!sameStat(source, regularFile(sourcePath))) fail("changed while validating the cached view");
+            throwIfCodexReadCancelled(options.isCancelled);
+            if (matches && (!prepared.reservation || prepared.reservation.retain())) return prepared.cached;
+        } finally { prepared.reservation?.release(); }
     }
     const input = fs.openSync(sourcePath, "r");
     let output: ReturnType<typeof startOutput> | undefined;
     let outputClosed = false;
     try {
-        output = startOutput(prepared.root, limits);
+        output = startOutput(prepared, limits);
         const native = options.decoder !== "fzstd" && typeof zlib.createZstdDecompress === "function";
         for (const frame of frames(input, source.size, limits, options.isCancelled)) {
             if (frame.skippable) continue;

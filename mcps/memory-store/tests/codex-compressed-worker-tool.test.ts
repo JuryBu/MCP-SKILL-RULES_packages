@@ -29,8 +29,11 @@ for (const identifier of [parentId, childId]) database.prepare("insert into thre
 database.prepare("insert into thread_spawn_edges values(?,?,?)").run(parentId, childId, "completed");
 database.close();
 const textOf = (result: any): string => result.content.filter((item: any) => item.type === "text").map((item: any) => item.text).join("\n");
+const isolatedTemp = path.join(temporaryRoot, "temp");
+fs.mkdirSync(isolatedTemp, { recursive: true });
 const transport = new StdioClientTransport({ command: process.execPath, args: ["--import", "tsx", "src/index.ts"], cwd: projectRoot,
-    stderr: "pipe", env: { ...process.env, HOME: temporaryRoot, USERPROFILE: temporaryRoot, MEMORY_STORE_DATA_ROOT: path.join(temporaryRoot, "data"),
+    stderr: "pipe", env: { ...process.env, HOME: temporaryRoot, USERPROFILE: temporaryRoot, TEMP: isolatedTemp, TMP: isolatedTemp, TMPDIR: isolatedTemp,
+        MEMORY_STORE_DATA_ROOT: path.join(temporaryRoot, "data"),
         MEMORY_STORE_AUTO_RECORD: "0", MEMORY_STORE_LIFECYCLE_ENABLED: "false", MEMORY_STORE_ENABLE_DUPLICATE_RETIREMENT: "0" } });
 let serverErrors = "";
 transport.stderr?.on("data", chunk => { serverErrors += chunk.toString(); });

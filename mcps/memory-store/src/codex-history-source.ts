@@ -14,6 +14,20 @@ const ANCHOR_BYTES = 8 * 1024;
 const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 const ROLLOUT_FILENAME = new RegExp(`^rollout-.*-(${UUID})(?:_(${UUID}))?\\.jsonl(?:\\.zst)?$`, "i");
 
+interface HistoryFileIdentity {
+    path: string;
+    identity: string;
+}
+
+interface ArchiveReadBinding {
+    archiveIdentity: string;
+    source: HistoryFileIdentity;
+    view: HistoryFileIdentity;
+}
+
+const archiveReadBindings = new WeakMap<CodexHistoryArchiveView, ArchiveReadBinding>();
+const archiveCaptureOptions = new WeakMap<CodexHistoryArchiveView, Omit<CodexHistoryArchiveOptions, "isCancelled">>();
+
 export interface CodexHistorySegment {
     path: string;
     readPath?: string;
@@ -41,7 +55,7 @@ export interface CodexHistoryReplica {
     archive?: CodexHistoryArchiveView;
 }
 
-export function codexHistorySegmentReadPath(segment: CodexHistorySegment): string {
+function manifestSegmentReadPath(segment: CodexHistorySegment): string {
     if (segment.archive) {
         if (segment.path !== segment.archive.sourcePath || segment.readPath !== segment.archive.viewPath || segment.size !== segment.archive.logicalSize) {
             throw new CodexHistorySourceMismatchError("Codex history archive/view identity mismatch");
@@ -52,6 +66,19 @@ export function codexHistorySegmentReadPath(segment: CodexHistorySegment): strin
     return segment.path;
 }
 
+export function codexHistorySegmentReadPath(segment: CodexHistorySegment): string {
+    const declaredPath = manifestSegmentReadPath(segment);
+    const archive = segment.archive;
+    if (!archive) return declaredPath;
+    const binding = archiveReadBindings.get(archive);
+    if (binding?.archiveIdentity === JSON.stringify(archiveIdentity(archive)) && bindingIsCurrent(binding)) return binding.view.path;
+    const view = materializeCodexHistoryArchiveSync(segment.path, archiveOptionsForSegment(archive));
+    assertArchiveIdentity(archive, view);
+    const rebuilt = archiveReadBinding(view);
+    archiveReadBindings.set(archive, rebuilt);
+    return rebuilt.view.path;
+}
+
 export interface CodexHistorySource {
     version: 1;
     leafPath: string;
@@ -60,7 +87,7 @@ export interface CodexHistorySource {
     totalBytes: number;
 }
 
-const verifiedHistorySources = new WeakMap<CodexHistorySource, { revision: string; identities: Array<{ path: string; identity: string }> }>();
+const verifiedHistorySources = new WeakMap<CodexHistorySource, { revision: string; identities: HistoryFileIdentity[] }>();
 const locateVerifiedHistorySources = new Map<string, CodexHistorySource>();
 
 export interface CodexLocateWindowOptions {
@@ -125,7 +152,7 @@ export function createCodexLocateWindow(
         summary.totalBytes = sourcePhysical.size;
         summary.totalBytesExact = !parseCodexRolloutFilename(summary.sourcePath);
         const cached = options.verifiedSource ?? locateVerifiedHistorySources.get(summary.sourcePath);
-        let verified: { source: CodexHistorySource; identities: Array<{ path: string; identity: string }> } | undefined;
+        let verified: { source: CodexHistorySource; identities: HistoryFileIdentity[] } | undefined;
         if (cached) {
             const proof = verifiedHistorySources.get(cached);
             let unchanged = Boolean(proof && proof.revision === cached.revision && cached.leafPath === summary.sourcePath
@@ -145,7 +172,9 @@ export function createCodexLocateWindow(
         }
         const segment = verified?.source.segments.at(-1);
         if (/\.zst$/iu.test(summary.sourcePath) && !segment) { warn("compressed_source_requires_verified_view"); return; }
-        const readPath = segment ? codexHistorySegmentReadPath(segment) : summary.sourcePath;
+        const declaredPath = segment ? manifestSegmentReadPath(segment) : summary.sourcePath;
+        const readPath = segment?.archive ? archiveReadBindings.get(segment.archive)?.view.path : declaredPath;
+        if (!readPath) throw new CodexHistorySourceMismatchError("Codex locate verified view is unavailable");
         const readPhysical = codexHistoryPhysicalIdentity(fs.statSync(readPath));
         if (verified && verified.identities.find(entry => entry.path === readPath)?.identity !== JSON.stringify(readPhysical)) {
             throw new CodexHistorySourceMismatchError("Codex locate verified view changed before window read");
@@ -269,10 +298,47 @@ export function createCodexLocateWindow(
     return { chunks: chunks(), summary };
 }
 
-async function historyValidationIdentities(source: { segments: Array<Pick<CodexHistorySegment, "path" | "readPath" | "replicas">> }): Promise<Array<{ path: string; identity: string }>> {
-    const paths = [...new Set(source.segments.flatMap(segment => [segment.path, ...(segment.readPath ? [segment.readPath] : []), ...(segment.replicas || []).flatMap(replica => [replica.path, ...(replica.archive ? [replica.archive.viewPath] : [])])]))].sort();
-    const identities = [];
-    for (const filePath of paths) identities.push({ path: filePath, identity: JSON.stringify(codexHistoryPhysicalIdentity(await fsPromises.stat(filePath))) });
+type HistoryPaths = { segments: Array<Pick<CodexHistorySegment, "path" | "readPath" | "archive" | "replicas">> };
+type ArchiveBindings = Map<CodexHistoryArchiveView, ArchiveReadBinding>;
+
+function historyValidationPaths(source: HistoryPaths, viewPath: (archive: CodexHistoryArchiveView) => string | undefined): string[] {
+    const paths = new Set<string>();
+    for (const segment of source.segments) {
+        paths.add(segment.path);
+        const effectiveView = segment.archive ? viewPath(segment.archive) : segment.readPath;
+        if (effectiveView) paths.add(effectiveView);
+        for (const replica of segment.replicas ?? []) {
+            paths.add(replica.path);
+            const replicaView = replica.archive && viewPath(replica.archive);
+            if (replicaView) paths.add(replicaView);
+        }
+    }
+    return [...paths].sort();
+}
+
+function fileIdentity(filePath: string, stats: fs.Stats): HistoryFileIdentity {
+    return { path: filePath, identity: JSON.stringify(codexHistoryPhysicalIdentity(stats)) };
+}
+
+function archiveReadBinding(archive: CodexHistoryArchiveView): ArchiveReadBinding {
+    const source = fs.lstatSync(archive.sourcePath);
+    const view = fs.lstatSync(archive.viewPath);
+    if (!source.isFile() || !view.isFile() || source.size !== archive.sourceSize || source.mtimeMs !== archive.sourceMtimeMs || view.size !== archive.logicalSize) {
+        throw new CodexHistorySourceMismatchError("Codex history archive or view changed after materialization");
+    }
+    return { archiveIdentity: JSON.stringify(archiveIdentity(archive)), source: fileIdentity(archive.sourcePath, source), view: fileIdentity(archive.viewPath, view) };
+}
+
+function bindingIsCurrent(binding: ArchiveReadBinding): boolean {
+    return [binding.source, binding.view].every(entry => {
+        const stats = fs.lstatSync(entry.path, { throwIfNoEntry: false });
+        return stats?.isFile() && fileIdentity(entry.path, stats).identity === entry.identity;
+    });
+}
+
+async function historyValidationIdentities(source: HistoryPaths, viewPath = (archive: CodexHistoryArchiveView) => archiveReadBindings.get(archive)?.view.path): Promise<HistoryFileIdentity[]> {
+    const identities: HistoryFileIdentity[] = [];
+    for (const filePath of historyValidationPaths(source, viewPath)) identities.push(fileIdentity(filePath, await fsPromises.stat(filePath)));
     return identities;
 }
 
@@ -648,9 +714,18 @@ function uniqueRoots(rolloutPath: string, roots?: string[]): string[] {
     }));
 }
 
+function rememberCapturedArchive(archive: CodexHistoryArchiveView, options?: CodexHistoryArchiveOptions): void {
+    if (options) {
+        const { cacheRoot, maxCompressedBytes, maxDecompressedBytes, maxWindowBytes, minFreeBytes, decoder } = options;
+        archiveCaptureOptions.set(archive, { cacheRoot: cacheRoot === undefined ? undefined : path.resolve(cacheRoot), maxCompressedBytes, maxDecompressedBytes, maxWindowBytes, minFreeBytes, decoder });
+    }
+    archiveReadBindings.set(archive, archiveReadBinding(archive));
+}
+
 function loadSync(filePath: string, options?: CodexHistoryArchiveOptions): LoadedRollout {
     if (/\.jsonl\.zst$/i.test(filePath)) {
         const archive = materializeCodexHistoryArchiveSync(filePath, options);
+        rememberCapturedArchive(archive, options);
         return { path: filePath, readPath: archive.viewPath, archive, size: archive.logicalSize, mtimeMs: archive.sourceMtimeMs, header: parseHeader(filePath, readFirstLineSync(archive.viewPath)) };
     }
     const stats = fs.statSync(filePath);
@@ -661,6 +736,7 @@ function loadSync(filePath: string, options?: CodexHistoryArchiveOptions): Loade
 async function load(filePath: string, options?: CodexHistoryArchiveOptions): Promise<LoadedRollout> {
     if (/\.jsonl\.zst$/i.test(filePath)) {
         const archive = await materializeCodexHistoryArchive(filePath, options);
+        rememberCapturedArchive(archive, options);
         return { path: filePath, readPath: archive.viewPath, archive, size: archive.logicalSize, mtimeMs: archive.sourceMtimeMs, header: parseHeader(filePath, await readFirstLine(archive.viewPath)) };
     }
     const stats = await fsPromises.stat(filePath);
@@ -836,7 +912,7 @@ export async function resolveCodexHistorySourceAsync(rolloutPath: string, option
         if (seen.has(currentKey)) throw new Error(`Circular Codex history_base reference for rollout: ${currentKey}`);
         seen.add(currentKey);
         const startOrdinal = current.header.historyBase?.endOrdinalExclusive || 0;
-        const proofSource = { segments: [{ path: current.path, readPath: current.readPath, replicas: current.replicas }] };
+        const proofSource = { segments: [{ path: current.path, readPath: current.readPath, archive: current.archive, replicas: current.replicas }] };
         const before = options.metadataOnly ? [] : await historyValidationIdentities(proofSource);
         if (current.physical) {
             const original = before.find(entry => entry.path === current.path);
@@ -862,14 +938,22 @@ export async function resolveCodexHistorySourceAsync(rolloutPath: string, option
     return source;
 }
 
-function pinnedLeafAppend(leaf: Pick<CodexHistorySegment, "path" | "archive" | "replicas">, before: Array<{ path: string; identity: string }>, after: Array<{ path: string; identity: string }>): boolean {
+function pinnedLeafAppend(leaf: Pick<CodexHistorySegment, "path" | "archive" | "replicas">, before: HistoryFileIdentity[], after: HistoryFileIdentity[]): boolean {
     if (leaf.archive || leaf.replicas?.length || before.length !== after.length) return false;
     const beforeLeaf = before.find(entry => entry.path === leaf.path);
     const afterLeaf = after.find(entry => entry.path === leaf.path);
     return Boolean(beforeLeaf && afterLeaf && before.every(entry => entry.path === leaf.path || after.some(current => current.path === entry.path && current.identity === entry.identity)) && plainAppend(JSON.parse(beforeLeaf.identity), JSON.parse(afterLeaf.identity)));
 }
 
-async function verifyCapturedHistorySource(source: CodexHistorySource, identities: Array<{ path: string; identity: string }>, isCancelled?: () => boolean): Promise<void> {
+function rememberVerifiedHistorySource(source: CodexHistorySource, identities: HistoryFileIdentity[], rememberForLocate = false): void {
+    verifiedHistorySources.set(source, { revision: source.revision, identities });
+    if (!rememberForLocate) return;
+    locateVerifiedHistorySources.delete(source.leafPath);
+    locateVerifiedHistorySources.set(source.leafPath, source);
+    while (locateVerifiedHistorySources.size > 32) locateVerifiedHistorySources.delete(locateVerifiedHistorySources.keys().next().value!);
+}
+
+async function verifyCapturedHistorySource(source: CodexHistorySource, identities: HistoryFileIdentity[], isCancelled?: () => boolean): Promise<void> {
     let before = [...new Map(identities.map(entry => [entry.path, entry])).values()].sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
     const leaf = source.segments.at(-1)!;
     for (let attempt = 0; ; attempt += 1) {
@@ -877,10 +961,7 @@ async function verifyCapturedHistorySource(source: CodexHistorySource, identitie
         const after = await historyValidationIdentities(source);
         if (JSON.stringify(before) === JSON.stringify(after)) {
             throwIfCodexReadCancelled(isCancelled);
-            verifiedHistorySources.set(source, { revision: source.revision, identities: after });
-            locateVerifiedHistorySources.delete(source.leafPath);
-            locateVerifiedHistorySources.set(source.leafPath, source);
-            while (locateVerifiedHistorySources.size > 32) locateVerifiedHistorySources.delete(locateVerifiedHistorySources.keys().next().value!);
+            rememberVerifiedHistorySource(source, after, true);
             return;
         }
         if (attempt >= 2 || !pinnedLeafAppend(leaf, before, after)) throw new CodexHistorySourceMismatchError("Codex history changed during source capture");
@@ -894,7 +975,7 @@ export function assertCodexHistoryManifest(source: CodexHistorySource): void {
         throw new Error("Invalid Codex history source shape");
     }
     for (const segment of source.segments) {
-        codexHistorySegmentReadPath(segment);
+        manifestSegmentReadPath(segment);
         if (!segment.prefixSha256 || !/^[a-f0-9]{64}$/u.test(segment.prefixSha256) || (segment.ordinalMode !== "legacy" && segment.ordinalMode !== "explicit")) {
             throw new CodexHistorySourceMismatchError("Codex history source requires a content-verified cache rebuild");
         }
@@ -907,11 +988,31 @@ export function assertCodexHistoryManifest(source: CodexHistorySource): void {
     }
 }
 
+function recordArchiveRebind(bindings: ArchiveBindings, expected?: CodexHistoryArchiveView, actual?: CodexHistoryArchiveView): void {
+    assertArchiveIdentity(expected, actual);
+    if (expected && actual) bindings.set(expected, archiveReadBindings.get(actual)!);
+}
+
+function applyVerifiedArchiveBindings(source: CodexHistorySource, bindings: ArchiveBindings, identities: HistoryFileIdentity[]): void {
+    const snapshot = new Map(identities.map(entry => [entry.path, entry.identity]));
+    for (const binding of bindings.values()) {
+        if ([binding.source, binding.view].some(entry => snapshot.get(entry.path) !== entry.identity)) {
+            throw new CodexHistorySourceMismatchError("Codex history archive or view changed during source validation");
+        }
+    }
+    for (const [archive, binding] of bindings) archiveReadBindings.set(archive, binding);
+    rememberVerifiedHistorySource(source, identities);
+}
+
 export function assertCodexHistorySource(source: CodexHistorySource): void {
     assertCodexHistoryManifest(source);
+    const bindings: ArchiveBindings = new Map();
+    const hasArchive = source.segments.some(segment => segment.archive || segment.replicas?.some(replica => replica.archive));
+    const originals = new Set(hasArchive ? historyValidationPaths(source, () => undefined) : []);
+    const before = [...originals].map(filePath => fileIdentity(filePath, fs.statSync(filePath)));
     for (const segment of source.segments) {
-        const loaded = loadSync(segment.path, archiveOptionsForSegment(segment));
-        assertArchiveIdentity(segment.archive, loaded.archive);
+        const loaded = loadSync(segment.path, archiveOptionsForSegment(segment.archive));
+        recordArchiveRebind(bindings, segment.archive, loaded.archive);
         const readPath = loaded.readPath;
         const stats = fs.statSync(readPath);
         if (!stats.isFile() || stats.size < segment.endByte) throw new CodexHistorySourceMismatchError(`Codex history source is shorter or unavailable: ${segment.path}`);
@@ -934,10 +1035,17 @@ export function assertCodexHistorySource(source: CodexHistorySource): void {
             throw new CodexHistorySourceMismatchError(`Codex history source content changed: ${segment.path}`);
         }
         for (const replica of segment.replicas ?? []) {
-            const current = loadSync(replica.path, archiveOptionsForSegment({ archive: replica.archive }));
-            assertArchiveIdentity(replica.archive, current.archive);
+            const current = loadSync(replica.path, archiveOptionsForSegment(replica.archive));
+            recordArchiveRebind(bindings, replica.archive, current.archive);
             if (current.size !== replica.size || hashCodexPrefixSync(current.readPath, current.size) !== replica.sha256) throw new CodexHistorySourceMismatchError("Codex history replica changed");
         }
+    }
+    if (bindings.size > 0) {
+        const identities = historyValidationPaths(source, archive => bindings.get(archive)?.view.path).map(filePath => fileIdentity(filePath, fs.statSync(filePath)));
+        if (JSON.stringify(before) !== JSON.stringify(identities.filter(entry => originals.has(entry.path)))) {
+            throw new CodexHistorySourceMismatchError("Codex history changed during source validation");
+        }
+        applyVerifiedArchiveBindings(source, bindings, identities);
     }
 }
 
@@ -948,14 +1056,18 @@ export async function assertCodexHistorySourceAsync(source: CodexHistorySource, 
 async function assertCodexHistorySourceAttempt(source: CodexHistorySource, isCancelled: (() => boolean) | undefined, attempt: number): Promise<void> {
     assertCodexHistoryManifest(source);
     throwIfCodexReadCancelled(isCancelled);
-    const identities = await historyValidationIdentities(source).catch(() => undefined);
-    throwIfCodexReadCancelled(isCancelled);
     const previous = verifiedHistorySources.get(source);
-    if (identities && previous?.revision === source.revision && JSON.stringify(previous.identities) === JSON.stringify(identities)) return;
+    if (previous?.revision === source.revision) {
+        const current = await historyValidationIdentities(source).catch(() => undefined);
+        throwIfCodexReadCancelled(isCancelled);
+        if (current && JSON.stringify(previous.identities) === JSON.stringify(current)) return;
+    }
+    const identities = await historyValidationIdentities(source, () => undefined);
+    const bindings: ArchiveBindings = new Map();
     for (const segment of source.segments) {
         throwIfCodexReadCancelled(isCancelled);
-        const loaded = await load(segment.path, { ...archiveOptionsForSegment(segment), isCancelled });
-        assertArchiveIdentity(segment.archive, loaded.archive);
+        const loaded = await load(segment.path, { ...archiveOptionsForSegment(segment.archive), isCancelled });
+        recordArchiveRebind(bindings, segment.archive, loaded.archive);
         const readPath = loaded.readPath;
         const stats = await fsPromises.stat(readPath);
         if (!stats.isFile() || stats.size < segment.endByte) throw new CodexHistorySourceMismatchError(`Codex history source is shorter or unavailable: ${segment.path}`);
@@ -972,26 +1084,28 @@ async function assertCodexHistorySourceAttempt(source: CodexHistorySource, isCan
             throw new CodexHistorySourceMismatchError(`Codex history source content changed: ${segment.path}`);
         }
         for (const replica of segment.replicas ?? []) {
-            const current = await load(replica.path, { ...archiveOptionsForSegment({ archive: replica.archive }), isCancelled });
-            assertArchiveIdentity(replica.archive, current.archive);
+            const current = await load(replica.path, { ...archiveOptionsForSegment(replica.archive), isCancelled });
+            recordArchiveRebind(bindings, replica.archive, current.archive);
             if (current.size !== replica.size || await hashCodexPrefix(current.readPath, current.size, isCancelled) !== replica.sha256) throw new CodexHistorySourceMismatchError("Codex history replica changed");
         }
     }
-    const after = await historyValidationIdentities(source).catch(() => undefined);
-    if (identities && after && JSON.stringify(identities) !== JSON.stringify(after)) {
+    const after = await historyValidationIdentities(source, archive => bindings.get(archive)?.view.path);
+    const sourcePaths = new Set(identities.map(entry => entry.path));
+    const physicalAfter = after.filter(entry => sourcePaths.has(entry.path));
+    if (JSON.stringify(identities) !== JSON.stringify(physicalAfter)) {
         const leaf = source.segments.at(-1)!;
-        if (attempt < 2 && pinnedLeafAppend(leaf, identities, after)) {
+        if (attempt < 2 && pinnedLeafAppend(leaf, identities, physicalAfter)) {
             return assertCodexHistorySourceAttempt(source, isCancelled, attempt + 1);
         }
         throw new CodexHistorySourceMismatchError("Codex history changed during source validation");
     }
     throwIfCodexReadCancelled(isCancelled);
-    if (after) verifiedHistorySources.set(source, { revision: source.revision, identities: after });
+    applyVerifiedArchiveBindings(source, bindings, after);
 }
 
-function archiveOptionsForSegment(segment: { archive?: CodexHistoryArchiveView }): CodexHistoryArchiveOptions | undefined {
-    if (!segment.archive) return undefined;
-    return { cacheRoot: path.dirname(path.dirname(path.dirname(segment.archive.viewPath))), ownerId: segment.archive.ownerId };
+function archiveOptionsForSegment(archive?: CodexHistoryArchiveView): CodexHistoryArchiveOptions | undefined {
+    if (!archive) return undefined;
+    return { ...archiveCaptureOptions.get(archive), ownerId: archive.ownerId };
 }
 
 function assertArchiveIdentity(expected?: CodexHistoryArchiveView, actual?: CodexHistoryArchiveView): void {

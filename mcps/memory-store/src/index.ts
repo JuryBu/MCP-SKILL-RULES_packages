@@ -380,6 +380,14 @@ console.error(`[memory-store] MCP Server v${VERSION} 启动中... (ppid=${proces
         if (!isClosing) await cleanOldTempFiles().catch(error => {
             console.error("[memory-store] 临时文件清理失败:", error);
         });
+        if (!isClosing) {
+            try {
+                const { sweepTemporaryCodexViews } = await import("./codex-history-view-retention.js");
+                sweepTemporaryCodexViews();
+            } catch (error) {
+                console.error("[memory-store] Codex 临时视图清理失败:", error);
+            }
+        }
     });
 
     console.error(`[memory-store] MCP Server v${VERSION} 已启动，绑定父 LS PID=${process.ppid}`);

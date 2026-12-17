@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { createCacheCompressionHint } from "./conversation-cache-compression.js";
 import { DATA_ROOT, writeJsonAtomic, writeJsonAtomicAsync } from "./store.js";
 
 export const CONVERSATION_SOURCE_CACHE_FORMAT = "conversation-source-cache/v3" as const;
@@ -553,6 +554,11 @@ export function createConversationSourceCacheRoundSpool<TRound>(options: {
         throw error;
     }
     const recordProjectionHash = recordProjectionFileDescriptor === undefined ? undefined : createHash("sha256");
+    const spoolFiles = [{ path: temporaryPath, descriptor: fileDescriptor }];
+    if (recordProjectionTemporaryPath && recordProjectionFileDescriptor !== undefined) {
+        spoolFiles.push({ path: recordProjectionTemporaryPath, descriptor: recordProjectionFileDescriptor });
+    }
+    const compressSpool = createCacheCompressionHint(directory, spoolFiles);
     const entries: RoundOffset[] = [];
     const recordProjectionEntries: RoundOffset[] = [];
     const roundNumbers = new Set<number>();
@@ -593,6 +599,7 @@ export function createConversationSourceCacheRoundSpool<TRound>(options: {
             }
             roundNumbers.add(roundNumber);
             const line = Buffer.from(`${serializeJson(round, `round at index ${roundCount}`)}\n`, "utf8");
+            compressSpool(byteOffset + line.length);
             let written = 0;
             while (written < line.length) {
                 written += fs.writeSync(fileDescriptor, line, written, line.length - written, byteOffset + written);
@@ -608,6 +615,7 @@ export function createConversationSourceCacheRoundSpool<TRound>(options: {
             if (options.projectRecordRound && recordProjectionFileDescriptor !== undefined && recordProjectionHash) {
                 const projection = options.projectRecordRound(round, roundCount);
                 const projectionLine = Buffer.from(`${serializeJson(projection, `record projection at index ${roundCount}`)}\n`, "utf8");
+                compressSpool(recordProjectionByteOffset + projectionLine.length);
                 let projectionWritten = 0;
                 while (projectionWritten < projectionLine.length) {
                     projectionWritten += fs.writeSync(

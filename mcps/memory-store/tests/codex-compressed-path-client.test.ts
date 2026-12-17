@@ -6,10 +6,19 @@ import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 
 const originalHome = os.homedir;
+const originalTemp = process.env.TEMP;
+const originalTmp = process.env.TMP;
+const originalTmpdir = process.env.TMPDIR;
+const originalTmpRoot = fs.realpathSync.native(os.tmpdir());
 const originalDataRoot = process.env.MEMORY_STORE_DATA_ROOT;
 const originalLimit = process.env.MEMORY_STORE_CODEX_HISTORY_MAX_DECOMPRESSED_BYTES;
 const temporary = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "memory-store-compressed-path-client-")));
+const isolatedTemp = path.join(temporary, "temp");
+fs.mkdirSync(isolatedTemp, { recursive: true });
 os.homedir = () => temporary;
+process.env.TEMP = isolatedTemp;
+process.env.TMP = isolatedTemp;
+process.env.TMPDIR = isolatedTemp;
 process.env.MEMORY_STORE_DATA_ROOT = path.join(temporary, "data");
 const sessions = path.join(temporary, ".codex", "sessions");
 fs.mkdirSync(sessions, { recursive: true });
@@ -61,7 +70,8 @@ try {
     }
     assert.equal(client.getCodexThread(plainId)?.title, "synthetic metadata");
     assert.equal((await client.getCodexThreadAsync(plainId))?.cwd, temporary);
-    assert.equal(fs.existsSync(path.join(temporary, "data", "codex-history-views")), false, "metadata/list must not materialize archives");
+    assert.equal(fs.existsSync(path.join(temporary, "data", "codex-history-views")), false, "metadata/list must not materialize persistent archives");
+    assert.equal(fs.existsSync(path.join(isolatedTemp, "memory-store-codex-history-views-v1")), false, "metadata/list must not materialize temporary archives");
     if (originalLimit === undefined) delete process.env.MEMORY_STORE_CODEX_HISTORY_MAX_DECOMPRESSED_BYTES;
     else process.env.MEMORY_STORE_CODEX_HISTORY_MAX_DECOMPRESSED_BYTES = originalLimit;
     console.log("PASS metadata/list: stale SQLite, compressed directory sync/async, bounded plaintext header, no archive view");
@@ -188,10 +198,16 @@ try {
     console.log("codex-compressed-path-client: PASS");
 } finally {
     os.homedir = originalHome;
+    if (originalTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = originalTemp;
+    if (originalTmp === undefined) delete process.env.TMP;
+    else process.env.TMP = originalTmp;
+    if (originalTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = originalTmpdir;
     if (originalDataRoot === undefined) delete process.env.MEMORY_STORE_DATA_ROOT;
     else process.env.MEMORY_STORE_DATA_ROOT = originalDataRoot;
     if (originalLimit === undefined) delete process.env.MEMORY_STORE_CODEX_HISTORY_MAX_DECOMPRESSED_BYTES;
     else process.env.MEMORY_STORE_CODEX_HISTORY_MAX_DECOMPRESSED_BYTES = originalLimit;
-    assert.equal(path.dirname(path.resolve(temporary)), fs.realpathSync.native(os.tmpdir()));
+    assert.equal(path.dirname(path.resolve(temporary)), originalTmpRoot);
     fs.rmSync(temporary, { recursive: true, force: true });
 }

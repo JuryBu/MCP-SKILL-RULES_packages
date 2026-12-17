@@ -1,12 +1,12 @@
 import fs from "fs/promises";
 import { createReadStream, createWriteStream } from "fs";
-import os from "os";
 import path from "path";
 import { createHash } from "crypto";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { assertAntigravityReadActive, type AntigravityLocalCandidate, type AntigravityLocalFile, type AntigravityLocalOptions } from "./antigravity-local-sources.js";
+import { createAntigravitySnapshotDirectory } from "./antigravity-snapshot-retention.js";
 
 function sourceChanged(): Error {
     return new Error("Antigravity local source set changed while taking SQLite snapshot");
@@ -71,16 +71,15 @@ export async function withAntigravitySqliteSnapshot<Result>(
     const source = metadata.files.find(file => file.kind === "db" && file.path.endsWith(".db"));
     if (!source) throw new Error("Antigravity SQLite snapshot requires a conversation database");
     const files = await assertDatabaseFiles(metadata, source.path, options);
-    const temporaryBase = path.resolve(os.tmpdir());
-    const space = await fs.statfs(temporaryBase);
     const requiredBytes = files.reduce((sum, file) => sum + file.size, 0);
-    if (Number(space.bavail) * Number(space.bsize) < requiredBytes + 16 * 1024 * 1024) {
-        throw new Error("ANTIGRAVITY_SQLITE_SNAPSHOT_SPACE: insufficient temporary space for the database and WAL snapshot");
-    }
-    const directory = await fs.mkdtemp(path.join(temporaryBase, "memory-store-agy-sqlite-"));
-    const snapshotPath = path.join(directory, "conversation.db");
+    const snapshot = await createAntigravitySnapshotDirectory();
     let database: DatabaseSync | undefined;
     try {
+        const space = await fs.statfs(snapshot.directory);
+        if (Number(space.bavail) * Number(space.bsize) < requiredBytes + 16 * 1024 * 1024) {
+            throw new Error("ANTIGRAVITY_SQLITE_SNAPSHOT_SPACE: insufficient temporary space for the database and WAL snapshot");
+        }
+        const snapshotPath = path.join(snapshot.directory, "conversation.db");
         for (const file of files) {
             assertAntigravityReadActive(options);
             const target = file.path.endsWith("-wal") ? `${snapshotPath}-wal` : snapshotPath;
@@ -97,12 +96,6 @@ export async function withAntigravitySqliteSnapshot<Result>(
         return result;
     } finally {
         try { database?.close(); }
-        finally {
-            const resolved = path.resolve(directory);
-            if (path.dirname(resolved) !== temporaryBase || !path.basename(resolved).startsWith("memory-store-agy-sqlite-")) {
-                throw new Error("Antigravity SQLite snapshot cleanup target is outside its owned temporary directory");
-            }
-            await fs.rm(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-        }
+        finally { await snapshot.cleanup(); }
     }
 }
