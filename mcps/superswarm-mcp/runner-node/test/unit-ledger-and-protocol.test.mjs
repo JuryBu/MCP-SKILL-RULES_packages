@@ -79,6 +79,7 @@ import {
   normalizeModelLabel,
   PageGeneratingBusyError,
   partitionUploadFilesByType,
+  selectFileUploadPlan,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   verifySelectedModeAndModel,
 } from '../src/browser/gemini-driver.mjs';
@@ -5398,4 +5399,74 @@ test('审批点击防秒关页砍断 POST：同源 RPC 过滤正反例与 approv
     await gw.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('多图上传控件选择（selectFileUploadPlan）：严禁选 [capture] 拍照框、优先多文件框与单文件逐张兜底', () => {
+  // 1. 复刻 Gemini 2026 Island 真实 3 个 input[type="file"]：
+  //    idx=0 通用 multiple=true；idx=1 accept="image/*" multiple=false capture="environment"；idx=2 通用 multiple=false
+  const islandInputs = [
+    { idx: 0, accept: '', multiple: true, capture: false, inUploader: false },
+    { idx: 1, accept: 'image/*', multiple: false, capture: true, inUploader: false },
+    { idx: 2, accept: '', multiple: false, capture: false, inUploader: false },
+  ];
+  const threeImages = ['/tmp/ref1.png', '/tmp/ref2.jpg', '/tmp/ref3.png'];
+  const planImages = selectFileUploadPlan(islandInputs, threeImages);
+  assert.equal(planImages.length, 1);
+  assert.equal(planImages[0].targetIdx, 0, '必须避开 idx=1 [capture] 并命中 idx=0 通用多文件框');
+  assert.equal(planImages[0].mode, 'batch');
+  assert.equal(planImages[0].targetCapture, false);
+  assert.deepEqual(planImages[0].files, threeImages);
+
+  const mixedFiles = ['/tmp/ref1.png', '/tmp/ref2.jpg', '/tmp/spec.md'];
+  const planMixed = selectFileUploadPlan(islandInputs, mixedFiles);
+  assert.equal(planMixed.length, 1);
+  assert.equal(planMixed[0].targetIdx, 0, '混合图+文档应走 idx=0 一次批量上传');
+  assert.equal(planMixed[0].mode, 'batch');
+  assert.deepEqual(planMixed[0].files, mixedFiles);
+
+  // 2. 兜底仅剩非拍照 multiple=false 单文件框（前面有 [capture] 拍照陷阱）：
+  //    严禁选中 [capture]，命中非拍照单文件框且 >1 文件自动切换 sequential 逐张送入
+  const singleFallbackInputs = [
+    { idx: 0, accept: 'image/*', multiple: false, capture: true, inUploader: false },
+    { idx: 1, accept: 'image/*', multiple: false, capture: false, inUploader: false },
+  ];
+  const planSeq = selectFileUploadPlan(singleFallbackInputs, ['/tmp/a.png', '/tmp/b.jpg']);
+  assert.equal(planSeq.length, 1);
+  assert.equal(planSeq[0].targetIdx, 1, '绝不可命中 idx=0 [capture] 拍照陷阱');
+  assert.equal(planSeq[0].mode, 'sequential', '非 multiple 控件上传多图必须切 sequential 逐张送入');
+  assert.equal(planSeq[0].targetCapture, false);
+  assert.deepEqual(planSeq[0].files, ['/tmp/a.png', '/tmp/b.jpg']);
+
+  // 单张图在单文件框下可直接 batch（单文件数组）
+  const planSingle = selectFileUploadPlan(singleFallbackInputs, ['/tmp/only.png']);
+  assert.equal(planSingle.length, 1);
+  assert.equal(planSingle[0].targetIdx, 1);
+  assert.equal(planSingle[0].mode, 'batch');
+
+  // 3. 页面全部控件均带 [capture]：严禁选中任何拍照控件，返回空方案交给按钮 filechooser 兜底
+  const onlyCaptureInputs = [
+    { idx: 0, accept: 'image/*', multiple: false, capture: true, inUploader: false },
+    { idx: 1, accept: 'video/*', multiple: true, capture: true, inUploader: false },
+  ];
+  assert.deepEqual(selectFileUploadPlan(onlyCaptureInputs, ['/tmp/a.png', '/tmp/b.png']), []);
+
+  // 4. 旧版 Gemini 独立非拍照媒体多文件框 + 文档多文件框：混合文件保持双框分型批量上传
+  const legacyDualInputs = [
+    { idx: 0, accept: 'image/*,video/*', multiple: true, capture: false, inUploader: true },
+    { idx: 1, accept: '', multiple: true, capture: false, inUploader: true },
+  ];
+  const planDualMixed = selectFileUploadPlan(legacyDualInputs, mixedFiles);
+  assert.equal(planDualMixed.length, 2);
+  assert.equal(planDualMixed[0].targetIdx, 0);
+  assert.equal(planDualMixed[0].mode, 'batch');
+  assert.deepEqual(planDualMixed[0].files, ['/tmp/ref1.png', '/tmp/ref2.jpg']);
+  assert.equal(planDualMixed[1].targetIdx, 1);
+  assert.equal(planDualMixed[1].mode, 'batch');
+  assert.deepEqual(planDualMixed[1].files, ['/tmp/spec.md']);
+
+  const planDualImages = selectFileUploadPlan(legacyDualInputs, threeImages);
+  assert.equal(planDualImages.length, 1);
+  assert.equal(planDualImages[0].targetIdx, 0);
+  assert.equal(planDualImages[0].mode, 'batch');
+  assert.deepEqual(planDualImages[0].files, threeImages);
 });

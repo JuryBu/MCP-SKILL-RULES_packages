@@ -972,6 +972,91 @@ export function partitionUploadFilesByType(filePaths) {
   return { mediaFiles, docFiles };
 }
 
+/**
+ * 为页面上的一组 input[type="file"] 描述符规划安全上传方案：
+ * 1. 严禁选中带 capture 属性的摄像头单张拍照控件（如 Gemini 2026 Island idx=1 的 accept="image/*" capture="environment"）；
+ * 2. 优先使用非拍照多文件控件（存在独立非拍照媒体/文档双多文件框时分型上传，否则统一走通用 multiple 控件一次送入）；
+ * 3. 若兜底仅剩 multiple===false 的非拍照单文件控件且待传文件 > 1，切换为 sequential 逐张上传，彻底根绝
+ *    Playwright `Non-multiple file input can only accept single file` 异常。
+ */
+export function selectFileUploadPlan(inputDescriptors = [], filePaths = []) {
+  const files = Array.isArray(filePaths) ? filePaths.filter(Boolean) : [];
+  if (files.length === 0) return [];
+  const all = Array.isArray(inputDescriptors)
+    ? inputDescriptors.map((d, pos) => ({
+        idx: Number.isInteger(d?.idx) ? d.idx : pos,
+        accept: d?.accept ? String(d.accept).trim() : '',
+        multiple: Boolean(d?.multiple),
+        capture: Boolean(d?.capture),
+        inUploader: Boolean(d?.inUploader),
+      }))
+    : [];
+  if (all.length === 0) return [];
+
+  const nonCapture = all.filter((d) => !d.capture);
+  if (nonCapture.length === 0) return [];
+  const pool = nonCapture;
+  const isMediaOnly = (d) => Boolean(d.accept) && /image/i.test(d.accept) && !d.accept.includes('*/*');
+  const isUniversal = (d) => !d.accept || d.accept.includes('*/*');
+
+  const mediaMulti = pool.find((d) => isMediaOnly(d) && d.multiple) || null;
+  const mediaSingle = pool.find((d) => isMediaOnly(d) && !d.multiple) || null;
+  const docMulti =
+    pool.find((d) => !isMediaOnly(d) && d.multiple && d.inUploader) ||
+    pool.find((d) => !isMediaOnly(d) && d.multiple) ||
+    null;
+  const docSingle =
+    pool.find((d) => !isMediaOnly(d) && !d.multiple && d.inUploader) ||
+    pool.find((d) => !isMediaOnly(d) && !d.multiple) ||
+    null;
+  const universalMulti =
+    pool.find((d) => isUniversal(d) && d.multiple && d.inUploader) ||
+    pool.find((d) => isUniversal(d) && d.multiple) ||
+    null;
+  const universalSingle =
+    pool.find((d) => isUniversal(d) && !d.multiple && d.inUploader) ||
+    pool.find((d) => isUniversal(d) && !d.multiple) ||
+    null;
+
+  const { mediaFiles, docFiles } = partitionUploadFilesByType(files);
+  const makeStep = (target, batch) => ({
+    targetIdx: target.idx,
+    files: batch,
+    mode: !target.multiple && batch.length > 1 ? 'sequential' : 'batch',
+    targetMultiple: target.multiple,
+    targetCapture: target.capture,
+  });
+
+  // 场景 1：存在独立非拍照专用媒体多文件框（且文档框不同），保持旧版分型双框上传
+  if (mediaFiles.length > 0 && docFiles.length > 0 && mediaMulti && docMulti && mediaMulti.idx !== docMulti.idx) {
+    return [makeStep(mediaMulti, mediaFiles), makeStep(docMulti, docFiles)];
+  }
+  if (mediaFiles.length > 0 && docFiles.length === 0 && mediaMulti) {
+    return [makeStep(mediaMulti, mediaFiles)];
+  }
+
+  // 场景 2：存在非拍照通用多文件控件（如 Gemini 2026 Island idx=0: accept=null, multiple=true），一次性安全送入全部文件
+  if (universalMulti) {
+    return [makeStep(universalMulti, files)];
+  }
+
+  // 场景 3：无通用多文件框时按类型回退（若落到 multiple=false 控件且文件 > 1，自动走 sequential 逐张送入）
+  const mediaTarget = mediaFiles.length > 0
+    ? (mediaMulti || (mediaFiles.length === 1 ? (mediaSingle || universalSingle || pool[0]) : (universalSingle || mediaSingle || pool[0])))
+    : null;
+  const docTarget = docFiles.length > 0
+    ? (docMulti || docSingle || universalSingle || pool[0])
+    : null;
+
+  if (mediaTarget && docTarget && mediaTarget.idx === docTarget.idx) {
+    return [makeStep(mediaTarget, files)];
+  }
+  const steps = [];
+  if (mediaTarget && mediaFiles.length > 0) steps.push(makeStep(mediaTarget, mediaFiles));
+  if (docTarget && docFiles.length > 0) steps.push(makeStep(docTarget, docFiles));
+  return steps;
+}
+
 function buildModeCandidates(expectedMode) {
   const norm = normalizeModeLabel(expectedMode);
   if (norm === GEMINI_MODES.TASK) {
@@ -1526,6 +1611,43 @@ class PlaywrightPageAdapter {
     return { observedMode, observedModel };
   }
 
+  async _uploadViaDomFileInputs(page, filePaths) {
+    const descriptors = await page
+      .evaluate(() =>
+        Array.from(document.querySelectorAll('input[type="file"]')).map((el, idx) => ({
+          idx,
+          accept: el.getAttribute('accept') || '',
+          multiple: Boolean(el.multiple),
+          capture: el.hasAttribute('capture'),
+          inUploader: Boolean(el.closest('images-files-uploader')),
+        })),
+      )
+      .catch(() => []);
+    if (descriptors.length === 0) {
+      return false;
+    }
+
+    const plan = selectFileUploadPlan(descriptors, filePaths);
+    if (plan.length === 0) {
+      return false;
+    }
+
+    const allInputs = page.locator('input[type="file"]');
+    for (const step of plan) {
+      const target = allInputs.nth(step.targetIdx);
+      if (step.mode === 'sequential') {
+        for (const singleFile of step.files) {
+          await target.setInputFiles(singleFile);
+          await page.waitForTimeout(450);
+        }
+      } else {
+        await target.setInputFiles(step.files);
+        await page.waitForTimeout(700);
+      }
+    }
+    return true;
+  }
+
   async uploadFiles(page, filePaths) {
     for (const fp of filePaths) {
       if (!fs.existsSync(fp)) {
@@ -1533,22 +1655,7 @@ class PlaywrightPageAdapter {
       }
     }
 
-    const totalInputs = await page.locator('input[type="file"]').count().catch(() => 0);
-    if (totalInputs > 0) {
-      const { mediaFiles, docFiles } = partitionUploadFilesByType(filePaths);
-      const mediaInput = page.locator('input[type="file"][accept*="image" i]').first();
-      const docInput = page.locator('images-files-uploader input[type="file"], input[type="file"]:not([accept*="image" i])').first();
-      const hasMediaInput = (await mediaInput.count().catch(() => 0)) > 0;
-      const hasDocInput = (await docInput.count().catch(() => 0)) > 0;
-
-      if (mediaFiles.length > 0) {
-        await (hasMediaInput ? mediaInput : page.locator('input[type="file"]').first()).setInputFiles(mediaFiles);
-        await page.waitForTimeout(700);
-      }
-      if (docFiles.length > 0) {
-        await (hasDocInput ? docInput : page.locator('input[type="file"]').first()).setInputFiles(docFiles);
-        await page.waitForTimeout(700);
-      }
+    if (await this._uploadViaDomFileInputs(page, filePaths)) {
       return;
     }
 
@@ -1577,15 +1684,31 @@ class PlaywrightPageAdapter {
     await uploadTrigger.click({ timeout: 5000 });
     const chooser = await chooserPromise;
     if (chooser) {
-      await chooser.setFiles(filePaths);
-      await page.waitForTimeout(500);
+      const supportsMultiple = typeof chooser.isMultiple === 'function' ? Boolean(chooser.isMultiple()) : true;
+      if (supportsMultiple || filePaths.length <= 1) {
+        await chooser.setFiles(filePaths);
+        await page.waitForTimeout(500);
+        return;
+      }
+      await chooser.setFiles(filePaths[0]);
+      await page.waitForTimeout(450);
+      for (let i = 1; i < filePaths.length; i += 1) {
+        const nextChooserPromise = page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null);
+        await uploadTrigger.click({ timeout: 5000 });
+        const nextChooser = await nextChooserPromise;
+        if (nextChooser) {
+          await nextChooser.setFiles(filePaths[i]);
+          await page.waitForTimeout(450);
+        } else if (await this._uploadViaDomFileInputs(page, [filePaths[i]])) {
+          // 动态挂载出 input[type="file"] 时安全兜底续传
+        } else {
+          throw new Error('单文件选择器逐张续传时未能再次打开文件选择器');
+        }
+      }
       return;
     }
 
-    const fileInput = page.locator('input[type="file"]').first();
-    if ((await fileInput.count().catch(() => 0)) > 0) {
-      await fileInput.setInputFiles(filePaths);
-      await page.waitForTimeout(500);
+    if (await this._uploadViaDomFileInputs(page, filePaths)) {
       return;
     }
 

@@ -1053,6 +1053,68 @@ function buildRemyResumedGeneratingApprovalHtml() {
 </html>`;
 }
 
+function buildIslandThreeFileInputsUploadHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Island 3 File Inputs Upload Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <!-- 严格复刻 Gemini 2026 Island 真实 3 个 input[type="file"]：idx=0 通用 multiple，idx=1 拍照单图 capture，idx=2 通用单文件 -->
+      <input type="file" multiple id="fileUniversalMulti" style="display:none">
+      <input type="file" accept="image/*" capture="environment" id="fileCameraCapture" style="display:none">
+      <input type="file" id="fileUniversalSingle" style="display:none">
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    window.__captureInputHits = 0;
+    window.__uploadedByIdx = [[], [], []];
+    const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+    inputs.forEach((inp, idx) => {
+      inp.addEventListener('change', () => {
+        const names = Array.from(inp.files || []).map((f) => f.name);
+        window.__uploadedByIdx[idx].push(names);
+        if (inp.hasAttribute('capture')) {
+          window.__captureInputHits += 1;
+        }
+      });
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function buildSingleFileInputFallbackHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Single File Input Fallback Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <!-- idx=0 为带 capture 的摄像头陷阱；idx=1 为唯一非拍照单文件框（multiple=false） -->
+      <input type="file" accept="image/*" capture="environment" id="trapCameraCapture" style="display:none">
+      <input type="file" accept="image/*" id="singleNonCaptureInput" style="display:none">
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    window.__captureInputHits = 0;
+    window.__seqBatches = [];
+    window.__seqUploadedFiles = [];
+    document.getElementById('trapCameraCapture').addEventListener('change', () => {
+      window.__captureInputHits += 1;
+    });
+    document.getElementById('singleNonCaptureInput').addEventListener('change', (ev) => {
+      const names = Array.from(ev.target.files || []).map((f) => f.name);
+      window.__seqBatches.push(names);
+      window.__seqUploadedFiles.push(...names);
+    });
+  </script>
+</body>
+</html>`;
+}
+
 function buildSpeedSampleIslandHtml(scenario) {
   return `<!doctype html>
 <html>
@@ -1513,6 +1575,14 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/app/thread_remy_resumed_generating')) {
       res.end(buildRemyResumedGeneratingApprovalHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_3inputs_upload')) {
+      res.end(buildIslandThreeFileInputsUploadHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_single_file_input_fallback')) {
+      res.end(buildSingleFileInputFallbackHtml());
       return;
     }
     if (req.url && req.url.startsWith('/speed/')) {
@@ -2298,6 +2368,99 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.equal(probeMaxWait.rpcSettleReason, 'max_wait_timeout');
     assert.ok(probeMaxWait.postClickDwellMs >= 1300 && probeMaxWait.postClickDwellMs < 3500);
     assert.equal((await listPageTargets()).length, 1);
+
+    //    8O) 真实 Chrome 158 多图上传防误选 [capture] 摄像头控件 + 单文件框逐张兜底必红回归：
+    const uploadFixtureDir = path.join(tmpRoot, 'upload-fixtures');
+    fs.mkdirSync(uploadFixtureDir, { recursive: true });
+    const refImg1 = path.join(uploadFixtureDir, 'ref1.png');
+    const refImg2 = path.join(uploadFixtureDir, 'ref2.jpg');
+    const refImg3 = path.join(uploadFixtureDir, 'ref3.png');
+    const refDoc = path.join(uploadFixtureDir, 'spec.md');
+    fs.writeFileSync(refImg1, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    fs.writeFileSync(refImg2, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+    fs.writeFileSync(refImg3, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    fs.writeFileSync(refDoc, '# Multi-upload spec\n', 'utf8');
+
+    const uploadBrowserInfo = await pool.getExistingSlotCdp('smoke-1');
+    const uploadAdapter = driver._getAdapter();
+
+    //        8O-1 复刻 Gemini 2026 Island 3 个 input[type="file"]：3 张 PNG/JPG 必避开 idx=1 [capture] 并命中 idx=0 一次全量上传
+    const upIslandOpened = await uploadAdapter.openPage({
+      slotId: 'smoke-1',
+      cdpPort: uploadBrowserInfo.cdpPort,
+      wsEndpoint: uploadBrowserInfo.wsEndpoint,
+      url: `http://127.0.0.1:${htmlPort}/app/thread_island_3inputs_upload`,
+      taskId: 'task_smoke_upload_island_3img',
+      readonly: false,
+      skipComposerWait: false,
+    });
+    try {
+      await uploadAdapter.uploadFiles(upIslandOpened.page, [refImg1, refImg2, refImg3]);
+      const upState = await upIslandOpened.page.evaluate(() => ({
+        captureHits: window.__captureInputHits,
+        uploadedByIdx: window.__uploadedByIdx,
+      }));
+      assert.equal(upState.captureHits, 0, '严禁触碰带 [capture] 的摄像头拍照控件');
+      assert.deepEqual(
+        upState.uploadedByIdx[0],
+        [['ref1.png', 'ref2.jpg', 'ref3.png']],
+        `应精准命中 idx=0 通用多文件框一次送入全部 3 张图，实测=${JSON.stringify(upState.uploadedByIdx)}`,
+      );
+      assert.deepEqual(upState.uploadedByIdx[1], [], 'idx=1 拍照控件不得收到任何文件');
+      assert.deepEqual(upState.uploadedByIdx[2], [], 'idx=2 单文件控件不得被误用');
+    } finally {
+      await uploadAdapter.closePage(upIslandOpened.page, upIslandOpened.browser);
+    }
+    assert.equal((await listPageTargets()).length, 1, '8O-1 上传验证完必须 0 残留页');
+
+    //        8O-2 复刻 Gemini 2026 Island 3 个 input[type="file"]：混合多图 + 文档同样避开 [capture] 走 idx=0 一次送入
+    const upMixedOpened = await uploadAdapter.openPage({
+      slotId: 'smoke-1',
+      cdpPort: uploadBrowserInfo.cdpPort,
+      wsEndpoint: uploadBrowserInfo.wsEndpoint,
+      url: `http://127.0.0.1:${htmlPort}/app/thread_island_3inputs_upload`,
+      taskId: 'task_smoke_upload_island_mixed',
+      readonly: false,
+      skipComposerWait: false,
+    });
+    try {
+      await uploadAdapter.uploadFiles(upMixedOpened.page, [refImg1, refImg2, refDoc]);
+      const mixedState = await upMixedOpened.page.evaluate(() => ({
+        captureHits: window.__captureInputHits,
+        uploadedByIdx: window.__uploadedByIdx,
+      }));
+      assert.equal(mixedState.captureHits, 0, '混合上传严禁触碰 [capture] 拍照控件');
+      assert.deepEqual(mixedState.uploadedByIdx[0], [['ref1.png', 'ref2.jpg', 'spec.md']]);
+      assert.deepEqual(mixedState.uploadedByIdx[1], []);
+    } finally {
+      await uploadAdapter.closePage(upMixedOpened.page, upMixedOpened.browser);
+    }
+    assert.equal((await listPageTargets()).length, 1, '8O-2 混合上传验证完必须 0 残留页');
+
+    //        8O-3 兜底仅剩非拍照 multiple=false 单文件框：上传 2 张图自动逐张送入，绝不抛 Non-multiple file input 异常
+    const upSeqOpened = await uploadAdapter.openPage({
+      slotId: 'smoke-1',
+      cdpPort: uploadBrowserInfo.cdpPort,
+      wsEndpoint: uploadBrowserInfo.wsEndpoint,
+      url: `http://127.0.0.1:${htmlPort}/app/thread_single_file_input_fallback`,
+      taskId: 'task_smoke_upload_single_fallback',
+      readonly: false,
+      skipComposerWait: false,
+    });
+    try {
+      await uploadAdapter.uploadFiles(upSeqOpened.page, [refImg1, refImg2]);
+      const seqState = await upSeqOpened.page.evaluate(() => ({
+        captureHits: window.__captureInputHits,
+        seqBatches: window.__seqBatches,
+        seqUploadedFiles: window.__seqUploadedFiles,
+      }));
+      assert.equal(seqState.captureHits, 0, '单文件兜底亦严禁触碰 [capture] 拍照陷阱');
+      assert.deepEqual(seqState.seqBatches, [['ref1.png'], ['ref2.jpg']], '非 multiple 控件必须逐张分批 setInputFiles');
+      assert.deepEqual(seqState.seqUploadedFiles, ['ref1.png', 'ref2.jpg']);
+    } finally {
+      await uploadAdapter.closePage(upSeqOpened.page, upSeqOpened.browser);
+    }
+    assert.equal((await listPageTargets()).length, 1, '8O-3 单文件逐张兜底验证完必须 0 残留页');
 
     // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：
     //    9A) 正常匀速流 + 折叠思考头（过滤 Unicode 省略号与图标占位防假 0ms 首字）+ 正文精确剔除按钮/sr-only/状态栏/工具栏杂字 -> sample_quality="ok" 且 0 残留页；
