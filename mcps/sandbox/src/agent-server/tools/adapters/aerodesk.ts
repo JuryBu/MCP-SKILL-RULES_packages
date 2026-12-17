@@ -112,7 +112,7 @@ export class DesktopRun {
         }
         const reply = object(result);
         const state = object(reply?.structuredContent);
-        if (!reply || reply.isError === true || !state || state.phase === 'unknown' || state.code === 'outcome_unknown') {
+        if (!reply || reply.isError === true || !state) {
             this.stopped = true;
             if (reply) throw new UnknownDesktopReceipt(receipt, reply);
             throw new AgentFault('TOOL_RESULT_UNKNOWN', '缺少桌面操作回执，请按原操作号核对，不要重发。', receipt, true);
@@ -120,6 +120,10 @@ export class DesktopRun {
         if (state.code === 'user_control' || state.phase === 'user_control'
             || name === 'desktop_control' && args.action === 'stop' && state.ok === true) this.stopped = true;
         if (release && state.ok === true) this.released = true;
+        if (state.phase === 'unknown' || state.code === 'outcome_unknown') {
+            const text = '操作效果尚未确认，不要重发原动作，也不要换号重试。先看回执附图、用 desktop_status 查原 operation_id 或用 desktop_observe 核实目标。若仍无法确认，请说明未知并用 desktop_control(action="release") 交还桌面。';
+            return { ...reply, content: [...(Array.isArray(reply.content) ? reply.content : []), { type: 'text', text }] };
+        }
         return result;
     }
 }

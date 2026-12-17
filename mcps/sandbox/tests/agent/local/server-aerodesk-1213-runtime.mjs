@@ -21,7 +21,9 @@ const image = pngFixture().toString('base64');
 const observe = 'mcp_aero_desk__desktop_observe';
 const action = 'mcp_aero_desk__desktop_act_batch';
 
-async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery = false, approval = false } = {}) {
+async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, recovery = false, approval = false } = {}) {
+    const inspect = receipt === 'unknown';
+    const hardStop = !inspect && receipt !== 'submitted';
     const directory = await mkdtemp(join(tmpdir(), 'agent-stdio-fixture-'));
     const requests = [];
     const interrupted = [];
@@ -29,6 +31,11 @@ async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery
     const releases = [];
     const observed = { view: 'both' };
     const clicked = { operation_id: 'test-op-2', steps: [{ action: 'click', target: { ref: '@s1:e2' } }], post_observe: 'both' };
+    const plan = inspect ? [
+        [observe, observed], [action, clicked], ['mcp_aero_desk__desktop_status', { operation_id: clicked.operation_id }],
+        [observe, observed], ['mcp_aero_desk__desktop_control', { action: 'release' }],
+    ] : Array.from({ length: steps }, (_, index) => index === 1 ? [action, clicked] : [observe, observed]);
+    const tools = [...new Set(plan.map(([name]) => name))];
     const service = createServer(async (request, response) => {
         const chunks = [];
         for await (const chunk of request) chunks.push(chunk);
@@ -42,13 +49,14 @@ async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery
         }
         requests.push(body);
         const index = requests.length;
-        const message = index > steps ? { role: 'assistant', content: 'done' } : { role: 'assistant', content: null,
+        const tool = plan[index - 1];
+        const message = !tool ? { role: 'assistant', content: 'done' } : { role: 'assistant', content: null,
             reasoning_content: 'fixture-protocol-field-' + index,
             tool_calls: [{ type: 'function', id: 'image-' + index,
-                function: { name: index === 2 ? action : observe, arguments: JSON.stringify(index === 2 ? clicked : observed) } }] };
+                function: { name: tool[0], arguments: JSON.stringify(tool[1]) } }] };
         response.setHeader('Content-Type', 'application/json');
         response.end(JSON.stringify({ id: 'test-' + index, model: 'own-service-model',
-            choices: [{ index: 0, message, finish_reason: index > steps ? 'stop' : 'tool_calls' }],
+            choices: [{ index: 0, message, finish_reason: tool ? 'tool_calls' : 'stop' }],
             usage: { prompt_tokens: 123, completion_tokens: 21 } }));
     });
     service.listen(0, '127.0.0.1');
@@ -68,18 +76,25 @@ async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery
     const client = { principalId: 'desktop-tools-owner', clientId: 'fixture', callerHost: 'standalone-cli' };
     const port = {
         async listTools() {
-            return { tools: ['desktop_observe', 'desktop_act_batch'].map(name => ({
-                name, inputSchema: { type: 'object', additionalProperties: false, properties: {
-                    view: { type: 'string' }, steps: { type: 'array' }, operation_id: { type: 'string' },
+            return { tools: tools.map(tool => ({
+                name: tool.slice('mcp_aero_desk__'.length), inputSchema: { type: 'object', additionalProperties: false, properties: {
+                    action: { type: 'string' }, view: { type: 'string' }, steps: { type: 'array' }, operation_id: { type: 'string' },
                     caller_label: { type: 'string' }, post_observe: { type: 'string' } } },
             })) };
         },
         async invoke(name, args, binding) {
             await binding.assertCurrent();
             calls.push({ name, args, runId: binding.runId });
+            if (name === 'desktop_status' || name === 'desktop_control') {
+                return { isError: false, structuredContent: { ok: true, phase: 'completed' }, content: [] };
+            }
             const read = name === 'desktop_observe';
-            return { isError: false, structuredContent: read ? { ok: true, phase: 'observed', snapshot_id: 's' + calls.length }
-                : { ok: false, phase: uncertain ? 'unknown' : 'submitted', effect: 'unverified', code: null,
+            if (!read && receipt === 'disconnect') throw new Error('broken pipe');
+            if (!read && receipt === 'missing') return null;
+            if (!read && receipt === 'no-state') return { isError: false, content: [] };
+            return { isError: !read && receipt === 'error', structuredContent: read ? { ok: true, phase: 'observed', snapshot_id: 's' + calls.length }
+                : { ok: false, phase: inspect || hardStop ? 'unknown' : 'submitted', effect: 'unverified',
+                    code: inspect ? 'outcome_unknown' : null, next: 'inspect_target',
                     operation_id: args.operation_id, snapshot_id: 's2' },
             content: [{ type: 'text', text: read ? 'first-snapshot' : 'second-snapshot' },
                 { type: 'image', mimeType: 'image/png', data: image }] };
@@ -116,7 +131,8 @@ async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery
     const command = mode === 'temporary'
         ? (await services.dispatch('conversations.prepareTemporaryCreate', {}, client)).data.clientCommandId : randomUUID();
     const created = await services.dispatch('conversations.create', { clientCommandId: command, retention: { mode },
-        options: { profileId: profile.profileId, modelId: 'own-service-model', tools: ['aero-desk.desktop_observe', action],
+        options: { profileId: profile.profileId, modelId: 'own-service-model', tools: tools.map(name =>
+            name === observe ? 'aero-desk.desktop_observe' : name),
             ...(approval ? { approvalRequiredTools: ['aero-desk.desktop_act_batch'] } : {}) } }, client);
     assert.equal(created.ok, true, JSON.stringify(created.error));
     const control = { conversationId: created.data.conversationId, controlLeaseId: created.data.controlLeaseId, controlEpoch: created.data.controlEpoch };
@@ -149,12 +165,12 @@ async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery
         if (['succeeded', 'failed', 'cancelled', 'paused', 'outcome_unknown'].includes(ended.state)) break;
         await delay(25);
     }
-    assert.equal(ended.state, uncertain ? 'outcome_unknown' : 'succeeded', JSON.stringify({ stop: ended.stopReason,
+    assert.equal(ended.state, hardStop ? 'outcome_unknown' : 'succeeded', JSON.stringify({ stop: ended.stopReason,
         failure: ended.failure, requests: requests.length, calls: calls.length, result: ended.result }).slice(0, 1600));
     assert.equal(approved, approval, 'conversation approval must pause before the first desktop click: ' + JSON.stringify({
         sentTools: calls.map(call => call.name), lastResult: requests.at(-1)?.messages?.find(message =>
             message.tool_call_id === 'image-2')?.content?.slice(0, 520) }));
-    assert.equal(requests.length, uncertain ? 2 : steps + 1);
+    assert.equal(requests.length, hardStop ? 2 : plan.length + 1);
     if (recovery) {
         assert.equal(interrupted.length, 2);
         assert.deepEqual(interrupted, [requests[2], requests[2]]);
@@ -168,8 +184,14 @@ async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery
         assert.equal(new Set(waits.map(item => item.previousAttemptId)).size, 2);
         assert.ok(waits.every(item => item.operation === 'resubmit' && item.previousAcceptanceUnknown === true));
     }
-    assert.deepEqual(requests[0].tools.map(tool => tool.function.name).sort(), [observe, action].sort());
-    assert.deepEqual(calls.map(item => item.name), Array.from({ length: steps }, (_, index) => index === 1 ? 'desktop_act_batch' : 'desktop_observe'));
+    assert.deepEqual(requests[0].tools.map(tool => tool.function.name).sort(), [...tools].sort());
+    assert.deepEqual(calls.map(item => item.name), plan.map(([name]) => name.slice('mcp_aero_desk__'.length)));
+    if (inspect) {
+        assert.equal(calls[2].args.operation_id, clicked.operation_id);
+        assert.equal(calls[4].args.action, 'release');
+        assert.ok(calls.every(item => item.runId === started.data.runId));
+        assert.equal(calls.filter(item => item.name === 'desktop_act_batch').length, 1);
+    }
     assert.equal(calls[1].args.caller_label, 'SandboxAgent');
     assert.equal(calls[1].args.post_observe, 'both');
     assert.equal(calls[1].args.operation_id, 'test-op-2');
@@ -179,7 +201,10 @@ async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery
         const count = offset + 1;
         const pictures = messages.flatMap(message => Array.isArray(message.content)
             ? message.content.filter(block => block.type === 'image_url') : []);
-        assert.equal(pictures.length, Math.min(4, count));
+        const frameNumbers = plan.slice(0, count).flatMap(([name], position) =>
+            name === observe || name === action ? [position + 1] : []);
+        const visibleFrames = frameNumbers.slice(-4);
+        assert.equal(pictures.length, visibleFrames.length);
         assert.ok(pictures.every(part => part.image_url.url === 'data:image/png;base64,' + image));
         for (let number = 1; number <= count; number++) {
             const index = messages.findIndex(message => message.tool_call_id === 'image-' + number);
@@ -187,16 +212,23 @@ async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery
             assert.equal(messages[index - 1].role, 'assistant');
             assert.equal(messages[index - 1].reasoning_content, 'fixture-protocol-field-' + number);
             assert.equal(messages[index].role, 'tool');
-            if (number > count - 4) assert.equal(messages[index + 1].role, 'user');
-            else assert.match(messages[index].content, /原图未随本次请求发送/);
+            if (frameNumbers.includes(number)) {
+                if (visibleFrames.includes(number)) assert.equal(messages[index + 1].role, 'user');
+                else assert.match(messages[index].content, /原图未随本次请求发送/);
+            }
             assert.ok(!messages[index].content.includes(image));
             if (number === 2) {
                 assert.match(messages[index].content, /unverified/);
                 assert.match(messages[index].content, /test-op-2/);
+                if (inspect) {
+                    assert.match(messages[index].content, /outcome_unknown/);
+                    assert.match(messages[index].content, /inspect_target/);
+                    assert.match(messages[index].content, /不要重发.*desktop_status.*desktop_observe/);
+                }
             }
         }
     }
-    if (uncertain) {
+    if (hardStop) {
         assert.equal(ended.stopReason, 'TOOL_RESULT_UNKNOWN');
         return;
     }
@@ -205,7 +237,11 @@ async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery
 }
 
 test('the real temporary runtime preserves chat tool pairs and both synthetic snapshots', context => exercise(context, 'temporary'));
-test('an ambiguous action stops the real archive runtime before another model call', context => exercise(context, 'archive', { uncertain: true }));
+test('structured unknown permits same-run status, observation and release without replay', context =>
+    exercise(context, 'archive', { receipt: 'unknown' }));
+for (const receipt of ['error', 'missing', 'no-state', 'disconnect']) {
+    test(receipt + ': unusable receipt stops before the next model call', context => exercise(context, 'archive', { receipt }));
+}
 test('a 42-step temporary conversation rolls over its native image budget without losing any receipt', context => exercise(context, 'temporary', { steps: 42 }));
 for (const mode of ['temporary', 'archive']) {
     test(mode + ': a dropped follow-up and a gateway error must not replay the preceding click',

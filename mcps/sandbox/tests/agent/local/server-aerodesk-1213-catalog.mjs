@@ -152,10 +152,33 @@ test('ordinary refusals keep their next step and evidence, user takeover also st
     assert.equal((await call('desktop_control', { action: 'release' })).ok, true);
 });
 
-test('unconfirmed actions keep their original operation id; no retry after any uncertain return', async testCase => {
-    for (const invoke of [() => feedback({ phase: 'unknown' }), () => feedback({ code: 'outcome_unknown' }),
-        () => ({ isError: true, content: [] }), () => null, () => { throw new Error('broken pipe'); },
-        () => { throw new AgentFault('TOOL_RESULT_UNKNOWN', 'unknown', undefined, true); }]) {
+test('structured unknown keeps the original operation and image available for inspection, never for replay', async testCase => {
+    for (const marker of [{ phase: 'unknown', code: null }, { phase: 'submitted', code: 'outcome_unknown' }]) {
+        const state = { ok: false, effect: 'unverified', next: 'inspect_target', operation_id: 'once', ...marker };
+        const original = feedback(state, [{ type: 'text', text: 'native evidence' }, frame]);
+        const { load, call, calls } = createFixture(testCase, { invoke: name =>
+            name === 'desktop_act_batch' ? original : feedback() });
+        await load();
+        const reply = await call('desktop_act_batch', click);
+        assert.equal(reply.ok, true);
+        assert.deepEqual(reply.data.structuredContent, original.structuredContent);
+        assert.equal(reply.data.structuredContent.ok, false);
+        assert.equal(original.content.length, 2);
+        assert.deepEqual(reply.data.content.slice(0, 2), original.content);
+        assert.match(reply.data.content.at(-1).text, /不要重发.*desktop_status.*desktop_observe/);
+        assert.equal((await call('desktop_act_batch', click)).error.code, 'TOOL_DUPLICATE_OPERATION');
+        assert.equal((await call('desktop_status', { operation_id: 'once' })).ok, true);
+        assert.equal((await call('desktop_observe', { view: 'both' })).ok, true);
+        assert.equal((await call('desktop_control', { action: 'release' })).ok, true);
+        assert.equal((await call('desktop_act_batch', { ...click, operation_id: 'after' })).error.code, 'TOOL_NOT_ALLOWED');
+        assert.deepEqual(calls.map(item => item.name), ['desktop_act_batch', 'desktop_status', 'desktop_observe', 'desktop_control']);
+    }
+});
+
+test('only a usable business receipt permits inspection after an uncertain action', async testCase => {
+    for (const invoke of [() => ({ isError: true, content: [] }), () => null, () => ({ isError: false, content: [frame] }),
+        () => ({ structuredContent: [] }), () => { throw new Error('broken pipe'); },
+        () => { throw new AgentFault('TOOL_RESULT_UNKNOWN', 'unknown', { reason: 'timeout' }, true); }]) {
         const { load, call, calls } = createFixture(testCase, { invoke });
         await load();
         const { error } = await call('desktop_act_batch', click);
@@ -164,6 +187,7 @@ test('unconfirmed actions keep their original operation id; no retry after any u
         assert.equal(requiresToolOutcomeReconciliation(error), true);
         assert.equal(error.retryable, false);
         assert.equal((await call('desktop_act_batch', click)).ok, false);
+        assert.equal((await call('desktop_observe', { view: 'both' })).error.code, 'TOOL_NOT_ALLOWED');
         assert.equal(calls.length, 1);
     }
 });
@@ -202,8 +226,8 @@ test('a call racing with handover cannot queue behind it and reacquire control',
     assert.equal(calls.length, 1);
 });
 
-test('an uncertain receipt with a frame leaves the router together with the stop marker', async testCase => {
-    const receipt = feedback({ ok: false, phase: 'unknown', operation_id: 'once' }, [frame]);
+test('MCP errors override a structured unknown receipt and keep its original evidence', async testCase => {
+    const receipt = { ...feedback({ ok: false, phase: 'unknown', operation_id: 'once' }, [frame]), isError: true };
     const { load, call, calls } = createFixture(testCase, { invoke: () => receipt });
     await load();
     const reply = await call('desktop_act_batch', click);
