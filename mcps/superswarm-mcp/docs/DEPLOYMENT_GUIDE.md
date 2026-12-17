@@ -543,16 +543,20 @@ npm run status
 
 ## 11. 第九步：本机只读状态与用量看板及日常工具速查
 
-### 11.1 打开本机只读 Web 看板
+### 11.1 打开本机只读三栏 Web 看板与离线标定（V2.2）
 
-核心内置零外网依赖、零新增常驻进程的本机回环只读看板，可直观查看各号池空位、在途与历史战绩、估算词元与 Gemini 官方用量页采样：
+核心内置零外网依赖、零新增常驻进程的本机回环只读看板，支持在仓外 `config.toml` 中设置固定 `control_port`（例如 `control_port = 18791`，默认 `0` 随机分配），并按 **01 实测硬数据 / 02 网关可见字节 / 03 离线标定估算区间** 三栏透明展示空位、历史战绩、Gemini 官方用量页采样与估算量级区间：
 
 ```powershell
+# 1. 可选：从本机历史精确账本离线生成仓外标定文件（telemetry/calibration-profile.json）
+python mcps/superswarm-mcp/scripts/calibrate_local_telemetry.py
+
+# 2. 获取一次性查看码打开本机只读看板
 $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 & "$env:SUPERSWARM_DATA_ROOT\bin\superswarm-core.exe" panel
 ```
 
-控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可（公网入口访问 `/ui/` 永远返回 `404`）。
+控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可。本机控制面另提供仅限手动触发的零污染取样接口（`POST /api/sample/trigger`、`GET /api/samples`、`GET /api/calibration`，绝不开启自动定时采样，且与业务用量账本完全隔离）；公网入口访问 `/ui/` 与 `/api/sample/*` 均永远返回 `404`。
 
 ### 11.2 日常 6 工具 V2.1.1 核心要点速查
 
@@ -585,7 +589,7 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 | 客户端看不到 6 个工具 | 改完配置未重启客户端，或 `SUPERSWARM_DATA_ROOT` 非绝对路径 | 运行 `generate_client_snippet.py --probe` 验证二进制正常，再完整重启对应客户端 |
 | 公网 `/.well-known` 返回 `403` / 超时 | Cloudflare Bot 防护拦截、域名未切 HTTP/2 或本地代理未放通 | 检查 Cloudflare Bots/AI 放行设置；隧道启动加 `--protocol http2`；检查 `logs/tunnel-stderr.log` |
 | `dot` 任务长期滞留 `queued` 至 900s 过期 | ① OpenAI 平台侧偶发异步批处理/静默吞唤醒（Webhook 返回 `200 OK` 但后台未唤醒）；② 高强度长跑后同一订阅监听对话上下文过长变钝或达到单号日限；③ 未完成 `task.available` 事件订阅 | V2.1.1 起核心已内置 90s/240s 有限补铃（最多 2 次）及单槽连空 2 单自动 15 分钟短冷却导流（恢复领单或手动解冷即清零）；如单号仍持续未醒，请到 ChatGPT 对应 `dot` 对话发一句短消息激活或每隔 1～2 天在高负载号上新建干净监听对话减轻上下文包袱，必要时也可用 `pool_manage(action="set_account_state", principal_id="dot_1", state="cooldown", cooldown_seconds=1800)` 手动临时导流 |
-| Gemini 派单偶发卡死或弹确认框 | ① 连接器 12 项工具中有部分（尤其是 `heartbeat_task` / `release_task`）仍为「始终询问」；② 云端 Linux 容器运行 `rm -rf` / `LD_LIBRARY_PATH` 等命令触发 Google 自带「运行命令 / potentially unsafe」安全确认卡 | 情况 ①：用 `node ./src/cli.mjs login-slot <slot_id>` 打开对应隔离 Chrome，将 12/12 工具切为「始终允许」并刷新复核；情况 ②：V2.1.2 起核心在早关页静默满 90s 自动派发巡检并在 `swarm_collect` 露出 `approval_state`，如确认仅运行隔离云端容器命令，可在执行器私有 `config.toml` 的 `[runner]` 段显式开启 `auto_approve_sandbox_run_command = true`（非沙箱确认仍保持人工，绝不误点） |
+| Gemini 派单偶发卡死或弹确认框 | ① 连接器 12 项工具中有部分仍为「始终询问」，或平台偶发对大参数 MCP 调用弹出一次性确认卡；② 云端 Linux 容器运行 `rm -rf` / `LD_LIBRARY_PATH` 等命令触发 Google 自带「运行命令 / potentially unsafe」安全确认卡（旧版 `remy-confirmation-card-v2` 或新版 `StyleX Island` 确认卡） | 情况 ①：用 `node ./src/cli.mjs login-slot <slot_id>` 打开对应隔离 Chrome，核对 12/12 工具均切为「允许 / 始终允许」并刷新复核；平台偶发弹出的一次性非沙箱 MCP 确认卡，V2.2 巡检会立即捕获并安全上报 `waiting_approval` 绝不误点，调用方可按需释放重派或人工放行；情况 ②：V2.1.2/V2.2 核心在早关页静默满 90s 自动派发巡检并在 `swarm_collect` 露出 `approval_state`（双兼容新旧两代确认卡 DOM），如确认仅运行隔离云端容器命令，可在执行器私有 `config.toml` 的 `[runner]` 段显式开启 `auto_approve_sandbox_run_command = true`（非沙箱确认仍保持人工，绝不误点） |
 | 某 Gemini 槽位显示 `unknown_needs_reconcile` 且 `hard_free=0` | 发送确认阶段遇断网/重启触发 Fail-Closed 防双投保护 | 用无参 `swarm_collect({})` 找到对应任务号，核实网页端未在跑或已取回产物后，调 `swarm_release(task_ids=[...], force_reconcile=true)` 释放锁槽 |
 | 执行器报 `avail_ram_below_threshold` 暂不接单 | 执行器机实时物理可用内存低于 `min_avail_ram_mb`（默认 `3584 MiB`） | 属主动内存熔断保护，云端在途任务不受影响；待内存回升自动恢复接单，或按机器实况调优配置 |
 | 脱敏发布前自检 | 向共享仓库提交文档或代码前需防止私有信息混入 | 运行 `python mcps/superswarm-mcp/scripts/check_redaction.py mcps/superswarm-mcp`，确认 `0 findings` |

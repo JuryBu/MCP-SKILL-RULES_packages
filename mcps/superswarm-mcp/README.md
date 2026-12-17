@@ -1,6 +1,6 @@
 # SuperSwarm MCP
 
-> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及 V2/V2.1 高并发稳定化与实战体验升级均已真机全链路通关；V2.1.1 核心已上线（三号空池轮转平摊已真机实测交卷，`dot` 滞留有限补铃、连空自动短冷却导流与失败诊断白名单透传均已通过隔离实钟与回归验证）；V2.1.2 核心与执行器均已上线（Gemini 早关页静默 `>=90s` 跨公网自动巡检、`X-Approval-Ref` 精确消费与 `approval_state` 露出已真机打穿，云端沙箱「运行命令」显式开关自动放行、历史禁用卡过滤与非沙箱拒点已通过真实 Chrome CDP 实景复刻与 90.67s 实钟隔离回归验证）**
+> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及 V2/V2.1 高并发稳定化与实战体验升级均已真机全链路通关；V2.1.1 核心已上线（三号空池轮转平摊已真机实测交卷，`dot` 滞留有限补铃、连空自动短冷却导流与失败诊断白名单透传均已通过隔离实钟与回归验证）；V2.1.2 核心与执行器均已上线（Gemini 早关页静默 `>=90s` 跨公网自动巡检、`X-Approval-Ref` 精确消费与 `approval_state` 露出已真机打穿，云端沙箱「运行命令」显式开关自动放行、历史禁用卡过滤与非沙箱拒点已通过真实 Chrome CDP 实景复刻与 90.67s 实钟隔离回归验证）；V2.2 核心与执行器均已上线（本机精确账本离线标定与三栏只读看板固定端口、公网 `/api/sample/*` 全 404 与业务账本零污染隔离已真机验通；执行器已合入 Gemini 新版 `StyleX Island` 确认卡双兼容与防只写 Canvas 领单护栏，上线即实锤捕获非沙箱 MCP 确认卡并安全上报 `waiting_approval`；双渠道测速严格限定按需手动触发且不开自动定时，真机 Dot 采样提示词与自定义指令兼容性微调将随下一微版落地）**
 
 **SuperSwarm MCP** 是一套独立可选装、高速低内存的 Model Context Protocol (MCP) 调度服务与一体化远程任务网关，让本机各端 AI 代理（Antigravity、Codex、Claude Code、Windsurf/Devin、DeepSeek Harness 等）能够通过纯官方合规机制，按需并行调度多个 **OpenAI ChatGPT/Codex `dot`** 账号与多个 **Google Gemini 网页端** 账号。
 
@@ -37,6 +37,7 @@ mcps/superswarm-mcp/
 │   ├── DOT_INSTRUCTIONS_TEMPLATE.md# OpenAI dot 接入与常驻协作指令模板
 │   └── COLLAB_BOUNDARY.md          # 共享仓库协作与验收门禁说明
 └── scripts/
+    ├── calibrate_local_telemetry.py# 本机精确账本离线标定与分层留出盲验脚本（输出仓外 cal_v1 配置）
     ├── check_redaction.py          # 全仓隐私脱敏扫描门禁脚本
     ├── cloudflared-config.example.yml # 命名隧道严格路径白名单示例
     └── generate_client_snippet.py  # 五端独立可选装配置片段生成与本地 stdio 探活脚本
@@ -49,7 +50,7 @@ mcps/superswarm-mcp/
 | 平台类型 | 调度与唤醒方式 | 模型与档位能力 | 并发与额度管理 |
 |---|---|---|---|
 | **GPT / `dot`** | 纯官方 MCP 2.0 Events（`task.available` 门铃）+ 远程 MCP 工具，无需开浏览器；支持单号或多账号按独立主体与专属队列横向扩容；同负载/空池按持久化派单序自然轮转平摊；`queued` 滞留 90 秒/240 秒自动有限补铃（最多 2 次，已领即止），单槽连续 2 单无人领自动进入 15 分钟可逆短冷却并将新单平滑导流至健康号 | **模型 + 思考档位**（如 `GPT-6.3 Astra`、`SOL` 配 `low / medium / high / max / persistent / ultra`，支持私有 `[dot_defaults]` 默认档，并分别记录请求值与实核值；未实核时保持未知） | 单账号硬上限（如 6 路云端子代理）+ 舒适软上限（默认 3 路）+ 自动/手动冷却管理（任一新单成功认领或手动解除冷却即清零连空计数并隔离恢复前旧单积压）；新增账号建议先单号闭环验收后再放开容量 |
-| **Gemini 网页端** | 隔离浏览器执行器（专用副机为主 + 开发机按需后备自动排空）每次新开独立对话、选模式与模型、发简短领单口令；大文件与交卷走统一远程 MCP；V2.1.2 起支持早关页任务静默满 `90s` 自动巡检云端沙箱安全确认卡（私有 `POST /runner/v1/approval_report` + `X-Approval-Ref`），显式开关 `auto_approve_sandbox_run_command`（默认 `false`）开启后仅对活跃「运行命令 / Run command」沙箱卡四重白名单放行（严禁触碰任何 MCP/账号/OAuth 等非沙箱确认），遇非沙箱卡或未开开关一律仅报 `waiting_approval` 绝不点击 | **仅模式（`对话` / `任务`）+ 纯模型**（如 `4 Hydrogen`、`4 Neon`、`4 Carbon`；网页端**无独立思考档位**；`[gemini_defaults]` 默认 `4_carbon` + `task` 模式；执行器选模后经 DOM 二次实核并上报 `observed_runtime`）；`task` 模式支持省略自动（上限 10）或显式填 `subagent_count=1..10` 建议页内云端子代理数，`chat` 模式可省略或填 `1`、`>1` 拒单（**建议上限与云端实际开启人数分开记录**，未独立实核不冒充实开；`task` 填 `>10` 拒单） | 多号自动均衡横向铺开；无论 `task` 对话内建议子代理数为多少，**单个 Gemini 对话在号池中始终仅占 1 席**；开启顶层 `early_close_verified = true` 后任务认领即秒关标签页释放 Chrome 内存，支持 `pool_manage(action="set_slot_caps")` 单号或批量将软/硬上限按需调至最高 15（单号已实测同时 13 已领 + 1 已发 = 14 路云端在飞、浏览器活跃页 `<=1`）；页满自动入队排队，不假拒单 |
+| **Gemini 网页端** | 隔离浏览器执行器（专用副机为主 + 开发机按需后备自动排空）每次新开独立对话、选模式与模型、发简短领单口令（正常业务单末尾自动附轻量交卷护栏防只写 Canvas 漏调 `complete_task`）；大文件与交卷走统一远程 MCP；V2.1.2 起支持早关页任务静默满 `90s` 自动巡检云端沙箱安全确认卡（私有 `POST /runner/v1/approval_report` + `X-Approval-Ref`），V2.2 起双兼容旧版 `remy-confirmation-card-v2` 与新版 `StyleX Island` 确认卡，显式开关 `auto_approve_sandbox_run_command`（默认 `false`）开启后仅对活跃「运行命令 / Run command」沙箱卡四重白名单放行（严禁触碰任何 MCP/账号/OAuth 等非沙箱确认），遇非沙箱卡或未开开关一律仅报 `waiting_approval` 绝不点击；另支持按需手动触发的 CDP 双锚流式测速（`POST /runner/v1/sample_report`，零自动定时、原文内存即清） | **仅模式（`对话` / `任务`）+ 纯模型**（如 `4 Hydrogen`、`4 Neon`、`4 Carbon`；网页端**无独立思考档位**；`[gemini_defaults]` 默认 `4_carbon` + `task` 模式；执行器选模后经 DOM 二次实核并上报 `observed_runtime`）；`task` 模式支持省略自动（上限 10）或显式填 `subagent_count=1..10` 建议页内云端子代理数，`chat` 模式可省略或填 `1`、`>1` 拒单（**建议上限与云端实际开启人数分开记录**，未独立实核不冒充实开；`task` 填 `>10` 拒单） | 多号自动均衡横向铺开；无论 `task` 对话内建议子代理数为多少，**单个 Gemini 对话在号池中始终仅占 1 席**；开启顶层 `early_close_verified = true` 后任务认领即秒关标签页释放 Chrome 内存，支持 `pool_manage(action="set_slot_caps")` 单号或批量将软/硬上限按需调至最高 15（单号已实测同时 13 已领 + 1 已发 = 14 路云端在飞、浏览器活跃页 `<=1`）；页满自动入队排队，不假拒单 |
 
 ---
 
@@ -186,18 +187,26 @@ SUPERSWARM_DATA_ROOT = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm
 
 ---
 
-## 本机只读 Web 状态与战绩明细面板
+## 本机只读 Web 状态、三栏用量标定与按需测速面板
 
-核心内置零外部依赖、零新增常驻进程的本机回环只读看板，可直观查看各平台实时软/硬空位、三态计数、进行中任务、历史战绩与用量明细（自动对账号和任务做匿名短代号处理，区分精确硬数据与按字节透明估算词元），以及执行器与逻辑入口状态：
+核心内置零外部依赖、零新增常驻进程的本机回环只读看板（V2.2 起支持在仓外私有 `config.toml` 将 `control_port` 固定为本机空闲端口，如 `18791`，默认 `0` 随机分配），按三栏严格区分数据口径展示各平台实时软/硬空位、三态计数、进行中任务、历史战绩与用量明细（自动对账号和任务做匿名短代号处理）：
+
+1. **01 实测硬数据**：成功单领取至终态累计时长（含等待）、按需手动取样计时与字符折算速度（缺有效样本时诚实标「待取样/暂无可用速度」）；
+2. **02 网关可见字节**：仅计实际经网关收发的请求/响应字节及折算值（明确标注非云端真实用量下界）；
+3. **03 离线标定估算区间**：读取仓外 `$SUPERSWARM_DATA_ROOT/telemetry/calibration-profile.json`（由 `scripts/calibrate_local_telemetry.py` 基于本机同类型精确账本做去重聚合与分层留出盲验离线生成），给出不缩放及速度修正估算区间（仅作量级参考，非官方计费凭证）。
 
 ```powershell
+# 可选：离线刷新本机标定文件（输出至仓外私有数据目录）
+python mcps/superswarm-mcp/scripts/calibrate_local_telemetry.py
+
+# 获取一次性查看码并打开本机只读看板
 $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 & "$env:SUPERSWARM_DATA_ROOT\bin\superswarm-core.exe" panel
 ```
 
 - 控制台会输出**本机回环 `/ui/` 地址**与**两分钟内有效的一次性查看码**；
 - 在本机浏览器打开该地址输入查看码即可进入面板，已解锁标签页支持刷新留页（8 小时或服务重启后重新获取）；
-- 安全边界：看板仅挂载在回环管理端口，公网监听网关路径全部返回 `404`；页面内零管理密钥、零外部 CDN、强制只读并开启防爆破限频。
+- **安全与零污染边界**：看板与按需手动取样接口（`POST /api/sample/trigger`、`GET /api/samples`、`GET /api/calibration`，严格按需手动触发、不开启每日自动定时采样，采样任务与业务 `usage-records.jsonl` 彻底隔离）均仅挂载在本机回环管理端口，公网监听网关路径全部返回 `404`；页面内零管理密钥、零外部 CDN、强制只读并开启防爆破限频。
 
 ---
 
