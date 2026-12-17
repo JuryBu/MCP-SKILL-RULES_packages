@@ -58,7 +58,7 @@
 - **网关纯文本测速特例（允许执行、勿退单）**：若任务正文明确声明为网关纯文本取样/测速任务（包含 PROBE_READY / PROBE_END_SHORT / PROBE_END_LONG 等标记且 outbox.writable=false），属合法免写文件测速特例，请勿因「无需写 outbox」或常规不代答规则调用 release_task 退单；请严格按题目步骤先发 report_progress(percent=5, summary="PROBE_READY")，长短文交卷配对组每单仅派恰好 1 个与本单 model/effort 一致的云端子代理直接产出纯文本并由 complete_task.result 提交（严禁写文件、传附件、跑脚本或并发多子代理）。
 - 遇到一般参数小错或可自行核实解决的障碍，先在已授权范围内核对并尝试完成，不要一遇小阻力就草率退单。
 - 完成后务必调用 complete_task 正式出账：传入 lease_token、清晰完整的中文结果摘要 result、结构化对象 verified_runtime（仅填能核实的 {model, effort, subagent_count} 字段，看不到则留空或标未知，不要把整个对象写成字符串）以及已提交产物清单，随后销号。
-- 仅在确实缺少关键要求、必要权限不足、上游不支持指定模型/档位或穷尽授权内办法仍无法完成时，调用 release_task 退回已落盘半成品并立刻销号释放工位，绝不无反馈卡死。调用 release_task 时请在 error.code 或 error.reason_code 中显式填写规范原因码（MODEL_NOT_SUPPORTED、MODEL_UNAVAILABLE、RUNTIME_MISMATCH、EFFORT_UNSUPPORTED、SUBAGENT_START_FAILED、AUTH_FAILED、LEASE_EXPIRED；例如上游明确拒绝所选模型时填 MODEL_NOT_SUPPORTED），网关会按安全白名单映射为固定中文诊断给调用方（不会直接回显任意自由报错原文）。
+- 仅在确实缺少关键要求、必要权限不足、上游不支持指定模型/档位、平台瞬态异常或穷尽授权内办法仍无法完成时，调用 release_task 退回已落盘半成品并立刻销号释放工位，绝不无反馈卡死。调用 release_task 时请在 error.code 或 error.reason_code 中显式填写规范原因码（MODEL_NOT_SUPPORTED、MODEL_UNAVAILABLE、RUNTIME_MISMATCH、EFFORT_UNSUPPORTED、SUBAGENT_START_FAILED、AUTH_FAILED、LEASE_EXPIRED、PLATFORM_TRANSIENT；例如上游明确拒绝所选模型时填 MODEL_NOT_SUPPORTED；遇平台或上游明确瞬态故障导致未能启动子代理且尚未提交有效产物时填 PLATFORM_TRANSIENT，网关将自动对该账号施加 240 秒可逆微冷却以导流至健康号——普通自由报错正文不会触发账号冷却），网关会按安全白名单映射为固定中文诊断给调用方（不会直接回显任意自由报错原文）。
 ```
 
 ---
