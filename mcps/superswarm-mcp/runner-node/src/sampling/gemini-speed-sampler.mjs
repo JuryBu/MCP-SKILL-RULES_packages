@@ -26,14 +26,30 @@ import {
   computeStreamingMetrics,
 } from './speed-metrics.mjs';
 
-const PROD_STREAM_URL_PATTERN = /(?:assistant\.lamda\.BardFrontendService\/StreamGenerate|\/StreamGenerate)(?:\?|$)/i;
+const PROD_STREAM_URL_PATTERN = /(?:assistant\.lamda\.BardFrontendService\/StreamGenerate|\/StreamGenerate(?:Content)?|\/GenerateContent)(?:[/?;#]|$)/i;
 const LOCAL_MOCK_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-stream-generate(?:\?|$)/i;
+const LOCAL_MOCK_FALLBACK_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-island-fallback-stream(?:\?|$)/i;
+const GEMINI_FALLBACK_STREAM_HOST_PATTERN = /^https:\/\/gemini\.google\.com\//i;
+const GEMINI_NON_STREAM_NOISE_URL_PATTERN = /(?:\/batchexecute(?:[/?#]|$)|\/log(?:[/?#]|$)|\/jserror|\/cspreport|play\.google\.com|ogs\.google\.com|accounts\.google\.com|gstatic\.com)/i;
+const FALLBACK_STREAM_MIN_CHUNKS = 4;
+const FALLBACK_STREAM_SSE_MIN_CHUNKS = 2;
+const FALLBACK_STREAM_MIN_DURATION_MS = 600;
+const FALLBACK_STREAM_MIN_BYTES = 2048;
+const STREAMING_MIME_PATTERN = /(?:text\/event-stream|application\/x-ndjson|application\/stream\+json)/i;
 const RATE_LIMIT_TEXT_PATTERN = /(?:too many requests|rate limit|quota exceeded|try again later|请求过于频繁|达到.*上限|暂时无法处理|\b429\b)/i;
 const CLEANUP_TIMEOUT_MS = 1500;
 
 function isMatchingStreamUrl(rawUrl) {
   const url = String(rawUrl || '');
   return PROD_STREAM_URL_PATTERN.test(url) || LOCAL_MOCK_STREAM_URL_PATTERN.test(url);
+}
+
+function isFallbackStreamCandidateUrl(rawUrl) {
+  const url = String(rawUrl || '');
+  if (LOCAL_MOCK_FALLBACK_STREAM_URL_PATTERN.test(url)) return true;
+  if (!GEMINI_FALLBACK_STREAM_HOST_PATTERN.test(url)) return false;
+  if (GEMINI_NON_STREAM_NOISE_URL_PATTERN.test(url)) return false;
+  return true;
 }
 
 function clampDurationSec(val) {
@@ -113,7 +129,7 @@ function classifyCatchReason(err) {
  * - 截断按钮「继续生成」排除弹窗，裸 429 严格边界匹配 \b429\b，hasToolbar 校验可见性。
  */
 function installInPageStreamProbeScript({ baselineResponseCount, throttleMs }) {
-  const PLACEHOLDER_RE = /^(?:正在思考|深度思考中|思考中|思考过程|显示思考过程|显示思路|展示思路|正在生成|正在分析|thinking|show thinking|thought process|analyzing|reasoning)(?:[.。\u2026]*)$/i;
+  const PLACEHOLDER_RE = /^(?:正在思考|正在深度思考|深度思考中|思考中|思考过程|显示思考过程|隐藏思考过程|显示思路|隐藏思路|展开思路|收起思路|展示思路|思考用时[\s\d.秒s]*|正在生成|正在分析|thinking|show thinking|hide thinking|show thought process|hide thought process|thinking process|thought process|analyzing|reasoning|thought for [\d.\s]+(?:s|sec|seconds?))(?:[.。\u2026]*)$/i;
   const CONTINUE_BTN_RE = /^(?:继续生成|continue generating)$/i;
   const RATE_LIMIT_RE = /(?:too many requests|rate limit|quota exceeded|请求过于频繁|达到.*上限|\b429\b)/i;
   const THOUGHT_HINT_RE = /(?:思考|思路|推理|thought|thinking|reason)/i;
@@ -279,9 +295,20 @@ function installInPageStreamProbeScript({ baselineResponseCount, throttleMs }) {
         thoughtChildSet.add(ch);
         if (!hasThink) {
           const btn = ch.querySelector('button[aria-expanded]');
-          const cleaned = extractCleanElementLabel(btn || ch);
-          if (cleaned.length > 0 && !PLACEHOLDER_RE.test(cleaned)) {
+          const btnCleaned = extractCleanElementLabel(btn || ch);
+          if (btnCleaned.length > 0 && !PLACEHOLDER_RE.test(btnCleaned)) {
             hasThink = true;
+          } else if (btn) {
+            // Gemini 2026 Island 常见静态按钮标题「显示思路 / Show thinking」下折叠正文已落地真实思考内容（可能带 aria-hidden="true"）：
+            // 克隆移除所有按钮/图标/脚手架，保留折叠正文容器本身文本，仅在出现 >=2 字的非占位真实思考正文时才记 hasThink
+            const chClone = ch.cloneNode(true);
+            for (const bNode of chClone.querySelectorAll('button, [role="button"], mat-icon, gem-icon, svg, .cdk-visually-hidden, .sr-only, script, style')) {
+              bNode.remove();
+            }
+            const bodyCleaned = stripIconWords(chClone.textContent || '');
+            if (bodyCleaned.length >= 2 && !PLACEHOLDER_RE.test(bodyCleaned)) {
+              hasThink = true;
+            }
           }
         }
       }
@@ -636,6 +663,7 @@ export class GeminiSpeedSampler {
           skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY,
         }),
         pageClosed: true,
+        netAnchorMode: 'none',
       };
     }
 
@@ -653,7 +681,11 @@ export class GeminiSpeedSampler {
         signal,
       });
       if (mockRes?.report) {
-        return { report: mockRes.report, pageClosed: mockRes.pageClosed !== false };
+        return {
+          report: mockRes.report,
+          pageClosed: mockRes.pageClosed !== false,
+          netAnchorMode: mockRes.netAnchorMode || 'none',
+        };
       }
       if (mockRes?.outcome && mockRes.outcome !== SAMPLE_OUTCOMES.COMPLETED) {
         return {
@@ -668,6 +700,7 @@ export class GeminiSpeedSampler {
             skipOrErrorReason: mockRes.skipOrErrorReason || SAMPLE_SKIP_OR_ERROR_REASONS.UNKNOWN,
           }),
           pageClosed: mockRes.pageClosed !== false,
+          netAnchorMode: mockRes.netAnchorMode || 'none',
         };
       }
       const observedModel = normalizeModelLabel(mockRes?.observedModel) || null;
@@ -729,6 +762,7 @@ export class GeminiSpeedSampler {
           skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.DOM_ERROR,
         }),
         pageClosed: true,
+        netAnchorMode: 'none',
       };
     }
 
@@ -740,6 +774,23 @@ export class GeminiSpeedSampler {
     let ownTargetId = null;
     let readonlyAcquired = false;
     let result = null;
+    // 提升至 try 外部声明，确保任意前置/运行期异常进入 catch 块时永不触发 ReferenceError
+    const netState = {
+      sendArmed: false,
+      streamRequestId: null,
+      tReqNodeMs: null,
+      tReqCdpSec: null,
+      tNetLastDataNodeMs: null,
+      tNetEndNodeMs: null,
+      tNetEndCdpSec: null,
+      httpStatus: null,
+      rateLimited: false,
+      authRequired: false,
+      networkFailed: false,
+      fallbackCandidates: new Map(),
+      completedFallbacks: [],
+      resolvedAnchorMode: 'none',
+    };
 
     try {
       // 在首个 await 之前同步抢占 readonlyRefCount 保护锁，既彻底消除与 reapIdleBrowsers 的同拍竞态，又确保非法 slotId 异常统一落入 catch 返回非完成报告
@@ -765,6 +816,7 @@ export class GeminiSpeedSampler {
               skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY,
             }),
             pageClosed: true,
+            netAnchorMode: 'none',
           };
           return result;
         }
@@ -784,21 +836,8 @@ export class GeminiSpeedSampler {
       page = opened && typeof opened === 'object' && 'page' in opened ? opened.page : opened;
       browser = opened && typeof opened === 'object' && 'browser' in opened ? opened.browser : null;
 
-      // 挂载单页 CDP session：解除后台标签 1Hz 节流 + 仅监听 POST StreamGenerate 纯网络边界（绝不读响应体）
-      const netState = {
-        sendArmed: false,
-        streamRequestId: null,
-        tReqNodeMs: null,
-        tReqCdpSec: null,
-        tNetLastDataNodeMs: null,
-        tNetEndNodeMs: null,
-        tNetEndCdpSec: null,
-        httpStatus: null,
-        rateLimited: false,
-        authRequired: false,
-        networkFailed: false,
-      };
-
+      // 挂载单页 CDP session：解除后台标签 1Hz 节流 + 仅监听 POST StreamGenerate 纯网络边界（绝不读响应体）；
+      // 若新版 Gemini Island 更换 RPC 路径名导致主正则未命中，仅在同域长耗时多包流式 POST 上记录受严格时序校验的次级兜底
       if (page && typeof page.context === 'function') {
         const ctx = page.context();
         if (ctx && typeof ctx.newCDPSession === 'function') {
@@ -811,42 +850,98 @@ export class GeminiSpeedSampler {
             await cdpSession.send('Network.enable').catch(() => {});
 
             cdpSession.on('Network.requestWillBeSent', (ev) => {
-              if (!netState.sendArmed || netState.streamRequestId) return;
+              if (!netState.sendArmed) return;
               const method = String(ev?.request?.method || '').toUpperCase();
               const reqType = String(ev?.type || '');
               const reqUrl = String(ev?.request?.url || '');
               if (method !== 'POST' || reqType === 'Preflight') return;
-              if (isMatchingStreamUrl(reqUrl)) {
+              if (!netState.streamRequestId && isMatchingStreamUrl(reqUrl)) {
                 netState.streamRequestId = ev.requestId;
                 netState.tReqNodeMs = performance.now();
                 if (Number.isFinite(ev?.timestamp)) netState.tReqCdpSec = ev.timestamp;
+                return;
+              }
+              if (!netState.streamRequestId && isFallbackStreamCandidateUrl(reqUrl) && netState.fallbackCandidates.size < 32) {
+                netState.fallbackCandidates.set(ev.requestId, {
+                  tReqNodeMs: performance.now(),
+                  tReqCdpSec: Number.isFinite(ev?.timestamp) ? ev.timestamp : null,
+                  tNetLastDataNodeMs: null,
+                  tNetEndNodeMs: null,
+                  tNetEndCdpSec: null,
+                  dataChunks: 0,
+                  totalBytes: 0,
+                  httpStatus: null,
+                  mimeType: '',
+                });
               }
             });
             cdpSession.on('Network.responseReceived', (ev) => {
-              if (ev?.requestId !== netState.streamRequestId) return;
               const status = Number(ev?.response?.status);
-              if (Number.isFinite(status)) {
-                netState.httpStatus = status;
-                if (status === 429) {
-                  netState.rateLimited = true;
-                } else if (status === 401 || status === 403) {
-                  netState.authRequired = true;
-                } else if (status >= 400) {
-                  netState.networkFailed = true;
+              if (ev?.requestId === netState.streamRequestId) {
+                if (Number.isFinite(status)) {
+                  netState.httpStatus = status;
+                  if (status === 429) {
+                    netState.rateLimited = true;
+                  } else if (status === 401 || status === 403) {
+                    netState.authRequired = true;
+                  } else if (status >= 400) {
+                    netState.networkFailed = true;
+                  }
                 }
+                return;
+              }
+              const fb = netState.fallbackCandidates.get(ev?.requestId);
+              if (fb) {
+                if (Number.isFinite(status)) fb.httpStatus = status;
+                fb.mimeType = String(ev?.response?.mimeType || '');
               }
             });
             cdpSession.on('Network.dataReceived', (ev) => {
-              if (ev?.requestId !== netState.streamRequestId) return;
-              netState.tNetLastDataNodeMs = performance.now();
+              if (ev?.requestId === netState.streamRequestId) {
+                netState.tNetLastDataNodeMs = performance.now();
+                return;
+              }
+              const fb = netState.fallbackCandidates.get(ev?.requestId);
+              if (fb) {
+                fb.dataChunks += 1;
+                fb.totalBytes += Math.max(0, Number(ev?.dataLength || ev?.encodedDataLength || 0));
+                fb.tNetLastDataNodeMs = performance.now();
+              }
             });
             cdpSession.on('Network.loadingFinished', (ev) => {
-              if (ev?.requestId !== netState.streamRequestId) return;
-              netState.tNetEndNodeMs = performance.now();
-              if (Number.isFinite(ev?.timestamp)) netState.tNetEndCdpSec = ev.timestamp;
+              if (ev?.requestId === netState.streamRequestId) {
+                netState.tNetEndNodeMs = performance.now();
+                if (Number.isFinite(ev?.timestamp)) netState.tNetEndCdpSec = ev.timestamp;
+                return;
+              }
+              const fb = netState.fallbackCandidates.get(ev?.requestId);
+              if (fb) {
+                fb.tNetEndNodeMs = performance.now();
+                if (Number.isFinite(ev?.timestamp)) fb.tNetEndCdpSec = ev.timestamp;
+                fb.totalBytes = Math.max(fb.totalBytes, Number(ev?.encodedDataLength || 0));
+                const durationMs = fb.tNetEndNodeMs - fb.tReqNodeMs;
+                const minChunks = STREAMING_MIME_PATTERN.test(fb.mimeType)
+                  ? FALLBACK_STREAM_SSE_MIN_CHUNKS
+                  : FALLBACK_STREAM_MIN_CHUNKS;
+                if (
+                  fb.httpStatus !== null &&
+                  fb.httpStatus >= 200 &&
+                  fb.httpStatus < 300 &&
+                  fb.dataChunks >= minChunks &&
+                  fb.totalBytes >= FALLBACK_STREAM_MIN_BYTES &&
+                  durationMs >= FALLBACK_STREAM_MIN_DURATION_MS &&
+                  netState.completedFallbacks.length < 16
+                ) {
+                  netState.completedFallbacks.push({ ...fb });
+                }
+                netState.fallbackCandidates.delete(ev.requestId);
+              }
             });
             cdpSession.on('Network.loadingFailed', (ev) => {
-              if (ev?.requestId !== netState.streamRequestId) return;
+              if (ev?.requestId !== netState.streamRequestId) {
+                netState.fallbackCandidates.delete(ev?.requestId);
+                return;
+              }
               if (ev?.canceled && !netState.tNetLastDataNodeMs) {
                 netState.streamRequestId = null;
                 netState.tReqNodeMs = null;
@@ -1152,21 +1247,58 @@ export class GeminiSpeedSampler {
           }
         }
 
-        // 统一单调时钟换算（优先用 CDP 同源网络持续时长校准 tNetEndRel，防事件循环投递抖动）
-        const tReqNode = netState.tReqNodeMs ?? tSendClickNodeMs;
+        // 统一单调时钟换算（优先主 StreamGenerate CDP 同源时钟，其次经时间窗与流式重叠核验的兜底流式 POST，均未命中忠实保留 null）
+        const tAnswerAbsNodeMs = finalData.tAnswerRel !== null ? nodeProbeAnchorMs + finalData.tAnswerRel : null;
+        let selectedFallback = null;
+        if (!netState.streamRequestId && netState.completedFallbacks.length > 0) {
+          const validFallbacks = netState.completedFallbacks.filter((fb) => {
+            if (fb.tReqNodeMs < tSendClickNodeMs - 200 || fb.tReqNodeMs > tSendClickNodeMs + 8000) return false;
+            if (tAnswerAbsNodeMs !== null) {
+              if (fb.tReqNodeMs > tAnswerAbsNodeMs + 500) return false;
+              if (fb.tNetEndNodeMs < tAnswerAbsNodeMs - 500) return false;
+            }
+            return true;
+          });
+          validFallbacks.sort((a, b) => b.totalBytes - a.totalBytes);
+          selectedFallback = validFallbacks[0] || null;
+        }
+        const activeNetAnchor = netState.streamRequestId
+          ? {
+              mode: 'primary_stream',
+              tReqNodeMs: netState.tReqNodeMs,
+              tReqCdpSec: netState.tReqCdpSec,
+              tNetEndNodeMs: netState.tNetEndNodeMs,
+              tNetEndCdpSec: netState.tNetEndCdpSec,
+              tNetLastDataNodeMs: netState.tNetLastDataNodeMs,
+            }
+          : (selectedFallback
+              ? {
+                  mode: 'fallback_stream',
+                  ...selectedFallback,
+                }
+              : {
+                  mode: 'none',
+                  tReqNodeMs: null,
+                  tReqCdpSec: null,
+                  tNetEndNodeMs: null,
+                  tNetEndCdpSec: null,
+                  tNetLastDataNodeMs: null,
+                });
+        const tReqNode = activeNetAnchor.tReqNodeMs ?? tSendClickNodeMs;
         const tReqRelToProbe = tReqNode - nodeProbeAnchorMs;
         const tThinkRel = finalData.tThinkRel !== null ? finalData.tThinkRel : null;
         const tAnswerRel = finalData.tAnswerRel !== null ? finalData.tAnswerRel : null;
         const tDomEndRel = finalData.lastGrowthRel !== null ? finalData.lastGrowthRel : null;
         let tNetEndRel = null;
-        if (netState.tReqCdpSec !== null && netState.tNetEndCdpSec !== null && netState.tNetEndCdpSec >= netState.tReqCdpSec) {
-          tNetEndRel = tReqRelToProbe + (netState.tNetEndCdpSec - netState.tReqCdpSec) * 1000;
+        if (activeNetAnchor.tReqCdpSec !== null && activeNetAnchor.tNetEndCdpSec !== null && activeNetAnchor.tNetEndCdpSec >= activeNetAnchor.tReqCdpSec) {
+          tNetEndRel = tReqRelToProbe + (activeNetAnchor.tNetEndCdpSec - activeNetAnchor.tReqCdpSec) * 1000;
         } else {
-          const tNetEndNode = netState.tNetEndNodeMs ?? netState.tNetLastDataNodeMs ?? null;
+          const tNetEndNode = activeNetAnchor.tNetEndNodeMs ?? activeNetAnchor.tNetLastDataNodeMs ?? null;
           if (tNetEndNode !== null) {
             tNetEndRel = tNetEndNode - nodeProbeAnchorMs;
           }
         }
+        netState.resolvedAnchorMode = activeNetAnchor.mode;
 
         metrics = computeStreamingMetrics({
           samples: finalData.samples,
@@ -1218,6 +1350,7 @@ export class GeminiSpeedSampler {
           observed_at: Date.now(),
         },
         pageClosed: true,
+        netAnchorMode: netState.resolvedAnchorMode || 'none',
       };
       return result;
     } catch (err) {
@@ -1236,6 +1369,7 @@ export class GeminiSpeedSampler {
           skipOrErrorReason: reason,
         }),
         pageClosed: true,
+        netAnchorMode: netState.resolvedAnchorMode || 'none',
       };
       return result;
     } finally {

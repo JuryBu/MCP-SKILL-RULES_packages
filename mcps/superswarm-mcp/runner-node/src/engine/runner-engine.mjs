@@ -200,6 +200,18 @@ export class RunnerEngine {
         }
       });
     }
+    // 活跃页后台观察器严格共享同一 MCP 独立显式开关与单任务上限计数（严禁绕过默认关闭开关或上限）
+    if (this.driver && typeof this.driver.setMcpAutoApprovalPolicy === 'function') {
+      this.driver.setMcpAutoApprovalPolicy({
+        canApprove: (taskId) => this.canAutoApproveMcpForTask(taskId).allowed,
+        recordApproved: (taskId) => {
+          if (typeof this.ledger?.incrementAutoApprovalCount === 'function') {
+            return this.ledger.incrementAutoApprovalCount(taskId);
+          }
+          return 0;
+        },
+      });
+    }
   }
 
   getCapabilities() {
@@ -402,6 +414,7 @@ export class RunnerEngine {
       draining: this.draining,
       early_close_verified: this.earlyCloseVerified,
       auto_approve_sandbox_run_command: Boolean(this.config.autoApproveSandboxRunCommand),
+      auto_approve_superswarm_mcp_tool: Boolean(this.config.autoApproveSuperswarmMcpTool),
       max_auto_approvals_per_task: Number(this.config.maxAutoApprovalsPerTask ?? DEFAULTS.MAX_AUTO_APPROVALS_PER_TASK),
       job_object_mode: this.jobLauncher.getMode(),
       memory: {
@@ -1208,13 +1221,27 @@ export class RunnerEngine {
    * 判定指定任务当前是否被允许执行沙箱「运行命令」自动放行（同时受显式开关与单任务累计上限约束）。
    */
   canAutoApproveSandboxForTask(taskId) {
-    if (!this.config.autoApproveSandboxRunCommand) {
-      return { allowed: false, usedCount: 0, limit: Number(this.config.maxAutoApprovalsPerTask ?? 0), reason: 'switch_disabled' };
-    }
+    return this.canAutoApproveForTask(taskId, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+  }
+
+  /**
+   * 判定指定任务当前是否被允许执行自家 Superswarm Mcp 官方 12 工具偶发确认卡自动放行（独立显式开关 + 共享单任务累计上限）。
+   */
+  canAutoApproveMcpForTask(taskId) {
+    return this.canAutoApproveForTask(taskId, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+  }
+
+  canAutoApproveForTask(taskId, kind = APPROVAL_KINDS.SANDBOX_RUN_COMMAND) {
+    const enabled = kind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL
+      ? Boolean(this.config.autoApproveSuperswarmMcpTool)
+      : Boolean(this.config.autoApproveSandboxRunCommand);
     const limit = Number(this.config.maxAutoApprovalsPerTask ?? DEFAULTS.MAX_AUTO_APPROVALS_PER_TASK);
     const usedCount = typeof this.ledger?.getAutoApprovalCount === 'function'
       ? this.ledger.getAutoApprovalCount(taskId)
       : 0;
+    if (!enabled) {
+      return { allowed: false, usedCount, limit, reason: 'switch_disabled' };
+    }
     if (limit <= 0 || usedCount >= limit) {
       return { allowed: false, usedCount, limit, reason: 'per_task_limit_reached' };
     }
@@ -1267,6 +1294,7 @@ export class RunnerEngine {
         approval_kind: approvalKind,
         approval_ref: approvalRef,
         status_code: err?.statusCode ?? null,
+        error_code: extractGatewayErrorCode(err) || null,
         error: err?.message || 'unknown',
       }, 'warn');
       return { reported: false, applied: false, error: err?.message || 'unknown' };
@@ -1333,13 +1361,17 @@ export class RunnerEngine {
       return { probed: false, skipped: admission.reason };
     }
 
-    const autoPolicy = this.canAutoApproveSandboxForTask(taskId);
-    if (this.config.autoApproveSandboxRunCommand && !autoPolicy.allowed) {
+    const sandboxAutoPolicy = this.canAutoApproveSandboxForTask(taskId);
+    const mcpAutoPolicy = this.canAutoApproveMcpForTask(taskId);
+    if (
+      (this.config.autoApproveSandboxRunCommand && !sandboxAutoPolicy.allowed) ||
+      (this.config.autoApproveSuperswarmMcpTool && !mcpAutoPolicy.allowed)
+    ) {
       this.eventLogger?.emit('approval_auto_limit_reached', {
         task_id: taskId,
         slot_id: slotId,
-        used_count: autoPolicy.usedCount,
-        limit: autoPolicy.limit,
+        used_count: sandboxAutoPolicy.usedCount,
+        limit: sandboxAutoPolicy.limit,
       }, 'warn');
     }
 
@@ -1351,7 +1383,8 @@ export class RunnerEngine {
         slotId,
         taskId,
         chatUrl,
-        allowAutoApprove: autoPolicy.allowed,
+        allowAutoApprove: sandboxAutoPolicy.allowed,
+        allowAutoApproveMcp: mcpAutoPolicy.allowed,
         allowLaunch: true,
         closeAfterIfLaunched: !slotObj.keepWarm,
       });
@@ -1365,7 +1398,7 @@ export class RunnerEngine {
         return { probed: false, skipped: probeRes?.reason || 'probe_incomplete' };
       }
 
-      let autoCount = autoPolicy.usedCount;
+      let autoCount = sandboxAutoPolicy.usedCount;
       if (probeRes.outcome === APPROVAL_OUTCOMES.AUTO_APPROVED && typeof this.ledger?.incrementAutoApprovalCount === 'function') {
         autoCount = this.ledger.incrementAutoApprovalCount(taskId);
       }
@@ -1386,16 +1419,18 @@ export class RunnerEngine {
         approval_ref: approvalRef,
         outcome: probeRes.outcome,
         approval_kind: probeRes.approvalKind ?? null,
+        mcp_tool_name: probeRes.toolName ?? null,
         auto_approval_count: autoCount,
         reported: Boolean(reportRes.reported),
         applied: Boolean(reportRes.applied),
         reason: probeRes.reason || null,
-      }, probeRes.outcome === APPROVAL_OUTCOMES.WAITING_APPROVAL ? 'warn' : 'info');
+      }, (probeRes.outcome === APPROVAL_OUTCOMES.WAITING_APPROVAL || probeRes.outcome === APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE) ? 'warn' : 'info');
 
       return {
         probed: true,
         outcome: probeRes.outcome,
         approvalKind: probeRes.approvalKind ?? null,
+        toolName: probeRes.toolName ?? null,
         approvalRef,
         reported: Boolean(reportRes.reported),
         applied: Boolean(reportRes.applied),
@@ -1436,6 +1471,7 @@ export class RunnerEngine {
         slot_id: report?.slot_id || '',
         outcome: report?.outcome || '',
         status_code: err?.statusCode ?? null,
+        error_code: extractGatewayErrorCode(err) || null,
         error: err?.message || 'unknown',
       }, 'warn');
       return { reported: false, applied: false, error: err?.message || 'unknown' };
@@ -1640,8 +1676,17 @@ export class RunnerEngine {
         sample_quality: report.sample_quality,
         skip_or_error_reason: report.skip_or_error_reason,
         steady_est_tps: report.steady_est_tps,
+        t_req_to_think_ms: report.t_req_to_think_ms,
         t_req_to_answer_ms: report.t_req_to_answer_ms,
+        t_10_90_ms: report.t_10_90_ms,
+        t_total_ms: report.t_total_ms,
+        render_lag_ms: report.render_lag_ms,
+        ols_r2: report.ols_r2,
+        chunk_count: report.chunk_count,
+        max_chunk_jump_ratio: report.max_chunk_jump_ratio,
+        dup_ngram_ratio: report.dup_ngram_ratio,
         est_tokens: report.est_tokens,
+        net_anchor_mode: sampleRes.netAnchorMode || 'none',
         page_closed: Boolean(sampleRes.pageClosed),
         reported: Boolean(reportRes.reported),
         applied: Boolean(reportRes.applied),
@@ -2072,15 +2117,22 @@ export class RunnerEngine {
         observedRuntime,
       });
 
-      const autoApprovalPolicy = actionKind === ACTION_KINDS.FOLLOW_UP
+      const sandboxAutoPolicy = actionKind === ACTION_KINDS.FOLLOW_UP
         ? this.canAutoApproveSandboxForTask(taskId)
-        : { allowed: false };
-      if (actionKind === ACTION_KINDS.FOLLOW_UP && this.config.autoApproveSandboxRunCommand && !autoApprovalPolicy.allowed) {
+        : { allowed: false, usedCount: 0, limit: 0 };
+      const mcpAutoPolicy = actionKind === ACTION_KINDS.FOLLOW_UP
+        ? this.canAutoApproveMcpForTask(taskId)
+        : { allowed: false, usedCount: 0, limit: 0 };
+      if (
+        actionKind === ACTION_KINDS.FOLLOW_UP &&
+        ((this.config.autoApproveSandboxRunCommand && !sandboxAutoPolicy.allowed) ||
+          (this.config.autoApproveSuperswarmMcpTool && !mcpAutoPolicy.allowed))
+      ) {
         this.eventLogger?.emit('approval_auto_limit_reached', {
           task_id: taskId,
           slot_id: slotId,
-          used_count: autoApprovalPolicy.usedCount,
-          limit: autoApprovalPolicy.limit,
+          used_count: sandboxAutoPolicy.usedCount,
+          limit: sandboxAutoPolicy.limit,
         }, 'warn');
       }
 
@@ -2095,7 +2147,8 @@ export class RunnerEngine {
         prompt,
         chatUrl: localChatUrl,
         fallbackFiles: localFiles,
-        allowAutoApprove: autoApprovalPolicy.allowed,
+        allowAutoApprove: sandboxAutoPolicy.allowed,
+        allowAutoApproveMcp: mcpAutoPolicy.allowed,
         beforeClickSend,
       });
 
@@ -2701,6 +2754,7 @@ export class RunnerEngine {
           ? {
               approval_outcome: err.outcome,
               approval_kind: err.approvalKind ?? null,
+              mcp_tool_name: err.toolName ?? null,
               approval_reported: approvalReported,
               page_open: pageStillOpen,
             }

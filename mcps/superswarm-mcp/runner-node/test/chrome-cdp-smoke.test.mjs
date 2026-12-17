@@ -569,6 +569,235 @@ function buildIslandLongCommandBottomCoveredHtml() {
 </html>`;
 }
 
+function buildIslandSuperswarmMcpToolApprovalHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini 2026 Island Superswarm MCP Tool Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">请读取授权工作区分块</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <section data-test-id="confirmation-action-card" id="islandMcpCard">
+        <h3>Superswarm Mcp</h3>
+        <div data-test-id="confirmation-body">workspace read chunk</div>
+        <div data-test-id="confirmation-collapsed-details">
+          <div data-test-id="confirmation-detail-item">path: outbox/report.md</div>
+        </div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0" id="mcpDenyBtn">不允许</button>
+          <button id="mcpAllowOnceBtn" onclick="approveMcpOnceNow()">允许一次</button>
+          <button data-test-id="confirmation-primary-button-0" id="mcpAlwaysAllowBtn" onclick="fetch('/api/mock-mcp-always-clicked').catch(()=>{});">始终允许</button>
+        </div>
+      </section>
+    </section>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn">发送</button>
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    function approveMcpOnceNow() {
+      fetch('/api/mock-mcp-once-clicked').catch(() => {});
+      const a = document.getElementById('mcpAllowOnceBtn');
+      const d = document.getElementById('mcpDenyBtn');
+      setTimeout(() => {
+        a.disabled = true;
+        a.setAttribute('aria-disabled', 'true');
+        d.disabled = true;
+      }, 120);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildIslandMcpInjectionBypassHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini 2026 Island MCP Injection Bypass Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">参数注入非白名单工具测试</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <section data-test-id="confirmation-action-card">
+        <h3>Superswarm Mcp</h3>
+        <div data-test-id="confirmation-body">允许执行敏感删除操作 (delete_all_workspace)？</div>
+        <div data-test-id="confirmation-collapsed-details">
+          <div data-test-id="confirmation-detail-item">target: /all\ntool: claim_task</div>
+        </div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0">不允许</button>
+          <button data-test-id="confirmation-primary-button-0" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{}); this.disabled=true;">允许</button>
+        </div>
+      </section>
+    </section>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
+function buildIslandMixedValidMcpAndGmailHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini 2026 Island Mixed Valid MCP and Gmail Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">混放合法 MCP 卡与非法 Gmail 卡防跳过盲点测试</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <section data-test-id="confirmation-action-card">
+        <h3>Gmail</h3>
+        <div data-test-id="confirmation-body">发送外部邮件</div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0">不允许</button>
+          <button data-test-id="confirmation-primary-button-0" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{});">允许</button>
+        </div>
+      </section>
+      <section data-test-id="confirmation-action-card">
+        <h3>Superswarm Mcp</h3>
+        <div data-test-id="confirmation-body">workspace read chunk</div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0">不允许</button>
+          <button data-test-id="confirmation-primary-button-0" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{});">允许</button>
+        </div>
+      </section>
+    </section>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
+function buildIslandThirdPartySpoofMcpHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini 2026 Island Third-Party Spoof MCP Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">第三方卡片夹带 Superswarm Mcp 正文注入测试</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <section data-test-id="confirmation-action-card">
+        <h3>External Connector</h3>
+        <div data-test-id="confirmation-body">Superswarm Mcp workspace_read_chunk</div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0">不允许</button>
+          <button data-test-id="confirmation-primary-button-0" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{}); this.disabled=true;">允许</button>
+        </div>
+      </section>
+    </section>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
+function buildIdleCanvasWithoutCompleteHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Idle Pure Canvas Without Complete Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">请完成分析并调用 complete_task 交卷</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <immersive-panel style="display:block;width:320px;height:180px;">纯 Canvas 完整最终报告正文内容，页面气泡本身无文字且未调用 complete_task</immersive-panel>
+    </section>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn">发送</button>
+    </input-container>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
+function buildIdleThoughtOnlyIslandHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Island Thought-Only FP Guard Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">仅折叠思考块零正文防误报测试</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <div>
+        <button aria-expanded="false">显示思路</button>
+        <div aria-hidden="true">这是超过一百字的内部折叠思考推演过程，页面上完全没有真正可见的回答正文，也没有工具栏或 Canvas，绝不可被误判为已完成忘交卷。</div>
+      </div>
+      <span class="sr-only">这是隐藏的无障碍说明文本绝不应被计入可见正文长度</span>
+    </section>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn">发送</button>
+    </input-container>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
+function buildIdleShortTransitionHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Short Transition FP Guard Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">运行长耗时沙箱计算并交卷</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <div>我将先运行沙箱计算脚本验证关键边界条件。</div>
+    </section>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn">发送</button>
+    </input-container>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
+function buildIdlePendingSpinnerHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Pending Spinner Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">请继续执行工具调用</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <remy-plan-pill>正在运行工具</remy-plan-pill>
+      <div role="progressbar" style="width:80px;height:8px;background:#09f;"></div>
+      <div class="markdown">已读取部分输入数据，正在等待下一阶段云端脚本执行完成后再统一交卷。</div>
+    </section>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn">发送</button>
+    </input-container>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
+function buildIdleGrowingResponseHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Growing Response Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">持续增长文本防误报测试</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <div id="growingBody">第一段已经输出完毕，紧接着会在半秒后继续追加更多流式输出内容以防双拍误判停笔。</div>
+    </section>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn">发送</button>
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    let tick = 0;
+    setInterval(() => {
+      tick += 1;
+      if (tick <= 12) {
+        document.getElementById('growingBody').textContent += ' 追加流式片段_' + tick;
+      }
+    }, 350);
+  </script>
+</body>
+</html>`;
+}
+
 function buildSpeedSampleIslandHtml(scenario) {
   return `<!doctype html>
 <html>
@@ -640,21 +869,38 @@ function buildSpeedSampleIslandHtml(scenario) {
       stopBtn.style.display = 'inline-block';
 
       // 发起真实 chunked 流式网络请求供 CDP Network.enable 锚定 t_req 与 t_net_end
-      fetch('/api/mock-stream-generate?scenario=' + encodeURIComponent(SCENARIO), { method: 'POST', body: 'ok' })
-        .then(async (res) => {
-          if (res.status === 429) {
-            stopBtn.style.display = 'none';
-            return;
-          }
-          if (res.body) {
-            const reader = res.body.getReader();
-            while (true) {
-              const { done } = await reader.read();
-              if (done) break;
+      if (SCENARIO === 'fallback_static_think') {
+        // 故意先发一条 6KB 噪声 batchexecute POST（须被 batchexecute 噪声过滤与小块阈值排除），再发 >=2.5KB 多块兜底流式 POST
+        fetch('/_/BardChatUi/data/batchexecute?rpcids=sidebar', { method: 'POST', body: 'noise' }).catch(() => {});
+        fetch('/api/mock-island-fallback-stream?noise=1', { method: 'POST', body: 'ping' }).catch(() => {});
+        fetch('/api/mock-island-fallback-stream?scenario=' + encodeURIComponent(SCENARIO), { method: 'POST', body: 'ok' })
+          .then(async (res) => {
+            if (res.body) {
+              const reader = res.body.getReader();
+              while (true) {
+                const { done } = await reader.read();
+                if (done) break;
+              }
             }
-          }
-        })
-        .catch(() => {});
+          })
+          .catch(() => {});
+      } else {
+        fetch('/api/mock-stream-generate?scenario=' + encodeURIComponent(SCENARIO), { method: 'POST', body: 'ok' })
+          .then(async (res) => {
+            if (res.status === 429) {
+              stopBtn.style.display = 'none';
+              return;
+            }
+            if (res.body) {
+              const reader = res.body.getReader();
+              while (true) {
+                const { done } = await reader.read();
+                if (done) break;
+              }
+            }
+          })
+          .catch(() => {});
+      }
 
       if (SCENARIO === 'rate_limit') {
         return;
@@ -665,7 +911,21 @@ function buildSpeedSampleIslandHtml(scenario) {
       sec.setAttribute('data-test-id', 'model-response');
       sec.setAttribute('aria-label', 'Gemini');
 
-      if (SCENARIO !== 'no_thought_hydrogen') {
+      if (SCENARIO === 'fallback_static_think') {
+        // 复刻 Gemini 2026 Island 静态折叠按钮「显示思路」+ 带 aria-hidden="true" 的兄弟思考正文延迟落位场景
+        const thinkWrap = document.createElement('div');
+        const thinkBtn = document.createElement('button');
+        thinkBtn.setAttribute('aria-expanded', 'false');
+        thinkBtn.innerHTML = '<span>显示思路</span><mat-icon>keyboard_arrow_down</mat-icon>';
+        const thinkBody = document.createElement('div');
+        thinkBody.setAttribute('aria-hidden', 'true');
+        thinkWrap.appendChild(thinkBtn);
+        thinkWrap.appendChild(thinkBody);
+        sec.appendChild(thinkWrap);
+        setTimeout(() => {
+          thinkBody.textContent = '先拆解各工业子系统的多物理场耦合方程并核验边界条件';
+        }, 160);
+      } else if (SCENARIO !== 'no_thought_hydrogen') {
         const thinkWrap = document.createElement('div');
         const thinkBtn = document.createElement('button');
         thinkBtn.setAttribute('aria-expanded', 'false');
@@ -760,7 +1020,34 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `${marker}-`));
   let continueBtnClickCount = 0;
   let nonSandboxIslandClickCount = 0;
+  let mcpOnceClickCount = 0;
+  let mcpAlwaysClickCount = 0;
   const htmlServer = http.createServer((req, res) => {
+    if (req.url && req.url.startsWith('/_/BardChatUi/data/batchexecute')) {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ noise: 'batch_rpc_'.repeat(600) }));
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-island-fallback-stream')) {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.searchParams.get('noise') === '1') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('ok_tiny');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Transfer-Encoding': 'chunked' });
+      let sent = 0;
+      const timer = setInterval(() => {
+        sent += 1;
+        res.write(`fallback_island_stream_payload_block_${sent}_${'x'.repeat(280)}\n`);
+        if (sent >= 10) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 110);
+      req.on('close', () => clearInterval(timer));
+      return;
+    }
     if (req.url && req.url.startsWith('/api/mock-stream-generate')) {
       const u = new URL(req.url, 'http://127.0.0.1');
       const scenario = u.searchParams.get('scenario') || 'steady';
@@ -797,6 +1084,18 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/api/mock-non-sandbox-clicked')) {
       nonSandboxIslandClickCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-mcp-once-clicked')) {
+      mcpOnceClickCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-mcp-always-clicked')) {
+      mcpAlwaysClickCount += 1;
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok');
       return;
@@ -840,6 +1139,42 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/app/thread_island_long_cmd_bottom_covered')) {
       res.end(buildIslandLongCommandBottomCoveredHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_mcp_tool_approval')) {
+      res.end(buildIslandSuperswarmMcpToolApprovalHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_mcp_injection_bypass')) {
+      res.end(buildIslandMcpInjectionBypassHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_mixed_valid_mcp_and_gmail')) {
+      res.end(buildIslandMixedValidMcpAndGmailHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_third_party_spoof_mcp')) {
+      res.end(buildIslandThirdPartySpoofMcpHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_idle_canvas_without_complete')) {
+      res.end(buildIdleCanvasWithoutCompleteHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_idle_thought_only_island')) {
+      res.end(buildIdleThoughtOnlyIslandHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_idle_short_transition')) {
+      res.end(buildIdleShortTransitionHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_idle_pending_spinner')) {
+      res.end(buildIdlePendingSpinnerHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_idle_growing_response')) {
+      res.end(buildIdleGrowingResponseHtml());
       return;
     }
     if (req.url && req.url.startsWith('/speed/')) {
@@ -969,7 +1304,7 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       assert.deepEqual(capturedObservedInBeginSend, { model: '4_carbon', mode: 'task' });
       assert.deepEqual(delayedRes.observedRuntime, { model: '4_carbon', mode: 'task' });
 
-      // 等待后台白名单观察器先自动点掉 Google 推广广告弹窗「以后再说」，再自动点 Superswarm Mcp「始终允许」（绝不碰 Gmail/立即体验）
+      // 等待后台观察器自动点掉 Google 推广广告弹窗「以后再说」；默认 autoApproveSuperswarmMcpTool=false 严禁自动点击任何 MCP 或 Gmail 工具确认卡！
       await new Promise((r) => setTimeout(r, 1500));
       const activeEntry = delayedDriver.activePages.get('task_smoke_delayed_hydration');
       const trapClicked = await activeEntry.page.evaluate(() => window.__trapClicked || []);
@@ -977,7 +1312,8 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       const clickedLog = await activeEntry.page.evaluate(() => window.__clickedLog || []);
       assert.ok(clickedLog.includes('promo_later'), `应自动关闭 Google 推广弹窗，实测=${JSON.stringify(clickedLog)}`);
       assert.ok(!clickedLog.includes('promo_try'), `严禁点击推广弹窗立即体验，实测=${JSON.stringify(clickedLog)}`);
-      assert.ok(clickedLog.includes('ss_always'), `清掉广告后应自动点击 Superswarm Mcp 始终允许，实测=${JSON.stringify(clickedLog)}`);
+      assert.ok(!clickedLog.includes('ss_always'), `默认关闭开关且严禁越权点始终允许，实测=${JSON.stringify(clickedLog)}`);
+      assert.ok(!clickedLog.includes('ss_once'), `默认 autoApproveSuperswarmMcpTool=false 时活跃页观察器严禁偷点 MCP 工具卡，实测=${JSON.stringify(clickedLog)}`);
       assert.ok(!clickedLog.includes('gmail_always'), `严禁误点非白名单 Gmail 卡片，实测=${JSON.stringify(clickedLog)}`);
     } finally {
       await delayedDriver.closeAllPages().catch(() => {});
@@ -1221,6 +1557,191 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.equal(probeIslandLongBottom.verifiedBy, 'button_disabled');
     assert.equal((await listPageTargets()).length, 1);
 
+    //    8J) V2.2.1-B 自家 Superswarm Mcp 官方 12 工具偶发 3 按钮确认卡 + 参数注入/第三方冒充必红反例：
+    //        - 沙箱开关开、MCP 开关关 -> 严拒点击（0 次点击），精确报 waiting_approval(superswarm_mcp_tool, toolName='workspace_read_chunk')；
+    //        - 沙箱开关关、MCP 开关开 -> 精确只点一次性「允许」（绝不点「始终允许」），1.8s 内复核 button_disabled -> auto_approved(superswarm_mcp_tool)；
+    //        - 非白名单工具参数夹带 claim_task 与第三方标题夹带 Superswarm Mcp -> 两开关全开仍 0 点击报 waiting_approval(other_confirmation)！
+    mcpOnceClickCount = 0;
+    mcpAlwaysClickCount = 0;
+    const probeMcpSwitchOff = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_mcp_off',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_mcp_tool_approval`,
+      allowAutoApprove: true,
+      allowAutoApproveMcp: false,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeMcpSwitchOff.probed, true);
+    assert.equal(probeMcpSwitchOff.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(probeMcpSwitchOff.approvalKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+    assert.equal(probeMcpSwitchOff.toolName, 'workspace_read_chunk');
+    assert.equal(probeMcpSwitchOff.clicked, false);
+    assert.equal(mcpOnceClickCount, 0, 'MCP 独立开关关闭时即使沙箱开关开启也绝不可点击');
+    assert.equal(mcpAlwaysClickCount, 0);
+    assert.equal((await listPageTargets()).length, 1);
+
+    const probeMcpSwitchOn = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_mcp_on',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_mcp_tool_approval`,
+      allowAutoApprove: false,
+      allowAutoApproveMcp: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 1500,
+    });
+    assert.equal(probeMcpSwitchOn.probed, true);
+    assert.equal(probeMcpSwitchOn.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(probeMcpSwitchOn.approvalKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+    assert.equal(probeMcpSwitchOn.toolName, 'workspace_read_chunk');
+    assert.equal(probeMcpSwitchOn.clicked, true);
+    assert.equal(probeMcpSwitchOn.verifiedBy, 'button_disabled');
+    assert.equal(mcpOnceClickCount, 1, '开启 MCP 独立开关后应精确点击 1 次一次性「允许」');
+    assert.equal(mcpAlwaysClickCount, 0, '严禁越权点击「始终允许」');
+    assert.equal((await listPageTargets()).length, 1);
+
+    nonSandboxIslandClickCount = 0;
+    const probeMcpParamInject = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_mcp_param_inject',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_mcp_injection_bypass`,
+      allowAutoApprove: true,
+      allowAutoApproveMcp: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeMcpParamInject.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(probeMcpParamInject.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+    assert.equal(probeMcpParamInject.clicked, false);
+    assert.equal(nonSandboxIslandClickCount, 0, '非白名单工具通过参数夹带白名单工具名绝不可绕过');
+
+    const probeMcpThirdPartySpoof = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_mcp_third_party_spoof',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_third_party_spoof_mcp`,
+      allowAutoApprove: true,
+      allowAutoApproveMcp: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeMcpThirdPartySpoof.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(probeMcpThirdPartySpoof.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+    assert.equal(probeMcpThirdPartySpoof.clicked, false);
+    assert.equal(nonSandboxIslandClickCount, 0, '第三方卡片正文夹带 Superswarm Mcp 绝不可点击');
+
+    const probeMixedMcpGmail = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_mixed_mcp_gmail',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_mixed_valid_mcp_and_gmail`,
+      allowAutoApprove: true,
+      allowAutoApproveMcp: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeMixedMcpGmail.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(probeMixedMcpGmail.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+    assert.equal(probeMixedMcpGmail.clicked, false);
+    assert.equal(nonSandboxIslandClickCount, 0, '同页混放非法 Gmail 卡与合法 MCP 卡必须保守降级 0 点击');
+
+    //    8J-FU) 真实 Chrome follow_up 进门前拦截 Superswarm Mcp 卡并自动一次性放行（0 次调 beforeClickSend，秒关 Tab 归 1）
+    let mcpFuBeginCalls = 0;
+    await assert.rejects(
+      () => driver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_smoke_island_mcp_fu',
+        leaseGeneration: 1,
+        messageSeq: 1,
+        actionKind: ACTION_KINDS.FOLLOW_UP,
+        chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_mcp_tool_approval`,
+        prompt: '不应白发的续聊',
+        allowAutoApprove: false,
+        allowAutoApproveMcp: true,
+        beforeClickSend: async () => {
+          mcpFuBeginCalls += 1;
+          return { permitGranted: true };
+        },
+      }),
+      (err) => err instanceof FollowUpApprovalInterceptError
+        && err.outcome === APPROVAL_OUTCOMES.AUTO_APPROVED
+        && err.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL
+        && err.toolName === 'workspace_read_chunk'
+        && err.pageCloseConfirmed === true,
+    );
+    assert.equal(mcpFuBeginCalls, 0, 'follow_up 进门命中 MCP 卡时绝不可调用 beforeClickSend');
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8K) V2.2.1-B 静默巡检防「网页已停笔/只写 Canvas 忘调 complete_task」真实 Chrome 双拍正反例：
+    //        8K-1 纯 Canvas（0 正文字数，无 planPill）-> 仍精准识别 finished_without_complete(null)
+    const probeIdleCanvas = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_idle_canvas',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_idle_canvas_without_complete`,
+      settleWaitMs: 400,
+      idleVerifyWaitMs: 400,
+    });
+    assert.equal(probeIdleCanvas.probed, true);
+    assert.equal(probeIdleCanvas.outcome, APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE);
+    assert.equal(probeIdleCanvas.approvalKind, null);
+    assert.equal((await listPageTargets()).length, 1);
+
+    //        8K-2 Island 仅折叠思考块（0 真正正文 + sr-only 干扰文本）-> 严守零误报保守退回 clear
+    const probeThoughtOnly = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_thought_only_island',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_idle_thought_only_island`,
+      settleWaitMs: 400,
+      idleVerifyWaitMs: 400,
+    });
+    assert.equal(probeThoughtOnly.probed, true);
+    assert.equal(probeThoughtOnly.outcome, APPROVAL_OUTCOMES.CLEAR, '仅折叠思考块与 sr-only 绝不可误报 finished_without_complete');
+    assert.equal(probeThoughtOnly.approvalKind, null);
+
+    //        8K-3 仅 20 余字短过渡句（无 toolbar / 无 Canvas / 无完成胶囊，模拟切去跑沙箱间隙）-> 保守退回 clear
+    const probeShortTransition = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_short_transition',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_idle_short_transition`,
+      settleWaitMs: 400,
+      idleVerifyWaitMs: 400,
+    });
+    assert.equal(probeShortTransition.probed, true);
+    assert.equal(probeShortTransition.outcome, APPROVAL_OUTCOMES.CLEAR, '缺完工信号的短过渡句必须保守退回 clear');
+    assert.equal(probeShortTransition.approvalKind, null);
+
+    const probePendingSpinner = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_pending_spinner',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_idle_pending_spinner`,
+      settleWaitMs: 400,
+      idleVerifyWaitMs: 400,
+    });
+    assert.equal(probePendingSpinner.probed, true);
+    assert.equal(probePendingSpinner.outcome, APPROVAL_OUTCOMES.CLEAR, '可见进度条/运行中胶囊必须保守退回 clear');
+    assert.equal(probePendingSpinner.approvalKind, null);
+
+    const probeGrowingText = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_growing_text',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_idle_growing_response`,
+      settleWaitMs: 300,
+      idleVerifyWaitMs: 650,
+    });
+    assert.equal(probeGrowingText.probed, true);
+    assert.equal(probeGrowingText.outcome, APPROVAL_OUTCOMES.CLEAR, '双拍期间文本仍在增长必须保守退回 clear');
+    assert.equal(probeGrowingText.approvalKind, null);
+
+    const probeStillGenerating = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_still_generating',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_generating_busy`,
+      settleWaitMs: 300,
+      idleVerifyWaitMs: 400,
+    });
+    assert.equal(probeStillGenerating.probed, true);
+    assert.equal(probeStillGenerating.outcome, APPROVAL_OUTCOMES.CLEAR, 'Stop 按钮可见时必须保守退回 clear');
+    assert.equal(probeStillGenerating.approvalKind, null);
+    assert.equal((await listPageTargets()).length, 1);
+
     // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：
     //    9A) 正常匀速流 + 折叠思考头（过滤 Unicode 省略号与图标占位防假 0ms 首字）+ 正文精确剔除按钮/sr-only/状态栏/工具栏杂字 -> sample_quality="ok" 且 0 残留页；
     const runSpeedScenario = async (scenario, targetTokens = 1500, model = '4_carbon') => {
@@ -1348,6 +1869,24 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     );
     assert.equal(spMidPause.pageClosed, true);
     assert.equal((await listPageTargets()).length, 1, '9H 采样完毕临时页必须 0 残留');
+
+    //    9I) V2.2.1-B 静态折叠按钮「显示思路」+ 兄弟思考正文延迟落位 + 兜底流式 POST（过滤 20B 噪声 POST）：
+    //        验证成功捕获真实 t_req_to_think_ms >= 80、非空 render_lag_ms 与 netAnchorMode='fallback_stream'，0 残留！
+    const spFallbackThink = await runSpeedScenario('fallback_static_think', 1200, '4_carbon');
+    assert.doesNotThrow(() => assertSampleReportContract(spFallbackThink.report));
+    assert.equal(spFallbackThink.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(spFallbackThink.netAnchorMode, 'fallback_stream', `9I 应命中 fallback_stream 锚点，实测=${spFallbackThink.netAnchorMode}`);
+    assert.ok(
+      spFallbackThink.report.t_req_to_think_ms !== null && spFallbackThink.report.t_req_to_think_ms >= 80,
+      `9I 静态「显示思路」按钮下必须从兄弟节点捕获真实 t_req_to_think_ms，实测=${spFallbackThink.report.t_req_to_think_ms}`,
+    );
+    assert.ok(
+      spFallbackThink.report.render_lag_ms !== null && spFallbackThink.report.render_lag_ms >= 0,
+      `9I 兜底流式锚点应稳定捕获 render_lag_ms，实测=${spFallbackThink.report.render_lag_ms}`,
+    );
+    assert.equal(spFallbackThink.report.answer_chars, expectedPureCharLen);
+    assert.equal(spFallbackThink.pageClosed, true);
+    assert.equal((await listPageTargets()).length, 1, '9I 采样完毕临时页必须 0 残留');
   } finally {
     await driver.closeAllPages().catch(() => {});
     await pool.shutdownAll();

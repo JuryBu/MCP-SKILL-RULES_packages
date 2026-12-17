@@ -435,6 +435,13 @@ export function loadConfig(overrides = {}) {
     DEFAULTS.AUTO_APPROVE_SANDBOX_RUN_COMMAND,
   );
 
+  const autoApproveSuperswarmMcpTool = parseBooleanStrict(
+    overrides.autoApproveSuperswarmMcpTool ??
+      process.env.SUPERSWARM_AUTO_APPROVE_SUPERSWARM_MCP_TOOL ??
+      runnerSection.auto_approve_superswarm_mcp_tool,
+    DEFAULTS.AUTO_APPROVE_SUPERSWARM_MCP_TOOL,
+  );
+
   const maxAutoApprovalsPerTask = (() => {
     const raw = Number(
       overrides.maxAutoApprovalsPerTask ??
@@ -487,6 +494,7 @@ export function loadConfig(overrides = {}) {
       return raw;
     })(),
     autoApproveSandboxRunCommand,
+    autoApproveSuperswarmMcpTool,
     maxAutoApprovalsPerTask,
     heartbeatIntervalSec: Number(overrides.heartbeatIntervalSec ?? runnerSection.heartbeat_interval_sec ?? DEFAULTS.HEARTBEAT_INTERVAL_SEC),
     pullLeaseTimeoutMs: Number(overrides.pullLeaseTimeoutMs ?? runnerSection.pull_lease_timeout_ms ?? DEFAULTS.PULL_LEASE_TIMEOUT_MS),

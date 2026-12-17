@@ -48,6 +48,7 @@ import {
   computeStreamingMetrics,
   estimateTokensV1,
 } from '../src/sampling/speed-metrics.mjs';
+import { GeminiSpeedSampler } from '../src/sampling/gemini-speed-sampler.mjs';
 import { ipv4FirstLookup } from '../src/http/ipv4-client.mjs';
 import { EventLogger, sanitizeEventPayload } from '../src/storage/event-logger.mjs';
 import { RunnerLedger } from '../src/storage/runner-ledger.mjs';
@@ -58,11 +59,14 @@ import {
   canSafelyRetryBlockedSend,
   checkPageForAuthOrChallenge,
   classifyGeneratingControls,
+  classifyIdleWithoutComplete,
   classifyPromoModalDialog,
   classifySandboxApprovalCard,
   classifySuperswarmConfirmationCard,
+  classifySuperswarmMcpApprovalCard,
   DomVerificationError,
   evaluateApprovalCards,
+  extractSuperswarmMcpToolName,
   FollowUpApprovalInterceptError,
   GeminiDriver,
   isSpecificChatUrl,
@@ -70,6 +74,7 @@ import {
   normalizeModelLabel,
   PageGeneratingBusyError,
   partitionUploadFilesByType,
+  SUPERSWARM_ALLOWED_TOOL_NAMES,
   verifySelectedModeAndModel,
 } from '../src/browser/gemini-driver.mjs';
 import {
@@ -719,12 +724,12 @@ test('S2.4 联调小加固：error.code 嵌套细判、启动首拍立即心跳�
     assert.equal(domFailEv.details.error_name, 'DomVerificationError');
     assert.match(domFailEv.details.error, /DOM 二次核验失败/);
 
-    // 6. 白名单自动确认卡与首次任务引导判定正反例（严格防止误点 Gmail/第三方或非官方工具）
+    // 6. 白名单自动确认卡与首次任务引导判定正反例（严格防止误点 Gmail/第三方、参数注入或越权点始终允许）
     const c3 = classifySuperswarmConfirmationCard({
       cardText: 'Superswarm Mcp\n要允许 Gemini 使用“claim task”吗？\n选择允许 Gemini 在此应用上执行操作，无需再询问。',
       buttonTexts: ['不允许', '允许一次', '始终允许'],
     });
-    assert.deepEqual(c3, { shouldClick: true, reason: 'always_allow', toolName: 'claim_task', buttonText: '始终允许' });
+    assert.deepEqual(c3, { shouldClick: true, reason: 'allow_once', toolName: 'claim_task', buttonText: '允许一次' });
 
     const c2 = classifySuperswarmConfirmationCard({
       cardText: 'Superswarm Mcp\n允许 Gemini 使用“Superswarm Mcp”中的“workspace read image”\n工具：workspace read image',
@@ -733,17 +738,16 @@ test('S2.4 联调小加固：error.code 嵌套细判、启动首拍立即心跳�
     assert.deepEqual(c2, { shouldClick: true, reason: 'allow_once', toolName: 'workspace_read_image', buttonText: '允许' });
 
     const cGmail = classifySuperswarmConfirmationCard({
-      cardText: 'Gmail\n要允许 Gemini 使用“send email”吗？',
+      cardText: 'Gmail\n要允许 Gemini 使用“send email”吗？\nSubject: Superswarm Mcp\n工具: claim_task',
       buttonTexts: ['不允许', '允许一次', '始终允许'],
     });
-    assert.equal(cGmail.shouldClick, false);
-    assert.equal(cGmail.reason, 'app_not_superswarm');
+    assert.equal(cGmail.shouldClick, false, 'Gmail 卡片夹带 Superswarm Mcp 与工具名绝不可放行');
 
     const cEvilTool = classifySuperswarmConfirmationCard({
-      cardText: 'Superswarm Mcp\n要允许 Gemini 使用“run shell command”吗？',
+      cardText: 'Superswarm Mcp\n要允许 Gemini 使用“run shell command”吗？\nTool: claim_task',
       buttonTexts: ['不允许', '允许一次', '始终允许'],
     });
-    assert.equal(cEvilTool.shouldClick, false);
+    assert.equal(cEvilTool.shouldClick, false, '非白名单工具卡片在参数中夹带 Tool: claim_task 绝不可放行');
     assert.equal(cEvilTool.reason, 'tool_not_whitelisted');
 
     const obOk = isTaskOnboardingDialog({
@@ -2383,7 +2387,7 @@ test('V2.1.2 沙箱「运行命令」审批卡四重白名单、6 键契约、�
       outcome: APPROVAL_OUTCOMES.AUTO_APPROVED,
       approval_kind: APPROVAL_KINDS.OTHER_CONFIRMATION,
     }),
-    /仅允许 approval_kind=sandbox_run_command/,
+    /仅允许 approval_kind=sandbox_run_command\|superswarm_mcp_tool/,
   );
   assert.throws(
     () => assertApprovalReportContract({
@@ -2394,7 +2398,7 @@ test('V2.1.2 沙箱「运行命令」审批卡四重白名单、6 键契约、�
       outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
       approval_kind: null,
     }),
-    /仅允许 sandbox_run_command\|other_confirmation/,
+    /仅允许 sandbox_run_command\|superswarm_mcp_tool\|other_confirmation/,
   );
 
   // 3. 四重严格正向白名单 + 历史已禁用卡过滤 + 非沙箱绝对拒点反例
@@ -4097,6 +4101,645 @@ test('V2.2.1 纯 Bug 根修必红回归：辅助心跳统一消费回包防吞�
     slot1Rec.handle = null;
     assert.equal(gw.privacyViolations.length, 0);
     gateway.destroy();
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.1-B：官方 12 工具白名单对齐 rpc.rs、MCP 独立开关解耦、停笔忘交卷与测速脱敏观测全链路回归', async () => {
+  // 1. 严格逐字核验官方 12 工具白名单（与 core/src/rpc.rs:249-339 一字不差）
+  const expectedOfficial12 = [
+    'claim_task',
+    'complete_task',
+    'get_task',
+    'heartbeat_task',
+    'list_tasks',
+    'release_task',
+    'report_progress',
+    'workspace_commit_artifact',
+    'workspace_list',
+    'workspace_read_chunk',
+    'workspace_read_image',
+    'workspace_write_chunk',
+  ];
+  assert.deepEqual(Array.from(SUPERSWARM_ALLOWED_TOOL_NAMES).sort(), expectedOfficial12);
+  assert.equal(SUPERSWARM_ALLOWED_TOOL_NAMES.has('release_task'), true);
+  assert.equal(SUPERSWARM_ALLOWED_TOOL_NAMES.has('workspace_read_chunk'), true);
+  assert.equal(SUPERSWARM_ALLOWED_TOOL_NAMES.has('workspace_read'), false, '旧错名 workspace_read 严禁留在白名单');
+  assert.equal(SUPERSWARM_ALLOWED_TOOL_NAMES.has('workspace_stat'), false, '非远端工具 workspace_stat 严禁留在白名单');
+
+  // 2. 配置默认严格 false 且与沙箱开关 100% 解耦
+  const tmpRoot = makeTempDir('v221b-full');
+  const cfgDefault = loadConfig({
+    dataRoot: tmpRoot,
+    runnerId: 'runner-v221b-def',
+    runnerToken: 'tok-v221b',
+    logicalIngressUrls: ['http://127.0.0.1:18791'],
+    allowHttpLocalhost: true,
+    autoApproveSandboxRunCommand: true,
+  });
+  assert.equal(cfgDefault.autoApproveSandboxRunCommand, true);
+  assert.equal(cfgDefault.autoApproveSuperswarmMcpTool, false, 'auto_approve_superswarm_mcp_tool 默认必须严格为 false');
+
+  const cfgFalseStr = loadConfig({
+    dataRoot: tmpRoot,
+    runnerId: 'runner-v221b-fstr',
+    runnerToken: 'tok-v221b',
+    logicalIngressUrls: ['http://127.0.0.1:18791'],
+    allowHttpLocalhost: true,
+    autoApproveSuperswarmMcpTool: 'false',
+  });
+  assert.equal(cfgFalseStr.autoApproveSuperswarmMcpTool, false, '字符串 "false" 绝不可误解析为 true');
+
+  // 2B. 验证从 TOML [runner] 节与环境变量 SUPERSWARM_AUTO_APPROVE_SUPERSWARM_MCP_TOOL 解析
+  const tomlPath = path.join(tmpRoot, 'v221b-test-config.toml');
+  fs.writeFileSync(
+    tomlPath,
+    [
+      '[runner]',
+      'runner_id = "runner-v221b-toml"',
+      'runner_token = "tok-v221b"',
+      'logical_ingress_urls = ["http://127.0.0.1:18791"]',
+      'allow_http_localhost = true',
+      'auto_approve_sandbox_run_command = false',
+      'auto_approve_superswarm_mcp_tool = true',
+    ].join('\n'),
+    'utf8',
+  );
+  const cfgFromToml = loadConfig({ configPath: tomlPath, dataRoot: tmpRoot });
+  assert.equal(cfgFromToml.autoApproveSandboxRunCommand, false);
+  assert.equal(cfgFromToml.autoApproveSuperswarmMcpTool, true, '应从 TOML [runner] 节精确读取 auto_approve_superswarm_mcp_tool=true');
+  const prevEnvMcp = process.env.SUPERSWARM_AUTO_APPROVE_SUPERSWARM_MCP_TOOL;
+  try {
+    process.env.SUPERSWARM_AUTO_APPROVE_SUPERSWARM_MCP_TOOL = 'false';
+    const cfgFromEnvOverride = loadConfig({ configPath: tomlPath, dataRoot: tmpRoot });
+    assert.equal(cfgFromEnvOverride.autoApproveSuperswarmMcpTool, false, '环境变量 false 应覆盖 TOML true');
+  } finally {
+    if (prevEnvMcp === undefined) delete process.env.SUPERSWARM_AUTO_APPROVE_SUPERSWARM_MCP_TOOL;
+    else process.env.SUPERSWARM_AUTO_APPROVE_SUPERSWARM_MCP_TOOL = prevEnvMcp;
+  }
+
+  // 3. 6 键 approval_report 契约正反例（含 finished_without_complete 与 superswarm_mcp_tool 及 X-Approval-Ref <=110 守卫）
+  assert.doesNotThrow(() => assertApprovalReportContract({
+    session_gen: 2,
+    task_id: 'task_idle_1',
+    lease_generation: 1,
+    slot_id: 'gemini-1',
+    outcome: APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE,
+    approval_kind: null,
+  }));
+  assert.throws(
+    () => assertApprovalReportContract({
+      session_gen: 2,
+      task_id: 'task_idle_1',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      outcome: APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE,
+      approval_kind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+    }),
+    /必须为 null/,
+  );
+  assert.doesNotThrow(() => assertApprovalReportContract({
+    session_gen: 2,
+    task_id: 'task_mcp_1',
+    lease_generation: 1,
+    slot_id: 'gemini-2',
+    outcome: APPROVAL_OUTCOMES.AUTO_APPROVED,
+    approval_kind: APPROVAL_KINDS.SUPERSWARM_MCP_TOOL,
+  }));
+  assert.doesNotThrow(() => assertApprovalReportContract({
+    session_gen: 2,
+    task_id: 'task_mcp_1',
+    lease_generation: 1,
+    slot_id: 'gemini-2',
+    outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
+    approval_kind: APPROVAL_KINDS.SUPERSWARM_MCP_TOOL,
+  }));
+
+  // 4. 自家 Superswarm Mcp 四重严审分类器正反例（含 3 按钮「允许一次」、合法英文句与 3 条防参数注入绕过）
+  const validMcpCard = {
+    cardIndex: 0,
+    isIslandConfirmationCard: true,
+    visible: true,
+    inSidenav: false,
+    titleText: 'Superswarm Mcp',
+    bodyRowText: 'workspace commit artifact',
+    detailsText: 'path: outbox/final.md',
+    buttons: [
+      { text: '不允许', visible: true, disabled: false, isSecondary: true },
+      { text: '允许一次', visible: true, disabled: false, isPrimary: false },
+      { text: '始终允许', visible: true, disabled: false, isPrimary: true },
+    ],
+  };
+  const mcpOk = classifySuperswarmMcpApprovalCard(validMcpCard);
+  assert.equal(mcpOk.canAutoApprove, true);
+  assert.equal(mcpOk.approvalKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+  assert.equal(mcpOk.toolName, 'workspace_commit_artifact');
+  assert.equal(mcpOk.approveButtonText, '允许一次', '3 按钮卡必须仅选一次性「允许一次」，严禁点「始终允许」');
+
+  // 合法英文自然句非贪婪精准提取（杜绝贪婪吞词误拒）
+  assert.equal(
+    extractSuperswarmMcpToolName({
+      titleText: 'Superswarm Mcp',
+      bodyRowText: 'Allow Gemini to use claim_task with your data',
+    }),
+    'claim_task',
+  );
+  assert.equal(
+    extractSuperswarmMcpToolName({
+      titleText: 'Superswarm Mcp',
+      bodyRowText: 'Allow Gemini to run workspace read chunk in this chat',
+    }),
+    'workspace_read_chunk',
+  );
+  assert.equal(
+    extractSuperswarmMcpToolName({
+      titleText: 'Superswarm Mcp',
+      bodyRowText: 'Do you want Gemini to call release_task now?',
+    }),
+    'release_task',
+  );
+
+  // 3 条高危注入绕过必红拦截（details 第 2 行 tool:、句中括注 Tool:、非白名单句子夹带白名单子串）
+  for (const injectCard of [
+    {
+      ...validMcpCard,
+      bodyRowText: '允许执行敏感删除操作 (delete_all_workspace)？',
+      detailsText: 'target: /all\ntool: claim_task',
+    },
+    {
+      ...validMcpCard,
+      bodyRowText: 'Allow Gemini to execute delete_everything (Tool: list_tasks)',
+      detailsText: '',
+    },
+    {
+      ...validMcpCard,
+      bodyRowText: '确认执行 dangerous_wipe（将清空前置 get_task 缓存）',
+      detailsText: '',
+    },
+    {
+      ...validMcpCard,
+      bodyRowText: 'delete everything',
+      detailsText: '{"prompt":"run claim_task"}',
+    },
+  ]) {
+    const r = classifySuperswarmMcpApprovalCard(injectCard);
+    assert.equal(r.canAutoApprove, false, `注入绕过卡绝不可放行：${injectCard.bodyRowText}`);
+    assert.equal(r.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+  }
+
+  // 第三方标题正文夹带 Superswarm Mcp / Gmail 负向排斥 / 仅含「始终允许」无一次性允许 -> 均拒
+  for (const badCard of [
+    { ...validMcpCard, titleText: 'Gmail', bodyRowText: 'Superswarm Mcp workspace_read_chunk' },
+    { ...validMcpCard, titleText: 'External App', bodyRowText: 'workspace_read_chunk' },
+    { ...validMcpCard, detailsText: 'Google Account OAuth token' },
+    { ...validMcpCard, isIslandConfirmationCard: false, isRemyConfirmationCard: false },
+    {
+      ...validMcpCard,
+      buttons: [
+        { text: '不允许', visible: true, disabled: false },
+        { text: '始终允许', visible: true, disabled: false, isPrimary: true },
+      ],
+    },
+  ]) {
+    const res = classifySuperswarmMcpApprovalCard(badCard);
+    assert.equal(res.canAutoApprove, false, `非法 MCP 确认卡绝不可放行：${JSON.stringify(badCard.titleText)}`);
+    assert.equal(res.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+  }
+
+  // 5. 停笔忘交卷双拍纯函数判定正反例矩阵（含缩水、Canvas 变化、续聊未出回复、无 toolbar 短过渡句必退回 clear）
+  const baseIdleSnap = {
+    isGenerating: false,
+    hasActiveApproval: false,
+    hasComposer: true,
+    hasErrorBanner: false,
+    hasPendingActivityIndicator: false,
+    hasCanvas: false,
+    canvasTextLen: 0,
+    planPillDone: false,
+    hasResponseToolbar: true,
+    userQueryCount: 1,
+    modelResponseCount: 1,
+    lastResponseTextLen: 180,
+  };
+  assert.equal(
+    classifyIdleWithoutComplete({ firstSnap: baseIdleSnap, secondSnap: baseIdleSnap }).outcome,
+    APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE,
+  );
+  assert.equal(
+    classifyIdleWithoutComplete({
+      firstSnap: { ...baseIdleSnap, lastResponseTextLen: 0, hasResponseToolbar: false, hasCanvas: true, canvasTextLen: 320 },
+      secondSnap: { ...baseIdleSnap, lastResponseTextLen: 0, hasResponseToolbar: false, hasCanvas: true, canvasTextLen: 320 },
+    }).outcome,
+    APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE,
+  );
+  // 各种必须保守退回 clear 的反例
+  const conservativeCases = [
+    ['missing_second', { firstSnap: baseIdleSnap, secondSnap: null }],
+    ['still_generating', { firstSnap: baseIdleSnap, secondSnap: { ...baseIdleSnap, isGenerating: true } }],
+    ['pending_indicator', { firstSnap: baseIdleSnap, secondSnap: { ...baseIdleSnap, hasPendingActivityIndicator: true } }],
+    ['active_approval', { firstSnap: baseIdleSnap, secondSnap: { ...baseIdleSnap, hasActiveApproval: true } }],
+    ['error_banner', { firstSnap: baseIdleSnap, secondSnap: { ...baseIdleSnap, hasErrorBanner: true } }],
+    ['no_composer', { firstSnap: { ...baseIdleSnap, hasComposer: false }, secondSnap: { ...baseIdleSnap, hasComposer: false } }],
+    ['growing_len', { firstSnap: baseIdleSnap, secondSnap: { ...baseIdleSnap, lastResponseTextLen: 210 } }],
+    ['shrinking_len', { firstSnap: baseIdleSnap, secondSnap: { ...baseIdleSnap, lastResponseTextLen: 90 } }],
+    ['growing_blocks', { firstSnap: baseIdleSnap, secondSnap: { ...baseIdleSnap, modelResponseCount: 2 } }],
+    ['canvas_still_streaming', {
+      firstSnap: { ...baseIdleSnap, hasCanvas: true, canvasTextLen: 100 },
+      secondSnap: { ...baseIdleSnap, hasCanvas: true, canvasTextLen: 260 },
+    }],
+    ['canvas_disappeared', {
+      firstSnap: { ...baseIdleSnap, lastResponseTextLen: 0, hasResponseToolbar: false, hasCanvas: true, canvasTextLen: 200 },
+      secondSnap: { ...baseIdleSnap, lastResponseTextLen: 0, hasResponseToolbar: false, hasCanvas: false, canvasTextLen: 0 },
+    }],
+    ['follow_up_response_pending', {
+      firstSnap: { ...baseIdleSnap, userQueryCount: 2, modelResponseCount: 1 },
+      secondSnap: { ...baseIdleSnap, userQueryCount: 2, modelResponseCount: 1 },
+    }],
+    ['short_transition_without_toolbar', {
+      firstSnap: { ...baseIdleSnap, hasResponseToolbar: false, lastResponseTextLen: 32 },
+      secondSnap: { ...baseIdleSnap, hasResponseToolbar: false, lastResponseTextLen: 32 },
+    }],
+    ['too_short_with_toolbar', {
+      firstSnap: { ...baseIdleSnap, lastResponseTextLen: 10 },
+      secondSnap: { ...baseIdleSnap, lastResponseTextLen: 10 },
+    }],
+  ];
+  for (const [label, pair] of conservativeCases) {
+    assert.equal(
+      classifyIdleWithoutComplete(pair).outcome,
+      APPROVAL_OUTCOMES.CLEAR,
+      `停笔忘交卷反例 ${label} 必须保守退回 clear`,
+    );
+  }
+
+  // 6. 端到端 RunnerEngine + MockGatewayServer：停笔忘交卷、MCP 独立开关+共享上限、测速观测字段与失败 error_code
+  const gw = new MockGatewayServer({ expectedToken: 'tok-v221b', earlyCloseVerified: true });
+  await gw.start();
+  try {
+    let mockCards = [];
+    let mockCompletionReadiness = null;
+    let mockClickCalls = [];
+    let mockSpeedBehavior = 'ok_null_think';
+
+    const buildEngine = ({ autoSandbox = false, autoMcp = false, maxPerTask = 1, existingLedger = null }) => {
+      const cfg = loadConfig({
+        dataRoot: tmpRoot,
+        runnerId: 'runner-v221b-e2e',
+        runnerToken: 'tok-v221b',
+        logicalIngressUrls: [gw.baseUrl],
+        allowHttpLocalhost: true,
+        autoApproveSandboxRunCommand: autoSandbox,
+        autoApproveSuperswarmMcpTool: autoMcp,
+        maxAutoApprovalsPerTask: maxPerTask,
+        slots: [
+          { slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true },
+          { slot_id: 'gemini-2', cdp_port: 19231, keep_warm: false },
+        ],
+      });
+      const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+      const ledger = existingLedger || new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+      const memoryGuard = new MemoryGuard({
+        minAvailRamMb: cfg.minAvailRamMb,
+        sampler: () => ({
+          totalRamMb: 24120,
+          availRamMb: 8192,
+          memLoadPct: 62,
+          source: 'test_v221b',
+          sampledAt: new Date().toISOString(),
+        }),
+      });
+      const jobLauncher = new JobLauncher({ eventLogger });
+      const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+      chromePool.getExistingSlotCdp = async (sid) => ({
+        slotId: sid,
+        cdpPort: sid === 'gemini-1' ? 19230 : 19231,
+        wsEndpoint: `ws://127.0.0.1/sim/${sid}`,
+        reused: true,
+      });
+      chromePool.ensureSlotBrowser = async (sid) => ({
+        slotId: sid,
+        cdpPort: sid === 'gemini-1' ? 19230 : 19231,
+        wsEndpoint: `ws://127.0.0.1/sim/${sid}`,
+        reused: true,
+      });
+
+      const pageAdapter = {
+        async openPage({ url }) {
+          return { page: { url, closed: false, isClosed() { return this.closed; }, async close() { this.closed = true; } }, browser: null };
+        },
+        async inspectPage(page) {
+          return {
+            url: page.url,
+            title: 'Gemini',
+            bodyText: 'ok',
+            hasComposer: true,
+            approvalCards: mockCards,
+            completionReadiness: mockCompletionReadiness,
+          };
+        },
+        async inspectApprovalCards() {
+          return mockCards;
+        },
+        async clickSandboxApprovalButton(_page, args) {
+          mockClickCalls.push(args);
+          return { approved: true, verifiedBy: 'button_disabled' };
+        },
+        async detectGeneratingState() {
+          return { isGenerating: false, indicator: null };
+        },
+        async selectModeAndModel(_page, { mode, model }) {
+          return { observedMode: mode === 'task' ? '任务' : '对话', observedModel: model === '4_carbon' ? 'Carbon' : model };
+        },
+        async fillPrompt() {},
+        async clickSend() { return { chatUrl: 'https://gemini.google.com/app/v221b-thread-1' }; },
+        async closePage(page) { if (page) page.closed = true; },
+        async runSpeedSamplePage({ sessionGen, probeId, slotId, requestedModel, mode, promptProfile }) {
+          if (mockSpeedBehavior === 'ok_null_think') {
+            return {
+              report: {
+                session_gen: sessionGen,
+                probe_id: probeId,
+                slot_id: slotId,
+                requested_model: requestedModel,
+                observed_model: requestedModel,
+                mode,
+                prompt_profile: promptProfile,
+                outcome: SAMPLE_OUTCOMES.COMPLETED,
+                sample_quality: SAMPLE_QUALITIES.BURSTY,
+                skip_or_error_reason: null,
+                t_req_to_think_ms: null,
+                t_req_to_answer_ms: 14200,
+                t_10_90_ms: 9100,
+                t_total_ms: 26300,
+                render_lag_ms: null,
+                first_chunk_chars: 120,
+                chunk_count: 14,
+                max_chunk_jump_ratio: 0.44,
+                ols_r2: 0.912,
+                answer_chars: 6200,
+                chars_cjk: 2400,
+                chars_ascii: 3600,
+                utf8_bytes: 11200,
+                tokenizer_version: SPEED_SAMPLE_DEFAULTS.TOKENIZER_VERSION,
+                est_tokens: 2780,
+                steady_cps: 545.0,
+                steady_est_tps: 38.42,
+                dup_ngram_ratio: 0.012,
+                observed_at: Date.now(),
+              },
+              pageClosed: true,
+              netAnchorMode: 'fallback_stream',
+            };
+          }
+          return {
+            report: buildNonCompletedSampleReport({
+              sessionGen,
+              probeId,
+              slotId,
+              requestedModel,
+              mode,
+              promptProfile,
+              outcome: SAMPLE_OUTCOMES.FAILED,
+              skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR,
+            }),
+            pageClosed: true,
+            netAnchorMode: 'none',
+          };
+        },
+      };
+
+      const driver = new GeminiDriver({ config: cfg, chromePool, eventLogger, pageAdapter });
+      const gateway = new GatewayClient({ config: cfg });
+      const engine = new RunnerEngine({
+        config: cfg,
+        gateway,
+        ledger,
+        memoryGuard,
+        jobLauncher,
+        chromePool,
+        driver,
+        eventLogger,
+      });
+      return { cfg, ledger, gateway, engine };
+    };
+
+    // 6A. 沙箱开、MCP 关：确认 /status 暴露且 MCP 卡绝不点
+    const envA = buildEngine({ autoSandbox: true, autoMcp: false, maxPerTask: 1 });
+    await envA.engine.registerAndReconcile();
+    assert.equal(envA.engine.getLocalStatusSnapshot().auto_approve_superswarm_mcp_tool, false);
+    gw.enqueueTask({
+      taskId: 'task_v221b_mcp',
+      slotId: 'gemini-1',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+      messageSeq: 0,
+      mode: 'task',
+      model: '4_carbon',
+      claimPrompt: '执行 V2.2.1-B 测试任务',
+    });
+    const initPull = await envA.engine.pullAndProcessOnce();
+    assert.equal(initPull.outcome.status, 'prompt_sent_unconfirmed');
+    gw.simulateCloudClaim('task_v221b_mcp', 1);
+    gw.queueReleasePage('runner-v221b-e2e', {
+      task_id: 'task_v221b_mcp',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      message_seq: 0,
+      reason: 'early_close_after_claim',
+    });
+    await envA.engine.runHeartbeatOnce();
+
+    mockCards = [validMcpCard];
+    mockCompletionReadiness = null;
+    mockClickCalls = [];
+    const probeOffRes = await envA.engine.handleApprovalProbe(
+      { task_id: 'task_v221b_mcp', lease_generation: 1, slot_id: 'gemini-1' },
+      { heartbeatSeq: 51 },
+    );
+    assert.equal(probeOffRes.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(probeOffRes.approvalKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+    assert.equal(probeOffRes.toolName, 'workspace_commit_artifact');
+    assert.equal(mockClickCalls.length, 0);
+    assert.equal(gw.approvalReports.at(-1).approvalRef, 'probe:51');
+    assert.equal(gw.approvalReports.at(-1).body.approval_kind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+    envA.gateway.destroy();
+
+    // 6B. 沙箱关、MCP 开（上限 1 次）：第 1 次自动放行并记账，第 2 次达共享上限降级 waiting_approval
+    const envB = buildEngine({ autoSandbox: false, autoMcp: true, maxPerTask: 1, existingLedger: envA.ledger });
+    await envB.engine.registerAndReconcile();
+    assert.equal(envB.engine.getLocalStatusSnapshot().auto_approve_superswarm_mcp_tool, true);
+    envB.engine.activeLeases.set('task_v221b_mcp', {
+      taskId: 'task_v221b_mcp',
+      leaseGeneration: 1,
+      slotId: 'gemini-1',
+      slotFenceGen: 1,
+      messageSeq: 0,
+      state: 'early_closed_cloud',
+    });
+
+    const probeOnFirst = await envB.engine.handleApprovalProbe(
+      { task_id: 'task_v221b_mcp', lease_generation: 1, slot_id: 'gemini-1' },
+      { heartbeatSeq: 52 },
+    );
+    assert.equal(probeOnFirst.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(probeOnFirst.approvalKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+    assert.equal(probeOnFirst.toolName, 'workspace_commit_artifact');
+    assert.equal(probeOnFirst.autoApprovalCount, 1);
+    assert.equal(mockClickCalls.length, 1);
+    assert.equal(mockClickCalls[0].expectedKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+    assert.equal(mockClickCalls[0].expectedToolName, 'workspace_commit_artifact');
+
+    const probeOnSecond = await envB.engine.handleApprovalProbe(
+      { task_id: 'task_v221b_mcp', lease_generation: 1, slot_id: 'gemini-1' },
+      { heartbeatSeq: 53 },
+    );
+    assert.equal(probeOnSecond.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL, '达共享单任务上限后必须降级 waiting_approval');
+    assert.equal(probeOnSecond.approvalKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+    assert.equal(mockClickCalls.length, 1);
+
+    // 6C. 静默巡检命中停笔忘交卷 -> 上报 finished_without_complete(null) + probe:54；follow_up 仍不受干扰照常发出
+    mockCards = [];
+    mockCompletionReadiness = { firstSnap: baseIdleSnap, secondSnap: baseIdleSnap };
+    const probeIdleRes = await envB.engine.handleApprovalProbe(
+      { task_id: 'task_v221b_mcp', lease_generation: 1, slot_id: 'gemini-1' },
+      { heartbeatSeq: 54 },
+    );
+    assert.equal(probeIdleRes.outcome, APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE);
+    assert.equal(probeIdleRes.approvalKind, null);
+    assert.equal(gw.approvalReports.at(-1).approvalRef, 'probe:54');
+    assert.equal(gw.approvalReports.at(-1).body.outcome, APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE);
+    assert.equal(gw.approvalReports.at(-1).body.approval_kind, null);
+
+    const fuAfterIdle = await envB.engine.handleLease({
+      task_id: 'task_v221b_mcp',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      slot_fence_gen: gw.slotOwners.get('gemini-1').fenceGen,
+      action_kind: ACTION_KINDS.FOLLOW_UP,
+      message_seq: 1,
+      op_id: 'op_mcp_fu_1',
+      claim_prompt: '请调用 complete_task 交卷',
+    });
+    assert.equal(fuAfterIdle.status, 'prompt_sent_unconfirmed', 'follow_up 绝不受停笔忘交卷检测干扰');
+
+    // 6D. 测速审计事件补全全部 9 个纯数值/枚举观测字段 + 400 失败事件含 error_code（选完全空闲槽 gemini-2）
+    await envB.engine.driver.releasePage('task_v221b_mcp');
+    const spRes = await envB.engine.handleSpeedProbe({
+      probe_id: 'spd_v221b_obs_1',
+      slot_id: 'gemini-2',
+      requested_model: '4_carbon',
+      mode: 'chat',
+    });
+    assert.equal(spRes.probed, true, `预期 gemini-2 测速成功，实测=${JSON.stringify(spRes)}`);
+    assert.equal(spRes.report.t_req_to_think_ms, null);
+    assert.equal(spRes.report.render_lag_ms, null);
+
+    // 构造上报被核心拒绝（400 INVALID_SPEED_REPORT）以验证 sample_report_failed 精确落盘 error_code
+    const origReportSample = envB.gateway.reportSample.bind(envB.gateway);
+    envB.gateway.reportSample = async () => {
+      const err = new Error('bad speed report');
+      err.statusCode = 400;
+      err.payload = { error: { code: 'INVALID_SPEED_REPORT' } };
+      throw err;
+    };
+    await envB.engine.handleSpeedProbe({
+      probe_id: 'spd_v221b_obs_err',
+      slot_id: 'gemini-2',
+      requested_model: '4_carbon',
+      mode: 'chat',
+    });
+    envB.gateway.reportSample = origReportSample;
+
+    const allEvents = fs.readFileSync(envB.cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const spDoneEvt = allEvents.find((e) => e.event_type === 'speed_sample_completed' && e.details?.probe_id === 'spd_v221b_obs_1');
+    assert.ok(spDoneEvt, '必须记录 speed_sample_completed 事件');
+    assert.equal(spDoneEvt.details.t_req_to_think_ms, null);
+    assert.equal(spDoneEvt.details.render_lag_ms, null);
+    assert.equal(spDoneEvt.details.t_10_90_ms, 9100);
+    assert.equal(spDoneEvt.details.t_total_ms, 26300);
+    assert.equal(spDoneEvt.details.ols_r2, 0.912);
+    assert.equal(spDoneEvt.details.chunk_count, 14);
+    assert.equal(spDoneEvt.details.max_chunk_jump_ratio, 0.44);
+    assert.equal(spDoneEvt.details.dup_ngram_ratio, 0.012);
+    assert.equal(spDoneEvt.details.net_anchor_mode, 'fallback_stream', '必须精确透传非默认 netAnchorMode，绝不可吞成 none');
+
+    const spFailEvt = allEvents.find((e) => e.event_type === 'sample_report_failed' && e.details?.probe_id === 'spd_v221b_obs_err');
+    assert.ok(spFailEvt, '必须记录 sample_report_failed 事件');
+    assert.equal(spFailEvt.details.status_code, 400);
+    assert.equal(spFailEvt.details.error_code, 'INVALID_SPEED_REPORT');
+
+    // 6E. GeminiSpeedSampler.runSpeedSample 异常捕获回归（验证绝不触发 ReferenceError: netState is not defined，必返合法 29 键 failed）
+    const failingAdapter = {
+      async openPage() {
+        throw new Error('simulated_cdp_connection_refused');
+      },
+    };
+    const failingDriver = new GeminiDriver({
+      config: envB.cfg,
+      chromePool: envB.engine.chromePool,
+      eventLogger: envB.engine.eventLogger,
+      pageAdapter: failingAdapter,
+    });
+    const catchSampler = new GeminiSpeedSampler({
+      config: envB.cfg,
+      chromePool: envB.engine.chromePool,
+      driver: failingDriver,
+      eventLogger: envB.engine.eventLogger,
+    });
+    const catchRes = await catchSampler.runSpeedSample({
+      sessionGen: envB.engine.sessionGen,
+      probeId: 'spd_v221b_catch_test',
+      slotId: 'gemini-2',
+      requestedModel: '4_carbon',
+      mode: 'chat',
+    });
+    assert.equal(catchRes.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(catchRes.netAnchorMode, 'none');
+    assert.doesNotThrow(() => assertSampleReportContract(catchRes.report));
+
+    // 6F. X-Approval-Ref 超 110 字符必红拦截 + approval_report_failed 精准记录 error_code
+    await assert.rejects(
+      () => envB.gateway.reportApproval({
+        sessionGen: envB.engine.sessionGen,
+        taskId: 'task_v221b_ref_len',
+        leaseGeneration: 1,
+        slotId: 'gemini-1',
+        outcome: APPROVAL_OUTCOMES.CLEAR,
+        approvalKind: null,
+        approvalRef: `follow_up:${'a'.repeat(105)}`,
+      }),
+      /<=110/,
+    );
+    const origReportApproval = envB.gateway.reportApproval.bind(envB.gateway);
+    envB.gateway.reportApproval = async () => {
+      const err = new Error('rejected approval');
+      err.statusCode = 400;
+      err.payload = { error: { code: 'INVALID_APPROVAL_ENUM' } };
+      throw err;
+    };
+    await envB.engine.reportApprovalSafe({
+      taskId: 'task_v221b_err_code',
+      leaseGeneration: 1,
+      slotId: 'gemini-1',
+      outcome: APPROVAL_OUTCOMES.CLEAR,
+      approvalKind: null,
+      approvalRef: 'probe:99',
+    });
+    envB.gateway.reportApproval = origReportApproval;
+    const allEventsAfter = fs.readFileSync(envB.cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const apFailEvt = allEventsAfter.find((e) => e.event_type === 'approval_report_failed' && e.details?.task_id === 'task_v221b_err_code');
+    assert.ok(apFailEvt, '必须记录 approval_report_failed 事件');
+    assert.equal(apFailEvt.details.error_code, 'INVALID_APPROVAL_ENUM');
+
+    const mcpAuditEvt = allEventsAfter.find(
+      (e) => e.event_type === 'approval_probe_completed' && e.details?.approval_kind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL,
+    );
+    assert.ok(mcpAuditEvt, '必须记录 MCP 工具审批审计事件');
+    assert.equal(mcpAuditEvt.details.mcp_tool_name, 'workspace_commit_artifact');
+
+    assert.equal(gw.privacyViolations.length, 0);
+    envB.gateway.destroy();
   } finally {
     await gw.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });

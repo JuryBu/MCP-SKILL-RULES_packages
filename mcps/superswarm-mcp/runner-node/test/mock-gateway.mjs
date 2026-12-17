@@ -608,9 +608,18 @@ export class MockGatewayServer {
     if (keys.length !== allowedKeys.size || keys.some((k) => !allowedKeys.has(k))) {
       return this.sendJson(res, 400, { ok: false, error: 'invalid_approval_report_keys' });
     }
+    const outcome = body.outcome;
+    const kind = body.approval_kind;
+    const validCombo =
+      ((outcome === 'clear' || outcome === 'finished_without_complete') && kind === null) ||
+      (outcome === 'auto_approved' && (kind === 'sandbox_run_command' || kind === 'superswarm_mcp_tool')) ||
+      (outcome === 'waiting_approval' && (kind === 'sandbox_run_command' || kind === 'superswarm_mcp_tool' || kind === 'other_confirmation'));
+    if (!validCombo) {
+      return this.sendJson(res, 400, { ok: false, error: 'invalid_approval_report_enum' });
+    }
     const approvalRef = String(req.headers['x-approval-ref'] || '').trim();
-    if (!approvalRef) {
-      return this.sendJson(res, 400, { ok: false, error: 'missing_x_approval_ref' });
+    if (!approvalRef || approvalRef.length > 110) {
+      return this.sendJson(res, 400, { ok: false, error: 'missing_or_invalid_x_approval_ref' });
     }
     const rec = this.runners.get(runnerIdHeader);
     if (!rec || Number(body.session_gen) !== rec.sessionGen) {

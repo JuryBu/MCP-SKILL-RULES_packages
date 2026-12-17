@@ -236,20 +236,26 @@ export function assertApprovalReportContract(payload, currentPath = '$') {
   if (typeof payload.outcome !== 'string' || !ALLOWED_APPROVAL_OUTCOMES.has(payload.outcome)) {
     throw new Error(`协议契约拦截：${currentPath}.outcome 非法：${String(payload.outcome)}`);
   }
-  if (payload.outcome === APPROVAL_OUTCOMES.CLEAR) {
+  if (
+    payload.outcome === APPROVAL_OUTCOMES.CLEAR ||
+    payload.outcome === APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE
+  ) {
     if (payload.approval_kind !== null) {
-      throw new Error(`协议契约拦截：outcome=clear 时 approval_kind 必须为 null，收到：${String(payload.approval_kind)}`);
+      throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 approval_kind 必须为 null，收到：${String(payload.approval_kind)}`);
     }
   } else if (payload.outcome === APPROVAL_OUTCOMES.AUTO_APPROVED) {
-    if (payload.approval_kind !== APPROVAL_KINDS.SANDBOX_RUN_COMMAND) {
+    if (
+      payload.approval_kind !== APPROVAL_KINDS.SANDBOX_RUN_COMMAND &&
+      payload.approval_kind !== APPROVAL_KINDS.SUPERSWARM_MCP_TOOL
+    ) {
       throw new Error(
-        `协议契约拦截：outcome=auto_approved 仅允许 approval_kind=sandbox_run_command，收到：${String(payload.approval_kind)}`,
+        `协议契约拦截：outcome=auto_approved 仅允许 approval_kind=sandbox_run_command|superswarm_mcp_tool，收到：${String(payload.approval_kind)}`,
       );
     }
   } else if (payload.outcome === APPROVAL_OUTCOMES.WAITING_APPROVAL) {
     if (typeof payload.approval_kind !== 'string' || !ALLOWED_APPROVAL_KINDS.has(payload.approval_kind)) {
       throw new Error(
-        `协议契约拦截：outcome=waiting_approval 仅允许 sandbox_run_command|other_confirmation，收到：${String(payload.approval_kind)}`,
+        `协议契约拦截：outcome=waiting_approval 仅允许 sandbox_run_command|superswarm_mcp_tool|other_confirmation，收到：${String(payload.approval_kind)}`,
       );
     }
   }
@@ -597,8 +603,8 @@ export class GatewayClient {
     approvalRef,
   }) {
     const normalizedRef = String(approvalRef || '').trim();
-    if (!/^(?:probe:\d+|follow_up:[A-Za-z0-9._:-]{1,128})$/.test(normalizedRef)) {
-      throw new Error(`协议契约拦截：approval_report 缺少或非法 X-Approval-Ref（须为 probe:<seq> 或 follow_up:<op_id>），收到：${normalizedRef}`);
+    if (normalizedRef.length > 110 || !/^(?:probe:\d+|follow_up:[A-Za-z0-9._:-]{1,100})$/.test(normalizedRef)) {
+      throw new Error(`协议契约拦截：approval_report 缺少或非法 X-Approval-Ref（须 <=110 字符且为 probe:<seq> 或 follow_up:<op_id>），收到：${normalizedRef}`);
     }
     const payload = {
       session_gen: Number(sessionGen),

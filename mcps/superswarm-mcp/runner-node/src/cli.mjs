@@ -100,6 +100,7 @@ async function cmdSelfCheck(config) {
     runner_token_configured: Boolean(config.runnerToken),
     prefer_ipv4: config.preferIpv4,
     auto_approve_sandbox_run_command: Boolean(config.autoApproveSandboxRunCommand),
+    auto_approve_superswarm_mcp_tool: Boolean(config.autoApproveSuperswarmMcpTool),
     max_auto_approvals_per_task: Number(config.maxAutoApprovalsPerTask ?? 0),
     ingress_count: config.logicalIngressUrls.length,
     local_bridge: `${config.localBridgeHost}:${config.localBridgePort}`,
