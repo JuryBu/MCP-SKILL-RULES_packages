@@ -580,6 +580,10 @@ export class LocalAppGateway {
       this.#broadcastWs({ type: "peer_presence", data: presence });
     });
 
+    bind("machine_presence", (event) => {
+      this.#broadcastWs({ type: "machine_presence", data: event });
+    });
+
     bind("range_sync_complete", (summary) => {
       this.#broadcastWs({ type: "range_sync_complete", data: summary });
     });
@@ -1134,12 +1138,22 @@ export class LocalAppGateway {
       return;
     }
 
+    if (this.#pool?.machineId) {
+      res.setHeader("X-CatLink-Handled-Machine", String(this.#pool.machineId));
+    }
+    if (this.#pool?.peerId) {
+      res.setHeader("X-CatLink-Handled-Peer", String(this.#pool.peerId));
+    }
     const origin = req.headers.origin;
     if (isAllowedLocalCorsOrigin(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, X-Clipboard-Origin, X-Clipboard-Sha256, Range"
+        "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, X-CatLink-Target-Machine, X-Clipboard-Origin, X-Clipboard-Sha256, Range"
+      );
+      res.setHeader(
+        "Access-Control-Expose-Headers",
+        "X-CatLink-Handled-Machine, X-CatLink-Handled-Peer"
       );
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     }

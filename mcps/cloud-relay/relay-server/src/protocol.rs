@@ -189,6 +189,41 @@ pub struct ClientAuth {
     pub known_epoch: u64,
 }
 
+pub const MAX_RPC_ENTITIES_PER_PEER: usize = 16;
+pub const MAX_ONLINE_PEERS_SUMMARY: usize = 64;
+
+pub fn extract_rpc_entities<'a, I>(entities: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    let mut set = std::collections::BTreeSet::new();
+    for ent in entities {
+        let e = ent.trim();
+        if e == "L_catlink_rpc" {
+            set.insert(e.to_string());
+        } else if let Some(suffix) = e.strip_prefix("L_catlink_rpc:") {
+            let trimmed = suffix.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && !trimmed.chars().any(|c| c.is_control())
+            {
+                set.insert(format!("L_catlink_rpc:{trimmed}"));
+            }
+        }
+    }
+    set.into_iter().take(MAX_RPC_ENTITIES_PER_PEER).collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OnlinePeerSummary {
+    pub peer_id: String,
+    pub machine_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub rpc_entities: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthOk {
     pub ok: bool,
@@ -197,6 +232,8 @@ pub struct AuthOk {
     pub epoch: u64,
     pub manifest: ClusterManifest,
     pub server_time_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub online_peers: Vec<OnlinePeerSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -228,6 +265,10 @@ pub struct PeerPresence {
     pub peer_id: String,
     pub machine_id: String,
     pub online: bool,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_entities: Option<Vec<String>>,
     pub observed_at_ms: i64,
 }
 

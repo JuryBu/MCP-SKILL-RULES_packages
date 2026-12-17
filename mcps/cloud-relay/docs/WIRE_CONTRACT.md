@@ -37,12 +37,12 @@ TLS 握手完成后，服务端在 `5000 ms` 内读取客户端发来的前 5 �
 - `0x01` `SERVER_HELLO`: `{ "protocol": "CAT-RELAY-V1", "node_id": string, "node_state": string, "cert_sha256": string, "epoch": number, "server_time_ms": number, "challenge": string }`
 - `0x02` `CLIENT_AUTH`: `{ "protocol": "CAT-RELAY-V1", "peer_id": string, "machine_id": string, "role": "machine"|"owner_app"|"cloud_peer"|"admin", "timestamp_ms": number, "hmac": string, "subscribed_entities": string[], "access_tokens"?: Record<string,string>, "known_epoch": number }`
   - **HMAC 公式**：`HMAC-SHA256(key = UTF8(cluster_secret), msg = UTF8("CAT-AUTH-V1|" + challenge + "|" + peer_id + "|" + machine_id + "|" + role + "|" + String(timestamp_ms)))` 小写 hex（允许时钟偏差 `±300_000 ms`）。
-- `0x03` `AUTH_OK`: `{ "ok": true, "node_id": string, "node_state": string, "epoch": number, "manifest": ClusterManifest, "server_time_ms": number }`
+- `0x03` `AUTH_OK`: `{ "ok": true, "node_id": string, "node_state": string, "epoch": number, "manifest": ClusterManifest, "server_time_ms": number, "online_peers"?: [{ "peer_id": string, "machine_id": string, "role": string, "rpc_entities": string[] }] }`（v3.1.0+ 增补可选 `online_peers`；`ServerHelloV2.capabilities` 声明 `"presence_online_peers_v1"`；v1/`owner_dual_v2` 仅返同集群非 `cloud_peer` 节点，`tenant_ed25519_v3` `full_tenant` 仅返同 UID `full_tenant` 裸逻辑名，`chat_only` 与 `user_ed25519_v2` 外部好友恒为空）
 - `0x04` `TOPOLOGY_UPDATE`: `ClusterManifest`
 - `0x05` `DRAIN_NOTICE`: `{ "node_id": string, "node_state": "DRAINING"|"IDLE", "epoch": number, "replacement_nodes": NodeDescriptor[], "reconnect_jitter_ms": number }`
 - `0x06` `PING`: `{ "seq": number, "client_ts_ms": number }`
 - `0x07` `PONG`: `{ "seq": number, "client_ts_ms": number, "server_ts_ms": number, "node_state": string, "free_bytes": number }`
-- `0x08` `PEER_PRESENCE`: `{ "peer_id": string, "machine_id": string, "online": boolean, "observed_at_ms": number }`
+- `0x08` `PEER_PRESENCE`: `{ "peer_id": string, "machine_id": string, "online": boolean, "role": string, "rpc_entities"?: string[], "observed_at_ms": number }`（v3.1.0+ 集群与 `full_tenant` 显式携带 `role` 与 `rpc_entities` 数组——即使为空亦序列化为 `[]` 与旧版省略字段严格区分；外部好友社交在线帧不携带 `rpc_entities`；同 `peer_id` 重连重叠期由写锁原子守护不误报 `online: false`）
 - `0x10` `RELAY_ENVELOPE`: 加密消息/控制信封（见 §3）
 - `0x11` `ENVELOPE_ACK`: `{ "req_id": string, "msg_id": string, "dedupe_key": string, "status": "CLOUD_STORED"|"DUPLICATE"|"REJECTED", "node_id": string, "node_seq"?: number, "stored_at_ms": number, "error_code"?: string, "error_message"?: string }`
 - `0x12` `STATE_TRACK_UPDATE`: 原生五段式状态标记更新（见 §4）

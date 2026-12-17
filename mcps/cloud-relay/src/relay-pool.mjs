@@ -25,6 +25,7 @@ import {
 import { packPureDataBundle } from "./pure-data-bundle.mjs";
 import { RelayRingStore } from "./ring-store.mjs";
 import { CloudNodeConnection } from "./node-connection.mjs";
+import { CloudPresenceTracker } from "./presence-tracker.mjs";
 
 const DEFAULT_SEND_TIMEOUT_MS = 1_500;
 const DEFAULT_PING_INTERVAL_MS = 25_000;
@@ -100,6 +101,7 @@ export class CloudRelayPool extends EventEmitter {
   #manifest = null;
   #entries = new Map(); // nodeId -> { desc, epSig, conn, failures, successCount, lastSelectedAtMs, lastFailureAtMs, reconnectTimer, connecting }
   #retiringConnections = new Set();
+  #presenceTracker;
   #started = false;
   #closed = false;
   #closingPromise = null;
@@ -175,6 +177,35 @@ export class CloudRelayPool extends EventEmitter {
     }
 
     this.#bootstrapManifest(options.initialManifest ?? null);
+    this.#presenceTracker = new CloudPresenceTracker({
+      selfPeerId: this.#peerId,
+      selfMachineId: this.#machineId,
+      selfRole: this.#role,
+      selfSubscribedEntities: this.#subscribedEntities,
+    });
+  }
+
+  #emitMachinePresenceDiffs(events) {
+    if (!Array.isArray(events) || events.length === 0) return;
+    for (const ev of events) {
+      this.emit("machine_presence", ev);
+    }
+  }
+
+  #seedPresenceFromAuthOk(nodeId, conn, authOk) {
+    const hasCap =
+      (Array.isArray(conn?.capabilities) && conn.capabilities.includes("presence_online_peers_v1")) ||
+      Array.isArray(authOk?.online_peers);
+    const diffs = this.#presenceTracker.seedNode(nodeId, authOk?.online_peers, {
+      replaceWhenEmpty: hasCap,
+    });
+    this.#emitMachinePresenceDiffs(diffs);
+    if (typeof conn?.drainBufferedPresence === "function") {
+      for (const presence of conn.drainBufferedPresence()) {
+        this.emit("peer_presence", { nodeId, ...presence });
+        this.#emitMachinePresenceDiffs(this.#presenceTracker.applyPresence(nodeId, presence));
+      }
+    }
   }
 
   #mergeEndpointOverrides(nodeDesc) {
@@ -265,7 +296,12 @@ export class CloudRelayPool extends EventEmitter {
   setPeerId(peerId) {
     if (typeof peerId === "string" && peerId.trim()) {
       this.#peerId = peerId.trim();
+      this.#emitMachinePresenceDiffs(this.#presenceTracker.setSelfIdentity({ peerId: this.#peerId }));
     }
+  }
+
+  getOnlinePresenceSnapshot() {
+    return this.#presenceTracker.getSnapshot();
   }
 
   /**
@@ -548,6 +584,7 @@ export class CloudRelayPool extends EventEmitter {
         closePromises.push(c.close().catch(() => {}));
       }
     }
+    this.#emitMachinePresenceDiffs(this.#presenceTracker.clearAll());
     if (closePromises.length > 0) {
       await Promise.allSettled(closePromises);
     }
@@ -579,7 +616,10 @@ export class CloudRelayPool extends EventEmitter {
       const nextDesc = desiredActiveMap.get(nodeId);
       if (!nextDesc || endpointSignature(nextDesc) !== entry.epSig) {
         this.#clearReconnectTimer(entry);
+        entry.connectAttemptId += 1;
+        entry.connecting = false;
         this.#entries.delete(nodeId);
+        this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
         if (entry.probingConn) {
           const pConn = entry.probingConn;
           entry.probingConn = null;
@@ -588,12 +628,16 @@ export class CloudRelayPool extends EventEmitter {
         }
         if (entry.conn) {
           const retiringConn = entry.conn;
+          entry.conn = null;
+          retiringConn.removeAllListeners?.("peer_presence");
+          retiringConn.removeAllListeners?.("disconnected");
           if (retiringConn.pendingRequestCount > 0) {
             this.#retiringConnections.add(retiringConn);
             retiringConn.drainAndClose({ graceMs: 1_500 }).catch(() => {}).finally(() => {
               this.#retiringConnections.delete(retiringConn);
             });
           } else {
+            retiringConn.removeAllListeners?.();
             closePromises.push(retiringConn.close().catch(() => {}));
           }
         }
@@ -821,6 +865,7 @@ export class CloudRelayPool extends EventEmitter {
       if (previousConn) {
         entry.conn = null;
         previousConn.removeAllListeners?.();
+        this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
         await previousConn.close().catch(() => {});
       }
 
@@ -854,7 +899,7 @@ export class CloudRelayPool extends EventEmitter {
         });
 
         try {
-          const authOk = await conn.connect({ deferAutoRangeSync: true });
+          const authOk = await conn.connect({ deferAutoRangeSync: true, deferPresenceDrain: true });
           if (!isStillCurrentAttempt()) {
             conn.removeAllListeners?.();
             await conn.close().catch(() => {});
@@ -881,10 +926,12 @@ export class CloudRelayPool extends EventEmitter {
           if (!conn.isAuthenticated || !conn.isConnected) {
             entry.failures += 1;
             entry.lastFailureAtMs = Date.now();
+            this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
             this.emit("node_disconnected", { nodeId });
             this.#scheduleReconnect(nodeId, entry);
             return null;
           }
+          this.#seedPresenceFromAuthOk(nodeId, conn, authOk);
           if (authOk?.manifest && this.#clusterSecret) {
             const remoteEpoch = Number(authOk.manifest.epoch ?? 0);
             if (this.#manifest && this.epoch > remoteEpoch && verifyClusterManifest(this.#clusterSecret, this.#manifest)) {
@@ -1036,7 +1083,7 @@ export class CloudRelayPool extends EventEmitter {
         entry.probingConn = probeConn;
 
         try {
-          const authOk = await probeConn.connect({ deferAutoRangeSync: true });
+          const authOk = await probeConn.connect({ deferAutoRangeSync: true, deferPresenceDrain: true });
           if (entry.probingConn === probeConn) entry.probingConn = null;
           if (
             this.#closed ||
@@ -1068,6 +1115,7 @@ export class CloudRelayPool extends EventEmitter {
           entry.lastErrorCode = null;
           entry.lastErrorMessage = null;
           this.#bindConnectionEvents(nodeId, entry, probeConn);
+          this.#seedPresenceFromAuthOk(nodeId, probeConn, authOk);
 
           // Gracefully retire previous fallback connection without dropping any in-flight requests
           if (baseConn.pendingRequestCount > 0) {
@@ -1182,47 +1230,48 @@ export class CloudRelayPool extends EventEmitter {
     });
 
     conn.on("peer_presence", (presence) => {
-      if (this.#closed || entry.conn !== conn) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.emit("peer_presence", { nodeId, ...presence });
+      this.#emitMachinePresenceDiffs(this.#presenceTracker.applyPresence(nodeId, presence));
     });
 
     conn.on("envelope", (envelope, preStored = null) => {
-      if (this.#closed || entry.conn !== conn) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.#handleInboundEnvelope(nodeId, conn, envelope, preStored);
     });
 
     conn.on("state_track", (stateUpdate, preStateRes = null) => {
-      if (this.#closed || entry.conn !== conn) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.#handleInboundStateTrack(nodeId, stateUpdate, preStateRes);
     });
 
     conn.on("range_sync_complete", (summary) => {
-      if (this.#closed || entry.conn !== conn) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.emit("range_sync_complete", summary);
     });
 
     conn.on("social_event", (ev) => {
-      if (this.#closed || entry.conn !== conn) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.emit("social_event", { nodeId, ...ev });
     });
 
     conn.on("social_auth_mismatch", (info) => {
-      if (this.#closed || entry.conn !== conn) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.emit("social_auth_mismatch", { nodeId, ...info });
     });
 
     conn.on("public_topology_update", (topo) => {
-      if (this.#closed || entry.conn !== conn) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.emit("public_topology_update", { nodeId, topology: topo });
     });
 
     conn.on("domain_topology_update", (topo) => {
-      if (this.#closed || entry.conn !== conn) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.emit("domain_topology_update", { nodeId, topology: topo, fromAuthOk: false });
     });
 
     conn.on("domain_event", (ev) => {
-      if (this.#closed || entry.conn !== conn) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.emit("domain_event", { nodeId, ...ev });
     });
 
@@ -1230,6 +1279,7 @@ export class CloudRelayPool extends EventEmitter {
       if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       entry.failures += 1;
       entry.lastFailureAtMs = Date.now();
+      this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
       this.emit("node_disconnected", { nodeId });
       this.#scheduleReconnect(nodeId, entry);
     });
@@ -2025,8 +2075,9 @@ export class CloudRelayPool extends EventEmitter {
     const pairs = [...this.#entries.entries()].sort(
       (a, b) => Number(a[1].desc?.priority ?? 100) - Number(b[1].desc?.priority ?? 100)
     );
-    for (const [, entry] of pairs) {
+    for (const [nodeId, entry] of pairs) {
       this.#clearReconnectTimer(entry);
+      this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
       entry.connectAttemptId += 1;
       entry.connecting = false;
       const oldConn = entry.conn;
@@ -2271,6 +2322,9 @@ export class CloudRelayPool extends EventEmitter {
     this.#subscribedEntities = [...new Set(
       (Array.isArray(entities) ? entities : []).filter((x) => typeof x === "string" && x.length > 0)
     )];
+    this.#emitMachinePresenceDiffs(
+      this.#presenceTracker.setSelfIdentity({ subscribedEntities: this.#subscribedEntities })
+    );
     if (accessTokens && typeof accessTokens === "object") {
       Object.assign(this.#accessTokens, accessTokens);
     }
@@ -2278,9 +2332,21 @@ export class CloudRelayPool extends EventEmitter {
       const closePromises = [];
       for (const [nodeId, entry] of [...this.#entries.entries()]) {
         this.#clearReconnectTimer(entry);
+        entry.connectAttemptId += 1;
+        entry.connecting = false;
         this.#entries.delete(nodeId);
+        this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
+        if (entry.probingConn) {
+          const pConn = entry.probingConn;
+          entry.probingConn = null;
+          pConn.removeAllListeners?.();
+          closePromises.push(pConn.close().catch(() => {}));
+        }
         if (entry.conn) {
-          closePromises.push(entry.conn.close().catch(() => {}));
+          const c = entry.conn;
+          entry.conn = null;
+          c.removeAllListeners?.();
+          closePromises.push(c.close().catch(() => {}));
         }
       }
       if (closePromises.length > 0) {
@@ -2723,12 +2789,15 @@ export class CloudRelayPool extends EventEmitter {
     }
     const ringStats = this.#ringStore.getStats();
     const lanInfo = typeof this.lanStatusProvider === "function" ? this.lanStatusProvider() : null;
+    const presenceSnap = this.#presenceTracker.getSnapshot();
     return {
       peer_id: this.#peerId,
       machine_id: this.#machineId,
       role: this.#role,
       epoch: this.epoch,
       subscribed_entities: [...this.#subscribedEntities],
+      online_machines: presenceSnap.online_machines,
+      online_peers: presenceSnap.online_peers,
       nodes,
       manifest_nodes: this.#manifest?.nodes ?? [],
       ring_store: ringStats,

@@ -114,6 +114,8 @@ export class CloudNodeConnection extends EventEmitter {
   #closed = false;
   #disconnectedEmitted = false;
   #closingPromise = null;
+  #bufferPresenceUntilDrained = false;
+  #bufferedPresence = [];
 
   #nodeState = NODE_STATES.ACTIVE;
   #epoch = 0;
@@ -349,7 +351,7 @@ export class CloudNodeConnection extends EventEmitter {
     };
   }
 
-  async connect({ deferAutoRangeSync = false } = {}) {
+  async connect({ deferAutoRangeSync = false, deferPresenceDrain = false } = {}) {
     if (this.#closed) {
       throw createRelayError("CONNECTION_CLOSED", "Cannot connect a closed CloudNodeConnection");
     }
@@ -373,7 +375,7 @@ export class CloudNodeConnection extends EventEmitter {
     if (tryV2) {
       const handshakeState = { receivedV2ServerHello: false };
       try {
-        return await this.#connectWithProtocol({ deferAutoRangeSync, useV2: true, socialAuth, handshakeState });
+        return await this.#connectWithProtocol({ deferAutoRangeSync, deferPresenceDrain, useV2: true, socialAuth, handshakeState });
       } catch (err) {
         if (err?.code === "OWNER_KEY_MISMATCH") {
           this.emit("social_auth_mismatch", {
@@ -409,7 +411,7 @@ export class CloudNodeConnection extends EventEmitter {
       throw createRelayError("AUTH_CONFIG_MISSING", "No clusterSecret available for v1 fallback");
     }
     try {
-      return await this.#connectWithProtocol({ deferAutoRangeSync, useV2: false, socialAuth: null });
+      return await this.#connectWithProtocol({ deferAutoRangeSync, deferPresenceDrain, useV2: false, socialAuth: null });
     } catch (err) {
       await this.close();
       throw err;
@@ -422,6 +424,7 @@ export class CloudNodeConnection extends EventEmitter {
     this.#connected = false;
     this.#authenticated = false;
     this.#disconnectedEmitted = false;
+    this.#bufferedPresence = [];
     try { this.#tlsSocket?.removeAllListeners?.(); } catch {}
     try { this.#tlsSocket?.destroy?.(); } catch {}
     try { this.#rawSocket?.removeAllListeners?.(); } catch {}
@@ -431,7 +434,29 @@ export class CloudNodeConnection extends EventEmitter {
     this.#decoder.reset();
   }
 
-  async #connectWithProtocol({ deferAutoRangeSync, useV2, socialAuth, handshakeState = null }) {
+  /**
+   * Drains any `0x08 PEER_PRESENCE` frames that arrived in the same TLS/TCP chunk as `0x03 AUTH_OK`
+   * before callers finished attaching listeners and seeding `AUTH_OK.online_peers`.
+   */
+  drainBufferedPresence() {
+    this.#bufferPresenceUntilDrained = false;
+    if (this.#bufferedPresence.length === 0) return [];
+    const items = this.#bufferedPresence;
+    this.#bufferedPresence = [];
+    return items;
+  }
+
+  async #connectWithProtocol({
+    deferAutoRangeSync,
+    deferPresenceDrain = false,
+    useV2,
+    socialAuth,
+    handshakeState = null,
+  }) {
+    // Buffer any 0x08 PEER_PRESENCE coalesced in the same TLS chunk as 0x03 AUTH_OK until
+    // RelayPool finishes #bindConnectionEvents + #seedPresenceFromAuthOk (or until connect returns).
+    this.#bufferPresenceUntilDrained = true;
+    this.#bufferedPresence = [];
     // Bypass all HTTP_PROXY / HTTPS_PROXY environment variables via raw TCP + direct TLS upgrade without third-party SNI.
     await this.#establishPinnedTls();
 
@@ -529,6 +554,8 @@ export class CloudNodeConnection extends EventEmitter {
             }
           : isTenantV3
             ? {
+                machine_id: this.#machineId,
+                role: this.#role,
                 subscribed_entities: this.#subscribedEntities,
                 access_tokens: {},
               }
@@ -606,6 +633,12 @@ export class CloudNodeConnection extends EventEmitter {
     // Immediate initial ping populates real RTT & free_bytes without 25s cold-start delay.
     this.ping().catch(() => {});
     this.emit("authenticated", authOk);
+
+    if (!deferPresenceDrain) {
+      for (const p of this.drainBufferedPresence()) {
+        this.emit("peer_presence", p);
+      }
+    }
 
     if (!deferAutoRangeSync && this.#autoRangeSync && this.#ringStore && (this.#clusterSecret || this.isTenantV3)) {
       this.startBackgroundRangeSync();
@@ -925,6 +958,12 @@ export class CloudNodeConnection extends EventEmitter {
         break;
       }
       case FRAME_TYPES.PEER_PRESENCE: {
+        if (this.#bufferPresenceUntilDrained) {
+          if (this.#bufferedPresence.length < 512) {
+            this.#bufferedPresence.push(msg);
+          }
+          break;
+        }
         this.emit("peer_presence", msg);
         break;
       }

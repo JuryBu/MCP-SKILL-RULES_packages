@@ -819,10 +819,15 @@ export async function handleMessageAndBoardRoutes({
         machineId: boardMatch[1],
         boardId: boardMatch[2],
       });
-      const converted = posts.map((p) =>
-        formatCleanMessage({
+      const converted = posts.map((p) => {
+        const originClientPostId =
+          typeof p.origin_client_post_id === "string" && p.origin_client_post_id.trim()
+            ? p.origin_client_post_id.trim()
+            : null;
+        return formatCleanMessage({
           msg_id: p.post_id,
           dedupe_key: p.post_id,
+          ...(originClientPostId ? { origin_client_post_id: originClientPostId } : {}),
           target_entity: requestedEntity,
           from_peer: p.author_title,
           from_machine: p.author_machine,
@@ -835,14 +840,15 @@ export async function handleMessageAndBoardRoutes({
             body: p.body || "",
             recipients: [requestedEntity],
             meta: {
+              ...(originClientPostId ? { origin_client_post_id: originClientPostId } : {}),
               ...(p.attachments?.length ? { attachments: p.attachments } : {}),
               ...(Array.isArray(p.mentions) && p.mentions.length > 0 ? { mentions: p.mentions } : {}),
             },
             sender_display: { title: p.author_title, host: p.author_host, machine_id: p.author_machine },
           },
           states: [],
-        })
-      );
+        });
+      });
       const oldest = converted.length > 0 ? converted[0].local_cursor_seq : null;
       const newest = converted.length > 0 ? converted[converted.length - 1].local_cursor_seq : sinceCursor;
       return {

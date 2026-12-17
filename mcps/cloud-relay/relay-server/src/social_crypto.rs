@@ -363,7 +363,16 @@ pub fn random_or_verify_device_cert_match(
 }
 
 pub fn verify_device_cert(cert: &DeviceCert) -> bool {
-    if cert.v != 2 || cert.device_id.trim().is_empty() || cert.device_id.contains('|') {
+    if cert.v != 2
+        || cert.device_id.trim().is_empty()
+        || cert.device_id.len() > 64
+        || cert.device_id.contains('|')
+        || cert.device_id.chars().any(|c| c.is_control())
+        || cert.platform.len() > 32
+        || cert.platform.chars().any(|c| c.is_control())
+        || cert.label.len() > 64
+        || cert.label.chars().any(|c| c.is_control())
+    {
         return false;
     }
     let Ok(acct_ed) = hex_to_array::<32>(&cert.account_ed25519_pk, "account_ed25519_pk") else {

@@ -243,24 +243,52 @@ export async function handleSystemAndSyncRoutes({
       return { status: 200, body: { ok: true, data: readData } };
     }
     const effectiveOwner = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
-    let readCursorSeq = Number(payload.read_cursor_seq);
-    if (!Number.isFinite(readCursorSeq) || readCursorSeq <= 0) {
-      const summaries = pool.listEntitySummaries({ ownerEntity: effectiveOwner });
-      const found = summaries.find((s) => s.entity_id === entityId);
-      readCursorSeq = found?.max_cursor_seq ?? 0;
+    const summaries = pool.listEntitySummaries({ ownerEntity: effectiveOwner });
+    const found = summaries.find((s) => s.entity_id === entityId);
+    const localMaxCursor = Number(found?.max_cursor_seq ?? 0);
+    const rawCursor = Number(payload.read_cursor_seq);
+    const hasExplicitCursor = Number.isFinite(rawCursor) && rawCursor > 0;
+    const sourceMachine = typeof payload.source_machine === "string" ? payload.source_machine.trim() : "";
+    const explicitMsgId = typeof payload.read_msg_id === "string" ? payload.read_msg_id.trim() : "";
+    const explicitTsRaw = Number(payload.read_until_ts_ms);
+    const hasExplicitTs = Number.isFinite(explicitTsRaw) && explicitTsRaw > 0;
+    const hasAnchorInput = Boolean(explicitMsgId) || hasExplicitTs;
+    const crossMachineOrOvershoot =
+      (Boolean(sourceMachine) && sourceMachine !== pool.machineId) ||
+      !hasExplicitCursor ||
+      (hasExplicitCursor && Math.floor(rawCursor) > localMaxCursor);
+
+    let readCursorSeq = 0;
+    let resolvedAnchorTs = 0;
+    let resolvedAnchorMsgId = "";
+    if (hasAnchorInput && crossMachineOrOvershoot) {
+      const resolved = pool.resolveLocalCursorForReadSync({
+        entityId,
+        readMsgId: explicitMsgId,
+        readUntilTsMs: hasExplicitTs ? Math.floor(explicitTsRaw) : 0,
+        ownerEntity: effectiveOwner,
+      });
+      readCursorSeq = Number(resolved?.local_cursor_seq ?? 0);
+      resolvedAnchorTs = Number(resolved?.read_until_ts_ms ?? 0);
+      resolvedAnchorMsgId = typeof resolved?.read_msg_id === "string" ? resolved.read_msg_id.trim() : "";
+    } else if (!hasExplicitCursor) {
+      readCursorSeq = localMaxCursor;
+    } else if (sourceMachine && sourceMachine !== pool.machineId && Math.floor(rawCursor) > localMaxCursor) {
+      readCursorSeq = localMaxCursor;
+    } else {
+      readCursorSeq = Math.floor(rawCursor);
     }
+
     const anchor = pool.getLatestEnvelopeAnchorForEntity({
       entityId,
       cursorSeq: readCursorSeq,
       ownerEntity: effectiveOwner,
     });
-    const anchorTs = Number(anchor?.created_at_ms ?? 0);
+    const anchorTs = Math.max(Number(anchor?.created_at_ms ?? 0), resolvedAnchorTs);
     const maxExplicitTs = Math.max(anchorTs, Date.now() + 5_000);
-    const explicitTs = Number(payload.read_until_ts_ms);
-    const clampedExplicitTs = Number.isFinite(explicitTs) && explicitTs > 0 ? Math.min(Math.floor(explicitTs), maxExplicitTs) : 0;
+    const clampedExplicitTs = hasExplicitTs ? Math.min(Math.floor(explicitTsRaw), maxExplicitTs) : 0;
     const readUntilTsMs = Math.max(clampedExplicitTs, anchorTs);
-    const readMsgId =
-      (typeof payload.read_msg_id === "string" && payload.read_msg_id.trim()) || anchor?.msg_id || "";
+    const readMsgId = explicitMsgId || resolvedAnchorMsgId || anchor?.msg_id || "";
     const pref = pool.updateConversationPref(entityId, {
       readCursorSeq,
       ...(readUntilTsMs > 0 ? { readUntilTsMs } : {}),

@@ -334,6 +334,7 @@ pub(crate) async fn send_v1_shutdown_error(
     shutdown_with_timeout(stream).await;
 }
 
+#[allow(dead_code)]
 pub(crate) struct SessionContext {
     pub(crate) conn_id: u64,
     pub(crate) peer_id: String,
@@ -506,15 +507,45 @@ async fn handle_binary_session(
 
     drop(pre_auth_permit);
 
-    let (conn_id, tx, mut out_rx) = state
+    let latest_manifest = state.cluster.current_manifest().await;
+    let latest_state = latest_manifest.node_state(state.cluster.node_id());
+    let node_id_str = state.cluster.node_id().to_string();
+    let (conn_id, tx, rx_opt) = match state
         .cluster
-        .register_peer(
+        .register_peer_with_auth_ok(
             auth.peer_id.clone(),
             auth.machine_id.clone(),
             auth.role.clone(),
             auth.subscribed_entities.clone(),
+            None,
+            |online_peers| {
+                encode_json_frame(
+                    FRAME_AUTH_OK,
+                    &AuthOk {
+                        ok: true,
+                        node_id: node_id_str,
+                        node_state: latest_state,
+                        epoch: latest_manifest.epoch,
+                        manifest: latest_manifest,
+                        server_time_ms: now_ms(),
+                        online_peers,
+                    },
+                )
+            },
         )
-        .await;
+        .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            shutdown_with_timeout(&mut stream).await;
+            return;
+        }
+    };
+    let Some(mut out_rx) = rx_opt else {
+        let _ = state.cluster.unregister_peer_and_broadcast_presence(conn_id).await;
+        shutdown_with_timeout(&mut stream).await;
+        return;
+    };
 
     let session = SessionContext {
         conn_id,
@@ -538,30 +569,6 @@ async fn handle_binary_session(
         shutdown_with_timeout(&mut writer).await;
     });
 
-    // Send 0x03 AUTH_OK with latest ClusterManifest.
-    let latest_manifest = state.cluster.current_manifest().await;
-    let latest_state = latest_manifest.node_state(state.cluster.node_id());
-    session
-        .send_json(
-            FRAME_AUTH_OK,
-            &AuthOk {
-                ok: true,
-                node_id: state.cluster.node_id().to_string(),
-                node_state: latest_state,
-                epoch: latest_manifest.epoch,
-                manifest: latest_manifest,
-                server_time_ms: now_ms(),
-            },
-        )
-        .await;
-
-    // Broadcast online presence (skip noisy presence broadcasts for transient cloud_peer hops?
-    // Wire contract broadcasts 0x08 PEER_PRESENCE on auth; we broadcast cleanly for all peers).
-    state
-        .cluster
-        .broadcast_presence(&session.peer_id, &session.machine_id, true)
-        .await;
-
     // Main binary frame loop.
     loop {
         match read_frame(&mut reader).await {
@@ -572,16 +579,13 @@ async fn handle_binary_session(
         }
     }
 
-    // Cleanup on disconnect.
-    let _ = state.cluster.unregister_peer(session.conn_id).await;
-    let peer_id = session.peer_id.clone();
-    let machine_id = session.machine_id.clone();
+    // Atomically unregister + broadcast resulting 0x08 BEFORE writer_task.await to eliminate TOCTOU races!
+    let _ = state
+        .cluster
+        .unregister_peer_and_broadcast_presence(session.conn_id)
+        .await;
     drop(session);
     let _ = writer_task.await;
-    state
-        .cluster
-        .broadcast_presence(&peer_id, &machine_id, false)
-        .await;
 }
 
 pub(crate) async fn dispatch_owner_frame_from_dual(

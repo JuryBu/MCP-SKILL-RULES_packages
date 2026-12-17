@@ -20,16 +20,16 @@ use crate::crypto::{
     verify_access_token, verify_manifest_hmac,
 };
 use crate::protocol::{
-    encode_hybrid_frame, encode_json_frame, now_ms, read_frame, AdminControl, AdminResult, AuthOk,
-    BundleChunkHeader, BundleComplete, BundleReleaseAck, BundleUploadInit, ClientAuth,
-    ClusterManifest, DrainNotice, EntityConfig, EnvelopeAck, NodeDescriptor, NodeState,
-    PeerPresence, PingFrame, PongFrame, RelayEnvelope, ServerHello, StateTrackUpdate,
-    TombstoneRecord, WebhookConfig, BUNDLE_CHUNK_BYTES, FRAME_ADMIN_CONTROL, FRAME_ADMIN_RESULT,
-    FRAME_AUTH_OK, FRAME_BUNDLE_CHUNK, FRAME_BUNDLE_COMPLETE, FRAME_BUNDLE_RELEASE_ACK,
-    FRAME_BUNDLE_UPLOAD_INIT, FRAME_CLIENT_AUTH, FRAME_DRAIN_NOTICE, FRAME_ENVELOPE_ACK,
-    FRAME_ERROR_FRAME, FRAME_PEER_PRESENCE, FRAME_PING, FRAME_PONG, FRAME_RELAY_ENVELOPE,
-    FRAME_SERVER_HELLO, FRAME_STATE_TRACK_UPDATE, FRAME_TOPOLOGY_UPDATE, MAGIC_PREAMBLE,
-    PROTOCOL_VERSION,
+    encode_hybrid_frame, encode_json_frame, extract_rpc_entities, now_ms, read_frame, AdminControl,
+    AdminResult, AuthOk, BundleChunkHeader, BundleComplete, BundleReleaseAck, BundleUploadInit,
+    ClientAuth, ClusterManifest, DrainNotice, EntityConfig, EnvelopeAck, NodeDescriptor, NodeState,
+    OnlinePeerSummary, PeerPresence, PingFrame, PongFrame, RelayEnvelope, ServerHello,
+    StateTrackUpdate, TombstoneRecord, WebhookConfig, BUNDLE_CHUNK_BYTES, FRAME_ADMIN_CONTROL,
+    FRAME_ADMIN_RESULT, FRAME_AUTH_OK, FRAME_BUNDLE_CHUNK, FRAME_BUNDLE_COMPLETE,
+    FRAME_BUNDLE_RELEASE_ACK, FRAME_BUNDLE_UPLOAD_INIT, FRAME_CLIENT_AUTH, FRAME_DRAIN_NOTICE,
+    FRAME_ENVELOPE_ACK, FRAME_ERROR_FRAME, FRAME_PEER_PRESENCE, FRAME_PING, FRAME_PONG,
+    FRAME_RELAY_ENVELOPE, FRAME_SERVER_HELLO, FRAME_STATE_TRACK_UPDATE, FRAME_TOPOLOGY_UPDATE,
+    MAGIC_PREAMBLE, PROTOCOL_VERSION,
 };
 use crate::storage::RelayStorage;
 use crate::tls_cert::{build_pinned_tls_client_config, LoadedCert};
@@ -205,6 +205,124 @@ impl ClusterManager {
         }
     }
 
+    fn summarize_peer_in_map(
+        peers: &BTreeMap<u64, ConnectedPeer>,
+        peer_id: &str,
+    ) -> Option<OnlinePeerSummary> {
+        let mut best_rank: (bool, bool, u64) = (false, false, 0);
+        let mut machine_id = String::new();
+        let mut role = String::new();
+        let mut rpc_set = BTreeSet::new();
+        let mut found = false;
+        for peer in peers.values() {
+            if peer.info.peer_id != peer_id || peer.info.role == "cloud_peer" {
+                continue;
+            }
+            let peer_rpc = extract_rpc_entities(&peer.info.subscribed_entities);
+            let rank = (
+                !peer.info.machine_id.trim().is_empty(),
+                !peer_rpc.is_empty(),
+                peer.info.conn_id,
+            );
+            if !found || rank >= best_rank {
+                best_rank = rank;
+                machine_id = peer.info.machine_id.clone();
+                role = peer.info.role.clone();
+            }
+            found = true;
+            for ent in peer_rpc {
+                rpc_set.insert(ent);
+            }
+        }
+        if !found {
+            return None;
+        }
+        Some(OnlinePeerSummary {
+            peer_id: peer_id.to_string(),
+            machine_id,
+            role,
+            rpc_entities: rpc_set
+                .into_iter()
+                .take(crate::protocol::MAX_RPC_ENTITIES_PER_PEER)
+                .collect(),
+        })
+    }
+
+    fn list_online_peer_summaries_in_map(
+        peers: &BTreeMap<u64, ConnectedPeer>,
+    ) -> Vec<OnlinePeerSummary> {
+        let mut by_peer: BTreeMap<String, ((bool, bool, u64), String, String, BTreeSet<String>)> =
+            BTreeMap::new();
+        for peer in peers.values() {
+            if peer.info.role == "cloud_peer" {
+                continue;
+            }
+            let peer_rpc = extract_rpc_entities(&peer.info.subscribed_entities);
+            let rank = (
+                !peer.info.machine_id.trim().is_empty(),
+                !peer_rpc.is_empty(),
+                peer.info.conn_id,
+            );
+            let entry = by_peer.entry(peer.info.peer_id.clone()).or_insert_with(|| {
+                ((false, false, 0), String::new(), String::new(), BTreeSet::new())
+            });
+            if rank >= entry.0 {
+                entry.0 = rank;
+                entry.1 = peer.info.machine_id.clone();
+                entry.2 = peer.info.role.clone();
+            }
+            for ent in peer_rpc {
+                entry.3.insert(ent);
+            }
+        }
+        by_peer
+            .into_iter()
+            .take(crate::protocol::MAX_ONLINE_PEERS_SUMMARY)
+            .map(|(peer_id, (_, machine_id, role, rpc_set))| OnlinePeerSummary {
+                peer_id,
+                machine_id,
+                role,
+                rpc_entities: rpc_set
+                    .into_iter()
+                    .take(crate::protocol::MAX_RPC_ENTITIES_PER_PEER)
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn fanout_presence_in_lock(
+        peers: &BTreeMap<u64, ConnectedPeer>,
+        peer_id: &str,
+        machine_id: &str,
+        role: &str,
+        rpc_entities: Vec<String>,
+        online: bool,
+        exclude_conn_id: Option<u64>,
+    ) {
+        if role == "cloud_peer" {
+            return;
+        }
+        let Ok(frame) = encode_json_frame(
+            FRAME_PEER_PRESENCE,
+            &PeerPresence {
+                peer_id: peer_id.to_string(),
+                machine_id: machine_id.to_string(),
+                online,
+                role: role.to_string(),
+                rpc_entities: Some(rpc_entities),
+                observed_at_ms: now_ms(),
+            },
+        ) else {
+            return;
+        };
+        for (cid, peer) in peers.iter() {
+            if Some(*cid) == exclude_conn_id {
+                continue;
+            }
+            let _ = peer.tx.try_send(frame.clone());
+        }
+    }
+
     pub async fn register_peer(
         &self,
         peer_id: String,
@@ -231,8 +349,136 @@ impl ClusterManager {
         (conn_id, tx, rx)
     }
 
+    /// Atomically registers a peer, captures the exact linearizable `online_peers` snapshot,
+    /// enqueues the caller-built `0x03 AUTH_OK` frame at the head of this connection's outbound
+    /// channel, and broadcasts `0x08 PEER_PRESENCE(online: true)` to sibling peers—all under
+    /// a single `peers` write-lock critical section so no `0x08` can reorder ahead of `AUTH_OK`
+    /// or invert across rapid reconnects.
+    pub async fn register_peer_with_auth_ok<F>(
+        &self,
+        peer_id: String,
+        machine_id: String,
+        role: String,
+        subscribed_entities: Vec<String>,
+        existing_tx: Option<(mpsc::Sender<Vec<u8>>, Arc<std::sync::atomic::AtomicUsize>)>,
+        build_auth_ok: F,
+    ) -> Result<(u64, mpsc::Sender<Vec<u8>>, Option<mpsc::Receiver<Vec<u8>>>), String>
+    where
+        F: FnOnce(Vec<OnlinePeerSummary>) -> Result<Vec<u8>, String>,
+    {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx_opt, qb_opt) = match existing_tx {
+            Some((tx, qb)) => (tx, None, Some(qb)),
+            None => {
+                let (tx, rx) = mpsc::channel(PEER_OUTBOUND_QUEUE);
+                (tx, Some(rx), None)
+            }
+        };
+        let subscribed_set: BTreeSet<String> = subscribed_entities.iter().cloned().collect();
+        let is_cloud_peer = role == "cloud_peer";
+        let peer = ConnectedPeer {
+            info: ConnectedPeerInfo {
+                conn_id,
+                peer_id: peer_id.clone(),
+                machine_id: machine_id.clone(),
+                role: role.clone(),
+                subscribed_entities,
+                connected_at_ms: now_ms(),
+            },
+            subscribed_set,
+            tx: tx.clone(),
+        };
+
+        let mut guard = self.peers.write().await;
+        guard.insert(conn_id, peer);
+
+        let online_peers = if is_cloud_peer {
+            Vec::new()
+        } else {
+            Self::list_online_peer_summaries_in_map(&guard)
+        };
+        let auth_frame = match build_auth_ok(online_peers) {
+            Ok(f) => f,
+            Err(e) => {
+                guard.remove(&conn_id);
+                return Err(e);
+            }
+        };
+        let frame_len = auth_frame.len();
+        if let Some(ref qb) = qb_opt {
+            qb.fetch_add(frame_len, Ordering::AcqRel);
+        }
+        if tx.try_send(auth_frame).is_err() {
+            if let Some(ref qb) = qb_opt {
+                let _ = qb.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(frame_len))
+                });
+            }
+            guard.remove(&conn_id);
+            return Err("AUTH_OK_ENQUEUE_FAILED".to_string());
+        }
+
+        if !is_cloud_peer {
+            if let Some(summary) = Self::summarize_peer_in_map(&guard, &peer_id) {
+                Self::fanout_presence_in_lock(
+                    &guard,
+                    &summary.peer_id,
+                    &summary.machine_id,
+                    &summary.role,
+                    summary.rpc_entities,
+                    true,
+                    Some(conn_id),
+                );
+            }
+        }
+        Ok((conn_id, tx, rx_opt))
+    }
+
     pub async fn unregister_peer(&self, conn_id: u64) -> Option<ConnectedPeerInfo> {
         self.peers.write().await.remove(&conn_id).map(|p| p.info)
+    }
+
+    /// Atomically unregisters `conn_id` and broadcasts the exact resulting `0x08 PEER_PRESENCE`
+    /// while still holding the `peers` write lock, preventing any TOCTOU `online: false` inversion
+    /// during rapid reconnects or Make-Before-Break endpoint swaps.
+    pub async fn unregister_peer_and_broadcast_presence(
+        &self,
+        conn_id: u64,
+    ) -> Option<ConnectedPeerInfo> {
+        let mut guard = self.peers.write().await;
+        let peer_id_key = guard.get(&conn_id)?.info.peer_id.clone();
+        let before = Self::summarize_peer_in_map(&guard, &peer_id_key);
+        let removed = guard.remove(&conn_id)?.info;
+        if removed.role == "cloud_peer" {
+            return Some(removed);
+        }
+        let after = Self::summarize_peer_in_map(&guard, &removed.peer_id);
+        match (before, after) {
+            (Some(prev), Some(next)) if prev != next => {
+                Self::fanout_presence_in_lock(
+                    &guard,
+                    &next.peer_id,
+                    &next.machine_id,
+                    &next.role,
+                    next.rpc_entities,
+                    true,
+                    None,
+                );
+            }
+            (Some(prev), None) => {
+                Self::fanout_presence_in_lock(
+                    &guard,
+                    &prev.peer_id,
+                    &prev.machine_id,
+                    &prev.role,
+                    prev.rpc_entities,
+                    false,
+                    None,
+                );
+            }
+            _ => {}
+        }
+        Some(removed)
     }
 
     pub async fn list_connected_peers(&self) -> Vec<ConnectedPeerInfo> {
@@ -244,20 +490,37 @@ impl ClusterManager {
             .collect()
     }
 
-    pub async fn broadcast_presence(&self, peer_id: &str, machine_id: &str, online: bool) {
-        let frame = match encode_json_frame(
-            FRAME_PEER_PRESENCE,
-            &PeerPresence {
-                peer_id: peer_id.to_string(),
-                machine_id: machine_id.to_string(),
-                online,
-                observed_at_ms: now_ms(),
-            },
-        ) {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        self.broadcast_raw(&frame, None).await;
+    /// Returns deduplicated online cluster peers (excluding transient `cloud_peer` links),
+    /// merging `rpc_entities` across concurrent sockets of the same `peer_id`.
+    pub async fn list_online_peer_summaries(&self) -> Vec<OnlinePeerSummary> {
+        let guard = self.peers.read().await;
+        Self::list_online_peer_summaries_in_map(&guard)
+    }
+
+    pub async fn get_online_peer_summary(&self, peer_id: &str) -> Option<OnlinePeerSummary> {
+        let guard = self.peers.read().await;
+        Self::summarize_peer_in_map(&guard, peer_id)
+    }
+
+    pub async fn broadcast_presence(
+        &self,
+        peer_id: &str,
+        machine_id: &str,
+        role: &str,
+        rpc_entities: Vec<String>,
+        online: bool,
+        exclude_conn_id: Option<u64>,
+    ) {
+        let guard = self.peers.read().await;
+        Self::fanout_presence_in_lock(
+            &guard,
+            peer_id,
+            machine_id,
+            role,
+            rpc_entities,
+            online,
+            exclude_conn_id,
+        );
     }
 
     pub fn subscribe_topology_events(&self) -> tokio::sync::broadcast::Receiver<ClusterManifest> {

@@ -28,9 +28,9 @@ use crate::domain_protocol::{
     GUEST_RANGE_SYNC_CONCURRENCY, GUEST_WEBHOOK_CONCURRENCY,
 };
 use crate::protocol::{
-    encode_json_frame, now_ms, NodeDescriptor, NodeState, PeerPresence, RelayEnvelope,
-    StateTrackUpdate, AUTH_TIMESTAMP_WINDOW_MS, FRAME_PEER_PRESENCE, FRAME_RELAY_ENVELOPE,
-    FRAME_STATE_TRACK_UPDATE,
+    encode_json_frame, extract_rpc_entities, now_ms, NodeDescriptor, NodeState, OnlinePeerSummary,
+    PeerPresence, RelayEnvelope, StateTrackUpdate, AUTH_TIMESTAMP_WINDOW_MS, FRAME_PEER_PRESENCE,
+    FRAME_RELAY_ENVELOPE, FRAME_STATE_TRACK_UPDATE,
 };
 use crate::social_crypto::{verify_device_cert, verify_recovery_enroll_sig};
 use crate::social_protocol::{
@@ -41,12 +41,15 @@ use crate::social_service::SocialService;
 use crate::tenant_storage::{PullDomainMetaOutcome, TenantStorage};
 
 const DOMAIN_SYNC_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const MAX_TENANT_SUBSCRIPTIONS: usize = 64;
 
 pub struct TenantConnHandle {
     pub conn_id: u64,
     pub uid: String,
     pub device_id: String,
     pub peer_id: String,
+    pub machine_id: String,
+    pub role: String,
     pub is_owner_dual: bool,
     pub is_tenant_v3: bool,
     pub scope: String, // "chat_only" | "full_tenant"
@@ -923,50 +926,388 @@ impl DomainService {
 
     // ---- Connection Registry & Tenant Private Fanout ----
 
+    fn summarize_full_tenant_in_map(
+        conns: &BTreeMap<u64, TenantConnHandle>,
+        tenant_uid: &str,
+        peer_id: &str,
+    ) -> Option<OnlinePeerSummary> {
+        let mut best_rank: (bool, bool, u64) = (false, false, 0);
+        let mut machine_id = String::new();
+        let mut role = String::new();
+        let mut rpc_set = BTreeSet::new();
+        let mut found = false;
+        for c in conns.values() {
+            if c.uid != tenant_uid
+                || !c.is_tenant_v3
+                || c.scope != "full_tenant"
+                || c.peer_id != peer_id
+            {
+                continue;
+            }
+            let conn_rpc = extract_rpc_entities(&c.subscribed_tenant_entities);
+            let rank = (
+                !c.machine_id.trim().is_empty(),
+                !conn_rpc.is_empty(),
+                c.conn_id,
+            );
+            if !found || rank >= best_rank {
+                best_rank = rank;
+                machine_id = c.machine_id.clone();
+                role = c.role.clone();
+            }
+            found = true;
+            for ent in conn_rpc {
+                rpc_set.insert(ent);
+            }
+        }
+        if !found {
+            return None;
+        }
+        Some(OnlinePeerSummary {
+            peer_id: peer_id.to_string(),
+            machine_id,
+            role,
+            rpc_entities: rpc_set
+                .into_iter()
+                .take(crate::protocol::MAX_RPC_ENTITIES_PER_PEER)
+                .collect(),
+        })
+    }
+
+    fn list_full_tenant_summaries_in_map(
+        conns: &BTreeMap<u64, TenantConnHandle>,
+        tenant_uid: &str,
+    ) -> Vec<OnlinePeerSummary> {
+        let mut by_peer: BTreeMap<String, ((bool, bool, u64), String, String, BTreeSet<String>)> =
+            BTreeMap::new();
+        for c in conns.values() {
+            if c.uid != tenant_uid || !c.is_tenant_v3 || c.scope != "full_tenant" {
+                continue;
+            }
+            let conn_rpc = extract_rpc_entities(&c.subscribed_tenant_entities);
+            let rank = (
+                !c.machine_id.trim().is_empty(),
+                !conn_rpc.is_empty(),
+                c.conn_id,
+            );
+            let entry = by_peer.entry(c.peer_id.clone()).or_insert_with(|| {
+                ((false, false, 0), String::new(), String::new(), BTreeSet::new())
+            });
+            if rank >= entry.0 {
+                entry.0 = rank;
+                entry.1 = c.machine_id.clone();
+                entry.2 = c.role.clone();
+            }
+            for ent in conn_rpc {
+                entry.3.insert(ent);
+            }
+        }
+        by_peer
+            .into_iter()
+            .take(crate::protocol::MAX_ONLINE_PEERS_SUMMARY)
+            .map(|(peer_id, (_, machine_id, role, rpc_set))| OnlinePeerSummary {
+                peer_id,
+                machine_id,
+                role,
+                rpc_entities: rpc_set
+                    .into_iter()
+                    .take(crate::protocol::MAX_RPC_ENTITIES_PER_PEER)
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Non-blocking bounded frame enqueue safe to invoke while holding `self.conns` lock.
+    /// Returns `(sent, kick_conn_id_if_over_limit)` so callers kick overflowing slow readers
+    /// immediately AFTER dropping the lock without sacrificing presence frame ordering.
+    fn try_send_frame_in_lock(&self, c: &TenantConnHandle, frame: Vec<u8>) -> (bool, Option<u64>) {
+        let len = frame.len();
+        if c.is_owner_dual {
+            c.queued_bytes
+                .fetch_add(len, std::sync::atomic::Ordering::AcqRel);
+            if c.tx.try_send(frame).is_err() {
+                let _ = c.queued_bytes.fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |v| Some(v.saturating_sub(len)),
+                );
+                return (false, None);
+            }
+            return (true, None);
+        }
+        match self.social.try_reserve_social_outbound(&c.queued_bytes, len) {
+            crate::social_service::SendBoundedOutcome::Sent => {}
+            crate::social_service::SendBoundedOutcome::ConnOverLimit => {
+                return (false, Some(c.conn_id));
+            }
+            crate::social_service::SendBoundedOutcome::GlobalPoolFull
+            | crate::social_service::SendBoundedOutcome::ChannelClosed => {
+                return (false, None);
+            }
+        }
+        match c.tx.try_send(frame) {
+            Ok(()) => (true, None),
+            Err(_) => {
+                self.social.release_social_outbound(&c.queued_bytes, len);
+                (false, Some(c.conn_id))
+            }
+        }
+    }
+
+    fn fanout_tenant_presence_in_lock(
+        &self,
+        conns: &BTreeMap<u64, TenantConnHandle>,
+        tenant_uid: &str,
+        peer_id: &str,
+        machine_id: &str,
+        role: &str,
+        rpc_entities: Vec<String>,
+        online: bool,
+        to_kick: &mut Vec<u64>,
+    ) {
+        let Ok(frame) = encode_json_frame(
+            FRAME_PEER_PRESENCE,
+            &PeerPresence {
+                peer_id: peer_id.to_string(),
+                machine_id: machine_id.to_string(),
+                online,
+                role: role.to_string(),
+                rpc_entities: Some(rpc_entities),
+                observed_at_ms: now_ms(),
+            },
+        ) else {
+            return;
+        };
+        for c in conns.values() {
+            if c.uid != tenant_uid
+                || !c.is_tenant_v3
+                || c.scope != "full_tenant"
+                || c.peer_id == peer_id
+            {
+                continue;
+            }
+            let (_, kick_opt) = self.try_send_frame_in_lock(c, frame.clone());
+            if let Some(kid) = kick_opt {
+                to_kick.push(kid);
+            }
+        }
+    }
+
     pub async fn register_tenant_conn(&self, handle: TenantConnHandle) {
         self.conns.write().await.insert(handle.conn_id, handle);
+    }
+
+    /// Atomically registers a non-owner_dual connection, computes its strictly isolated
+    /// `online_peers` snapshot (non-empty ONLY for `full_tenant`), enqueues `0x03 AUTH_OK` at
+    /// the head of its outbound channel, and notifies same-UID `full_tenant` siblings—all inside
+    /// a single `conns` write lock so `0x08` frames can never reorder ahead of `AUTH_OK` or invert.
+    pub async fn register_tenant_conn_and_enqueue_auth_ok<F>(
+        &self,
+        handle: TenantConnHandle,
+        build_auth_ok: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(Vec<OnlinePeerSummary>) -> Result<Vec<u8>, String>,
+    {
+        let conn_id = handle.conn_id;
+        let uid = handle.uid.clone();
+        let peer_id = handle.peer_id.clone();
+        let is_full_tenant_v3 = handle.is_tenant_v3 && handle.scope == "full_tenant";
+        let mut to_kick = Vec::new();
+        {
+            let mut guard = self.conns.write().await;
+            guard.insert(conn_id, handle);
+            let online_peers = if is_full_tenant_v3 {
+                Self::list_full_tenant_summaries_in_map(&guard, &uid)
+            } else {
+                Vec::new()
+            };
+            let auth_frame = match build_auth_ok(online_peers) {
+                Ok(f) => f,
+                Err(e) => {
+                    guard.remove(&conn_id);
+                    return Err(e);
+                }
+            };
+            let sent = if let Some(self_conn) = guard.get(&conn_id) {
+                self.try_send_frame_in_lock(self_conn, auth_frame).0
+            } else {
+                false
+            };
+            if !sent {
+                guard.remove(&conn_id);
+                return Err("AUTH_OK_ENQUEUE_FAILED".to_string());
+            }
+            if is_full_tenant_v3 {
+                if let Some(summary) = Self::summarize_full_tenant_in_map(&guard, &uid, &peer_id) {
+                    self.fanout_tenant_presence_in_lock(
+                        &guard,
+                        &uid,
+                        &summary.peer_id,
+                        &summary.machine_id,
+                        &summary.role,
+                        summary.rpc_entities,
+                        true,
+                        &mut to_kick,
+                    );
+                }
+            }
+        }
+        for kid in to_kick {
+            self.social.kick_conn_id(kid).await;
+        }
+        Ok(())
     }
 
     pub async fn unregister_tenant_conn(&self, conn_id: u64) {
         self.conns.write().await.remove(&conn_id);
     }
 
-    pub async fn update_tenant_subscriptions(
+    /// Atomically unregisters `conn_id` and broadcasts the resulting `full_tenant` `0x08 PEER_PRESENCE`
+    /// while still holding the `conns` write lock (strictly filtering `scope == "full_tenant"`).
+    pub async fn unregister_tenant_conn_and_broadcast_presence(&self, conn_id: u64) {
+        let mut to_kick = Vec::new();
+        {
+            let mut guard = self.conns.write().await;
+            let Some((uid_key, peer_id_key)) = guard
+                .get(&conn_id)
+                .map(|c| (c.uid.clone(), c.peer_id.clone()))
+            else {
+                return;
+            };
+            let before = Self::summarize_full_tenant_in_map(&guard, &uid_key, &peer_id_key);
+            let Some(removed) = guard.remove(&conn_id) else {
+                return;
+            };
+            if removed.is_tenant_v3 && removed.scope == "full_tenant" {
+                let after = Self::summarize_full_tenant_in_map(&guard, &removed.uid, &removed.peer_id);
+                match (before, after) {
+                    (Some(prev), Some(next)) if prev != next => {
+                        self.fanout_tenant_presence_in_lock(
+                            &guard,
+                            &removed.uid,
+                            &next.peer_id,
+                            &next.machine_id,
+                            &next.role,
+                            next.rpc_entities,
+                            true,
+                            &mut to_kick,
+                        );
+                    }
+                    (Some(prev), None) => {
+                        self.fanout_tenant_presence_in_lock(
+                            &guard,
+                            &removed.uid,
+                            &prev.peer_id,
+                            &prev.machine_id,
+                            &prev.role,
+                            prev.rpc_entities,
+                            false,
+                            &mut to_kick,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for kid in to_kick {
+            self.social.kick_conn_id(kid).await;
+        }
+    }
+
+    /// Lists online peers strictly within the same `full_tenant` UID (zero cross-tenant leakage).
+    /// All returned `rpc_entities` are unprefixed logical names (`L_catlink_rpc`, `L_catlink_rpc:<m>`).
+    pub async fn list_online_tenant_peer_summaries(&self, tenant_uid: &str) -> Vec<OnlinePeerSummary> {
+        let guard = self.conns.read().await;
+        Self::list_full_tenant_summaries_in_map(&guard, tenant_uid)
+    }
+
+    pub async fn get_online_tenant_peer_summary(
+        &self,
+        tenant_uid: &str,
+        peer_id: &str,
+    ) -> Option<OnlinePeerSummary> {
+        let guard = self.conns.read().await;
+        Self::summarize_full_tenant_in_map(&guard, tenant_uid, peer_id)
+    }
+
+    /// Atomically updates a tenant connection's private subscriptions and, if its `full_tenant`
+    /// `rpc_entities` changed, broadcasts the updated `0x08 PEER_PRESENCE` under the same write lock.
+    pub async fn update_tenant_subscriptions_and_broadcast_presence(
         &self,
         conn_id: u64,
         uid: &str,
         add: &[String],
         remove: &[String],
     ) -> (Vec<String>, Vec<crate::social_protocol::RejectedSubscription>) {
-        let mut guard = self.conns.write().await;
-        let Some(conn) = guard.get_mut(&conn_id) else {
-            return (Vec::new(), Vec::new());
+        let mut to_kick = Vec::new();
+        let (subs, rejected) = {
+            let mut guard = self.conns.write().await;
+            let (before_rpc, after_rpc, peer_id, is_full_tenant_v3, subs, rejected) = {
+                let Some(conn) = guard.get_mut(&conn_id) else {
+                    return (Vec::new(), Vec::new());
+                };
+                if conn.uid != uid {
+                    return (Vec::new(), Vec::new());
+                }
+                let before_rpc = extract_rpc_entities(&conn.subscribed_tenant_entities);
+                let mut rejected = Vec::new();
+                for r in remove {
+                    conn.subscribed_tenant_entities.remove(r);
+                }
+                for a in add {
+                    if conn.scope != "full_tenant" {
+                        rejected.push(crate::social_protocol::RejectedSubscription {
+                            entity: a.clone(),
+                            code: "NAMESPACE_FORBIDDEN".to_string(),
+                        });
+                        continue;
+                    }
+                    if !is_valid_tenant_private_entity(a) {
+                        rejected.push(crate::social_protocol::RejectedSubscription {
+                            entity: a.clone(),
+                            code: "DOMAIN_FIELD_INVALID".to_string(),
+                        });
+                        continue;
+                    }
+                    if !conn.subscribed_tenant_entities.contains(a)
+                        && conn.subscribed_tenant_entities.len() >= MAX_TENANT_SUBSCRIPTIONS
+                    {
+                        rejected.push(crate::social_protocol::RejectedSubscription {
+                            entity: a.clone(),
+                            code: "SUBSCRIPTION_LIMIT_EXCEEDED".to_string(),
+                        });
+                        continue;
+                    }
+                    conn.subscribed_tenant_entities.insert(a.clone());
+                }
+                let after_rpc = extract_rpc_entities(&conn.subscribed_tenant_entities);
+                let peer_id = conn.peer_id.clone();
+                let is_full = conn.is_tenant_v3 && conn.scope == "full_tenant";
+                let subs: Vec<String> = conn.subscribed_tenant_entities.iter().cloned().collect();
+                (before_rpc, after_rpc, peer_id, is_full, subs, rejected)
+            };
+
+            if is_full_tenant_v3 && after_rpc != before_rpc {
+                if let Some(summary) = Self::summarize_full_tenant_in_map(&guard, uid, &peer_id) {
+                    self.fanout_tenant_presence_in_lock(
+                        &guard,
+                        uid,
+                        &summary.peer_id,
+                        &summary.machine_id,
+                        &summary.role,
+                        summary.rpc_entities,
+                        true,
+                        &mut to_kick,
+                    );
+                }
+            }
+            (subs, rejected)
         };
-        if conn.uid != uid {
-            return (Vec::new(), Vec::new());
+        for kid in to_kick {
+            self.social.kick_conn_id(kid).await;
         }
-        let mut rejected = Vec::new();
-        for r in remove {
-            conn.subscribed_tenant_entities.remove(r);
-        }
-        for a in add {
-            if conn.scope != "full_tenant" {
-                rejected.push(crate::social_protocol::RejectedSubscription {
-                    entity: a.clone(),
-                    code: "NAMESPACE_FORBIDDEN".to_string(),
-                });
-                continue;
-            }
-            if !is_valid_tenant_private_entity(a) {
-                rejected.push(crate::social_protocol::RejectedSubscription {
-                    entity: a.clone(),
-                    code: "DOMAIN_FIELD_INVALID".to_string(),
-                });
-                continue;
-            }
-            conn.subscribed_tenant_entities.insert(a.clone());
-        }
-        (conn.subscribed_tenant_entities.iter().cloned().collect(), rejected)
+        (subs, rejected)
     }
 
     async fn send_frame_to_target(
@@ -1063,20 +1404,24 @@ impl DomainService {
         }
     }
 
-    /// Broadcasts PEER_PRESENCE strictly within the same tenant uid (zero cross-tenant visibility!).
+    /// Broadcasts PEER_PRESENCE strictly within the same full_tenant uid (zero cross-tenant or chat_only visibility!).
     pub async fn broadcast_tenant_presence(
         &self,
         tenant_uid: &str,
         peer_id: &str,
-        platform: &str,
+        machine_id: &str,
+        role: &str,
+        rpc_entities: Vec<String>,
         online: bool,
     ) {
         let Ok(frame) = encode_json_frame(
             FRAME_PEER_PRESENCE,
             &PeerPresence {
                 peer_id: peer_id.to_string(),
-                machine_id: platform.to_string(),
+                machine_id: machine_id.to_string(),
                 online,
+                role: role.to_string(),
+                rpc_entities: Some(rpc_entities),
                 observed_at_ms: now_ms(),
             },
         ) else {
@@ -1086,12 +1431,81 @@ impl DomainService {
             let guard = self.conns.read().await;
             guard
                 .values()
-                .filter(|c| c.uid == tenant_uid && c.is_tenant_v3 && c.peer_id != peer_id)
+                .filter(|c| {
+                    c.uid == tenant_uid
+                        && c.is_tenant_v3
+                        && c.scope == "full_tenant"
+                        && c.peer_id != peer_id
+                })
                 .map(|c| (c.conn_id, c.is_owner_dual, c.tx.clone(), Arc::clone(&c.queued_bytes)))
                 .collect()
         };
         for (cid, is_owner, tx, qb) in targets {
             self.send_frame_to_target(cid, is_owner, &tx, &qb, frame.clone()).await;
+        }
+    }
+
+    /// Updates active connections' scope/allow_remote_relay and, if downgraded from `full_tenant`
+    /// to `chat_only`, strips tenant subscriptions and atomically notifies sibling connections
+    /// inside the same write-lock critical section.
+    async fn update_live_tenant_scope(
+        &self,
+        target_uid: &str,
+        new_scope: &str,
+        new_allow_remote: bool,
+    ) {
+        let mut to_kick = Vec::new();
+        {
+            let mut guard = self.conns.write().await;
+            let mut downgraded_peers: BTreeMap<String, (String, String)> = BTreeMap::new();
+            let mut target_conn_ids: Vec<u64> = Vec::new();
+            for c in guard.values_mut() {
+                if c.uid != target_uid {
+                    continue;
+                }
+                let was_full = c.is_tenant_v3 && c.scope == "full_tenant";
+                if was_full && new_scope != "full_tenant" {
+                    let had_rpc = !extract_rpc_entities(&c.subscribed_tenant_entities).is_empty();
+                    if had_rpc {
+                        downgraded_peers.insert(
+                            c.peer_id.clone(),
+                            (c.machine_id.clone(), c.role.clone()),
+                        );
+                    }
+                    target_conn_ids.push(c.conn_id);
+                }
+                c.scope = new_scope.to_string();
+                c.allow_remote_relay = new_allow_remote;
+                if new_scope != "full_tenant" {
+                    c.subscribed_tenant_entities.clear();
+                }
+            }
+            for (peer_id, (machine_id, role)) in downgraded_peers {
+                let Ok(frame) = encode_json_frame(
+                    FRAME_PEER_PRESENCE,
+                    &PeerPresence {
+                        peer_id,
+                        machine_id,
+                        online: false,
+                        role,
+                        rpc_entities: Some(Vec::new()),
+                        observed_at_ms: now_ms(),
+                    },
+                ) else {
+                    continue;
+                };
+                for cid in &target_conn_ids {
+                    if let Some(c) = guard.get(cid) {
+                        let (_, kick_opt) = self.try_send_frame_in_lock(c, frame.clone());
+                        if let Some(kid) = kick_opt {
+                            to_kick.push(kid);
+                        }
+                    }
+                }
+            }
+        }
+        for kid in to_kick {
+            self.social.kick_conn_id(kid).await;
         }
     }
 
@@ -1858,19 +2272,9 @@ impl DomainService {
                         now,
                     );
                 }
-                // Update active connections' scope immediately (strip tenant subs if downgraded to chat_only!)
-                {
-                    let mut guard = self.conns.write().await;
-                    for c in guard.values_mut() {
-                        if c.uid == target_uid {
-                            c.scope = eff.scope.clone();
-                            c.allow_remote_relay = eff.allow_remote_relay;
-                            if eff.scope != "full_tenant" {
-                                c.subscribed_tenant_entities.clear();
-                            }
-                        }
-                    }
-                }
+                // Update active connections' scope immediately (strip tenant subs & revoke presence if downgraded!)
+                self.update_live_tenant_scope(target_uid, &eff.scope, eff.allow_remote_relay)
+                    .await;
                 if let Ok(new_grant) = self.sign_grant_for_tenant(&cur_topo, &eff, now) {
                     self.push_domain_event_to_uid(
                         target_uid,
@@ -2595,18 +2999,8 @@ impl DomainService {
                         Some(eff.quota_bytes),
                         now,
                     );
-                    {
-                        let mut guard = self.conns.write().await;
-                        for c in guard.values_mut() {
-                            if c.uid == eff.uid {
-                                c.scope = eff.scope.clone();
-                                c.allow_remote_relay = eff.allow_remote_relay;
-                                if eff.scope != "full_tenant" {
-                                    c.subscribed_tenant_entities.clear();
-                                }
-                            }
-                        }
-                    }
+                    self.update_live_tenant_scope(&eff.uid, &eff.scope, eff.allow_remote_relay)
+                        .await;
                     if let Ok(Some(topo)) = self.storage.get_domain_topology() {
                         if let Ok(new_grant) = self.sign_grant_for_tenant(&topo, &eff, now) {
                             self.push_domain_event_to_uid(
@@ -2735,16 +3129,8 @@ impl DomainService {
                     Some(eff.quota_bytes),
                     now,
                 );
-                let mut guard = self.conns.write().await;
-                for c in guard.values_mut() {
-                    if c.uid == eff.uid {
-                        c.scope = eff.scope.clone();
-                        c.allow_remote_relay = eff.allow_remote_relay;
-                        if eff.scope != "full_tenant" {
-                            c.subscribed_tenant_entities.clear();
-                        }
-                    }
-                }
+                self.update_live_tenant_scope(&eff.uid, &eff.scope, eff.allow_remote_relay)
+                    .await;
             }
         }
         for (did, dpk) in revoked_dels {

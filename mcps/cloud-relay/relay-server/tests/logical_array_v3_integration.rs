@@ -2021,6 +2021,7 @@ async fn v3_mixed_rolling_window_sh_v3_hz_v2_pending_repl_catchup() {
                                 signature_hmac: String::new(),
                             },
                             server_time_ms: now_ms(),
+                            online_peers: Vec::new(),
                         };
                         let _ = tls.write_all(&encode_json_frame(FRAME_AUTH_OK, &aok).unwrap()).await;
                         let _ = tls.flush().await;
@@ -2403,7 +2404,7 @@ async fn v3_three_db_64_concurrent_guests_cap_and_stability() {
 /// 3) Active connections sending periodic `FRAME_PING` survive indefinitely beyond `v2_idle_timeout_ms`.
 #[tokio::test]
 async fn v3_owner_dual_exempt_from_6_limit_and_idle_timeout_reclaims_half_open() {
-    let node_a = TestNode::start_with_idle_timeout("node-idle-reap", false, 550).await;
+    let node_a = TestNode::start_with_idle_timeout("node-idle-reap", false, 1200).await;
     let root = DomainRoot::new(0xF9);
     let topo = root.sign_topology(1, &[&node_a], vec![], vec![], vec![]);
     let owner_seed = [0x91u8; 32];
@@ -2472,9 +2473,9 @@ async fn v3_owner_dual_exempt_from_6_limit_and_idle_timeout_reclaims_half_open()
         String::from_utf8_lossy(&mpayload)
     );
 
-    // 2. Active connection with periodic PING survives > 900ms (> 550ms idle timeout)
+    // 2. Active connection with periodic PING survives > 1600ms (> 1200ms idle timeout)
     for seq in 1..=5u64 {
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        tokio::time::sleep(Duration::from_millis(320)).await;
         owner_mobile
             .send_json(
                 FRAME_PING,
@@ -2576,8 +2577,8 @@ async fn v3_owner_dual_exempt_from_6_limit_and_idle_timeout_reclaims_half_open()
         .expect_err("7th guest conn must hit UID_CONN_LIMIT while 6 are open");
     assert_eq!(err7.code, "UID_CONN_LIMIT");
 
-    // Keep all 6 half-open client sockets held open WITHOUT closing or sending PING, wait past 550ms idle timeout
-    tokio::time::sleep(Duration::from_millis(850)).await;
+    // Keep all 6 half-open client sockets held open WITHOUT closing or sending PING, wait past 1200ms idle timeout
+    tokio::time::sleep(Duration::from_millis(1500)).await;
 
     // Now server MUST have reaped all 6 silent half-open connections; 7th connects immediately!
     let mut g7_ok = V2Client::connect(&node_a).await;
@@ -2605,5 +2606,603 @@ async fn v3_owner_dual_exempt_from_6_limit_and_idle_timeout_reclaims_half_open()
     drop(half_open_conns);
     drop(g7_ok);
     drop(owner_mobile);
+    node_a.stop().await;
+}
+
+#[tokio::test]
+async fn v31_online_peers_presence_reconnect_guard_and_tenant_isolation() {
+    use cat_relay_server::protocol::{PeerPresence, FRAME_PEER_PRESENCE};
+    use cat_relay_server::social_protocol::{
+        SubscriptionsUpdateAck, SubscriptionsUpdateReq, FRAME_SUBSCRIPTIONS_ACK,
+        FRAME_SUBSCRIPTIONS_UPDATE,
+    };
+
+    let node_a = TestNode::start("node-v31-a", true).await;
+    let root = DomainRoot::new(0x91);
+    let owner = TestAccount::new(0x92, "owner_dev", "DevPC", "windows");
+    let owner_train = TestAccount::new(0x92, "owner_train", "TrainPC", "windows");
+    let owner_phone = TestAccount::new(0x92, "owner_phone", "RedMagic", "android");
+    let alice_pc = TestAccount::new(0x93, "alice_pc", "AlicePC", "windows");
+    let alice_phone = TestAccount::new(0x93, "alice_phone", "AlicePhone", "android");
+    let bob_chat = TestAccount::new(0x94, "bob_phone", "BobPhone", "android");
+
+    let send_owner_dual_custom = |client: &mut V2Client,
+                                  acct: &TestAccount,
+                                  peer_id: &str,
+                                  machine_id: &str,
+                                  role: &str,
+                                  subs: Vec<String>| {
+        let ts = now_ms();
+        let cluster_payload = format!(
+            "CAT-AUTH-V2-CLUSTER|{}|{peer_id}|{machine_id}|{role}|{ts}",
+            client.hello.challenge
+        );
+        let cluster_hmac = hmac_sha256_hex(SECRET.as_bytes(), cluster_payload.as_bytes());
+        ClientAuthV2 {
+            protocol: PROTOCOL_VERSION_V2.to_string(),
+            auth_mode: "owner_dual_v2".to_string(),
+            timestamp_ms: ts,
+            device_cert: acct.device_cert.clone(),
+            device_sig_hex: acct.sign_user_auth(&client.hello.challenge, ts),
+            admission_card_b64: None,
+            account_cert: None,
+            device_enroll_token: None,
+            recovery_enroll: false,
+            recovery_sig_hex: None,
+            subscribed_entities: subs,
+            auto_subscribe_authorized: true,
+            peer_id: peer_id.to_string(),
+            machine_id: machine_id.to_string(),
+            role: role.to_string(),
+            cluster_hmac: Some(cluster_hmac),
+            known_epoch: 0,
+            access_tokens: Default::default(),
+            auth_sig_version: None,
+            domain_id: None,
+            access_pass_a1: None,
+            tenant_grant_cert: None,
+            operator_delegation_cert: None,
+        }
+    };
+
+    // 1. Owner Dev + Training connect with explicit RPC subscriptions; ServerHelloV2 advertises presence_online_peers_v1
+    let mut c_dev = V2Client::connect(&node_a).await;
+    assert!(
+        c_dev.hello.capabilities.iter().any(|c| c == "presence_online_peers_v1"),
+        "ServerHelloV2 must advertise presence_online_peers_v1"
+    );
+    let dev_auth = send_owner_dual_custom(
+        &mut c_dev,
+        &owner,
+        "P_development_catlink_bridge",
+        "development",
+        "machine",
+        vec![
+            "P_owner".into(),
+            "L_catlink_rpc".into(),
+            "L_catlink_rpc:development".into(),
+        ],
+    );
+    c_dev.send_json(FRAME_CLIENT_AUTH, &dev_auth).await;
+    let (ft, p) = c_dev.recv_frame().await.unwrap();
+    assert_eq!(ft, FRAME_AUTH_OK);
+    let dev_ok: AuthOkV2 = serde_json::from_slice(&p).unwrap();
+    assert!(dev_ok
+        .online_peers
+        .iter()
+        .any(|x| x.peer_id == "P_development_catlink_bridge"
+            && x.machine_id == "development"
+            && x.rpc_entities == vec!["L_catlink_rpc", "L_catlink_rpc:development"]));
+
+    // Initialize domain so tenant_ed25519_v3 works
+    let topo = root.sign_topology(1, &[&node_a], vec![], vec![], vec![]);
+    let init_res = c_dev
+        .domain_ctl(
+            "init_domain",
+            sign_domain_ctl_params(
+                &root.domain_id,
+                &node_a.node_id,
+                "init_domain",
+                &root.seed,
+                None,
+                json!({ "domain_topology": topo }),
+            ),
+        )
+        .await;
+    assert!(init_res.ok, "init_domain failed: {:?}", init_res.error_message);
+
+    let mut c_train = V2Client::connect(&node_a).await;
+    let train_auth = send_owner_dual_custom(
+        &mut c_train,
+        &owner_train,
+        "P_training_catlink_bridge",
+        "training",
+        "machine",
+        vec!["P_owner".into(), "L_catlink_rpc:training".into()],
+    );
+    c_train.send_json(FRAME_CLIENT_AUTH, &train_auth).await;
+    let (ft, p) = c_train.recv_frame().await.unwrap();
+    assert_eq!(ft, FRAME_AUTH_OK);
+    let train_ok: AuthOkV2 = serde_json::from_slice(&p).unwrap();
+    assert!(train_ok.online_peers.iter().any(|x| x.machine_id == "development"));
+    assert!(train_ok.online_peers.iter().any(|x| x.machine_id == "training"));
+
+    // 2. Cold-start Owner Mobile receives BOTH Dev & Training immediately in 0x03 AUTH_OK.online_peers
+    let mut c_phone = V2Client::connect(&node_a).await;
+    let phone_auth = send_owner_dual_custom(
+        &mut c_phone,
+        &owner_phone,
+        "P_mobile_owner",
+        "redmagic",
+        "owner_app",
+        vec!["P_owner".into()],
+    );
+    c_phone.send_json(FRAME_CLIENT_AUTH, &phone_auth).await;
+    let (ft, p) = c_phone.recv_frame().await.unwrap();
+    assert_eq!(ft, FRAME_AUTH_OK);
+    let phone_ok: AuthOkV2 = serde_json::from_slice(&p).unwrap();
+    let dev_p = phone_ok
+        .online_peers
+        .iter()
+        .find(|x| x.peer_id == "P_development_catlink_bridge")
+        .expect("dev must be in cold-start online_peers");
+    assert_eq!(dev_p.role, "machine");
+    assert_eq!(dev_p.rpc_entities, vec!["L_catlink_rpc", "L_catlink_rpc:development"]);
+    let train_p = phone_ok
+        .online_peers
+        .iter()
+        .find(|x| x.peer_id == "P_training_catlink_bridge")
+        .expect("training must be in cold-start online_peers");
+    assert_eq!(train_p.rpc_entities, vec!["L_catlink_rpc:training"]);
+
+    // 3. Reconnect-overlap guard on owner_dual_v2: 2nd socket with SAME peer_id closes -> NO false online:false!
+    let mut c_train_dup = V2Client::connect(&node_a).await;
+    let train_dup_auth = send_owner_dual_custom(
+        &mut c_train_dup,
+        &owner_train,
+        "P_training_catlink_bridge",
+        "training",
+        "machine",
+        vec!["P_owner".into(), "L_catlink_rpc:training".into()],
+    );
+    c_train_dup.send_json(FRAME_CLIENT_AUTH, &train_dup_auth).await;
+    let (ft, _) = c_train_dup.recv_frame().await.unwrap();
+    assert_eq!(ft, FRAME_AUTH_OK);
+    // Drain any queued online presence frames on phone
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(80), c_phone.recv_frame()).await {}
+    drop(c_train_dup);
+    // Wait briefly and verify NO offline event arrives while c_train is still open
+    while let Ok(Some((ft, payload))) =
+        tokio::time::timeout(Duration::from_millis(200), c_phone.recv_frame()).await
+    {
+        if ft == FRAME_PEER_PRESENCE {
+            let pp: PeerPresence = serde_json::from_slice(&payload).unwrap();
+            assert!(
+                !(pp.peer_id == "P_training_catlink_bridge" && !pp.online),
+                "overlapping socket close must NEVER emit online:false"
+            );
+        }
+    }
+
+    // Closing the LAST training socket MUST emit online:false with role + rpc_entities
+    drop(c_train);
+    let mut saw_train_off = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some((ft, payload))) =
+            tokio::time::timeout(Duration::from_millis(300), c_phone.recv_frame()).await
+        {
+            if ft == FRAME_PEER_PRESENCE {
+                let pp: PeerPresence = serde_json::from_slice(&payload).unwrap();
+                if pp.peer_id == "P_training_catlink_bridge" && !pp.online {
+                    assert_eq!(pp.machine_id, "training");
+                    assert_eq!(pp.role, "machine");
+                    assert_eq!(
+                        pp.rpc_entities.as_deref(),
+                        Some(["L_catlink_rpc:training".to_string()].as_slice())
+                    );
+                    saw_train_off = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_train_off, "closing last training socket must broadcast 0x08 offline with role & rpc_entities");
+
+    // 4. tenant_ed25519_v3 (full_tenant) isolation + unprefixed logical rpc_entities + machine_id/role + 0x52 live refresh
+    let now_s = (now_ms() / 1000) as u32;
+    let pass_full_id = "22223333444455556666777788889999";
+    let a1_full = root.encode_a1_pass(
+        &root.seed,
+        None,
+        pass_full_id,
+        now_s - 5,
+        now_s + 3600,
+        2,
+        64,
+        true,
+        None,
+        "alice-full",
+        "Stardust",
+        &[&node_a],
+    );
+    let pass_chat_id = "33334444555566667777888899990000";
+    let a1_chat = root.encode_a1_pass(
+        &root.seed,
+        None,
+        pass_chat_id,
+        now_s - 5,
+        now_s + 3600,
+        1,
+        64,
+        false,
+        None,
+        "bob-chat",
+        "Stardust",
+        &[&node_a],
+    );
+
+    let mut c_alice_pc = V2Client::connect(&node_a).await;
+    let ts_a = now_ms();
+    let alice_pc_auth = ClientAuthV2 {
+        protocol: PROTOCOL_VERSION_V2.to_string(),
+        auth_mode: "tenant_ed25519_v3".to_string(),
+        timestamp_ms: ts_a,
+        device_cert: alice_pc.device_cert.clone(),
+        device_sig_hex: alice_pc.sign_tenant_auth_v3(
+            &c_alice_pc.hello.challenge,
+            &node_a,
+            &root.domain_id,
+            &format!("ap_{pass_full_id}"),
+            None,
+            ts_a,
+        ),
+        admission_card_b64: None,
+        account_cert: None,
+        device_enroll_token: None,
+        recovery_enroll: false,
+        recovery_sig_hex: None,
+        subscribed_entities: vec![
+            "P_owner".into(),
+            "L_catlink_rpc".into(),
+            "L_catlink_rpc:alice-workstation".into(),
+        ],
+        auto_subscribe_authorized: true,
+        peer_id: String::new(),
+        machine_id: "alice-workstation".into(),
+        role: "machine".into(),
+        cluster_hmac: None,
+        known_epoch: 0,
+        access_tokens: Default::default(),
+        auth_sig_version: Some(3),
+        domain_id: Some(root.domain_id.clone()),
+        access_pass_a1: Some(a1_full),
+        tenant_grant_cert: None,
+        operator_delegation_cert: None,
+    };
+    c_alice_pc.send_json(FRAME_CLIENT_AUTH, &alice_pc_auth).await;
+    let (ft, p) = c_alice_pc.recv_frame().await.unwrap();
+    assert_eq!(ft, FRAME_AUTH_OK, "alice_pc auth failed: {}", String::from_utf8_lossy(&p));
+    let alice_pc_ok: AuthOkV2 = serde_json::from_slice(&p).unwrap();
+    let alice_grant = alice_pc_ok.domain_context.unwrap().tenant_grant_cert.unwrap();
+    // Alice MUST NOT see owner machines!
+    assert!(
+        !alice_pc_ok.online_peers.iter().any(|x| x.machine_id == "development"),
+        "tenant must NEVER see owner machines in online_peers"
+    );
+
+    // Alice's second device (mobile) joins via recovery_enroll + TenantGrantCert
+    let mut c_alice_phone = V2Client::connect(&node_a).await;
+    let alice_phone_ok = c_alice_phone
+        .try_auth_tenant_v3(
+            &node_a,
+            &alice_phone,
+            &root.domain_id,
+            None,
+            &alice_grant.grant_id,
+            Some(alice_grant.clone()),
+            None,
+            true,
+            None,
+            vec!["P_owner".into()],
+        )
+        .await
+        .expect("alice_phone auth failed");
+    let expected_alice_pc_peer = format!("{}:{}", alice_pc.id.uid, alice_pc.device_id);
+    let found_alice_pc = alice_phone_ok
+        .online_peers
+        .iter()
+        .find(|x| x.peer_id == expected_alice_pc_peer)
+        .expect("alice_phone must see alice_pc in cold-start online_peers");
+    assert_eq!(found_alice_pc.machine_id, "alice-workstation");
+    assert_eq!(found_alice_pc.role, "machine");
+    assert_eq!(
+        found_alice_pc.rpc_entities,
+        vec!["L_catlink_rpc", "L_catlink_rpc:alice-workstation"]
+    );
+    assert!(
+        found_alice_pc.rpc_entities.iter().all(|e| !e.starts_with("t:")),
+        "tenant rpc_entities must be unprefixed logical names"
+    );
+    assert!(
+        !alice_phone_ok.online_peers.iter().any(|x| x.machine_id == "development"),
+        "alice_phone must never see owner machines"
+    );
+
+    // 0x52 SUBSCRIPTIONS_UPDATE removing L_catlink_rpc on alice_pc broadcasts refreshed 0x08 to alice_phone
+    c_alice_pc
+        .send_json(
+            FRAME_SUBSCRIPTIONS_UPDATE,
+            &SubscriptionsUpdateReq {
+                req_id: "sub_upd_1".into(),
+                add: vec![],
+                remove: vec!["L_catlink_rpc".into()],
+            },
+        )
+        .await;
+    let sub_ack: SubscriptionsUpdateAck = loop {
+        let (ft_ack, p_ack) = c_alice_pc.recv_frame().await.unwrap();
+        if ft_ack == FRAME_SUBSCRIPTIONS_ACK {
+            break serde_json::from_slice(&p_ack).unwrap();
+        }
+    };
+    assert_eq!(sub_ack.req_id, "sub_upd_1");
+
+    let mut saw_sub_refresh = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Some((ft, payload))) =
+            tokio::time::timeout(Duration::from_millis(300), c_alice_phone.recv_frame()).await
+        {
+            if ft == FRAME_PEER_PRESENCE {
+                let pp: PeerPresence = serde_json::from_slice(&payload).unwrap();
+                if pp.peer_id == expected_alice_pc_peer
+                    && pp.online
+                    && pp.rpc_entities.as_deref()
+                        == Some(["L_catlink_rpc:alice-workstation".to_string()].as_slice())
+                {
+                    assert_eq!(pp.machine_id, "alice-workstation");
+                    assert_eq!(pp.role, "machine");
+                    saw_sub_refresh = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_sub_refresh, "0x52 subscription change on tenant must push refreshed 0x08 rpc_entities");
+
+    // 4b. Clearing ALL L_catlink_rpc* via 0x52 MUST explicitly emit rpc_entities: Some([]) (never omit key!)
+    c_alice_pc
+        .send_json(
+            FRAME_SUBSCRIPTIONS_UPDATE,
+            &SubscriptionsUpdateReq {
+                req_id: "sub_clear_rpc".into(),
+                add: vec![],
+                remove: vec!["L_catlink_rpc:alice-workstation".into()],
+            },
+        )
+        .await;
+    let _ = loop {
+        let (ft_ack, p_ack) = c_alice_pc.recv_frame().await.unwrap();
+        if ft_ack == FRAME_SUBSCRIPTIONS_ACK {
+            break serde_json::from_slice::<SubscriptionsUpdateAck>(&p_ack).unwrap();
+        }
+    };
+    let mut saw_empty_rpc_explicit = false;
+    let deadline_empty = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline_empty {
+        if let Ok(Some((ft, payload))) =
+            tokio::time::timeout(Duration::from_millis(300), c_alice_phone.recv_frame()).await
+        {
+            if ft == FRAME_PEER_PRESENCE {
+                let raw_json: Value = serde_json::from_slice(&payload).unwrap();
+                if raw_json.get("peer_id").and_then(|v| v.as_str()) == Some(expected_alice_pc_peer.as_str())
+                    && raw_json.get("online").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    // Key "rpc_entities" MUST be present as explicit empty array []!
+                    assert_eq!(raw_json.get("rpc_entities"), Some(&json!([])));
+                    saw_empty_rpc_explicit = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_empty_rpc_explicit, "clearing all RPC entities must explicitly serialize rpc_entities:[]");
+
+    // 4c. 0x52 subscription cap (> 64 entities) MUST reject excess with SUBSCRIPTION_LIMIT_EXCEEDED
+    let flood_ents: Vec<String> = (0..70).map(|i| format!("L_catlink_rpc:m{i:03}")).collect();
+    c_alice_pc
+        .send_json(
+            FRAME_SUBSCRIPTIONS_UPDATE,
+            &SubscriptionsUpdateReq {
+                req_id: "sub_flood".into(),
+                add: flood_ents,
+                remove: vec![],
+            },
+        )
+        .await;
+    let flood_ack: SubscriptionsUpdateAck = loop {
+        let (ft_ack, p_ack) = c_alice_pc.recv_frame().await.unwrap();
+        if ft_ack == FRAME_SUBSCRIPTIONS_ACK {
+            break serde_json::from_slice(&p_ack).unwrap();
+        }
+    };
+    assert!(
+        flood_ack.rejected.iter().any(|r| r.code == "SUBSCRIPTION_LIMIT_EXCEEDED"),
+        "excess tenant subscriptions must be rejected with SUBSCRIPTION_LIMIT_EXCEEDED"
+    );
+
+    // 4d. Tenant reconnect-overlap guard: 2nd socket of alice_pc closes -> NO false online:false to alice_phone!
+    let mut c_alice_pc_dup = V2Client::connect(&node_a).await;
+    let _ = c_alice_pc_dup
+        .try_auth_tenant_v3(
+            &node_a,
+            &alice_pc,
+            &root.domain_id,
+            None,
+            &alice_grant.grant_id,
+            Some(alice_grant.clone()),
+            None,
+            false,
+            None,
+            vec!["P_owner".into(), "L_catlink_rpc:alice-workstation".into()],
+        )
+        .await
+        .expect("alice_pc dup auth failed");
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(80), c_alice_phone.recv_frame()).await {}
+    drop(c_alice_pc_dup);
+    while let Ok(Some((ft, payload))) =
+        tokio::time::timeout(Duration::from_millis(200), c_alice_phone.recv_frame()).await
+    {
+        if ft == FRAME_PEER_PRESENCE {
+            let pp: PeerPresence = serde_json::from_slice(&payload).unwrap();
+            assert!(
+                !(pp.peer_id == expected_alice_pc_peer && !pp.online),
+                "tenant overlapping socket close must NEVER emit false online:false"
+            );
+        }
+    }
+
+    // 4e. Second full_tenant (Carol) MUST NOT see Alice or Owner in online_peers!
+    let carol = TestAccount::new(0x95, "carol_pc", "CarolPC", "windows");
+    let pass_carol_id = "44445555666677778888999900001111";
+    let a1_carol = root.encode_a1_pass(
+        &root.seed,
+        None,
+        pass_carol_id,
+        now_s - 5,
+        now_s + 3600,
+        1,
+        64,
+        true,
+        None,
+        "carol-full",
+        "Stardust",
+        &[&node_a],
+    );
+    let mut c_carol = V2Client::connect(&node_a).await;
+    let carol_ok = c_carol
+        .try_auth_tenant_v3(
+            &node_a,
+            &carol,
+            &root.domain_id,
+            Some(a1_carol),
+            &format!("ap_{pass_carol_id}"),
+            None,
+            None,
+            false,
+            None,
+            vec!["P_owner".into(), "L_catlink_rpc:carol-pc".into()],
+        )
+        .await
+        .expect("carol full_tenant auth failed");
+    assert!(
+        carol_ok.online_peers.iter().all(|p| p.peer_id.starts_with(&format!("{}:", carol.id.uid))),
+        "Carol full_tenant must ONLY see her own UID peers, never Alice or Owner: {:?}",
+        carol_ok.online_peers
+    );
+    drop(c_carol);
+
+    // 4f. Malicious DeviceCert with control chars in platform MUST fail verify_device_cert
+    let bad_acct = TestAccount::new(0x96, "bad_dev", "Bad", "win\r\nInject");
+    assert!(
+        !cat_relay_server::social_crypto::verify_device_cert(&bad_acct.device_cert),
+        "DeviceCert with control characters in platform must be rejected"
+    );
+
+    // 5. chat_only tenant (Bob) MUST receive EMPTY online_peers (zero exposure of owner or Alice!)
+    let mut c_bob = V2Client::connect(&node_a).await;
+    let bob_ok = c_bob
+        .try_auth_tenant_v3(
+            &node_a,
+            &bob_chat,
+            &root.domain_id,
+            Some(a1_chat),
+            &format!("ap_{pass_chat_id}"),
+            None,
+            None,
+            false,
+            None,
+            vec![],
+        )
+        .await
+        .expect("bob chat_only auth failed");
+    assert!(
+        bob_ok.online_peers.is_empty(),
+        "chat_only tenant MUST NOT receive online_peers"
+    );
+
+    // 6. Legacy user_ed25519_v2 (external friend / non-owner-dual) MUST also receive EMPTY online_peers
+    // and MUST NEVER receive owner/tenant machine_id or L_catlink_rpc* in live 0x08 frames!
+    let mut c_bob_v2 = V2Client::connect(&node_a).await;
+    let ts_b = now_ms();
+    let bob_v2_auth = ClientAuthV2 {
+        protocol: PROTOCOL_VERSION_V2.to_string(),
+        auth_mode: "user_ed25519_v2".to_string(),
+        timestamp_ms: ts_b,
+        device_cert: bob_chat.device_cert.clone(),
+        device_sig_hex: bob_chat.sign_user_auth(&c_bob_v2.hello.challenge, ts_b),
+        admission_card_b64: None,
+        account_cert: None,
+        device_enroll_token: None,
+        recovery_enroll: false,
+        recovery_sig_hex: None,
+        subscribed_entities: vec![],
+        auto_subscribe_authorized: true,
+        peer_id: String::new(),
+        machine_id: String::new(),
+        role: String::new(),
+        cluster_hmac: None,
+        known_epoch: 0,
+        access_tokens: Default::default(),
+        auth_sig_version: None,
+        domain_id: None,
+        access_pass_a1: None,
+        tenant_grant_cert: None,
+        operator_delegation_cert: None,
+    };
+    c_bob_v2.send_json(FRAME_CLIENT_AUTH, &bob_v2_auth).await;
+    let (ft_b2, p_b2) = c_bob_v2.recv_frame().await.unwrap();
+    assert_eq!(ft_b2, FRAME_AUTH_OK, "bob user_ed25519_v2 auth failed: {}", String::from_utf8_lossy(&p_b2));
+    let bob_v2_ok: AuthOkV2 = serde_json::from_slice(&p_b2).unwrap();
+    assert!(
+        bob_v2_ok.online_peers.is_empty(),
+        "user_ed25519_v2 external friend MUST NEVER receive online_peers"
+    );
+
+    // Trigger live Alice 0x52 RPC subscription update + Owner PC disconnect while Bob (chat_only + user_ed25519_v2) is connected
+    c_alice_pc
+        .send_json(
+            FRAME_SUBSCRIPTIONS_UPDATE,
+            &SubscriptionsUpdateReq {
+                req_id: "sub_bob_iso".into(),
+                add: vec!["L_catlink_rpc:alice-secret-host".into()],
+                remove: vec![],
+            },
+        )
+        .await;
+    drop(c_dev);
+    for (label, client) in [("bob_chat", &mut c_bob), ("bob_v2", &mut c_bob_v2)] {
+        while let Ok(Some((ft, payload))) =
+            tokio::time::timeout(Duration::from_millis(160), client.recv_frame()).await
+        {
+            if ft == FRAME_PEER_PRESENCE {
+                let raw_txt = String::from_utf8_lossy(&payload);
+                assert!(
+                    !raw_txt.contains("L_catlink_rpc")
+                        && !raw_txt.contains("P_development_catlink_bridge")
+                        && !raw_txt.contains("alice-workstation")
+                        && !raw_txt.contains("alice-secret-host"),
+                    "{label} MUST NOT receive any owner/tenant RPC presence leak: {raw_txt}"
+                );
+            }
+        }
+    }
+
+    drop(c_bob_v2);
+    drop(c_bob);
+    drop(c_alice_phone);
+    drop(c_alice_pc);
+    drop(c_phone);
     node_a.stop().await;
 }

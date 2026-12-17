@@ -739,6 +739,20 @@ impl SocialService {
             .map(|c| (c.uid, c.device_id, c.peer_id))
     }
 
+    /// Atomically removes `conn_id` and returns whether another live social connection for the same
+    /// `(uid, peer_id)` still exists, preventing Make-Before-Break offline flaps toward external friends.
+    pub async fn unregister_social_conn_with_remaining(
+        &self,
+        conn_id: u64,
+    ) -> Option<(String, String, String, bool)> {
+        let mut guard = self.conns.write().await;
+        let removed = guard.remove(&conn_id)?;
+        let has_remaining = guard
+            .values()
+            .any(|c| c.uid == removed.uid && c.peer_id == removed.peer_id);
+        Some((removed.uid, removed.device_id, removed.peer_id, has_remaining))
+    }
+
     pub async fn check_range_sync_rate_limit(&self, conn_id: u64) -> bool {
         let mut guard = self.conns.write().await;
         let Some(conn) = guard.get_mut(&conn_id) else {
@@ -1894,6 +1908,8 @@ impl SocialService {
                 peer_id: peer_id.to_string(),
                 machine_id: platform.to_string(),
                 online,
+                role: String::new(),
+                rpc_entities: None,
                 observed_at_ms: now_ms(),
             },
         ) else {

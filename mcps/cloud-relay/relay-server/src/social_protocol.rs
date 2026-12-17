@@ -264,6 +264,8 @@ pub struct AuthOkV2 {
     pub limits: ServerLimitsV2,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_context: Option<crate::domain_protocol::DomainContextSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub online_peers: Vec<crate::protocol::OnlinePeerSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

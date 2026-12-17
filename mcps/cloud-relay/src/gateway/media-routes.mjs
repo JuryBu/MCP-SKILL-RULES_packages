@@ -357,7 +357,16 @@ export class CatLinkMediaRoutes {
       const released = this.#pool.releaseBundle({ bundleId, nodeId: dlRes.nodeId, namespace: bundleNamespace });
       return {
         status: 200,
-        body: { ok: true, data: { ...stored, bundle_released: released, source_node_id: dlRes.nodeId } },
+        body: {
+          ok: true,
+          data: {
+            ...stored,
+            bundle_released: released,
+            source_node_id: dlRes.nodeId,
+            handled_machine: this.#pool.machineId,
+            handled_peer: this.#pool.peerId,
+          },
+        },
       };
     } catch (err) {
       await fs.unlink(tmpPlainPath).catch(() => {});
@@ -680,7 +689,14 @@ export class CatLinkMediaRoutes {
           scope: uploadScope,
         });
       }
-      writeJson(res, 200, { ok: true, data: stored });
+      writeJson(res, 200, {
+        ok: true,
+        data: {
+          ...stored,
+          handled_machine: this.#pool.machineId,
+          handled_peer: this.#pool.peerId,
+        },
+      });
     } finally {
       this.#mediaStore.releaseUploadSlot();
     }

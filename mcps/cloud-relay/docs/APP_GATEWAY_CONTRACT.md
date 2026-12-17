@@ -211,7 +211,8 @@
 | `state_update` | `StateTrackView`（含 `stage_name`） | 任一消息的五段状态发生单调推进 |
 | `topology_updated` | `{ epoch, nodes, updated_at_ms }` | 集群热插拔 `ClusterManifest` 升级 |
 | `drain_notice` | `{ node_id, node_state, epoch, replacement_nodes }` | 某云节点进入 `DRAINING`/`IDLE` |
-| `peer_presence` | `{ nodeId, peer_id, machine_id, online, observed_at_ms }` | 对端机器或人类端上线/离线 |
+| `peer_presence` | `{ nodeId, peer_id, machine_id, online, role?, rpc_entities?, observed_at_ms }` | 单云节点报告对端机器或人类端上线/离线（v3.1.0+ 集群与 `full_tenant` 携带 `role`/`rpc_entities`） |
+| `machine_presence` | `{ machine_id, online, peers, online_machines, observed_at_ms }` | v3.1.0+ 跨云并集聚合的 RPC 机器上线/离线或同机 `rpc_entities` 变更事件（防单云闪断误报离线） |
 | `range_sync_complete` | `{ nodeId, pulledCount, pushedCount, statePulledCount, statePushedCount }` | 单节点双向范围指纹反哺对账完成 |
 | `owner_notification` | `CleanMessageView` | 收到发往主人收件箱（`owner:inbox`）的无归属系统提醒或全局通知（v1.2 起不再重复镜像已归属具体 `conv:...` 的私聊出站） |
 | `presence_update` | `{ entity_id, target_entity, phase, status, text, note, msg_id, last_msg_id, updated_at_ms }` | 实时对话状态反馈（`queued` / `thinking` / `typing` / `done_no_reply` / `offline` / `idle`） |
@@ -484,3 +485,17 @@
 - **`GET|POST /api/v1/messages`**：顶部拦截 `dm:*`/`room:*`，强制走 `dm_e2ee_v2` + `CBIN-V2` 并归一化 `is_self` / `origin_kind`；向外部好友发信携带 `context_refs` 必返 `400 CONTEXT_REF_NOT_ALLOWED_FOR_EXTERNAL`；`origin_kind` 为 AI/非真人时返 `403 AGENT_SEND_TO_FRIEND_FORBIDDEN`；`POST /api/v1/boards` 与 `/invite` 硬拒外部好友成员（`400 BOARD_EXTERNAL_MEMBER_FORBIDDEN`）。
 - **AI `@` 好友上下文（`context_refs[].kind = "friend"`）**：仅限 `human_owner` 引用活跃且未拉黑好友（已拉黑/已删返 `403 FRIEND_CONTEXT_FORBIDDEN`），输出不可截断坐标头 + 必闭合 `[UNTRUSTED_FRIEND_TRANSCRIPT_BEGIN/END]` 不可信数据围栏 + 最多 4 件 / 16 MiB 只读白名单附件。
 - **最小权限回环只读口与只读 CLI**：`GET /internal/social-context/:entityId?limit=20&before_ts=...` 仅限本机回环、**强制零 CORS 响应头**、使用与 `authToken`/`internalToken` 严格分离的独立 `socialReadToken`；配套本机零写命令工具 `src/catlink-social-read-cli.mjs`。
+
+---
+
+## 14. v3.1.0 增量扩展规范（多机活机顶班 Failover、跨云在线聚合与上线秒补投协同）
+
+- **跨云 RPC 在线聚合与 WS `machine_presence`**：
+  - `GET /api/v1/status` 与 WS `hello` 新增可选 `online_machines: string[]` 与 `online_peers: [{ peer_id, machine_id, role, rpc_entities }]`（`CloudPresenceTracker` 按云节点分桶并集聚合、始终保底包含本地 RPC 机器，抑制单云闪断误报离线，且自动兼容 v3.1/v3.0 混合滚动窗口）。
+  - WS 推送 `machine_presence`（同时完整保留既有 `peer_presence`），当机器跨云上下线或同机 `rpc_entities` 变更时触发，供桌面端与 LAN 客户端复用同一套 0ms 离线判定与上线秒补投 Outbox。
+- **CORS 附件同机粘滞头**：
+  - `Access-Control-Allow-Headers` 增补 `X-CatLink-Target-Machine`；新增 `Access-Control-Expose-Headers: X-CatLink-Handled-Machine, X-CatLink-Handled-Peer`；常规响应及 `POST /api/v1/files/upload`、`POST /api/v1/files/import-bundle` 响应头与 JSON 数据均附 `X-CatLink-Handled-Machine` / `X-CatLink-Handled-Peer`（`handled_machine` / `handled_peer`）。
+- **副机顶班 `POST /api/v1/conversations/:id/read` 防未读序号毒化**：
+  - 接受可选 `source_machine`、`read_until_ts_ms`、`read_msg_id`；当为跨机上报（`source_machine !== pool.machineId`）、省略 `read_cursor_seq` 或传入序号大于本机最大 cursor 时，改经 `resolveLocalCursorForReadSync` 按逻辑锚点折算本机序号，防止开发机高游标写入训练机永久清空未读计数。
+- **交流板 `uncertain` 核对去重透传**：
+  - `GET /api/v1/messages?target_entity=board:*` 在顶层与 `meta` 同时透传 `origin_client_post_id`，便于客户端核对无回执发帖幂等去重。

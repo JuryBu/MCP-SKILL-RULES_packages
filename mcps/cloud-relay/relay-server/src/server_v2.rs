@@ -16,12 +16,12 @@ use crate::domain_protocol::{
     is_valid_tenant_private_entity, DomainContextSummary, DomainControlReq, TenantBundleMeta,
     FRAME_DOMAIN_CONTROL, FRAME_DOMAIN_RESULT,
 };
-use crate::domain_service::TenantConnHandle;
+use crate::domain_service::{TenantConnHandle, MAX_TENANT_SUBSCRIPTIONS};
 use crate::protocol::{
-    decode_hybrid_payload, encode_hybrid_frame, encode_json_frame, now_ms, read_frame_with_limit,
-    AdminControl, AdminResult, BundleChunkHeader, BundleComplete, BundleDownloadReq,
-    BundleDownloadResHeader, BundleReleaseAck, BundleUploadInit, EnvelopeAck, ErrorFrame,
-    PingFrame, PongFrame, RangeSyncReq, RelayEnvelope, StateTrackUpdate,
+    decode_hybrid_payload, encode_hybrid_frame, encode_json_frame, now_ms,
+    read_frame_with_limit, AdminControl, AdminResult, BundleChunkHeader, BundleComplete,
+    BundleDownloadReq, BundleDownloadResHeader, BundleReleaseAck, BundleUploadInit, EnvelopeAck,
+    ErrorFrame, PingFrame, PongFrame, RangeSyncReq, RelayEnvelope, StateTrackUpdate,
     BUNDLE_CHUNK_BYTES, FRAME_ADMIN_CONTROL, FRAME_ADMIN_RESULT, FRAME_AUTH_OK, FRAME_BUNDLE_CHUNK,
     FRAME_BUNDLE_COMPLETE, FRAME_BUNDLE_DOWNLOAD_REQ, FRAME_BUNDLE_DOWNLOAD_RES,
     FRAME_BUNDLE_RELEASE_ACK, FRAME_BUNDLE_UPLOAD_INIT, FRAME_CLIENT_AUTH, FRAME_ENVELOPE_ACK,
@@ -53,6 +53,31 @@ impl Drop for ActiveDlGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+fn sanitize_presence_label(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn infer_machine_id_from_rpc_entities<'a, I>(entities: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    for ent in entities {
+        if let Some(rest) = ent.strip_prefix("L_catlink_rpc:") {
+            if let Some(m) = sanitize_presence_label(rest, 64) {
+                return Some(m);
+            }
+        }
+    }
+    None
 }
 
 struct V2Session {
@@ -169,6 +194,7 @@ pub async fn handle_v2_session(
         "rooms_v2_reserved".to_string(),
         "quota_ledger_v2".to_string(),
         "sub_hot_update".to_string(),
+        "presence_online_peers_v1".to_string(),
     ];
     if domain_initialized {
         caps.push("logical_array_v3".to_string());
@@ -406,6 +432,7 @@ pub async fn handle_v2_session(
         } else if authed_is_tenant_v3
             && authed_tenant_scope == "full_tenant"
             && is_valid_tenant_private_entity(ent)
+            && tenant_subs.len() < MAX_TENANT_SUBSCRIPTIONS
         {
             tenant_subs.insert(ent.clone());
         }
@@ -417,15 +444,15 @@ pub async fn handle_v2_session(
     let queued_bytes = Arc::new(AtomicUsize::new(0));
     let (kick_tx, mut kick_rx) = oneshot::channel::<()>();
 
-    let (tx, mut out_rx, owner_ctx) = if authed_is_owner_dual {
+    let owner_subs: Vec<String> = if authed_is_owner_dual {
         // OwnerDual: single TLS connection serves BOTH owner cluster & social namespace
-        let owner_subs: Vec<String> = auth
+        let subs: Vec<String> = auth
             .subscribed_entities
             .iter()
             .filter(|e| !is_social_entity(e))
             .cloned()
             .collect();
-        for ent in &owner_subs {
+        for ent in &subs {
             if authed_owner_role != "cloud_peer" {
                 let tok = auth.access_tokens.get(ent).map(|s| s.as_str());
                 if !state.cluster.check_entity_pin(ent, tok).await {
@@ -434,29 +461,14 @@ pub async fn handle_v2_session(
                 }
             }
         }
-        let (owner_conn_id, tx, rx) = state
-            .cluster
-            .register_peer(
-                authed_owner_peer_id.clone(),
-                authed_owner_machine_id.clone(),
-                authed_owner_role.clone(),
-                owner_subs,
-            )
-            .await;
-        let ctx = SessionContext {
-            conn_id: owner_conn_id,
-            peer_id: authed_owner_peer_id.clone(),
-            machine_id: authed_owner_machine_id.clone(),
-            role: authed_owner_role.clone(),
-            access_tokens: auth.access_tokens.clone(),
-            tx: tx.clone(),
-        };
-        (tx, rx, Some(ctx))
+        subs
     } else {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(128);
-        (tx, rx, None)
+        Vec::new()
     };
 
+    // Allocate channel and register social connection FIRST so failed social registration NEVER
+    // exposes a transient ghost peer in cluster.peers or domain.conns.
+    let (tx, mut out_rx) = mpsc::channel::<Vec<u8>>(if authed_is_owner_dual { 512 } else { 128 });
     let social_conn_id = match state
         .social
         .register_social_conn(
@@ -482,9 +494,6 @@ pub async fn handle_v2_session(
                 code,
                 msg
             );
-            if let Some(ref octx) = owner_ctx {
-                let _ = state.cluster.unregister_peer(octx.conn_id).await;
-            }
             send_v1_shutdown_error(&mut stream, &code, &msg).await;
             return;
         }
@@ -502,27 +511,133 @@ pub async fn handle_v2_session(
             (None, None)
         };
 
-    state
-        .domain
-        .register_tenant_conn(TenantConnHandle {
-            conn_id: social_conn_id,
-            uid: authed_uid.clone(),
-            device_id: authed_device_id.clone(),
-            peer_id: authed_social_peer_id.clone(),
-            is_owner_dual: authed_is_owner_dual,
-            is_tenant_v3: authed_is_tenant_v3,
-            scope: authed_tenant_scope,
-            allow_remote_relay: authed_tenant_allow_remote,
-            subscribed_tenant_entities: tenant_subs,
-            tx: tx.clone(),
-            queued_bytes: Arc::clone(&queued_bytes),
-            admin_role: authed_admin_role,
-            admin_permissions: authed_admin_perms,
-            admin_delegation_id: session_admin_delegation_id,
-            admin_delegation_exp_sec: session_admin_delegation_exp_sec,
-            device_ed25519_pk: authed_device_pk.clone(),
-        })
-        .await;
+    let safe_social_platform =
+        sanitize_presence_label(&authed_social_platform, 32).unwrap_or_else(|| "unknown".to_string());
+    let authed_tenant_machine_id = if authed_is_tenant_v3 {
+        sanitize_presence_label(&auth.machine_id, 64)
+            .or_else(|| infer_machine_id_from_rpc_entities(&tenant_subs))
+            .unwrap_or_else(|| safe_social_platform.clone())
+    } else if authed_is_owner_dual && !authed_owner_machine_id.is_empty() {
+        authed_owner_machine_id.clone()
+    } else {
+        safe_social_platform.clone()
+    };
+    let authed_tenant_role = if authed_is_tenant_v3 {
+        sanitize_presence_label(&auth.role, 32)
+            .filter(|r| r != "cloud_peer")
+            .unwrap_or_else(|| "tenant_device".to_string())
+    } else if authed_is_owner_dual && !authed_owner_role.is_empty() {
+        authed_owner_role.clone()
+    } else {
+        "user_device".to_string()
+    };
+
+    // Prepare 0x03 AUTH_OK v2 template BEFORE acquiring cluster/domain write lock so AUTH_OK is
+    // atomically enqueued ahead of any subsequent 0x08 PEER_PRESENCE frame in linearizable order.
+    let latest_manifest = state.cluster.current_manifest().await;
+    let latest_state = latest_manifest.node_state(state.cluster.node_id());
+    let (manifest_opt, pub_topo_opt) = if authed_is_owner_dual {
+        (Some(latest_manifest.clone()), Some(state.social.build_public_topology(&latest_manifest)))
+    } else {
+        (None, Some(state.social.build_public_topology(&latest_manifest)))
+    };
+    let node_id_for_auth = state.cluster.node_id().to_string();
+    let auth_mode_for_auth = auth.auth_mode.clone();
+    let uid_for_auth = authed_uid.clone();
+    let device_id_for_auth = authed_device_id.clone();
+    let auth_ok_builder = move |online_peers: Vec<crate::protocol::OnlinePeerSummary>| {
+        encode_json_frame(
+            FRAME_AUTH_OK,
+            &AuthOkV2 {
+                ok: true,
+                protocol: PROTOCOL_VERSION_V2.to_string(),
+                auth_mode: auth_mode_for_auth,
+                node_id: node_id_for_auth,
+                node_state: latest_state,
+                epoch: latest_manifest.epoch,
+                server_time_ms: now_ms(),
+                manifest: manifest_opt,
+                public_topology: pub_topo_opt,
+                social_context: SocialContextSummary {
+                    uid: uid_for_auth,
+                    device_id: device_id_for_auth,
+                    role: authed_user_record.role,
+                    account_cert: authed_account_cert,
+                    authorized_entities: authed_authorized_entities,
+                    authorized_rooms: authed_authorized_rooms,
+                    quota_policy: authed_user_record.quota_policy,
+                    quota_usage: authed_quota_usage,
+                },
+                limits,
+                domain_context: authed_domain_ctx,
+                online_peers,
+            },
+        )
+    };
+
+    let tenant_handle = TenantConnHandle {
+        conn_id: social_conn_id,
+        uid: authed_uid.clone(),
+        device_id: authed_device_id.clone(),
+        peer_id: authed_social_peer_id.clone(),
+        machine_id: authed_tenant_machine_id.clone(),
+        role: authed_tenant_role.clone(),
+        is_owner_dual: authed_is_owner_dual,
+        is_tenant_v3: authed_is_tenant_v3,
+        scope: authed_tenant_scope,
+        allow_remote_relay: authed_tenant_allow_remote,
+        subscribed_tenant_entities: tenant_subs,
+        tx: tx.clone(),
+        queued_bytes: Arc::clone(&queued_bytes),
+        admin_role: authed_admin_role,
+        admin_permissions: authed_admin_perms,
+        admin_delegation_id: session_admin_delegation_id,
+        admin_delegation_exp_sec: session_admin_delegation_exp_sec,
+        device_ed25519_pk: authed_device_pk.clone(),
+    };
+
+    let owner_ctx = if authed_is_owner_dual {
+        match state
+            .cluster
+            .register_peer_with_auth_ok(
+                authed_owner_peer_id.clone(),
+                authed_owner_machine_id.clone(),
+                authed_owner_role.clone(),
+                owner_subs,
+                Some((tx.clone(), Arc::clone(&queued_bytes))),
+                auth_ok_builder,
+            )
+            .await
+        {
+            Ok((owner_conn_id, _, _)) => {
+                state.domain.register_tenant_conn(tenant_handle).await;
+                Some(SessionContext {
+                    conn_id: owner_conn_id,
+                    peer_id: authed_owner_peer_id.clone(),
+                    machine_id: authed_owner_machine_id.clone(),
+                    role: authed_owner_role.clone(),
+                    access_tokens: auth.access_tokens.clone(),
+                    tx: tx.clone(),
+                })
+            }
+            Err(e) => {
+                state.social.unregister_social_conn(social_conn_id).await;
+                send_v1_shutdown_error(&mut stream, "AUTH_ENQUEUE_FAILED", &e).await;
+                return;
+            }
+        }
+    } else {
+        if let Err(e) = state
+            .domain
+            .register_tenant_conn_and_enqueue_auth_ok(tenant_handle, auth_ok_builder)
+            .await
+        {
+            state.social.unregister_social_conn(social_conn_id).await;
+            send_v1_shutdown_error(&mut stream, "AUTH_ENQUEUE_FAILED", &e).await;
+            return;
+        }
+        None
+    };
 
     let global_outbound_bytes = if authed_is_owner_dual {
         None
@@ -600,56 +715,6 @@ pub async fn handle_v2_session(
         let _ = writer_done_tx.send(());
     });
 
-    // Send 0x03 AUTH_OK v2
-    let latest_manifest = state.cluster.current_manifest().await;
-    let latest_state = latest_manifest.node_state(state.cluster.node_id());
-    let (manifest_opt, pub_topo_opt) = if session.is_owner_dual {
-        (Some(latest_manifest.clone()), Some(state.social.build_public_topology(&latest_manifest)))
-    } else {
-        (None, Some(state.social.build_public_topology(&latest_manifest)))
-    };
-
-    let _ = session
-        .send_json(
-            FRAME_AUTH_OK,
-            &AuthOkV2 {
-                ok: true,
-                protocol: PROTOCOL_VERSION_V2.to_string(),
-                auth_mode: auth.auth_mode.clone(),
-                node_id: state.cluster.node_id().to_string(),
-                node_state: latest_state,
-                epoch: latest_manifest.epoch,
-                server_time_ms: now_ms(),
-                manifest: manifest_opt,
-                public_topology: pub_topo_opt,
-                social_context: SocialContextSummary {
-                    uid: authed_uid.clone(),
-                    device_id: authed_device_id.clone(),
-                    role: authed_user_record.role.clone(),
-                    account_cert: authed_account_cert,
-                    authorized_entities: authed_authorized_entities,
-                    authorized_rooms: authed_authorized_rooms,
-                    quota_policy: authed_user_record.quota_policy,
-                    quota_usage: authed_quota_usage,
-                },
-                limits,
-                domain_context: authed_domain_ctx,
-            },
-        )
-        .await;
-
-    if let Some(ref octx) = session.owner_ctx {
-        state
-            .cluster
-            .broadcast_presence(&octx.peer_id, &octx.machine_id, true)
-            .await;
-    }
-    if session.is_tenant_v3 {
-        state
-            .domain
-            .broadcast_tenant_presence(&session.uid, &session.social_peer_id, &session.social_platform, true)
-            .await;
-    }
     state
         .social
         .broadcast_social_presence(&session.uid, &session.social_peer_id, &session.social_platform, true)
@@ -725,19 +790,24 @@ pub async fn handle_v2_session(
         }
     }
 
-    state.domain.unregister_tenant_conn(session.social_conn_id).await;
-    state.social.unregister_social_conn(session.social_conn_id).await;
+    state
+        .domain
+        .unregister_tenant_conn_and_broadcast_presence(session.social_conn_id)
+        .await;
+    let social_unreg = state
+        .social
+        .unregister_social_conn_with_remaining(session.social_conn_id)
+        .await;
     if let Some(ref octx) = session.owner_ctx {
-        let _ = state.cluster.unregister_peer(octx.conn_id).await;
-        state
+        let _ = state
             .cluster
-            .broadcast_presence(&octx.peer_id, &octx.machine_id, false)
+            .unregister_peer_and_broadcast_presence(octx.conn_id)
             .await;
     }
-    if session.is_tenant_v3 {
+    if !matches!(social_unreg, Some((_, _, _, true))) {
         state
-            .domain
-            .broadcast_tenant_presence(
+            .social
+            .broadcast_social_presence(
                 &session.uid,
                 &session.social_peer_id,
                 &session.social_platform,
@@ -745,15 +815,6 @@ pub async fn handle_v2_session(
             )
             .await;
     }
-    state
-        .social
-        .broadcast_social_presence(
-            &session.uid,
-            &session.social_peer_id,
-            &session.social_platform,
-            false,
-        )
-        .await;
     drop(session);
 
     if was_kicked || writer_exited || idle_timed_out {
@@ -897,7 +958,7 @@ async fn dispatch_v2_frame(
                     .await;
                 let (ten_subs, ten_rej) = state
                     .domain
-                    .update_tenant_subscriptions(
+                    .update_tenant_subscriptions_and_broadcast_presence(
                         session.social_conn_id,
                         &session.uid,
                         &ten_add,
