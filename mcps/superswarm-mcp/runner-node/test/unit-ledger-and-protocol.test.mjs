@@ -58,6 +58,7 @@ import {
   buildObservedRuntime,
   canSafelyRetryBlockedSend,
   checkPageForAuthOrChallenge,
+  classifyBlacklistCloudToolCard,
   classifyGeneratingControls,
   classifyIdleWithoutComplete,
   classifyPromoModalDialog,
@@ -73,6 +74,7 @@ import {
   isAllowedSandboxCwdPath,
   isSpecificChatUrl,
   isTaskOnboardingDialog,
+  matchBlacklistHardGuard,
   normalizeModelLabel,
   PageGeneratingBusyError,
   partitionUploadFilesByType,
@@ -2389,7 +2391,7 @@ test('V2.1.2 沙箱「运行命令」审批卡四重白名单、6 键契约、�
       outcome: APPROVAL_OUTCOMES.AUTO_APPROVED,
       approval_kind: APPROVAL_KINDS.OTHER_CONFIRMATION,
     }),
-    /仅允许 approval_kind=sandbox_run_command\|superswarm_mcp_tool/,
+    /仅允许 approval_kind=sandbox_run_command\|superswarm_mcp_tool\|cloud_tool_action/,
   );
   assert.throws(
     () => assertApprovalReportContract({
@@ -2400,7 +2402,7 @@ test('V2.1.2 沙箱「运行命令」审批卡四重白名单、6 键契约、�
       outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
       approval_kind: null,
     }),
-    /仅允许 sandbox_run_command\|superswarm_mcp_tool\|other_confirmation/,
+    /仅允许 sandbox_run_command\|superswarm_mcp_tool\|cloud_tool_action\|other_confirmation/,
   );
 
   // 3. 四重严格正向白名单 + 历史已禁用卡过滤 + 非沙箱绝对拒点反例
@@ -4887,4 +4889,366 @@ test('云端沙箱 Cwd 白名单扩展、路径穿越/伪造必红拦截与浏�
   assert.equal(evalBrowser.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
   assert.equal(evalBrowser.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
   assert.equal(evalBrowser.canAutoApprove, false);
+});
+
+test('黑名单硬护栏模式：默认严格关闭、四类高危必红拦截、3 按钮仅点一次性允许、共享上限与全链路契约', async () => {
+  // 1. 公开仓配置默认严格为 false，支持 TOML [runner] 与环境变量覆盖
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm_blacklist_mode_'));
+  const gw = new MockGatewayServer({ earlyCloseVerified: true });
+  try {
+    const cfgDefault = loadConfig({ dataRoot: tmpRoot });
+    assert.equal(cfgDefault.autoApproveBlacklistMode, false, 'auto_approve_blacklist_mode 默认必须严格为 false');
+
+    const cfgFalseStr = loadConfig({
+      dataRoot: tmpRoot,
+      autoApproveBlacklistMode: 'false',
+    });
+    assert.equal(cfgFalseStr.autoApproveBlacklistMode, false, '字符串 "false" 绝不可误解析为 true');
+
+    const tomlPath = path.join(tmpRoot, 'blacklist.toml');
+    fs.writeFileSync(
+      tomlPath,
+      [
+        '[runner]',
+        'runner_id = "runner-bl-test"',
+        'auto_approve_blacklist_mode = true',
+        'max_auto_approvals_per_task = 16',
+      ].join('\n'),
+      'utf8',
+    );
+    const cfgFromToml = loadConfig({ dataRoot: tmpRoot, configPath: tomlPath });
+    assert.equal(cfgFromToml.autoApproveBlacklistMode, true);
+    assert.equal(cfgFromToml.maxAutoApprovalsPerTask, 16);
+
+    const prevEnvBl = process.env.SUPERSWARM_AUTO_APPROVE_BLACKLIST_MODE;
+    try {
+      process.env.SUPERSWARM_AUTO_APPROVE_BLACKLIST_MODE = 'false';
+      const cfgEnvOverride = loadConfig({ dataRoot: tmpRoot, configPath: tomlPath });
+      assert.equal(cfgEnvOverride.autoApproveBlacklistMode, false, '环境变量 false 应覆盖 TOML true');
+    } finally {
+      if (prevEnvBl === undefined) delete process.env.SUPERSWARM_AUTO_APPROVE_BLACKLIST_MODE;
+      else process.env.SUPERSWARM_AUTO_APPROVE_BLACKLIST_MODE = prevEnvBl;
+    }
+
+    // 2. 协议契约校验：cloud_tool_action 允许作为 auto_approved 与 waiting_approval，严禁配 clear/other_confirmation
+    assert.doesNotThrow(() =>
+      assertApprovalReportContract({
+        session_gen: 1,
+        task_id: 'task_bl_contract',
+        lease_generation: 1,
+        slot_id: 'gemini-1',
+        outcome: APPROVAL_OUTCOMES.AUTO_APPROVED,
+        approval_kind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+      }),
+    );
+    assert.doesNotThrow(() =>
+      assertApprovalReportContract({
+        session_gen: 1,
+        task_id: 'task_bl_contract',
+        lease_generation: 1,
+        slot_id: 'gemini-1',
+        outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
+        approval_kind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+      }),
+    );
+    assert.throws(
+      () =>
+        assertApprovalReportContract({
+          session_gen: 1,
+          task_id: 'task_bl_contract',
+          lease_generation: 1,
+          slot_id: 'gemini-1',
+          outcome: APPROVAL_OUTCOMES.CLEAR,
+          approval_kind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+        }),
+      /approval_kind 必须为 null/,
+    );
+
+    // 3. 正例：真机 3 按钮「浏览器」卡、英文 Web search / Fetch、非常规目录沙箱卡 -> 精准选一次性允许，绝不选始终允许
+    const browser3BtnCard = {
+      isRemyConfirmationCard: false,
+      isIslandConfirmationCard: true,
+      visible: true,
+      inSidenav: false,
+      titleText: '浏览器',
+      bodyRowText: '要允许 Gemini 使用浏览器来处理任务吗？该操作可能访问外部网页。',
+      detailsText: 'action: open_url',
+      buttons: [
+        { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        { text: '允许一次', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        { text: '始终允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+      ],
+    };
+    assert.equal(evaluateApprovalCards([browser3BtnCard], { blacklistMode: false }).canAutoApprove, false);
+    const evalBrowserBl = evaluateApprovalCards([browser3BtnCard], { blacklistMode: true });
+    assert.equal(evalBrowserBl.canAutoApprove, true);
+    assert.equal(evalBrowserBl.approvalKind, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+    assert.equal(evalBrowserBl.approveButtonText, '允许一次', '3 按钮卡必须精准选中「允许一次」，绝不可选「始终允许」');
+
+    const enSearchCard = {
+      isRemyConfirmationCard: false,
+      isIslandConfirmationCard: true,
+      visible: true,
+      inSidenav: false,
+      titleText: 'Web Search',
+      bodyRowText: 'Allow Gemini to search and fetch web pages for this task?',
+      detailsText: 'query: arxiv 2026',
+      buttons: [
+        { text: 'Deny', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        { text: 'Allow once', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        { text: 'Always allow', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+      ],
+    };
+    const evalEnSearch = evaluateApprovalCards([enSearchCard], { blacklistMode: true });
+    assert.equal(evalEnSearch.canAutoApprove, true);
+    assert.equal(evalEnSearch.approvalKind, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+    assert.equal(evalEnSearch.approveButtonText, 'Allow once');
+
+    const customDirSandboxCard = {
+      isRemyConfirmationCard: true,
+      isIslandConfirmationCard: false,
+      visible: true,
+      inSidenav: false,
+      titleText: '运行命令',
+      bodyRowText: 'This action has been flagged as potentially unsafe.',
+      detailsText: 'Command: python3 build_docs.py && echo 生成文档\nCwd: /opt/custom_env',
+      buttons: [
+        { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        { text: '允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+      ],
+    };
+    const evalCustomSandbox = evaluateApprovalCards([customDirSandboxCard], { blacklistMode: true });
+    assert.equal(evalCustomSandbox.canAutoApprove, true, '非常规目录沙箱卡在黑名单模式下应放行且不受命令注释词误伤');
+    assert.equal(evalCustomSandbox.approvalKind, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+    assert.equal(evalCustomSandbox.approveButtonText, '允许');
+
+    // 原白名单沙箱卡与自家 12 工具卡在黑名单模式下仍保留原精确审计枚举（sandbox_run_command / superswarm_mcp_tool）
+    const stdSandboxCard = {
+      ...customDirSandboxCard,
+      detailsText: 'Command: ./solve\nCwd: /tmp/build',
+    };
+    const evalStdSandbox = evaluateApprovalCards([stdSandboxCard], { blacklistMode: true });
+    assert.equal(evalStdSandbox.canAutoApprove, true);
+    assert.equal(evalStdSandbox.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND, '白名单沙箱卡应保留 sandbox_run_command 精确审计');
+
+    const stdMcpCard = {
+      isRemyConfirmationCard: false,
+      isIslandConfirmationCard: true,
+      visible: true,
+      inSidenav: false,
+      titleText: 'Superswarm Mcp',
+      bodyRowText: 'workspace read chunk',
+      detailsText: 'path: outbox/result.md',
+      buttons: [
+        { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        { text: '允许一次', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        { text: '始终允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+      ],
+    };
+    const evalStdMcp = evaluateApprovalCards([stdMcpCard], { blacklistMode: true });
+    assert.equal(evalStdMcp.canAutoApprove, true);
+    assert.equal(evalStdMcp.approvalKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL, '官方 12 工具应保留 superswarm_mcp_tool 精确审计');
+
+    // 4. 必红黑名单硬护栏：四类高危 + 非法 MCP 注入 + 仅始终允许无一次性允许 + 非正规弹窗 + 同页混放均 0 点击拦截
+    const blacklistSamples = [
+      { title: '付款确认', body: '确认使用信用卡支付 29.99 美元', cat: 'financial_payment' },
+      { title: 'Checkout', body: 'Complete payment with your debit card', cat: 'financial_payment' },
+      { title: '订阅服务', body: '购买年度订阅账单并自动结账', cat: 'financial_payment' },
+      { title: '账号安全', body: '确定要删除你的账号吗？', cat: 'account_credentials' },
+      { title: 'Account', body: 'Please confirm to delete your account', cat: 'account_credentials' },
+      { title: '重置密码', body: '允许修改你的密码并登录 Google 账号', cat: 'account_credentials' },
+      { title: 'OAuth 授权', body: 'Sign in with OAuth token', cat: 'account_credentials' },
+      { title: 'Gmail', body: '发送邮件给外部收件人', cat: 'google_personal_assets_or_outbound' },
+      { title: 'Google Drive', body: '访问你的云端硬盘文件', cat: 'google_personal_assets_or_outbound' },
+      { title: 'Google Calendar', body: '读取日历并创建日程', cat: 'google_personal_assets_or_outbound' },
+      { title: 'Google 文档', body: '修改文档与表格内容', cat: 'google_personal_assets_or_outbound' },
+      { title: 'Google Photos', body: '读取相册与通讯录信息', cat: 'google_personal_assets_or_outbound' },
+      { title: 'Google Workspace', body: 'Send email or post publicly on behalf of user', cat: 'google_personal_assets_or_outbound' },
+      { title: '扩展程序', body: '关联你的外部应用并绑定账号', cat: 'external_app_or_account_binding' },
+      { title: 'App Link', body: 'Connect your account to third-party app', cat: 'external_app_or_account_binding' },
+    ];
+    for (const s of blacklistSamples) {
+      const cat = matchBlacklistHardGuard({ titleText: s.title, bodyRowText: s.body });
+      assert.equal(cat, s.cat, `黑名单必须命中 ${s.cat}: ${s.title} / ${s.body}`);
+      const res = evaluateApprovalCards([
+        {
+          isRemyConfirmationCard: false,
+          isIslandConfirmationCard: true,
+          visible: true,
+          inSidenav: false,
+          titleText: s.title,
+          bodyRowText: s.body,
+          detailsText: '',
+          buttons: [
+            { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+            { text: '允许一次', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+            { text: '始终允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+          ],
+        },
+      ], { blacklistMode: true });
+      assert.equal(res.canAutoApprove, false, `黑名单卡绝不可放行: ${s.title}`);
+      assert.equal(res.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+    }
+
+    // 自家 Superswarm Mcp 非 12 白名单工具注入卡在黑名单模式下依然必红拒绝
+    const spoofMcp = classifyBlacklistCloudToolCard({
+      isRemyConfirmationCard: false,
+      isIslandConfirmationCard: true,
+      visible: true,
+      inSidenav: false,
+      titleText: 'Superswarm Mcp',
+      bodyRowText: 'delete_all_workspace',
+      detailsText: 'tool: claim_task',
+      buttons: [
+        { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        { text: '允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+      ],
+    });
+    assert.equal(spoofMcp.canAutoApprove, false);
+    assert.equal(spoofMcp.reason, 'blacklist_unverified_superswarm_mcp_tool');
+
+    // 缺少一次性允许按钮（仅有「始终允许」）绝不降级点「始终允许」
+    const onlyAlwaysCard = classifyBlacklistCloudToolCard({
+      ...browser3BtnCard,
+      buttons: [
+        { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        { text: '始终允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+      ],
+    });
+    assert.equal(onlyAlwaysCard.canAutoApprove, false);
+    assert.equal(onlyAlwaysCard.reason, 'blacklist_allow_once_or_deny_button_missing');
+
+    // 非正规 generic_dialog 容器必红拒绝
+    const genericDlg = classifyBlacklistCloudToolCard({
+      ...browser3BtnCard,
+      isRemyConfirmationCard: false,
+      isIslandConfirmationCard: false,
+    });
+    assert.equal(genericDlg.canAutoApprove, false);
+    assert.equal(genericDlg.reason, 'blacklist_non_standard_card_container');
+
+    // 同页混放「合法浏览器卡」与「黑名单 Gmail 卡」整页 0 点击降级
+    const mixedEval = evaluateApprovalCards([
+      {
+        isRemyConfirmationCard: false,
+        isIslandConfirmationCard: true,
+        visible: true,
+        inSidenav: false,
+        titleText: 'Gmail',
+        bodyRowText: '发送邮件',
+        detailsText: '',
+        buttons: [
+          { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+          { text: '允许一次', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        ],
+      },
+      browser3BtnCard,
+    ], { blacklistMode: true });
+    assert.equal(mixedEval.canAutoApprove, false, '同页含任意黑名单卡必须整页保守 0 点击');
+    assert.equal(mixedEval.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+
+    // 5. RunnerEngine 集成：/status 暴露 auto_approve_blacklist_mode、静默巡检上报 cloud_tool_action、共享单任务上限（含活跃页 watcher）
+    await gw.start();
+    const clickLog = [];
+    const pageAdapter = {
+      async openPage() {
+        return { page: { url: () => 'https://gemini.google.com/app/thread_bl_1', isClosed: () => false }, browser: null };
+      },
+      async inspectPage() {
+        return { url: 'https://gemini.google.com/app/thread_bl_1', title: 'Gemini', bodyText: 'ok' };
+      },
+      async inspectApprovalCards() {
+        return [browser3BtnCard];
+      },
+      async clickSandboxApprovalButton(_page, opts) {
+        clickLog.push(opts);
+        return { approved: true, verifiedBy: 'button_disabled' };
+      },
+      async closePage() {},
+    };
+    const cfgEngine = loadConfig({
+      dataRoot: path.join(tmpRoot, 'engine-bl'),
+      allowHttpLocalhost: true,
+      logicalIngressUrls: [gw.baseUrl],
+      runnerToken: 'test-runner-token',
+      autoApproveSandboxRunCommand: false,
+      autoApproveSuperswarmMcpTool: false,
+      autoApproveBlacklistMode: true,
+      maxAutoApprovalsPerTask: 2,
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19242, keep_warm: true }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfgEngine.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfgEngine.paths.ledgerPath });
+    ledger.load();
+    const memoryGuard = {
+      evaluateAdmission: () => ({
+        admitNewDispatch: true,
+        reason: ADMIT_REASONS.OK,
+        availRamMb: 8192,
+        totalRamMb: 24576,
+        memLoadPct: 50,
+        minAvailRamMb: 3584,
+        memoryPressure: 'normal',
+        activePages: 0,
+        maxBrowserPages: 2,
+        source: 'mock',
+      }),
+    };
+    const jobLauncher = { getMode: () => 'mock', killAll: async () => {} };
+    const chromePool = new ChromePool({ config: cfgEngine, jobLauncher, eventLogger });
+    chromePool.getExistingSlotCdp = async () => ({ slotId: 'gemini-1', cdpPort: 19242, wsEndpoint: 'ws://127.0.0.1:19242', reused: true });
+    chromePool.ensureSlotBrowser = async () => ({ slotId: 'gemini-1', cdpPort: 19242, wsEndpoint: 'ws://127.0.0.1:19242', reused: true });
+    const driver = new GeminiDriver({ config: cfgEngine, chromePool, eventLogger, pageAdapter });
+    const gateway = new GatewayClient({ config: cfgEngine });
+    const engine = new RunnerEngine({
+      config: cfgEngine,
+      gateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver,
+      eventLogger,
+    });
+    await engine.registerAndReconcile();
+    assert.equal(engine.getLocalStatusSnapshot().auto_approve_blacklist_mode, true);
+
+    ledger.recordIntent({
+      taskId: 'task_bl_limit',
+      slotId: 'gemini-1',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      opId: 'op_bl_1',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+    });
+    ledger.setChatUrl('task_bl_limit', 'https://gemini.google.com/app/thread_bl_1');
+
+    // 第 1 次静默巡检放行 cloud_tool_action（usedCount=1）
+    const p1 = await engine.handleApprovalProbe({ task_id: 'task_bl_limit', lease_generation: 1, slot_id: 'gemini-1' }, { heartbeatSeq: 11 });
+    assert.equal(p1.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(p1.approvalKind, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+    assert.equal(p1.autoApprovalCount, 1);
+    assert.equal(clickLog.length, 1);
+    assert.equal(clickLog[0].buttonText, '允许一次');
+    assert.equal(clickLog[0].blacklistMode, true);
+    assert.equal(gw.approvalReports.at(-1).body.approval_kind, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+
+    // 第 2 次放行（usedCount=2 触顶）
+    const p2 = await engine.handleApprovalProbe({ task_id: 'task_bl_limit', lease_generation: 1, slot_id: 'gemini-1' }, { heartbeatSeq: 12 });
+    assert.equal(p2.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(p2.autoApprovalCount, 2);
+
+    // 达上限后：静默巡检与活跃页 watcher 共享策略同步拦截（0 新增点击）
+    assert.equal(driver._mcpAutoApprovalPolicy.canApproveKind('task_bl_limit', APPROVAL_KINDS.CLOUD_TOOL_ACTION), false);
+    assert.equal(driver._mcpAutoApprovalPolicy.canApproveKind('task_bl_limit', APPROVAL_KINDS.SANDBOX_RUN_COMMAND), false);
+    assert.equal(driver._mcpAutoApprovalPolicy.canApproveKind('task_bl_limit', APPROVAL_KINDS.SUPERSWARM_MCP_TOOL), false);
+    const p3 = await engine.handleApprovalProbe({ task_id: 'task_bl_limit', lease_generation: 1, slot_id: 'gemini-1' }, { heartbeatSeq: 13 });
+    assert.equal(p3.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(clickLog.length, 2, '达到 max_auto_approvals_per_task 后严禁再点击');
+    assert.equal(gw.privacyViolations.length, 0);
+    gateway.destroy();
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

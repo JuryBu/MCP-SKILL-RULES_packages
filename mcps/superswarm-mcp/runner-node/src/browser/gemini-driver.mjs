@@ -22,23 +22,31 @@ import {
 } from '../constants.mjs';
 import { parseGeminiUsagePageText } from './quota-parser.mjs';
 import {
+  ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN,
+  BLACKLIST_HARD_GUARD_RULES,
   MCP_APPROVE_ONCE_BTN_PATTERN,
   MCP_CARD_HARD_EXCLUSION_PATTERNS,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   SUPERSWARM_MCP_APP_NAME_PATTERN,
+  classifyBlacklistCloudToolCard,
   classifyIdleWithoutComplete,
   classifySuperswarmMcpApprovalCard,
   extractSuperswarmMcpToolName,
+  matchBlacklistHardGuard,
   normalizeMcpToolName,
 } from './approval-policy.mjs';
 
 export {
+  ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN,
+  BLACKLIST_HARD_GUARD_RULES,
   MCP_APPROVE_ONCE_BTN_PATTERN,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   SUPERSWARM_MCP_APP_NAME_PATTERN,
+  classifyBlacklistCloudToolCard,
   classifyIdleWithoutComplete,
   classifySuperswarmMcpApprovalCard,
   extractSuperswarmMcpToolName,
+  matchBlacklistHardGuard,
   normalizeMcpToolName,
 };
 
@@ -802,11 +810,12 @@ export function classifySandboxApprovalCard(card = {}) {
 /**
  * 综合评估同页多张确认卡（严格跳过历史已禁用卡，绝不 .first()）：
  * - 无任何活跃卡 -> outcome='clear', approvalKind=null；
- * - 每张活跃卡依次经沙箱四重白名单（sandbox_run_command）与自家 Superswarm Mcp 官方 12 工具四重白名单（superswarm_mcp_tool）分类；
- * - 若存在任意未通过上述两类白名单的活跃卡（other_confirmation）-> 保守降级为 waiting_approval(other_confirmation)，绝不跳过盲点；
- * - 若活跃卡全部通过白名单 -> 选中最新（最后一张）活跃卡供上层按各自独立开关决策（沙箱与 MCP 开关完全解耦）。
+ * - 每张活跃卡先走沙箱四重白名单（sandbox_run_command）与自家 Superswarm Mcp 官方 12 工具白名单（superswarm_mcp_tool）保留精确审计；
+ * - 当 blacklistMode===true 且前两类未放行时，对正规确认卡执行黑名单硬护栏（命中必拦词 0 点击，否则仅选一次性允许按钮并标 cloud_tool_action）；
+ * - 若同页存在任意未通过放行条件的活跃卡（other_confirmation）-> 整页保守降级为 waiting_approval(other_confirmation)，绝不跳过盲点；
+ * - 若活跃卡全部安全通过 -> 选中最新（最后一张）活跃卡供上层按对应开关决策。
  */
-export function evaluateApprovalCards(cards = []) {
+export function evaluateApprovalCards(cards = [], { blacklistMode = false } = {}) {
   const list = Array.isArray(cards) ? cards : [];
   const activeClassified = [];
   for (let i = 0; i < list.length; i += 1) {
@@ -828,6 +837,27 @@ export function evaluateApprovalCards(cards = []) {
     if (mcp.isActive && mcp.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL && mcp.canAutoApprove) {
       activeClassified.push({
         ...mcp,
+        cardIndex,
+      });
+      continue;
+    }
+    if (blacklistMode) {
+      const bl = classifyBlacklistCloudToolCard(raw);
+      if (bl.isActive && bl.approvalKind === APPROVAL_KINDS.CLOUD_TOOL_ACTION && bl.canAutoApprove) {
+        activeClassified.push({
+          ...bl,
+          toolName: null,
+          cardIndex,
+        });
+        continue;
+      }
+      activeClassified.push({
+        isActive: true,
+        approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+        canAutoApprove: false,
+        approveButtonText: null,
+        toolName: mcp.toolName || null,
+        reason: bl.reason || (mcp.isSuperswarmMcpCard ? mcp.reason : sandbox.reason),
         cardIndex,
       });
       continue;
@@ -861,7 +891,8 @@ export function evaluateApprovalCards(cards = []) {
     (c) =>
       !c.canAutoApprove ||
       (c.approvalKind !== APPROVAL_KINDS.SANDBOX_RUN_COMMAND &&
-        c.approvalKind !== APPROVAL_KINDS.SUPERSWARM_MCP_TOOL),
+        c.approvalKind !== APPROVAL_KINDS.SUPERSWARM_MCP_TOOL &&
+        c.approvalKind !== APPROVAL_KINDS.CLOUD_TOOL_ACTION),
   );
   if (unrecognized) {
     return {
@@ -1722,7 +1753,7 @@ class PlaywrightPageAdapter {
    * 严格白名单单拍巡检：
    * 0) 先自动清理可能拦路的 Google 推广广告弹窗（如 gem-discovery-card-dialog-panel ->「以后再说」）；
    * 1) 若弹出新号首次「将任务交给 Gemini」一次性条款引导卡，自动点「继续」（必要时在零已发消息时补发）；
-   * 2) 若出现归属 Superswarm Mcp 且工具名在官方 12 工具白名单内的确认卡，3 按钮卡优先点「始终允许」，2 按钮卡点「允许」；
+   * 2) 按传入显式开关执行白名单/黑名单硬护栏审批，仅点一次性「允许/允许一次/Allow/Allow once」（严禁点「始终允许」）；
    * 3) 支持点击失败重试与冷却重试（仅在 click() 真正成功后记账，若冷却期后同按钮仍挂屏允许最多重试 3 次，防动画吞点）。
    */
   async dismissTaskOnboardingAndApproveTools(
@@ -1730,7 +1761,9 @@ class PlaywrightPageAdapter {
     {
       clickedKeys = new Map(),
       allowOnboarding = true,
-      allowToolCards = true,
+      allowToolCards = false,
+      allowSandboxCards = false,
+      allowBlacklistCards = false,
       retryCooldownMs = 8000,
       maxAttemptsPerCard = 3,
     } = {},
@@ -1824,35 +1857,54 @@ class PlaywrightPageAdapter {
       }
     }
 
-    if (allowToolCards) {
-      // 统一走四重严审白名单 + 全局 TOCTOU 复核 + 仅一次性放行按钮（绝不点「始终允许」或绕过其他非白名单卡）
+    if (allowToolCards || allowSandboxCards || allowBlacklistCards) {
+      // 统一走原沙箱/官方 MCP 白名单 + 可选黑名单硬护栏 + 全局 TOCTOU 复核 + 仅一次性放行按钮（严禁点「始终允许」或绕过黑名单）
       const cards = await this.inspectApprovalCards(page, { settleWaitMs: 0 });
-      const evaluation = evaluateApprovalCards(cards);
-      if (
+      const evaluation = evaluateApprovalCards(cards, { blacklistMode: Boolean(allowBlacklistCards) });
+      const kindAllowed =
         evaluation.hasActiveApproval &&
         evaluation.canAutoApprove &&
-        evaluation.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL &&
-        evaluation.toolName
-      ) {
-        const key = `card:${evaluation.targetCardIndex}:${evaluation.toolName}:${evaluation.approveButtonText}`;
+        (
+          (evaluation.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL &&
+            (allowToolCards || allowBlacklistCards) &&
+            Boolean(evaluation.toolName)) ||
+          (evaluation.approvalKind === APPROVAL_KINDS.SANDBOX_RUN_COMMAND &&
+            (allowSandboxCards || allowBlacklistCards)) ||
+          (evaluation.approvalKind === APPROVAL_KINDS.CLOUD_TOOL_ACTION &&
+            Boolean(allowBlacklistCards))
+        );
+      if (kindAllowed) {
+        const key = `card:${evaluation.targetCardIndex}:${evaluation.approvalKind}:${evaluation.toolName || 'none'}:${evaluation.approveButtonText}`;
         const nowMs = Date.now();
         if (canAttemptKey(key, nowMs)) {
           const clickRes = await this.clickSandboxApprovalButton(page, {
             cardIndex: evaluation.targetCardIndex,
             buttonText: evaluation.approveButtonText,
-            expectedKind: APPROVAL_KINDS.SUPERSWARM_MCP_TOOL,
-            expectedToolName: evaluation.toolName,
+            expectedKind: evaluation.approvalKind,
+            expectedToolName: evaluation.toolName || null,
+            blacklistMode: Boolean(allowBlacklistCards),
             verifyWaitMs: DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS,
           });
           const clickOk = Boolean(clickRes?.approved);
           recordAttemptResult(key, clickOk, nowMs);
           if (clickOk) {
-            actions.push({
-              kind: 'mcp_tool_permission',
-              toolName: evaluation.toolName,
-              buttonText: evaluation.approveButtonText,
-              reason: 'allow_once',
-            });
+            if (evaluation.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL) {
+              actions.push({
+                kind: 'mcp_tool_permission',
+                approvalKind: APPROVAL_KINDS.SUPERSWARM_MCP_TOOL,
+                toolName: evaluation.toolName,
+                buttonText: evaluation.approveButtonText,
+                reason: 'allow_once',
+              });
+            } else {
+              actions.push({
+                kind: 'approval_card',
+                approvalKind: evaluation.approvalKind,
+                toolName: null,
+                buttonText: evaluation.approveButtonText,
+                reason: evaluation.approvalKind === APPROVAL_KINDS.CLOUD_TOOL_ACTION ? 'blacklist_allow_once' : 'sandbox_allow_once',
+              });
+            }
           }
         }
       }
@@ -2098,14 +2150,21 @@ class PlaywrightPageAdapter {
     buttonText,
     expectedKind = APPROVAL_KINDS.SANDBOX_RUN_COMMAND,
     expectedToolName = null,
+    blacklistMode = false,
     verifyWaitMs = DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS,
   } = {}) {
     if (!Number.isInteger(cardIndex) || cardIndex < 0) {
       return { approved: false, reason: 'invalid_card_index' };
     }
     const expectedBtnText = String(buttonText || '').trim();
+    if (ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN.test(expectedBtnText)) {
+      return { approved: false, reason: 'always_allow_forbidden' };
+    }
     const isMcpKind = expectedKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL;
-    const validBtnPattern = isMcpKind ? MCP_APPROVE_ONCE_BTN_PATTERN : SANDBOX_APPROVE_BTN_PATTERN;
+    const isCloudToolKind = expectedKind === APPROVAL_KINDS.CLOUD_TOOL_ACTION;
+    const validBtnPattern = (isMcpKind || isCloudToolKind)
+      ? MCP_APPROVE_ONCE_BTN_PATTERN
+      : SANDBOX_APPROVE_BTN_PATTERN;
     if (!validBtnPattern.test(expectedBtnText)) {
       return { approved: false, reason: 'invalid_approve_button_text' };
     }
@@ -2118,7 +2177,9 @@ class PlaywrightPageAdapter {
 
     // 点击前全局 TOCTOU 二次核对：确保整页无新出现的 other_confirmation，且目标 cardIndex、种类与工具名均完全一致
     const preCards = await this.inspectApprovalCards(page, { settleWaitMs: 0 });
-    const preEval = evaluateApprovalCards(preCards);
+    const preEval = evaluateApprovalCards(preCards, {
+      blacklistMode: Boolean(blacklistMode || isCloudToolKind),
+    });
     if (
       !preEval.hasActiveApproval ||
       !preEval.canAutoApprove ||
@@ -2154,6 +2215,12 @@ class PlaywrightPageAdapter {
     }
     if (!(await btnLocator.isVisible().catch(() => false))) {
       return { approved: false, reason: 'approve_button_not_visible' };
+    }
+
+    // 点击前二次文本硬校验：物理层面杜绝误点「始终允许 / Always allow」
+    const actualBtnText = String(await btnLocator.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+    if (!actualBtnText || ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN.test(actualBtnText) || !validBtnPattern.test(actualBtnText)) {
+      return { approved: false, reason: 'approve_button_text_mismatch' };
     }
 
     // 超长确认卡按钮常被顶至视口下方：先瞬间居中远离底部固定输入栏，再由 Playwright 二次保底进入视口
@@ -2544,9 +2611,10 @@ export class GeminiDriver {
    * 注册活跃页后台观察器的 MCP 自动放行策略与共享账本计数回调，确保与巡检/follow_up 共守同一独立开关与单任务上限。
    */
   setMcpAutoApprovalPolicy(policy) {
-    if (policy && typeof policy === 'object' && typeof policy.canApprove === 'function') {
+    if (policy && typeof policy === 'object' && (typeof policy.canApprove === 'function' || typeof policy.canApproveKind === 'function')) {
       this._mcpAutoApprovalPolicy = {
-        canApprove: policy.canApprove,
+        canApprove: typeof policy.canApprove === 'function' ? policy.canApprove : null,
+        canApproveKind: typeof policy.canApproveKind === 'function' ? policy.canApproveKind : null,
         recordApproved: typeof policy.recordApproved === 'function' ? policy.recordApproved : null,
       };
     } else {
@@ -2625,6 +2693,7 @@ export class GeminiDriver {
   async _inspectAndHandleApprovalOnPage(adapter, page, snapshot = null, {
     allowAutoApprove = false,
     allowAutoApproveMcp = false,
+    allowAutoApproveBlacklist = false,
     settleWaitMs = DEFAULTS.APPROVAL_PROBE_SETTLE_WAIT_MS,
     verifyWaitMs = DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS,
   } = {}) {
@@ -2644,7 +2713,7 @@ export class GeminiDriver {
       };
     }
 
-    const evaluation = evaluateApprovalCards(cards);
+    const evaluation = evaluateApprovalCards(cards, { blacklistMode: Boolean(allowAutoApproveBlacklist) });
     if (!evaluation.hasActiveApproval) {
       return {
         hasActiveApproval: false,
@@ -2657,20 +2726,25 @@ export class GeminiDriver {
     }
 
     const isSandboxAllowed =
-      allowAutoApprove &&
+      (allowAutoApprove || allowAutoApproveBlacklist) &&
       evaluation.canAutoApprove &&
       evaluation.approvalKind === APPROVAL_KINDS.SANDBOX_RUN_COMMAND;
     const isMcpAllowed =
-      allowAutoApproveMcp &&
+      (allowAutoApproveMcp || allowAutoApproveBlacklist) &&
       evaluation.canAutoApprove &&
       evaluation.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL;
+    const isCloudToolAllowed =
+      allowAutoApproveBlacklist &&
+      evaluation.canAutoApprove &&
+      evaluation.approvalKind === APPROVAL_KINDS.CLOUD_TOOL_ACTION;
 
-    if ((isSandboxAllowed || isMcpAllowed) && typeof adapter.clickSandboxApprovalButton === 'function') {
+    if ((isSandboxAllowed || isMcpAllowed || isCloudToolAllowed) && typeof adapter.clickSandboxApprovalButton === 'function') {
       const clickRes = await adapter.clickSandboxApprovalButton(page, {
         cardIndex: evaluation.targetCardIndex,
         buttonText: evaluation.approveButtonText,
         expectedKind: evaluation.approvalKind,
         expectedToolName: evaluation.toolName || null,
+        blacklistMode: Boolean(allowAutoApproveBlacklist),
         verifyWaitMs,
       });
       if (clickRes?.approved === true) {
@@ -2683,7 +2757,9 @@ export class GeminiDriver {
           verifiedBy: clickRes.verifiedBy || 'confirmed',
           reason: evaluation.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL
             ? 'superswarm_mcp_tool_auto_approved'
-            : 'sandbox_run_command_auto_approved',
+            : (evaluation.approvalKind === APPROVAL_KINDS.CLOUD_TOOL_ACTION
+              ? 'cloud_tool_action_auto_approved'
+              : 'sandbox_run_command_auto_approved'),
         };
       }
       return {
@@ -2697,8 +2773,10 @@ export class GeminiDriver {
     }
 
     const switchAllowedForKind = evaluation.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL
-      ? allowAutoApproveMcp
-      : (evaluation.approvalKind === APPROVAL_KINDS.SANDBOX_RUN_COMMAND ? allowAutoApprove : true);
+      ? Boolean(allowAutoApproveMcp || allowAutoApproveBlacklist)
+      : (evaluation.approvalKind === APPROVAL_KINDS.SANDBOX_RUN_COMMAND
+        ? Boolean(allowAutoApprove || allowAutoApproveBlacklist)
+        : (evaluation.approvalKind === APPROVAL_KINDS.CLOUD_TOOL_ACTION ? Boolean(allowAutoApproveBlacklist) : true));
     return {
       hasActiveApproval: true,
       outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
@@ -2791,6 +2869,7 @@ export class GeminiDriver {
     fallbackFiles = [],
     allowAutoApprove = false,
     allowAutoApproveMcp = false,
+    allowAutoApproveBlacklist = false,
     beforeClickSend,
   } = {}) {
     if (actionKind !== ACTION_KINDS.NEW_CHAT && actionKind !== ACTION_KINDS.FOLLOW_UP) {
@@ -2845,6 +2924,7 @@ export class GeminiDriver {
         const approvalCheck = await this._inspectAndHandleApprovalOnPage(adapter, page, snapshot, {
           allowAutoApprove: Boolean(allowAutoApprove),
           allowAutoApproveMcp: Boolean(allowAutoApproveMcp),
+          allowAutoApproveBlacklist: Boolean(allowAutoApproveBlacklist),
           settleWaitMs: Number(this.config.approvalProbeSettleWaitMs ?? DEFAULTS.APPROVAL_PROBE_SETTLE_WAIT_MS),
           verifyWaitMs: Number(this.config.approvalClickVerifyWaitMs ?? DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS),
         });
@@ -2863,7 +2943,9 @@ export class GeminiDriver {
             approvalCheck.outcome === APPROVAL_OUTCOMES.AUTO_APPROVED
               ? (approvalCheck.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL
                 ? `follow_up 进门前命中 Superswarm Mcp 工具（${approvalCheck.toolName || 'unknown'}）确认卡并已自动一次性放行，退回本次续聊让云端继续执行`
-                : 'follow_up 进门前命中沙箱「运行命令」确认卡并已自动放行，退回本次续聊让云端继续执行')
+                : (approvalCheck.approvalKind === APPROVAL_KINDS.CLOUD_TOOL_ACTION
+                  ? 'follow_up 进门前命中云端能力确认卡并已按黑名单护栏自动一次性放行，退回本次续聊让云端继续执行'
+                  : 'follow_up 进门前命中沙箱「运行命令」确认卡并已自动放行，退回本次续聊让云端继续执行'))
               : `follow_up 进门前命中待审批确认卡（${approvalCheck.approvalKind}），未点击并退回本次续聊`,
             {
               outcome: approvalCheck.outcome,
@@ -3350,6 +3432,7 @@ export class GeminiDriver {
     chatUrl,
     allowAutoApprove = false,
     allowAutoApproveMcp = false,
+    allowAutoApproveBlacklist = false,
     allowLaunch = true,
     closeAfterIfLaunched = false,
     settleWaitMs = null,
@@ -3435,6 +3518,7 @@ export class GeminiDriver {
       const checkRes = await this._inspectAndHandleApprovalOnPage(adapter, page, snapshot, {
         allowAutoApprove: Boolean(allowAutoApprove),
         allowAutoApproveMcp: Boolean(allowAutoApproveMcp),
+        allowAutoApproveBlacklist: Boolean(allowAutoApproveBlacklist),
         settleWaitMs: Number(settleWaitMs ?? this.config.approvalProbeSettleWaitMs ?? DEFAULTS.APPROVAL_PROBE_SETTLE_WAIT_MS),
         verifyWaitMs: Number(verifyWaitMs ?? this.config.approvalClickVerifyWaitMs ?? DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS),
       });
@@ -3515,18 +3599,30 @@ export class GeminiDriver {
       }
       entry.watcherBusy = true;
       try {
+        const sandboxSwitchEnabled = Boolean(this.config.autoApproveSandboxRunCommand);
         const mcpSwitchEnabled = Boolean(this.config.autoApproveSuperswarmMcpTool);
+        const blacklistSwitchEnabled = Boolean(this.config.autoApproveBlacklistMode);
         const maxPerTask = Number(this.config.maxAutoApprovalsPerTask ?? DEFAULTS.MAX_AUTO_APPROVALS_PER_TASK);
         const localCount = Number(entry.watcherMcpApprovedCount || 0);
-        const allowToolCards = mcpSwitchEnabled && (
-          this._mcpAutoApprovalPolicy
-            ? Boolean(this._mcpAutoApprovalPolicy.canApprove(taskId))
-            : (maxPerTask > 0 && localCount < maxPerTask)
-        );
+        const checkKindAllowed = (kind, switchEnabled) => {
+          if (!switchEnabled) return false;
+          if (this._mcpAutoApprovalPolicy?.canApproveKind) {
+            return Boolean(this._mcpAutoApprovalPolicy.canApproveKind(taskId, kind));
+          }
+          if (kind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL && this._mcpAutoApprovalPolicy?.canApprove) {
+            return Boolean(this._mcpAutoApprovalPolicy.canApprove(taskId));
+          }
+          return maxPerTask > 0 && localCount < maxPerTask;
+        };
+        const allowBlacklistCards = checkKindAllowed(APPROVAL_KINDS.CLOUD_TOOL_ACTION, blacklistSwitchEnabled);
+        const allowToolCards = checkKindAllowed(APPROVAL_KINDS.SUPERSWARM_MCP_TOOL, mcpSwitchEnabled || blacklistSwitchEnabled);
+        const allowSandboxCards = checkKindAllowed(APPROVAL_KINDS.SANDBOX_RUN_COMMAND, sandboxSwitchEnabled || blacklistSwitchEnabled);
         const actions = await adapter.dismissTaskOnboardingAndApproveTools(entry.page, {
           clickedKeys: entry.clickedApprovalKeys,
           allowOnboarding: true,
           allowToolCards,
+          allowSandboxCards,
+          allowBlacklistCards,
           retryCooldownMs: Number(this.config.approvalRetryCooldownMs) || 8000,
         });
         for (const act of actions || []) {
@@ -3546,6 +3642,19 @@ export class GeminiDriver {
               task_id: taskId,
               slot_id: entry.slotId,
               tool_name: act.toolName,
+              button: act.buttonText,
+              mode: act.reason,
+              auto_approval_count: autoCount,
+            });
+          } else if (act.kind === 'approval_card') {
+            entry.watcherMcpApprovedCount = Number(entry.watcherMcpApprovedCount || 0) + 1;
+            const autoCount = this._mcpAutoApprovalPolicy?.recordApproved
+              ? this._mcpAutoApprovalPolicy.recordApproved(taskId)
+              : entry.watcherMcpApprovedCount;
+            this._emitEvent('active_page_approval_auto_approved', {
+              task_id: taskId,
+              slot_id: entry.slotId,
+              approval_kind: act.approvalKind || null,
               button: act.buttonText,
               mode: act.reason,
               auto_approval_count: autoCount,

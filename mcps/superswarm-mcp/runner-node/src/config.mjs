@@ -442,6 +442,13 @@ export function loadConfig(overrides = {}) {
     DEFAULTS.AUTO_APPROVE_SUPERSWARM_MCP_TOOL,
   );
 
+  const autoApproveBlacklistMode = parseBooleanStrict(
+    overrides.autoApproveBlacklistMode ??
+      process.env.SUPERSWARM_AUTO_APPROVE_BLACKLIST_MODE ??
+      runnerSection.auto_approve_blacklist_mode,
+    DEFAULTS.AUTO_APPROVE_BLACKLIST_MODE,
+  );
+
   const maxAutoApprovalsPerTask = (() => {
     const raw = Number(
       overrides.maxAutoApprovalsPerTask ??
@@ -495,6 +502,7 @@ export function loadConfig(overrides = {}) {
     })(),
     autoApproveSandboxRunCommand,
     autoApproveSuperswarmMcpTool,
+    autoApproveBlacklistMode,
     maxAutoApprovalsPerTask,
     heartbeatIntervalSec: Number(overrides.heartbeatIntervalSec ?? runnerSection.heartbeat_interval_sec ?? DEFAULTS.HEARTBEAT_INTERVAL_SEC),
     pullLeaseTimeoutMs: Number(overrides.pullLeaseTimeoutMs ?? runnerSection.pull_lease_timeout_ms ?? DEFAULTS.PULL_LEASE_TIMEOUT_MS),

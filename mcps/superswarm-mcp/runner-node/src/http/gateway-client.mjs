@@ -246,16 +246,17 @@ export function assertApprovalReportContract(payload, currentPath = '$') {
   } else if (payload.outcome === APPROVAL_OUTCOMES.AUTO_APPROVED) {
     if (
       payload.approval_kind !== APPROVAL_KINDS.SANDBOX_RUN_COMMAND &&
-      payload.approval_kind !== APPROVAL_KINDS.SUPERSWARM_MCP_TOOL
+      payload.approval_kind !== APPROVAL_KINDS.SUPERSWARM_MCP_TOOL &&
+      payload.approval_kind !== APPROVAL_KINDS.CLOUD_TOOL_ACTION
     ) {
       throw new Error(
-        `协议契约拦截：outcome=auto_approved 仅允许 approval_kind=sandbox_run_command|superswarm_mcp_tool，收到：${String(payload.approval_kind)}`,
+        `协议契约拦截：outcome=auto_approved 仅允许 approval_kind=sandbox_run_command|superswarm_mcp_tool|cloud_tool_action，收到：${String(payload.approval_kind)}`,
       );
     }
   } else if (payload.outcome === APPROVAL_OUTCOMES.WAITING_APPROVAL) {
     if (typeof payload.approval_kind !== 'string' || !ALLOWED_APPROVAL_KINDS.has(payload.approval_kind)) {
       throw new Error(
-        `协议契约拦截：outcome=waiting_approval 仅允许 sandbox_run_command|superswarm_mcp_tool|other_confirmation，收到：${String(payload.approval_kind)}`,
+        `协议契约拦截：outcome=waiting_approval 仅允许 sandbox_run_command|superswarm_mcp_tool|cloud_tool_action|other_confirmation，收到：${String(payload.approval_kind)}`,
       );
     }
   }

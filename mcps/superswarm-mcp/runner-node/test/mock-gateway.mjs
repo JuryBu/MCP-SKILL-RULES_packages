@@ -612,8 +612,13 @@ export class MockGatewayServer {
     const kind = body.approval_kind;
     const validCombo =
       ((outcome === 'clear' || outcome === 'finished_without_complete') && kind === null) ||
-      (outcome === 'auto_approved' && (kind === 'sandbox_run_command' || kind === 'superswarm_mcp_tool')) ||
-      (outcome === 'waiting_approval' && (kind === 'sandbox_run_command' || kind === 'superswarm_mcp_tool' || kind === 'other_confirmation'));
+      (outcome === 'auto_approved' &&
+        (kind === 'sandbox_run_command' || kind === 'superswarm_mcp_tool' || kind === 'cloud_tool_action')) ||
+      (outcome === 'waiting_approval' &&
+        (kind === 'sandbox_run_command' ||
+          kind === 'superswarm_mcp_tool' ||
+          kind === 'cloud_tool_action' ||
+          kind === 'other_confirmation'));
     if (!validCombo) {
       return this.sendJson(res, 400, { ok: false, error: 'invalid_approval_report_enum' });
     }

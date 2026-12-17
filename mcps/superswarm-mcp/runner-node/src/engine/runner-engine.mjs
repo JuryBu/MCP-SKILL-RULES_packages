@@ -200,10 +200,11 @@ export class RunnerEngine {
         }
       });
     }
-    // 活跃页后台观察器严格共享同一 MCP 独立显式开关与单任务上限计数（严禁绕过默认关闭开关或上限）
+    // 活跃页后台观察器严格共享同一显式开关体系（沙箱/MCP/黑名单模式）与单任务上限计数（严禁绕过默认关闭开关或上限）
     if (this.driver && typeof this.driver.setMcpAutoApprovalPolicy === 'function') {
       this.driver.setMcpAutoApprovalPolicy({
         canApprove: (taskId) => this.canAutoApproveMcpForTask(taskId).allowed,
+        canApproveKind: (taskId, kind) => this.canAutoApproveForTask(taskId, kind).allowed,
         recordApproved: (taskId) => {
           if (typeof this.ledger?.incrementAutoApprovalCount === 'function') {
             return this.ledger.incrementAutoApprovalCount(taskId);
@@ -415,6 +416,7 @@ export class RunnerEngine {
       early_close_verified: this.earlyCloseVerified,
       auto_approve_sandbox_run_command: Boolean(this.config.autoApproveSandboxRunCommand),
       auto_approve_superswarm_mcp_tool: Boolean(this.config.autoApproveSuperswarmMcpTool),
+      auto_approve_blacklist_mode: Boolean(this.config.autoApproveBlacklistMode),
       max_auto_approvals_per_task: Number(this.config.maxAutoApprovalsPerTask ?? DEFAULTS.MAX_AUTO_APPROVALS_PER_TASK),
       job_object_mode: this.jobLauncher.getMode(),
       memory: {
@@ -1231,10 +1233,23 @@ export class RunnerEngine {
     return this.canAutoApproveForTask(taskId, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
   }
 
+  /**
+   * 判定指定任务当前是否被允许执行「黑名单硬护栏 + 仅点一次性允许」自动放行（显式开关 + 共享单任务累计上限）。
+   */
+  canAutoApproveBlacklistForTask(taskId) {
+    return this.canAutoApproveForTask(taskId, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+  }
+
   canAutoApproveForTask(taskId, kind = APPROVAL_KINDS.SANDBOX_RUN_COMMAND) {
-    const enabled = kind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL
-      ? Boolean(this.config.autoApproveSuperswarmMcpTool)
-      : Boolean(this.config.autoApproveSandboxRunCommand);
+    const blacklistOn = Boolean(this.config.autoApproveBlacklistMode);
+    let enabled = false;
+    if (kind === APPROVAL_KINDS.CLOUD_TOOL_ACTION) {
+      enabled = blacklistOn;
+    } else if (kind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL) {
+      enabled = Boolean(this.config.autoApproveSuperswarmMcpTool) || blacklistOn;
+    } else if (kind === APPROVAL_KINDS.SANDBOX_RUN_COMMAND) {
+      enabled = Boolean(this.config.autoApproveSandboxRunCommand) || blacklistOn;
+    }
     const limit = Number(this.config.maxAutoApprovalsPerTask ?? DEFAULTS.MAX_AUTO_APPROVALS_PER_TASK);
     const usedCount = typeof this.ledger?.getAutoApprovalCount === 'function'
       ? this.ledger.getAutoApprovalCount(taskId)
@@ -1363,9 +1378,11 @@ export class RunnerEngine {
 
     const sandboxAutoPolicy = this.canAutoApproveSandboxForTask(taskId);
     const mcpAutoPolicy = this.canAutoApproveMcpForTask(taskId);
+    const blacklistAutoPolicy = this.canAutoApproveBlacklistForTask(taskId);
     if (
       (this.config.autoApproveSandboxRunCommand && !sandboxAutoPolicy.allowed) ||
-      (this.config.autoApproveSuperswarmMcpTool && !mcpAutoPolicy.allowed)
+      (this.config.autoApproveSuperswarmMcpTool && !mcpAutoPolicy.allowed) ||
+      (this.config.autoApproveBlacklistMode && !blacklistAutoPolicy.allowed)
     ) {
       this.eventLogger?.emit('approval_auto_limit_reached', {
         task_id: taskId,
@@ -1385,6 +1402,7 @@ export class RunnerEngine {
         chatUrl,
         allowAutoApprove: sandboxAutoPolicy.allowed,
         allowAutoApproveMcp: mcpAutoPolicy.allowed,
+        allowAutoApproveBlacklist: blacklistAutoPolicy.allowed,
         allowLaunch: true,
         closeAfterIfLaunched: !slotObj.keepWarm,
       });
@@ -2123,10 +2141,14 @@ export class RunnerEngine {
       const mcpAutoPolicy = actionKind === ACTION_KINDS.FOLLOW_UP
         ? this.canAutoApproveMcpForTask(taskId)
         : { allowed: false, usedCount: 0, limit: 0 };
+      const blacklistAutoPolicy = actionKind === ACTION_KINDS.FOLLOW_UP
+        ? this.canAutoApproveBlacklistForTask(taskId)
+        : { allowed: false, usedCount: 0, limit: 0 };
       if (
         actionKind === ACTION_KINDS.FOLLOW_UP &&
         ((this.config.autoApproveSandboxRunCommand && !sandboxAutoPolicy.allowed) ||
-          (this.config.autoApproveSuperswarmMcpTool && !mcpAutoPolicy.allowed))
+          (this.config.autoApproveSuperswarmMcpTool && !mcpAutoPolicy.allowed) ||
+          (this.config.autoApproveBlacklistMode && !blacklistAutoPolicy.allowed))
       ) {
         this.eventLogger?.emit('approval_auto_limit_reached', {
           task_id: taskId,
@@ -2149,6 +2171,7 @@ export class RunnerEngine {
         fallbackFiles: localFiles,
         allowAutoApprove: sandboxAutoPolicy.allowed,
         allowAutoApproveMcp: mcpAutoPolicy.allowed,
+        allowAutoApproveBlacklist: blacklistAutoPolicy.allowed,
         beforeClickSend,
       });
 

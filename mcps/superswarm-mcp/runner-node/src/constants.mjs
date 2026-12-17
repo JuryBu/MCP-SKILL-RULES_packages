@@ -101,7 +101,8 @@ export const DEFAULTS = Object.freeze({
   QUOTA_PROBE_INTERVAL_SEC: 900, // 顺风车用量采样最小间隔秒数（默认 15 分钟，0 表示关闭自动采样）
   AUTO_APPROVE_SANDBOX_RUN_COMMAND: false, // 默认关闭：仅显式开启后才允许自动点击 Gemini 沙箱「运行命令」确认卡
   AUTO_APPROVE_SUPERSWARM_MCP_TOOL: false, // 默认关闭：仅显式开启后才允许在静默巡检中自动点击自家 Superswarm Mcp 官方 12 工具偶发确认卡
-  MAX_AUTO_APPROVALS_PER_TASK: 8, // 单任务自动放行上限防死循环（沙箱命令与官方 MCP 工具共享单任务上限）
+  AUTO_APPROVE_BLACKLIST_MODE: false, // 默认关闭：公开仓严格保持 false；仅显式开启后才启用「黑名单硬护栏 + 仅点一次性允许」自动放行云端常规能力确认卡
+  MAX_AUTO_APPROVALS_PER_TASK: 8, // 单任务自动放行上限防死循环（沙箱命令、官方 MCP 工具与黑名单模式云端能力共享单任务上限）
   APPROVAL_PROBE_SETTLE_WAIT_MS: 2500, // 巡检打开历史会话页时的 SPA 水合等待上限
   APPROVAL_CLICK_VERIFY_WAIT_MS: 1800, // 点击「允许」后复核按钮变禁用或消失的等待上限（1.5~2.5s）
   APPROVAL_IDLE_VERIFY_WAIT_MS: 2500, // 静默巡检二次复核网页确已停笔无增长的等待时长（覆盖工具切换与思考停顿防误报）
@@ -133,6 +134,7 @@ export const APPROVAL_OUTCOMES = Object.freeze({
 export const APPROVAL_KINDS = Object.freeze({
   SANDBOX_RUN_COMMAND: 'sandbox_run_command',
   SUPERSWARM_MCP_TOOL: 'superswarm_mcp_tool',
+  CLOUD_TOOL_ACTION: 'cloud_tool_action',
   OTHER_CONFIRMATION: 'other_confirmation',
 });
 

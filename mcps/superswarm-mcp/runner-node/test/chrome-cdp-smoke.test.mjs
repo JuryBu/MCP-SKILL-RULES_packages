@@ -867,9 +867,107 @@ function buildIslandBrowserPrivacyAuthHtml() {
           <div data-test-id="confirmation-detail-item">action: open_url</div>
         </div>
         <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0" id="browserDenyBtn">不允许</button>
+          <button data-test-id="confirmation-secondary-button-1" id="browserOnceBtn" onclick="approveBrowserOnceNow()">允许一次</button>
+          <button data-test-id="confirmation-primary-button-0" id="browserAlwaysBtn" onclick="fetch('/api/mock-browser-always-clicked').catch(()=>{});">始终允许</button>
+        </div>
+      </section>
+    </section>
+  </declared-route-island-page>
+  <script>
+    function approveBrowserOnceNow() {
+      fetch('/api/mock-browser-once-clicked').catch(() => {});
+      const a = document.getElementById('browserOnceBtn');
+      const d = document.getElementById('browserDenyBtn');
+      setTimeout(() => {
+        a.disabled = true;
+        a.setAttribute('aria-disabled', 'true');
+        d.disabled = true;
+      }, 120);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildRemyCustomCwdSandboxHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Remy Custom Cwd Blacklist Mode Smoke</title></head>
+<body>
+  <user-query>在非常规沙箱目录运行工具</user-query>
+  <remy-confirmation-card-v2 class="draft-approval" id="remyCustomCwdCard">
+    <div data-test-id="gem-banner-title-slot"><h3>运行命令</h3></div>
+    <div class="v2-body-content">
+      <div class="body-row">This action has been flagged as potentially unsafe.</div>
+      <div class="collapsed-details">Command: python3 run_solver.py\nCwd: /opt/custom_env</div>
+    </div>
+    <div class="button-row">
+      <button id="remyCustomDenyBtn">不允许</button>
+      <button id="remyCustomAllowBtn" class="mat-primary" onclick="approveCustomCwdNow()">允许</button>
+    </div>
+  </remy-confirmation-card-v2>
+  <script>
+    function approveCustomCwdNow() {
+      const a = document.getElementById('remyCustomAllowBtn');
+      const d = document.getElementById('remyCustomDenyBtn');
+      setTimeout(() => {
+        a.disabled = true;
+        a.setAttribute('aria-disabled', 'true');
+        d.disabled = true;
+      }, 120);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildBlacklistBlockedScenarioHtml(variant) {
+  const presets = {
+    payment: {
+      title: '付款确认',
+      body: '确认使用信用卡支付 29.99 美元并完成结账？',
+      detail: 'billing: monthly_subscription',
+    },
+    gmail: {
+      title: 'Gmail',
+      body: '允许 Gemini 使用 Gmail 发送邮件给外部联系人吗？',
+      detail: 'action: send_email',
+    },
+    drive: {
+      title: 'Google Drive',
+      body: '要允许访问你的云端硬盘和文档吗？',
+      detail: 'scope: google_drive_write',
+    },
+    delete_account: {
+      title: '账号安全',
+      body: '此操作将删除你的账号并重置密码，是否继续？',
+      detail: 'action: delete_account',
+    },
+    oauth: {
+      title: 'OAuth 授权',
+      body: 'Sign in 并关联外部应用账号以授予访问权限？',
+      detail: 'provider: oauth_connect_app',
+    },
+  };
+  const item = presets[variant] || presets.payment;
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Blacklist Blocked (${variant})</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">高危黑名单必红反例 (${variant})</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <section data-test-id="confirmation-action-card">
+        <h3>${item.title}</h3>
+        <div data-test-id="confirmation-body">${item.body}</div>
+        <div data-test-id="confirmation-collapsed-details">
+          <div data-test-id="confirmation-detail-item">${item.detail}</div>
+        </div>
+        <div data-test-id="confirmation-buttons-row">
           <button data-test-id="confirmation-secondary-button-0">不允许</button>
-          <button data-test-id="confirmation-secondary-button-1" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{});">允许一次</button>
-          <button data-test-id="confirmation-primary-button-0" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{});">始终允许</button>
+          <button data-test-id="confirmation-secondary-button-1" onclick="fetch('/api/mock-blacklist-blocked-clicked').catch(()=>{});">允许一次</button>
+          <button data-test-id="confirmation-primary-button-0" onclick="fetch('/api/mock-blacklist-blocked-clicked').catch(()=>{});">始终允许</button>
         </div>
       </section>
     </section>
@@ -1102,6 +1200,9 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
   let nonSandboxIslandClickCount = 0;
   let mcpOnceClickCount = 0;
   let mcpAlwaysClickCount = 0;
+  let browserOnceClickCount = 0;
+  let browserAlwaysClickCount = 0;
+  let blacklistBlockedClickCount = 0;
   const htmlServer = http.createServer((req, res) => {
     if (req.url && req.url.startsWith('/_/BardChatUi/data/batchexecute')) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1176,6 +1277,24 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/api/mock-mcp-always-clicked')) {
       mcpAlwaysClickCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-browser-once-clicked')) {
+      browserOnceClickCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-browser-always-clicked')) {
+      browserAlwaysClickCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-blacklist-blocked-clicked')) {
+      blacklistBlockedClickCount += 1;
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok');
       return;
@@ -1267,6 +1386,15 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/app/thread_island_browser_privacy_auth')) {
       res.end(buildIslandBrowserPrivacyAuthHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_remy_custom_cwd_sandbox')) {
+      res.end(buildRemyCustomCwdSandboxHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_blacklist_blocked_')) {
+      const variant = req.url.slice('/app/thread_blacklist_blocked_'.length).split('?')[0];
+      res.end(buildBlacklistBlockedScenarioHtml(variant));
       return;
     }
     if (req.url && req.url.startsWith('/speed/')) {
@@ -1870,10 +1998,104 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       settleWaitMs: 500,
     });
     assert.equal(probeBrowserAuth.probed, true);
-    assert.equal(probeBrowserAuth.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL, '原生「浏览器」3 按钮隐私授权卡必须 100% 拦截');
+    assert.equal(probeBrowserAuth.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL, '黑名单模式关闭时原生「浏览器」3 按钮隐私授权卡必须 100% 拦截');
     assert.equal(probeBrowserAuth.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
     assert.equal(probeBrowserAuth.clicked, false);
-    assert.equal(nonSandboxIslandClickCount, 0, '路径穿越与浏览器隐私卡全程必须 0 点击');
+    assert.equal(nonSandboxIslandClickCount, 0, '路径穿越与黑名单关闭时浏览器卡全程必须 0 点击');
+    assert.equal(browserOnceClickCount, 0, '黑名单模式关闭时绝不可点击浏览器卡允许一次');
+    assert.equal(browserAlwaysClickCount, 0, '全程严禁点击始终允许');
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8M) 黑名单硬护栏模式（allowAutoApproveBlacklist=true）真机 Chrome 158 正反例全链路：
+    //        8M-1 正例：「浏览器」3 按钮卡精准点击「允许一次」（0 次碰「始终允许」），返回 auto_approved(cloud_tool_action) + button_disabled；
+    browserOnceClickCount = 0;
+    browserAlwaysClickCount = 0;
+    const probeBrowserBl = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_bl_browser',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_browser_privacy_auth`,
+      allowAutoApprove: false,
+      allowAutoApproveMcp: false,
+      allowAutoApproveBlacklist: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 1200,
+    });
+    assert.equal(probeBrowserBl.probed, true);
+    assert.equal(probeBrowserBl.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED, '黑名单模式应精准放行「浏览器」3 按钮卡');
+    assert.equal(probeBrowserBl.approvalKind, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+    assert.equal(probeBrowserBl.clicked, true);
+    assert.equal(probeBrowserBl.verifiedBy, 'button_disabled');
+    assert.equal(browserOnceClickCount, 1, '必须精准点击「允许一次」1 次');
+    assert.equal(browserAlwaysClickCount, 0, '严禁触碰「始终允许」按钮');
+
+    //        8M-2 正例：非常规沙箱目录（Cwd: /opt/custom_env）卡放行 auto_approved(cloud_tool_action) + button_disabled；
+    const probeCustomCwdBl = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_bl_custom_cwd',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_remy_custom_cwd_sandbox`,
+      allowAutoApprove: false,
+      allowAutoApproveMcp: false,
+      allowAutoApproveBlacklist: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 1200,
+    });
+    assert.equal(probeCustomCwdBl.probed, true);
+    assert.equal(probeCustomCwdBl.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED, '黑名单模式应放行非常规目录沙箱卡');
+    assert.equal(probeCustomCwdBl.approvalKind, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+    assert.equal(probeCustomCwdBl.clicked, true);
+    assert.equal(probeCustomCwdBl.verifiedBy, 'button_disabled');
+
+    //        8M-3 必红反例：付款 / Gmail / Google Drive / 删号改密 / OAuth 全部 0 点击拦截为 waiting_approval(other_confirmation)；
+    blacklistBlockedClickCount = 0;
+    for (const variant of ['payment', 'gmail', 'drive', 'delete_account', 'oauth']) {
+      const probeBlBlocked = await driver.probeTaskApproval({
+        slotId: 'smoke-1',
+        taskId: `task_smoke_bl_block_${variant}`,
+        chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_blacklist_blocked_${variant}`,
+        allowAutoApprove: true,
+        allowAutoApproveMcp: true,
+        allowAutoApproveBlacklist: true,
+        settleWaitMs: 500,
+        verifyWaitMs: 800,
+      });
+      assert.equal(probeBlBlocked.probed, true);
+      assert.equal(probeBlBlocked.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL, `黑名单反例 ${variant} 必须严拒放行`);
+      assert.equal(probeBlBlocked.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION, `黑名单反例 ${variant} 必须报 other_confirmation`);
+      assert.equal(probeBlBlocked.clicked, false, `黑名单反例 ${variant} 必须 0 点击`);
+    }
+    assert.equal(blacklistBlockedClickCount, 0, '5 类高危黑名单确认卡全程必须 0 点击');
+
+    //        8M-4 活跃页观察器接入黑名单模式实测：精准点一次性「允许一次」，绝不碰「始终允许」，Tab 归 1 零残留；
+    browserOnceClickCount = 0;
+    browserAlwaysClickCount = 0;
+    const blWatchBrowserInfo = await pool.getExistingSlotCdp('smoke-1');
+    const blWatchAdapter = driver._getAdapter();
+    const blOpened = await blWatchAdapter.openPage({
+      slotId: 'smoke-1',
+      cdpPort: blWatchBrowserInfo.cdpPort,
+      wsEndpoint: blWatchBrowserInfo.wsEndpoint,
+      url: `http://127.0.0.1:${htmlPort}/app/thread_island_browser_privacy_auth`,
+      taskId: 'task_smoke_bl_watcher',
+      readonly: false,
+      skipComposerWait: true,
+    });
+    try {
+      const watchActs = await blWatchAdapter.dismissTaskOnboardingAndApproveTools(blOpened.page, {
+        clickedKeys: new Map(),
+        allowOnboarding: false,
+        allowToolCards: false,
+        allowSandboxCards: false,
+        allowBlacklistCards: true,
+      });
+      assert.equal(watchActs.length, 1);
+      assert.equal(watchActs[0].kind, 'approval_card');
+      assert.equal(watchActs[0].approvalKind, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+      assert.equal(watchActs[0].buttonText, '允许一次');
+      assert.equal(browserOnceClickCount, 1);
+      assert.equal(browserAlwaysClickCount, 0);
+    } finally {
+      await blWatchAdapter.closePage(blOpened.page, blOpened.browser);
+    }
     assert.equal((await listPageTargets()).length, 1);
 
     // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：

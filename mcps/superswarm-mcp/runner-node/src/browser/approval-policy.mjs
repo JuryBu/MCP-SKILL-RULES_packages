@@ -30,6 +30,8 @@ export const SUPERSWARM_ALLOWED_TOOL_NAMES = Object.freeze(
 export const SUPERSWARM_MCP_APP_NAME_PATTERN = /\bSuperswarm\s*Mcp\b/i;
 
 export const MCP_APPROVE_ONCE_BTN_PATTERN = /^(允许|允许一次|Allow|Allow once)$/i;
+export const STRICT_ALLOW_ONCE_BTN_PATTERN = /^(允许一次|Allow once)$/i;
+export const ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN = /^(始终允许|Always allow)$/i;
 export const MCP_DENY_BTN_PATTERN = /^(不允许|拒绝|Deny|Don't allow|Decline)$/i;
 
 const SUPERSWARM_STRICT_TITLE_PATTERN =
@@ -265,6 +267,195 @@ export function classifySuperswarmMcpApprovalCard(card = {}) {
     approveButtonText: preferredAllowBtn.text,
     toolName,
     reason: 'superswarm_mcp_tool_verified',
+  };
+}
+
+/**
+ * 黑名单模式硬护栏规则表（按风险分类分组，命中任意项一律 0 点击拦截为 other_confirmation）：
+ * - financial_payment：金融支付、账单、购买、订阅、信用卡/借记卡/银行卡；
+ * - account_credentials：账号删改/注销、修改或重置密码、OAuth、登录 Google 账号 / sign in；
+ * - google_personal_assets_or_outbound：Gmail、Google 个人套件与资产（Drive/Calendar/Docs/Sheets/Slides/Photos/Contacts/Keep/Tasks/Workspace/Mail、云端硬盘/日历/文档/表格/相册/通讯录）、发送邮件、公开发帖；
+ * - external_app_or_account_binding：关联/绑定外部应用或账号（connect/link app|account）。
+ */
+export const BLACKLIST_HARD_GUARD_RULES = Object.freeze([
+  {
+    category: 'financial_payment',
+    fullPatterns: Object.freeze([
+      /付款|支付|结账|购买|订阅|账单|信用卡|借记卡|银行卡/,
+      /\b(?:payment|payments|billing|checkout|purchase|purchases|subscribe|subscription|credit\s+card|debit\s+card|bank\s+card)\b/i,
+    ]),
+    headerPatterns: Object.freeze([]),
+  },
+  {
+    category: 'account_credentials',
+    fullPatterns: Object.freeze([
+      /删除(?:你的|您的|此|该)?(?:账号|账户|帐号)|注销(?:你的|您的)?(?:账号|账户|帐号)|\bdelete\s+(?:your\s+|this\s+|the\s+)?account\b/i,
+      /(?:修改|更改|重设|重置|改)(?:你的|您的)?密码|\b(?:change|reset|update)\s+(?:your\s+)?password\b/i,
+      /\bOAuth\b/i,
+      /\bsign\s*in\b|\blog\s*in\s+to\s+(?:your\s+)?(?:google|account)\b|登录.*(?:Google|账号|账户|帐号)|Google\s*(?:账号|账户|帐号|Account)/i,
+    ]),
+    headerPatterns: Object.freeze([]),
+  },
+  {
+    category: 'google_personal_assets_or_outbound',
+    fullPatterns: Object.freeze([
+      /\bGmail\b/i,
+      /Google\s*(?:Drive|Calendar|Docs|Sheets|Slides|Photos|Contacts|Keep|Tasks|Workspace|Mail)\b/i,
+      /Google\s*(?:云端硬盘|日历|文档|表格|幻灯片|相册|通讯录)/i,
+      /云端硬盘|相册|通讯录|日历/,
+      /发送邮件|发邮件|\bsend\s+(?:an?\s+)?(?:e-?mail|mail)\b/i,
+      /公开发帖|公开发布|\b(?:post|publish)\s+publicly\b/i,
+    ]),
+    // 「文档」「表格」放在标题与主说明行严格拦截 Google 文档/表格卡片，同时避免沙箱命令细节文本里偶然出现普通词被误拦
+    headerPatterns: Object.freeze([
+      /文档|表格/,
+    ]),
+  },
+  {
+    category: 'external_app_or_account_binding',
+    fullPatterns: Object.freeze([
+      /(?:关联|绑定|连接)(?:你的|您的|外部)?(?:应用|账号|账户|帐号|服务)/,
+      /\b(?:connect|link)\s+(?:your\s+|an?\s+|external\s+)?(?:app|application|account|service|extension)\b/i,
+    ]),
+    headerPatterns: Object.freeze([]),
+  },
+]);
+
+/**
+ * 检测单张确认卡是否命中黑名单硬护栏，返回命中的风险类别（未命中返回 null）。
+ */
+export function matchBlacklistHardGuard({
+  titleText = '',
+  bodyRowText = '',
+  detailsText = '',
+  fullText = '',
+} = {}) {
+  const safeTitle = String(titleText || '').replace(/\s+/g, ' ').trim();
+  const safeBody = String(bodyRowText || '').replace(/\s+/g, ' ').trim();
+  const safeDetails = String(detailsText || '');
+  const safeFull = String(fullText || `${safeTitle}\n${safeBody}\n${safeDetails}`);
+  const headerCombined = `${safeTitle}\n${safeBody}`;
+
+  for (const rule of BLACKLIST_HARD_GUARD_RULES) {
+    if (rule.fullPatterns.some((pat) => pat.test(safeFull) || pat.test(safeTitle))) {
+      return rule.category;
+    }
+    if (rule.headerPatterns.some((pat) => pat.test(headerCombined))) {
+      return rule.category;
+    }
+  }
+  return null;
+}
+
+/**
+ * 黑名单模式分类器（仅当 auto_approve_blacklist_mode=true 且原沙箱/自家 12 工具白名单未放行时启用）：
+ * 1. 容器必须为正规 Gemini 确认卡（remy-confirmation-card-v2 或 Island confirmation-action-card）、可见、非侧边栏且有未禁用按钮；
+ * 2. 命中任意黑名单硬护栏（支付、账号删改/密码/OAuth/登录、Google 个人资产/外发、绑定外部账号/应用）立即 0 点击拒绝；
+ * 3. 若卡片标题归属 Superswarm Mcp 却未通过官方 12 工具校验，严禁借黑名单模式绕过（继续拦截）；
+ * 4. 不再因卡片存在「始终允许 / Always allow」按钮排斥整卡，但严禁选择「始终允许」——必须同时存在未禁用的一次性允许按钮
+ *    `^(允许|允许一次|Allow|Allow once)$` 与拒绝按钮，且优先选择「允许一次 / Allow once」精准点一次性放行，返回 cloud_tool_action。
+ */
+export function classifyBlacklistCloudToolCard(card = {}) {
+  const inSidenav = Boolean(card.inSidenav);
+  const visible = card.visible !== false;
+  const rawButtons = Array.isArray(card.buttons) ? card.buttons : [];
+  const activeButtons = rawButtons
+    .filter((b) => b && b.visible !== false && !b.disabled)
+    .map((b) => ({
+      text: String(b.text || '').replace(/\s+/g, ' ').trim(),
+      isPrimary: Boolean(b.isPrimary),
+      isSecondary: Boolean(b.isSecondary),
+    }))
+    .filter((b) => b.text.length > 0);
+
+  if (inSidenav || !visible || activeButtons.length === 0) {
+    return {
+      isActive: false,
+      approvalKind: null,
+      canAutoApprove: false,
+      approveButtonText: null,
+      blockedCategory: null,
+      reason: 'inactive_or_history_card',
+    };
+  }
+
+  const isKnownConfirmationCard =
+    card.isRemyConfirmationCard === true || card.isIslandConfirmationCard === true;
+  if (!isKnownConfirmationCard) {
+    return {
+      isActive: true,
+      approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+      canAutoApprove: false,
+      approveButtonText: null,
+      blockedCategory: null,
+      reason: 'blacklist_non_standard_card_container',
+    };
+  }
+
+  const titleText = String(card.titleText || '').replace(/\s+/g, ' ').trim();
+  const bodyRowText = String(card.bodyRowText || '').replace(/\s+/g, ' ').trim();
+  const detailsText = String(card.detailsText || '');
+  const fullText = String(card.fullText || `${titleText}\n${bodyRowText}\n${detailsText}`);
+
+  // 1) 必拦黑名单硬护栏（0 点击）
+  const blockedCategory = matchBlacklistHardGuard({
+    titleText,
+    bodyRowText,
+    detailsText,
+    fullText,
+  });
+  if (blockedCategory) {
+    return {
+      isActive: true,
+      approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+      canAutoApprove: false,
+      approveButtonText: null,
+      blockedCategory,
+      reason: `blacklist_blocked:${blockedCategory}`,
+    };
+  }
+
+  // 2) 自家 Superswarm Mcp 卡片若未通过前序 12 工具白名单，严禁借黑名单模式绕过
+  if (SUPERSWARM_STRICT_TITLE_PATTERN.test(titleText)) {
+    return {
+      isActive: true,
+      approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+      canAutoApprove: false,
+      approveButtonText: null,
+      blockedCategory: 'unverified_superswarm_mcp_tool',
+      reason: 'blacklist_unverified_superswarm_mcp_tool',
+    };
+  }
+
+  // 3) 关键按钮红线：必须存在一次性允许 + 拒绝按钮，严禁点「始终允许 / Always allow」
+  const oneTimeAllowButtons = activeButtons.filter(
+    (b) => MCP_APPROVE_ONCE_BTN_PATTERN.test(b.text) && !ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN.test(b.text),
+  );
+  const denyButtons = activeButtons.filter((b) => MCP_DENY_BTN_PATTERN.test(b.text));
+  const explicitOnceBtn = oneTimeAllowButtons.find((b) => STRICT_ALLOW_ONCE_BTN_PATTERN.test(b.text));
+  const preferredAllowBtn =
+    explicitOnceBtn ||
+    oneTimeAllowButtons.find((b) => b.isPrimary) ||
+    (oneTimeAllowButtons.length === 1 ? oneTimeAllowButtons[0] : null);
+
+  if (!preferredAllowBtn || denyButtons.length < 1) {
+    return {
+      isActive: true,
+      approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+      canAutoApprove: false,
+      approveButtonText: null,
+      blockedCategory: null,
+      reason: 'blacklist_allow_once_or_deny_button_missing',
+    };
+  }
+
+  return {
+    isActive: true,
+    approvalKind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+    canAutoApprove: true,
+    approveButtonText: preferredAllowBtn.text,
+    blockedCategory: null,
+    reason: 'blacklist_cloud_tool_action_verified',
   };
 }
 
