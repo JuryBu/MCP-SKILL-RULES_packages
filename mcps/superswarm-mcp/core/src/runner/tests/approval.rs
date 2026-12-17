@@ -4,6 +4,8 @@ use std::slice::from_ref;
 use super::*;
 use crate::lifecycle;
 
+mod nudge;
+
 struct ApprovalRunner<'app> {
     app: &'app App,
     credentials: Credentials,

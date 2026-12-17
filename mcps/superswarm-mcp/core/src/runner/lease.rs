@@ -173,6 +173,7 @@ pub(super) fn next_steer(task: &Value) -> Result<Option<&Value>> {
     for steer in steers {
         let sequence = steer["message_seq"].as_u64().unwrap_or(0);
         if steer["delivery_route"] == "pending_steers"
+            || steer["delivery_route"] == "nudge_withdrawn"
             || sequence == 0
             || sequence > task["message_seq"].as_u64().unwrap_or(0)
             || (next.is_some() && sequence >= earliest)
@@ -731,7 +732,7 @@ pub(super) fn steer_on_page(
     };
     let sequence = steer["message_seq"].as_u64().unwrap_or(0);
     if steer["delivery_mode"] == "auto" && gate(&task, sequence)?.is_none() {
-        prefer_heartbeat(&mut task)?;
+        route_automatic_steers(&mut task, false)?;
         save(tx, &mut task)?;
         return Ok(None);
     }
@@ -841,6 +842,13 @@ pub(super) fn begin(
         recover_unsent(tx, &mut task)?;
         return Ok(deny("slot_fenced"));
     }
+    if sequence > 0 && task["last_auto_nudge_seq"] == sequence {
+        let resumed =
+            crate::lifecycle::last_activity_at(&task) > task["last_auto_nudge_at"].as_u64();
+        if resumed || task["message_seq"] != sequence || tx.file_busy(&task) {
+            return Ok(deny("stale_generation"));
+        }
+    }
     operation.send_permitted_at = Some(at);
     operation.stage = "send_permitted".to_owned();
     put_gate(&mut task, sequence, &operation)?;
@@ -848,12 +856,20 @@ pub(super) fn begin(
         task["internal_phase"] = json!("send_permitted_unclaimed");
         task["send_permitted_at"] = json!(at);
         crate::lifecycle::record_observed(&mut task, &request.observed_runtime);
+    } else if task["last_auto_nudge_seq"] == sequence
+        && task["runner_approval"]["outcome"] == "finished_without_complete"
+    {
+        task["runner_approval"]["nudge_status"] = json!("awaiting_result");
     }
     save(tx, &mut task)?;
     Ok(json!({"permit_granted": true}))
 }
 
 pub(crate) fn prefer_heartbeat(task: &mut Value) -> Result<()> {
+    route_automatic_steers(task, true)
+}
+
+fn route_automatic_steers(task: &mut Value, model_heartbeat: bool) -> Result<()> {
     let mut steers = task["steers"].take();
     for steer in steers.as_array_mut().into_iter().flatten() {
         if steer["delivery_mode"] != "auto" || steer["delivery_route"] != "follow_up" {
@@ -869,7 +885,14 @@ pub(crate) fn prefer_heartbeat(task: &mut Value) -> Result<()> {
             operation.stage = "heartbeat_pending".to_owned();
             put_gate(task, sequence, &operation)?;
         }
-        steer["delivery_route"] = json!("pending_steers");
+        if !model_heartbeat && task["last_auto_nudge_seq"] == sequence {
+            steer["delivery_route"] = json!("nudge_withdrawn");
+            if task["runner_approval"]["outcome"] == "finished_without_complete" {
+                task["runner_approval"]["nudge_status"] = json!("not_sent");
+            }
+        } else {
+            steer["delivery_route"] = json!("pending_steers");
+        }
     }
     task["steers"] = steers;
     Ok(())
@@ -884,6 +907,18 @@ fn automatic(task: &Value, sequence: u64) -> bool {
 }
 
 fn redirect_unpermitted(task: &mut Value, sequence: u64, op_id: &str) -> Result<()> {
+    if task["last_auto_nudge_seq"] == sequence {
+        ensure!(
+            task["steers"].as_array().is_some_and(|items| items
+                .iter()
+                .any(|item| { item["message_seq"] == sequence && item["op_id"] == op_id })),
+            "STALE_GENERATION"
+        );
+        if task["runner_approval"]["outcome"] == "finished_without_complete" {
+            task["runner_approval"]["nudge_status"] = json!("not_sent");
+        }
+        return Ok(());
+    }
     let delivered = task["delivered_steer_seq"].as_u64().unwrap_or_default();
     let heartbeat_seq = if sequence <= delivered {
         let next = task["message_seq"]

@@ -20,6 +20,64 @@ fn stored(app: &App, slot: &str) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn model_updates_use_stored_provider_and_are_atomic() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_dot(&app, "first").await?;
+    add_dot(&app, "second").await?;
+    call(
+        &app,
+        "pool_manage",
+        &json!({"action":"add_account","principal_id":"web","provider":"gemini_web",
+            "queue":"web","scopes":["work"],"models":["4_carbon"]}),
+    )
+    .await?;
+    let action = "set_account_models";
+    let allowed = json!(["gpt-6.2-astra", "gpt-6.2-sol", "GPT-6.3 Astra", "SOL"]);
+    let mut expected = stored(&app, "first")?;
+    let web = stored(&app, "web")?;
+    let mut batch = json!({"action":action,"principal_ids":["first","second"],"models":allowed});
+    assert_eq!(call(&app, "pool_manage", &batch).await?["updated"], 2);
+    expected["models"] = json!(["GPT-6.3 Astra", "SOL", "gpt-6.2-astra", "gpt-6.2-sol"]);
+    assert_eq!(stored(&app, "first")?, expected);
+    assert_eq!(stored(&app, "second")?["models"], expected["models"]);
+    batch["models"] = json!(["gpt-6.2-astra"]);
+    for ids in [
+        json!(["first", "web"]),
+        json!(["first", "missing"]),
+        json!(["first", "first"]),
+    ] {
+        batch["principal_ids"] = ids;
+        assert!(call(&app, "pool_manage", &batch).await.is_err());
+        assert_eq!(stored(&app, "first")?, expected);
+        assert_eq!(stored(&app, "web")?, web);
+    }
+    for bad in [Value::Null, json!([]), json!(["bad", "bad"]), json!([42])] {
+        let args = json!({"action":action,"principal_id":"first","models":bad});
+        assert!(call(&app, "pool_manage", &args).await.is_err());
+    }
+    let mut args = json!({"action":action,"slots":["web"],"models":["4-neon"]});
+    for targets in [json!(["web", "first"]), json!(["first", "web"])] {
+        let mixed = json!({"action":action,"slots":targets,"models":["4_neon"]});
+        assert!(call(&app, "pool_manage", &mixed).await.is_err());
+        assert_eq!(stored(&app, "web")?, web);
+        assert_eq!(stored(&app, "first")?, expected);
+    }
+    let duplicate = json!({"action":action,"principal_ids":["first","second"],
+        "models":["gpt-6.2-astra","GPT-6.2-Astra "]});
+    assert!(call(&app, "pool_manage", &duplicate).await.is_err());
+    args["principal_id"] = json!("first");
+    assert!(call(&app, "pool_manage", &args).await.is_err());
+    assert_eq!(stored(&app, "first")?, expected);
+    args.as_object_mut().unwrap().remove("principal_id");
+    call(&app, "pool_manage", &args).await?;
+    assert_eq!(stored(&app, "web")?["models"], json!(["4_neon"]));
+    let single = json!({"action":action,"principal_id":"first","models":["SOL"]});
+    call(&app, "pool_manage", &single).await?;
+    assert_eq!(stored(&app, "first")?["models"], json!(["SOL"]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_explicit_cooldown_changes_reset_unclaimed_and_retry_generation() -> Result<()> {
     let (_directory, app) = test_app()?;
     add_dot(&app, "dot_1").await?;

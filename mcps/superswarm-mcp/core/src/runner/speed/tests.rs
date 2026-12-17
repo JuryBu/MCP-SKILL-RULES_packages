@@ -179,6 +179,25 @@ fn decode(value: &Value) -> Result<Report> {
 }
 
 #[test]
+fn completed_report_keeps_unobserved_timings_null() -> Result<()> {
+    let mut sample = example();
+    sample["t_req_to_think_ms"] = Value::Null;
+    sample["render_lag_ms"] = Value::Null;
+    let metrics = decode(&sample)?.metrics(3500);
+    assert!(metrics["t_req_to_think_ms"].is_null());
+    assert!(metrics["render_lag_ms"].is_null());
+    assert_eq!(metrics["sample_quality"], "ok");
+    sample["sample_quality"] = json!("bursty");
+    assert_eq!(decode(&sample)?.metrics(3500)["sample_quality"], "bursty");
+    for key in ["t_req_to_answer_ms", "t_total_ms"] {
+        let mut invalid = sample.clone();
+        invalid[key] = Value::Null;
+        assert!(decode(&invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn report_requires_every_key_once_even_when_nullable() -> Result<()> {
     let original = example();
     assert_eq!(original.as_object().unwrap().len(), 29);

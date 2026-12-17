@@ -184,10 +184,8 @@ impl Report {
             && (regression.iter().all(|present| *present)
                 || self.sample_quality == Quality::Bursty && !regression.contains(&true))
             && [
-                self.t_req_to_think_ms,
                 self.t_req_to_answer_ms,
                 self.t_total_ms,
-                self.render_lag_ms,
                 self.first_chunk_chars,
                 self.chunk_count,
                 self.answer_chars,

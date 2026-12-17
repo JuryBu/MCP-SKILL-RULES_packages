@@ -82,7 +82,7 @@ fn manage() -> Value {
     object(
         json!({
             "action": { "type": "string", "enum": ["list_accounts", "add_account", "set_account_state",
-                "set_account_scopes", "set_slot_caps", "issue_oauth_otp", "list_runners", "pair_runner", "set_ingress", "probe_health",
+                "set_account_scopes", "set_account_models", "set_slot_caps", "issue_oauth_otp", "list_runners", "pair_runner", "set_ingress", "probe_health",
                 "export_usage", "mark_iteration_best"] },
             "principal_id": identifier(), "slot_id": {"$ref":"#/properties/principal_id"},
             "principal_ids": {"$ref":"#/properties/slots"}, "queue": identifier(),
@@ -185,7 +185,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "pool_manage",
-            "本地管理。set_slot_caps 指定 principal_id 或 principal_ids（别名 slots），soft_cap、hard_cap 至少填一项，批量一起生效。",
+            "单号 principal_id 或批量 principal_ids/slots。限额填 soft_cap 或 hard_cap，换模型填 models。",
             manage(),
             false,
             true

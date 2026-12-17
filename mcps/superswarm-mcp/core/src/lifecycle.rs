@@ -577,7 +577,7 @@ fn call_at(
                 let tries = task["retry_count"].as_u64().unwrap_or_default();
                 if !sample
                     && !cooldown
-                    && StopReason::returned(cause).is_none()
+                    && StopReason::may_retry_release(cause)
                     && args["retry"] == true
                     && task["provider"] == "dot"
                     && tries < 2
@@ -606,7 +606,7 @@ fn call_at(
                 task["error"] = if sample {
                     json!({"code":if cooldown { "RATE_LIMITED" } else { "SAMPLE_FAILED" }})
                 } else {
-                    cause.clone()
+                    StopReason::release_record(cause)
                 };
                 json!({"task":external(&task)})
             }

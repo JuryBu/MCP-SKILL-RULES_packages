@@ -161,3 +161,135 @@ async fn refused_or_blocked_reports_safe_handoff_and_does_not_requeue() -> Resul
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn refusal_in_detail_cannot_requeue_a_transient_outer_code() -> Result<()> {
+    let (_root, app) = setup().await?;
+    let id = post(&app).await?;
+    let grant = worker(&app, "claim_task", json!({"task_id":id}))?;
+    let released = worker(
+        &app,
+        "release_task",
+        json!({
+            "task_id":id,"lease_token":grant["lease_token"],"retry":true,
+            "error":{"code":"MODEL_UNAVAILABLE","reason_code":"WORKER_REFUSED"}
+        }),
+    )?;
+    assert_eq!(released["task"]["internal_phase"], "failed");
+    assert_eq!(collect(&app, &id).await?["error"]["code"], "WORKER_REFUSED");
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_release_classifies_permanent_failures_without_requeue() -> Result<()> {
+    for (mut cause, code, reason, detail) in [
+        (
+            json!({"code":"MODEL_NOT_SUPPORTED"}),
+            "TASK_FAILED",
+            "MODEL_NOT_SUPPORTED",
+            "不支持所选模型",
+        ),
+        (
+            json!({"code":"TASK_FAILED","reason_code":"RUNTIME_MISMATCH"}),
+            "TASK_FAILED",
+            "RUNTIME_MISMATCH",
+            "运行设置与请求不一致",
+        ),
+        (
+            json!({"code":"WORKER_BLOCKED","reason_code":"EFFORT_UNSUPPORTED"}),
+            "WORKER_BLOCKED",
+            "EFFORT_UNSUPPORTED",
+            "不支持所选推理强度",
+        ),
+        (
+            json!({"code":"MODEL_UNAVAILABLE","reason_code":"AUTH_FAILED"}),
+            "TASK_FAILED",
+            "AUTH_FAILED",
+            "身份验证失败",
+        ),
+    ] {
+        let (_root, app) = setup().await?;
+        let id = post(&app).await?;
+        let granted = worker(&app, "claim_task", json!({"task_id":id}))?;
+        cause["message"] = json!("https://worker-private.invalid/error\u{200b}");
+        let released = worker(
+            &app,
+            "release_task",
+            json!({"task_id":id,"lease_token":granted["lease_token"],"retry":true,"error":cause}),
+        )?;
+        assert_eq!(released["task"]["internal_phase"], "failed");
+        assert_eq!(
+            released["task"]["error"],
+            json!({"code":code,"reason_code":reason,"stage":"worker_release"})
+        );
+        let result = collect(&app, &id).await?;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["artifact_count"], 0);
+        assert_eq!(result["error"]["code"], code);
+        assert_eq!(result["error"]["reason_code"], reason);
+        assert_eq!(result["error"]["stage"], "worker_release");
+        let message = text(&result["error"], "message")?;
+        assert!(message.contains(detail));
+        assert!(message.ends_with("未提交文件。"));
+        assert!(!result.to_string().contains("worker-private"));
+        terminated_once(&app, &id)?;
+        assert!(worker(&app, "claim_task", json!({"task_id":id})).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_release_keeps_transient_retry_policy_and_fixed_reasons() -> Result<()> {
+    for reason in [
+        "MODEL_UNAVAILABLE",
+        "SUBAGENT_START_FAILED",
+        "LEASE_EXPIRED",
+    ] {
+        let (_root, app) = setup().await?;
+        let id = post(&app).await?;
+        let granted = worker(&app, "claim_task", json!({"task_id":id}))?;
+        let queued = worker(
+            &app,
+            "release_task",
+            json!({"task_id":id,"lease_token":granted["lease_token"],"retry":true,"error":{"code":reason}}),
+        )?;
+        assert_eq!(queued["task"]["internal_phase"], "queued");
+        let fresh = worker(&app, "claim_task", json!({"task_id":id}))?;
+        worker(
+            &app,
+            "release_task",
+            json!({"task_id":id,"lease_token":fresh["lease_token"],"error":{"reason_code":reason}}),
+        )?;
+        let result = collect(&app, &id).await?;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error"]["code"], "TASK_FAILED");
+        assert_eq!(result["error"]["reason_code"], reason);
+        assert_eq!(result["error"]["stage"], "worker_release");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_release_unknown_reason_is_not_inferred_from_free_text() -> Result<()> {
+    let (_root, app) = setup().await?;
+    let id = post(&app).await?;
+    let granted = worker(&app, "claim_task", json!({"task_id":id}))?;
+    let response = worker(
+        &app,
+        "release_task",
+        json!({
+            "task_id":id,"lease_token":granted["lease_token"],
+            "error":{"code":"MODEL_NOT_SUPPORTED\u{200b}","message":"AUTH_FAILED https://private.invalid/"}
+        }),
+    )?;
+    assert_eq!(
+        response["task"]["error"],
+        json!({"code":"TASK_FAILED","stage":"worker_release"})
+    );
+    let result = collect(&app, &id).await?;
+    assert_eq!(
+        result["error"],
+        json!({"code":"TASK_FAILED","stage":"worker_release","message":"执行方已退单，原因不详。未提交文件。"})
+    );
+    Ok(())
+}

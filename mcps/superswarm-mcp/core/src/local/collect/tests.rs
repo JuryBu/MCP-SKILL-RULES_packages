@@ -243,6 +243,111 @@ async fn long_failed_task_keeps_its_first_row_even_with_escaped_previews() -> Re
 }
 
 #[tokio::test]
+async fn worker_release_collect_redacts_untrusted_details_and_mentions_only_submitted_files()
+-> Result<()> {
+    let (_dir, app) = test_app()?;
+    let mut empty = fixture(4, now());
+    empty["internal_phase"] = json!("failed");
+    empty["status"] = json!("failed");
+    empty["progress"] = Value::Null;
+    empty["manifest"] = json!([]);
+    empty["partial_artifacts"] = json!([{"note":"执行方报告有草稿"}]);
+    empty["error"] = json!({
+        "code":"MODEL_NOT_SUPPORTED\u{200b}",
+        "reason_code":"AUTH_FAILED https://private-error.invalid/",
+        "message":"网址 https://private-error.invalid/ 和不可见符号\u{202e}"
+    });
+    let empty_id = empty["id"].as_str().unwrap();
+    let mut submitted = empty.clone();
+    let submitted_id = "task_00000000000000000000000000000005";
+    submitted["id"] = json!(submitted_id);
+    submitted["error"] = json!({
+        "code":"WORKER_BLOCKED","reason_code":"SUBAGENT_START_FAILED",
+        "message":"https://private-error.invalid/\u{200b}",
+    });
+    let outbox = app
+        .root()
+        .join("workspaces")
+        .join(submitted_id)
+        .join("outbox");
+    std::fs::create_dir_all(&outbox)?;
+    let file = outbox.join("proof.txt");
+    let content = b"submitted proof";
+    std::fs::write(&file, content)?;
+    let mut permissions = std::fs::metadata(&file)?.permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&file, permissions)?;
+    submitted["manifest"] = json!([{
+        "artifact_id": "artifact_00000000000000000000000000000000", "rel_path": "proof.txt",
+        "target_root": "outbox", "sha256": sha(content), "total_bytes": content.len(),
+    }]);
+    app.write(|tx| {
+        tx.save_task(&empty)?;
+        tx.save_task(&submitted)
+    })?;
+    for view in ["summary", "tail", "full"] {
+        let reply = rpc(
+            &app,
+            json!({"task_ids":[empty_id,submitted_id],"view":view}),
+        )
+        .await?;
+        let first_page = &reply["result"]["structuredContent"];
+        let mut rows = first_page["tasks"].as_array().unwrap().clone();
+        if let Some(cursor) = first_page["next_cursor"].as_u64() {
+            assert_eq!(cursor, 1);
+            let next = rpc(
+                &app,
+                json!({"task_ids":[empty_id,submitted_id],"view":view,"cursor":cursor}),
+            )
+            .await?;
+            let second = &next["result"]["structuredContent"];
+            assert!(second["next_cursor"].is_null());
+            assert!(!next.to_string().contains("private-error"));
+            rows.extend_from_slice(second["tasks"].as_array().unwrap());
+        }
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["task_id"], empty_id);
+        assert_eq!(rows[1]["task_id"], submitted_id);
+        assert_eq!(rows[0]["artifact_count"], 0);
+        assert_eq!(rows[0]["partial_artifact_count"], 1);
+        assert_eq!(rows[0]["error"]["code"], "TASK_FAILED");
+        assert_eq!(
+            rows[0]["error"]["message"],
+            "执行失败，原因不详。未提交文件。"
+        );
+        assert!(rows[0]["error"].get("reason_code").is_none());
+        assert_eq!(rows[1]["error"]["code"], "WORKER_BLOCKED");
+        assert_eq!(rows[1]["error"]["reason_code"], "SUBAGENT_START_FAILED");
+        assert_eq!(rows[1]["error"]["stage"], "worker_release");
+        assert_eq!(rows[1]["manifest"][0]["rel_path"], "proof.txt");
+        assert_eq!(
+            rows[1]["error"]["message"],
+            "执行方退单：子代理未能启动。可查看已提交产物。"
+        );
+        let wire = json!([reply, rows]).to_string();
+        assert!(!wire.contains("private-error"));
+        assert!(!wire.contains('\u{200b}') && !wire.contains('\u{202e}'));
+    }
+
+    let recent = collect(&app, &json!({"status_filter":"recent"})).await?;
+    let row = (0..recent["rows"].as_array().unwrap().len())
+        .find(|row| cell(&recent, *row, "task_id") == submitted_id)
+        .context("missing recent worker release row")?;
+    assert_eq!(cell(&recent, row, "error_code"), "WORKER_BLOCKED");
+    assert_eq!(
+        cell(&recent, row, "progress_preview"),
+        "执行方退单：子代理未能启动。可查看已提交产物。"
+    );
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(&file)?.permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_views_keep_object_rows_and_share_field_verification_and_activity() -> Result<()> {
     let (_dir, app) = test_app()?;
     let at = now();

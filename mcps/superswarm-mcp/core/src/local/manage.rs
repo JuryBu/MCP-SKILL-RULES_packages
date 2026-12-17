@@ -23,6 +23,7 @@ pub(super) async fn manage(app: &App, args: &Value) -> Result<Value> {
         "add_account" => add_account(app, args),
         "set_account_state" => account_state(app, args),
         "set_account_scopes" => account_scopes(app, args),
+        "set_account_models" => account_models(app, args),
         "set_slot_caps" => caps::set_slot_caps(app, args),
         "issue_oauth_otp" => {
             let id = principal(args)?;
@@ -179,6 +180,49 @@ fn add_account(app: &App, args: &Value) -> Result<Value> {
             record["model_count"] = json!(count);
         }
         Ok(json!({ "ok": true, "account": record }))
+    })
+}
+
+fn account_models(app: &App, args: &Value) -> Result<Value> {
+    ensure!(
+        args.as_object()
+            .is_some_and(|fields| fields.keys().all(|key| matches!(
+                key.as_str(),
+                "action" | "principal_id" | "slot_id" | "principal_ids" | "slots" | "models"
+            ))),
+        "INVALID_ARGUMENT set_account_models 仅接受账号标识和 models"
+    );
+    let ids = caps::target_ids(args)?;
+    app.write(|tx| {
+        let mut changes = Vec::with_capacity(ids.len());
+        let mut platform = None;
+        for id in &ids {
+            let mut record = account(tx, id)?;
+            let provider = text(&record, "provider")?;
+            ensure!(pool::PROVIDERS.contains(&provider), "INTERNAL_ERROR");
+            ensure!(
+                *platform.get_or_insert(provider.to_owned()) == provider,
+                "INVALID_ARGUMENT 模型名单须按平台分批设置"
+            );
+            let allowed = models(args, provider)?
+                .filter(|items| !items.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT models 须为非空数组"))?;
+            if provider == "dot" {
+                let mut unique = BTreeSet::new();
+                ensure!(
+                    allowed
+                        .iter()
+                        .all(|name| unique.insert(name.to_ascii_lowercase())),
+                    "INVALID_ARGUMENT models 含重复模型（Dot 不区分大小写）"
+                );
+            }
+            record["models"] = json!(allowed);
+            changes.push((format!("acct:{id}"), record));
+        }
+        for (key, record) in changes {
+            tx.put(&key, &record)?;
+        }
+        Ok(json!({"ok":true, "principal_ids":ids, "updated":ids.len()}))
     })
 }
 

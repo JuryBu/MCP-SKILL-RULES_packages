@@ -143,7 +143,16 @@ fn project(tx: &Tx<'_>, task: &Value, at: u64) -> Result<Value> {
             .filter(|percent| *percent <= 100)
     };
     let expires_at = task["lease_expires_at"].as_u64();
-    let summary = collect::progress_preview(task, at);
+    let progress = collect::progress_preview(task, at);
+    let failure =
+        (progress.is_none() && internal_phase == Some("failed")).then(|| collect::task_error(task));
+    let summary = progress.or_else(|| {
+        failure.as_ref().and_then(|error| {
+            (error["stage"] == lifecycle::StopReason::RELEASE_STAGE)
+                .then(|| error["message"].as_str())
+                .flatten()
+        })
+    });
     let artifact_count = task["manifest"].as_array().map_or(0, Vec::len);
     Ok(json!({
         "id": id, "name": task["name"].as_str(), "provider": provider, "status": status,
@@ -177,4 +186,5 @@ fn classified_error_input(task: &Value) -> Option<&str> {
                 | "ARTIFACT_CONFLICT"
         )
     })
+    .or_else(|| lifecycle::StopReason::release_reason(&task["error"]).map(|(code, _)| code))
 }

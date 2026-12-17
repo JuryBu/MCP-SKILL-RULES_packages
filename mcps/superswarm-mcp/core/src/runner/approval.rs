@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 const LEASE_FLOOR_MS: u64 = 120_000;
 const MAX_EXTENSIONS: u64 = 3;
 const PAGE_RESERVATION_MS: u64 = 30_000;
+const NUDGE_COOLDOWN_MS: u64 = 180_000;
+const NUDGE_LIMIT: u64 = 2;
+const NUDGE: &str = "原任务尚未收到交卷回执。请沿用当前任务和租约，先检查补充消息；若已完成，请将现有答复或 Canvas 成果按原要求交回并调用 complete_task，不要重做或重复提交。若仍在工作，请汇报进度；若确实受阻，请报告原因并按原规则退回。";
 
 pub(super) fn holds_page(task: &Value, runner: &super::Runner, at: u64) -> bool {
     let pending = &task["approval_probe_pending"];
@@ -35,6 +38,7 @@ enum Outcome {
     Clear,
     WaitingApproval,
     AutoApproved,
+    FinishedWithoutComplete,
 }
 
 #[derive(Deserialize)]
@@ -53,11 +57,14 @@ impl Report {
         check_id(&self.task_id)?;
         check_id(&self.slot_id)?;
         let valid = match self.outcome {
-            Outcome::Clear => self.approval_kind.is_null(),
-            Outcome::AutoApproved => self.approval_kind == "sandbox_run_command",
+            Outcome::Clear | Outcome::FinishedWithoutComplete => self.approval_kind.is_null(),
+            Outcome::AutoApproved => matches!(
+                self.approval_kind.as_str(),
+                Some("sandbox_run_command" | "superswarm_mcp_tool")
+            ),
             Outcome::WaitingApproval => matches!(
                 self.approval_kind.as_str(),
-                Some("sandbox_run_command" | "other_confirmation")
+                Some("sandbox_run_command" | "superswarm_mcp_tool" | "other_confirmation")
             ),
         };
         ensure!(valid, "INVALID_REQUEST");
@@ -132,6 +139,31 @@ fn ignored() -> Value {
     json!({"ok":true,"applied":false})
 }
 
+fn nudge(tx: &Tx<'_>, task: &mut Value, at: u64) -> Result<&'static str> {
+    let count = task["auto_nudge_count"].as_u64().unwrap_or_default();
+    if count >= NUDGE_LIMIT {
+        return Ok("manual_review");
+    }
+    if task["last_auto_nudge_at"]
+        .as_u64()
+        .is_some_and(|last| at.saturating_sub(last) < NUDGE_COOLDOWN_MS)
+    {
+        return Ok("cooldown");
+    }
+    if lease::next_steer(task)?.is_some() || lease::check_follow_up(tx, task, at).is_err() {
+        return Ok("deferred");
+    }
+    let Some((sequence, _)) =
+        crate::local::tasks::append_steer(task, NUDGE, Vec::new(), "follow_up", "auto")?
+    else {
+        return Ok("manual_review");
+    };
+    task["auto_nudge_count"] = json!(count + 1);
+    task["last_auto_nudge_at"] = json!(at);
+    task["last_auto_nudge_seq"] = json!(sequence);
+    Ok("queued")
+}
+
 pub(super) fn report(
     tx: &mut Tx<'_>,
     credentials: &Credentials,
@@ -172,6 +204,17 @@ pub(super) fn report(
         return Ok(ignored());
     };
     let follow_up = lease::inspecting_follow_up(&task, runner.session_gen, at)?;
+    let finished = request.outcome == Outcome::FinishedWithoutComplete;
+    if finished
+        && (follow_up.is_some()
+            || reference.is_none()
+            || task["provider"] != "gemini_web"
+            || !holds_page(&task, &runner, at)
+            || slot.page_busy()
+            || !slot.find(&target).is_some_and(|hold| hold.has_chat_url))
+    {
+        return Ok(ignored());
+    }
     if let Some(sequence) = follow_up {
         let operation = &task["runner_gates"][sequence.to_string().as_str()];
         let expected = match reference {
@@ -197,8 +240,11 @@ pub(super) fn report(
         "lease_generation": request.lease_generation, "at": at,
         "outcome": request.outcome, "approval_kind": request.approval_kind
     });
-    if request.outcome == Outcome::AutoApproved {
+    if request.outcome == Outcome::AutoApproved && request.approval_kind == "sandbox_run_command" {
         record_auto(&mut task, request.lease_generation, at, expires);
+    } else if finished {
+        let status = nudge(tx, &mut task, at)?;
+        task["runner_approval"]["nudge_status"] = json!(status);
     }
     lease::save(tx, &mut task)?;
     Ok(json!({"ok":true,"applied":true}))

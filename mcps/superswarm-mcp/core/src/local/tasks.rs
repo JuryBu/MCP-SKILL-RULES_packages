@@ -606,6 +606,41 @@ fn automatic_delivery_uses_the_latest_model_activity_to_the_millisecond() -> Res
     })
 }
 
+pub(crate) fn append_steer(
+    task: &mut Value,
+    prompt: &str,
+    attachments: Vec<Value>,
+    route: &str,
+    mode: &str,
+) -> Result<Option<(u64, String)>> {
+    let Some(sequence) = task["message_seq"]
+        .as_u64()
+        .unwrap_or_default()
+        .checked_add(1)
+    else {
+        return Ok(None);
+    };
+    let operation = uid("steer_");
+    let steer = json!({ "op_id": operation, "message_seq": sequence, "prompt": prompt,
+        "fallback_attachments": attachments, "delivery_route": route, "delivery_mode": mode });
+    if size(&task["steers"]).saturating_add(size(&steer)) > MAX_STEER_BYTES
+        || task["steers"]
+            .as_array()
+            .is_some_and(|items| items.len() >= 128)
+    {
+        return Ok(None);
+    }
+    if task["steers"].is_null() {
+        task["steers"] = json!([]);
+    }
+    task["steers"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("INVALID_TASK_STATE 续聊账本不合法"))?
+        .push(steer);
+    task["message_seq"] = json!(sequence);
+    Ok(Some((sequence, operation)))
+}
+
 pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
     let id = required_id(args, "task_id")?;
     let prompt = optional_text(args, "message", MAX_PROMPT_BYTES)?
@@ -634,11 +669,6 @@ pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
                 && task["steers"].as_array().map_or(0, Vec::len) < 128,
             "STEER_LIMIT 已达到该任务的续聊容量"
         );
-        let sequence = task["message_seq"]
-            .as_u64()
-            .unwrap_or_default()
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("STEER_LIMIT 续聊序号已达上限"))?;
         let previous = task["inbox_manifest"]
             .as_array()
             .into_iter()
@@ -648,21 +678,8 @@ pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
         let ingest = json!({ "attachments": args["attachments"] });
         crate::workspace::ingest(app, tx, &mut task, &ingest)?;
         let attachments = fallback_attachments(&task, &previous, id);
-        let operation = uid("steer_");
-        let steer = json!({ "op_id": operation, "message_seq": sequence, "prompt": prompt,
-            "fallback_attachments": attachments, "delivery_route": route, "delivery_mode": mode });
-        ensure!(
-            size(&task["steers"]).saturating_add(size(&steer)) <= MAX_STEER_BYTES,
-            "STEER_LIMIT 已达到该任务的续聊容量"
-        );
-        task["message_seq"] = json!(sequence);
-        if task["steers"].is_null() {
-            task["steers"] = json!([]);
-        }
-        task["steers"]
-            .as_array_mut()
-            .ok_or_else(|| anyhow::anyhow!("INVALID_TASK_STATE 续聊账本不合法"))?
-            .push(steer);
+        let (sequence, operation) = append_steer(&mut task, prompt, attachments, route, mode)?
+            .ok_or_else(|| anyhow::anyhow!("STEER_LIMIT 已达到该任务的续聊容量"))?;
         revise(&mut task)?;
         tx.save_task(&task)?;
         let response = json!({

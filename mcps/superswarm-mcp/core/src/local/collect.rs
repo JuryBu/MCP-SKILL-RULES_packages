@@ -144,26 +144,35 @@ fn runtime_comparison(task: &Value, verified: &Value) -> (Option<bool>, Map<Stri
     (mismatch, metadata)
 }
 
-fn task_error(task: &Value) -> Value {
-    if let Some(reason) = StopReason::from_task(task) {
-        let (code, message) = reason.description();
-        return json!({"code":code,"message":message});
-    }
+pub(super) fn task_error(task: &Value) -> Value {
     if phase(task) == "failed" && (task["error"]["code"] == 429 || task["error"] == "429") {
         return json!({"code":"ACCOUNT_COOLDOWN","message":"任务因账号限额结束。","cooldown_until":task["cooldown_until"]});
     }
     let known = task["error"]["code"]
         .as_str()
         .or_else(|| task["error"].as_str());
-    let (code, message) = match (phase(task), known) {
-        ("unknown_needs_reconcile", _) => ("UNKNOWN_NEEDS_RECONCILE", "发送结果待核，勿重发。"),
-        ("cancelled", _) => ("TASK_CANCELLED", "任务已取消。"),
-        ("failed", Some("RATE_LIMITED" | "QUOTA_EXHAUSTED")) => {
-            ("ACCOUNT_COOLDOWN", "任务因账号限额结束。")
+    let has_artifacts = StopReason::has_artifacts(task);
+    let (code, message) = if let Some(reason) = StopReason::from_task(task) {
+        match (reason, has_artifacts) {
+            (StopReason::Refused, false) => {
+                ("WORKER_REFUSED", "执行方拒绝了任务，已退回，未提交文件。")
+            }
+            (StopReason::Blocked, false) => {
+                ("WORKER_BLOCKED", "执行方遇到阻塞，已退回，未提交文件。")
+            }
+            _ => reason.description(),
         }
-        ("failed", Some("ARTIFACT_CONFLICT")) => ("ARTIFACT_CONFLICT", "产物核对失败。"),
-        ("failed", _) => ("TASK_FAILED", "执行失败，可查看已提交产物。"),
-        _ => return Value::Null,
+    } else {
+        match (phase(task), known) {
+            ("unknown_needs_reconcile", _) => ("UNKNOWN_NEEDS_RECONCILE", "发送结果待核，勿重发。"),
+            ("cancelled", _) => ("TASK_CANCELLED", "任务已取消。"),
+            ("failed", Some("RATE_LIMITED" | "QUOTA_EXHAUSTED")) => {
+                ("ACCOUNT_COOLDOWN", "任务因账号限额结束。")
+            }
+            ("failed", Some("ARTIFACT_CONFLICT")) => ("ARTIFACT_CONFLICT", "产物核对失败。"),
+            ("failed", _) => ("TASK_FAILED", "执行失败。"),
+            _ => return Value::Null,
+        }
     };
     let mut error = json!({ "code": code, "message": message });
     if code == "UNKNOWN_NEEDS_RECONCILE" {
@@ -178,6 +187,25 @@ fn task_error(task: &Value) -> Value {
             error["message"] = json!(message);
         } else {
             error["message"] = json!("派发失败，首条消息确认未发送到模型。");
+        }
+    } else if matches!(code, "TASK_FAILED" | "WORKER_BLOCKED") {
+        let cause = &task["error"];
+        let files = if has_artifacts {
+            "可查看已提交产物。"
+        } else {
+            "未提交文件。"
+        };
+        if let Some((reason_code, detail)) = StopReason::release_reason(cause) {
+            error["stage"] = json!(StopReason::RELEASE_STAGE);
+            error["reason_code"] = json!(reason_code);
+            error["message"] = json!(format!("执行方退单：{detail}。{files}"));
+        } else if cause["stage"] == StopReason::RELEASE_STAGE {
+            error["stage"] = json!(StopReason::RELEASE_STAGE);
+            if code == "TASK_FAILED" {
+                error["message"] = json!(format!("执行方已退单，原因不详。{files}"));
+            }
+        } else if code == "TASK_FAILED" {
+            error["message"] = json!(format!("执行失败，原因不详。{files}"));
         }
     }
     error

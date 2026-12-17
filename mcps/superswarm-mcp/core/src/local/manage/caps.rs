@@ -243,6 +243,10 @@ fn targets(args: &Value) -> Result<Targets<'_>, CapsError> {
     })
 }
 
+pub(super) fn target_ids(args: &Value) -> Result<Vec<&str>> {
+    Ok(targets(args)?.ids)
+}
+
 fn requested_cap(args: &Value, field: &'static str) -> Result<Option<u64>, CapsError> {
     match &args[field] {
         Value::Null => Ok(None),

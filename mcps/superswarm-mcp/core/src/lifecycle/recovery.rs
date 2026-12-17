@@ -37,8 +37,16 @@ pub(crate) enum StopReason {
 }
 
 impl StopReason {
+    pub(crate) const RELEASE_STAGE: &'static str = "worker_release";
+
     pub(super) fn returned(cause: &Value) -> Option<Self> {
-        let code = cause["code"].as_str().or_else(|| cause.as_str())?;
+        [primary_error_code(cause), cause["reason_code"].as_str()]
+            .into_iter()
+            .flatten()
+            .find_map(Self::returned_code)
+    }
+
+    fn returned_code(code: &str) -> Option<Self> {
         match code {
             "WORKER_REFUSED" | "TASK_REFUSED" | "REFUSED" | "DECLINED" => Some(Self::Refused),
             "WORKER_BLOCKED" | "TASK_BLOCKED" | "BLOCKED" => Some(Self::Blocked),
@@ -56,14 +64,49 @@ impl StopReason {
     }
 
     pub(super) fn expiry(task: &Value) -> Self {
-        if task["manifest"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-        {
+        if Self::has_artifacts(task) {
             Self::LeaseExpiredWithArtifacts
         } else {
             Self::LeaseExpired
         }
+    }
+
+    pub(crate) fn has_artifacts(task: &Value) -> bool {
+        task["manifest"].as_array().map_or_else(
+            || {
+                task["artifact_count"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            },
+            |items| !items.is_empty(),
+        )
+    }
+
+    pub(crate) fn release_reason(cause: &Value) -> Option<(&'static str, &'static str)> {
+        ReleaseReason::from_error(cause).map(ReleaseReason::description)
+    }
+
+    pub(super) fn may_retry_release(cause: &Value) -> bool {
+        Self::returned(cause).is_none()
+            && !ReleaseReason::from_error(cause).is_some_and(ReleaseReason::requires_change)
+    }
+
+    pub(super) fn release_record(cause: &Value) -> Value {
+        let code = if cause["code"] == 429 || cause == "429" {
+            json!(429)
+        } else if let Some(reason) = Self::returned(cause) {
+            json!(reason.description().0)
+        } else {
+            json!(match primary_error_code(cause) {
+                Some(code @ ("RATE_LIMITED" | "QUOTA_EXHAUSTED" | "ARTIFACT_CONFLICT")) => code,
+                _ => "TASK_FAILED",
+            })
+        };
+        let mut error = json!({"code":code,"stage":Self::RELEASE_STAGE});
+        if let Some((reason_code, _)) = Self::release_reason(cause) {
+            error["reason_code"] = json!(reason_code);
+        }
+        error
     }
 
     pub(crate) fn description(self) -> (&'static str, &'static str) {
@@ -82,11 +125,73 @@ impl StopReason {
             ),
             Self::LeaseExpired => (
                 "LEASE_EXPIRED",
-                "领取后未能及时续期或交卷，已释放名额。已提交的文件仍可取回。",
+                "领取后未能及时续期或交卷，已释放名额，未提交文件。",
             ),
             Self::LeaseExpiredWithArtifacts => {
                 ("LEASE_EXPIRED_WITH_ARTIFACTS", "租约到期（已有成品可取回）")
             }
+        }
+    }
+}
+
+fn primary_error_code(cause: &Value) -> Option<&str> {
+    cause["code"].as_str().or_else(|| cause.as_str())
+}
+
+#[derive(Clone, Copy)]
+enum ReleaseReason {
+    ModelNotSupported,
+    ModelUnavailable,
+    RuntimeMismatch,
+    EffortUnsupported,
+    SubagentStartFailed,
+    AuthFailed,
+    LeaseExpired,
+}
+
+impl ReleaseReason {
+    fn from_error(cause: &Value) -> Option<Self> {
+        let primary = primary_error_code(cause).and_then(Self::parse);
+        let detail = cause["reason_code"].as_str().and_then(Self::parse);
+        primary
+            .filter(|reason| reason.requires_change())
+            .or_else(|| detail.filter(|reason| reason.requires_change()))
+            .or(primary)
+            .or(detail)
+    }
+
+    fn parse(code: &str) -> Option<Self> {
+        match code {
+            "MODEL_NOT_SUPPORTED" => Some(Self::ModelNotSupported),
+            "MODEL_UNAVAILABLE" => Some(Self::ModelUnavailable),
+            "RUNTIME_MISMATCH" => Some(Self::RuntimeMismatch),
+            "EFFORT_UNSUPPORTED" => Some(Self::EffortUnsupported),
+            "SUBAGENT_START_FAILED" => Some(Self::SubagentStartFailed),
+            "AUTH_FAILED" => Some(Self::AuthFailed),
+            "LEASE_EXPIRED" => Some(Self::LeaseExpired),
+            _ => None,
+        }
+    }
+
+    fn requires_change(self) -> bool {
+        matches!(
+            self,
+            Self::ModelNotSupported
+                | Self::RuntimeMismatch
+                | Self::EffortUnsupported
+                | Self::AuthFailed
+        )
+    }
+
+    fn description(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ModelNotSupported => ("MODEL_NOT_SUPPORTED", "执行端不支持所选模型"),
+            Self::ModelUnavailable => ("MODEL_UNAVAILABLE", "所选模型当前不可用"),
+            Self::RuntimeMismatch => ("RUNTIME_MISMATCH", "实际运行设置与请求不一致"),
+            Self::EffortUnsupported => ("EFFORT_UNSUPPORTED", "执行端不支持所选推理强度"),
+            Self::SubagentStartFailed => ("SUBAGENT_START_FAILED", "子代理未能启动"),
+            Self::AuthFailed => ("AUTH_FAILED", "执行端身份验证失败"),
+            Self::LeaseExpired => ("LEASE_EXPIRED", "执行方报告任务租约已到期"),
         }
     }
 }
