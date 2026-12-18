@@ -80,5 +80,5 @@
 1. **后台写入零人工弹窗验证**：首测必须实际走通一次「由 `task.available` 门铃在后台自动唤醒 → 读附件 → 调用 `workspace_write_chunk` / `workspace_commit_artifact` 向 `outbox/` 落盘交卷 → `complete_task`」，核实后台写工具是否触发人工确认弹窗；如遇弹窗，在平台权限规则中将 `SuperSwarm` 设为预批准后复测。
 2. **多模态看图与产物比特校验**：使用一张仅图内可见暗号/图形计数的无敏感测试图，核实 `workspace_read_image` 能让 `dot` 精准读出图内细节，同时核实本地回取 `outbox/` 文件的 SHA-256 与清单完全一致。
 3. **默认规格、模型白名单与双边用量口径**：
-   - 如在仓外私有 `config.toml` 配置了 `[dot_defaults]`（例如默认 `model = "GPT-6.3 Astra"`、`effort = "persistent"`，或在上游模型策略调整时切换为其他已放通模型与档位），首测可省略 `model`/`effort` 派单验证自动命中默认规格；需要单号或同平台批量调整已登记账号的可选模型白名单时，可直接使用本地 `pool_manage(action="set_account_models", ...)` 原子更新；
+   - 在仓外私有 `config.toml` 配置 `[dot_defaults]` 时，请按当前上游放通策略与 `pool_status` 实返的 `models` / `model_efforts` 填写现役可用型号与合法档位；首测可省略 `model`/`effort` 派单验证自动命中该配置默认（注意：显式指定另一 `dot` 型号且省略 `effort` 时不继承默认模型的档位，不假定自动选最高档）；需要单号或同平台批量调整已登记账号的可选模型白名单时，可直接使用本地 `pool_manage(action="set_account_models", ...)` 原子更新；
    - 核实 `complete_task` 回传的 `verified_runtime` 与本地持久化用量账本一致；对于平台未公开的精确剩余额度，统一记录为 `unknown`（未知），不虚构扣费或余量。

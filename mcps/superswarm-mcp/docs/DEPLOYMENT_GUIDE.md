@@ -119,11 +119,16 @@ allowed_origins = ["https://chatgpt.com", "https://gemini.google.com"]
 allow_capability_urls = false # 推荐保持 false，强制走持久化 OAuth 2.1（免去静态令牌 URL 泄露风险）
 early_close_verified = true   # 接入 runner-node 时设为 true：Gemini 认领任务后即关闭标签页释放 Chrome 内存
 
-# ========== 默认模型配置（派单省略 model/effort/mode 时自动套用） ==========
+# ========== 默认模型配置（按当前平台可用型号与 pool_status 实返清单填写） ==========
+# 说明：dot 普通派单省略 model 时从 [dot_defaults].model 读取；仅当本次选用模型与此处一致且省略 effort 时
+# 才继承下方 effort，显式指定另一 dot 型号且省略 effort 时不继承默认模型的档位（仅本机取样/离线标定模块
+# 在未配置 [dot_defaults].model 时保留历史程序内置回退 GPT-6.3 Astra）。
+# 下方为配置示例，请按当前上游可用策略与 pool_status.providers.dot.model_efforts 填写现役可用型号与档位：
 [dot_defaults]
-model = "GPT-6.3 Astra"
-effort = "persistent"
+model = "gpt-6.2-astra"       # 示例值，按当前平台实际可用型号调整
+effort = "ultra"              # 示例值，须与所选型号的 model_efforts 匹配
 
+# gemini_web 未配置时程序内置回退为 4_carbon + task
 [gemini_defaults]
 model = "4_carbon"
 mode = "task"
