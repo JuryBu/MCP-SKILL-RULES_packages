@@ -168,6 +168,127 @@ import {
  * - `chat-thumbs/` (128 MiB persistent light thumbnails, immune to clear-cache)
  * - `preview-cache/` (128 MiB extracted cloud bundle previews)
  */
+const SENSITIVE_DIR_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".kube", "ntds"]);
+const SENSITIVE_EXACT_FILENAMES = new Set([
+  "mcp_config.json",
+  "config.toml",
+  "active-service.config.json",
+  "cloud-relay.json",
+  "facade-registry.json",
+  "auth.json",
+  "auth.toml",
+  "credentials",
+  "credentials.json",
+  "credentials.toml",
+  "token.json",
+  "tokens.json",
+  "cookie.json",
+  "cookies.json",
+  "cookies.sqlite",
+  "cookies.db",
+  ".netrc",
+  ".npmrc",
+  ".git-credentials",
+  "id_rsa",
+  "id_rsa.pub",
+  "id_ed25519",
+  "id_ed25519.pub",
+  "id_ecdsa",
+  "id_ecdsa.pub",
+]);
+const SENSITIVE_SUFFIXES = [
+  ".private.json",
+  ".connection.json",
+  ".registry.json",
+  ".local.md",
+  ".kdbx",
+  ".pem",
+  ".key",
+  ".p12",
+  ".pfx",
+  ".jks",
+];
+const SENSITIVE_DB_SUFFIXES = [".sqlite", ".sqlite3", ".db", ".vscdb", ".redb"];
+
+function hasControlChars(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function isUncOrDevicePath(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath) return true;
+  if (
+    rawPath.startsWith("\\\\") ||
+    rawPath.startsWith("//") ||
+    rawPath.startsWith("\\/") ||
+    rawPath.startsWith("/\\")
+  ) {
+    return true;
+  }
+  const lower = rawPath.toLowerCase();
+  if (lower.startsWith("\\\\?\\unc\\") || lower.startsWith("\\\\.\\")) return true;
+  if (/^[a-z]:/.test(lower) && lower.slice(2).includes(":")) return true;
+  return false;
+}
+
+/**
+ * Sensitive credential/private/database path blacklist aligned 1:1 with
+ * communication-core Plan 16 (`auth.rs::is_sensitive_path`).
+ */
+export function isSensitiveAttachmentPath(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim() || hasControlChars(filePath)) return true;
+  if (isUncOrDevicePath(filePath)) return true;
+  const normalized = filePath.replace(/\\/g, "/");
+  const segs = normalized
+    .split("/")
+    .map((s) => s.toLowerCase())
+    .filter(Boolean);
+  if (segs.length === 0) return true;
+
+  for (const seg of segs) {
+    if (SENSITIVE_DIR_SEGMENTS.has(seg)) return true;
+  }
+  for (let i = 0; i + 1 < segs.length; i += 1) {
+    if (
+      (segs[i] === ".gemini" && segs[i + 1] === "private") ||
+      (segs[i] === "system32" && segs[i + 1] === "config")
+    ) {
+      return true;
+    }
+  }
+  for (let i = 0; i + 2 < segs.length; i += 1) {
+    if (
+      (segs[i] === "google" && segs[i + 1] === "chrome" && segs[i + 2] === "user data") ||
+      (segs[i] === "microsoft" && segs[i + 1] === "edge" && segs[i + 2] === "user data")
+    ) {
+      return true;
+    }
+  }
+
+  const base = segs[segs.length - 1];
+  if (!base) return true;
+  let dbStem = base;
+  for (const walSuffix of ["-wal", "-shm", "-journal"]) {
+    if (base.endsWith(walSuffix)) {
+      dbStem = base.slice(0, -walSuffix.length);
+      break;
+    }
+  }
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  if (SENSITIVE_EXACT_FILENAMES.has(base)) return true;
+  if (base.startsWith("normal-board-deployment")) return true;
+  for (const sfx of SENSITIVE_SUFFIXES) {
+    if (base.endsWith(sfx)) return true;
+  }
+  for (const sfx of SENSITIVE_DB_SUFFIXES) {
+    if (dbStem.endsWith(sfx)) return true;
+  }
+  return false;
+}
+
 export class CatLinkMediaStore {
   #pool;
   #bundleWorkDir;
@@ -863,12 +984,12 @@ export class CatLinkMediaStore {
   }
 
   async copyVerifiedStagedAttachment(att) {
-    if (!this.#allowedStagedRoots || this.#allowedStagedRoots.length === 0) {
-      throw createRelayError("ATTACHMENT_VERIFY_FAILED", "allowedStagedRoots must be configured to accept staged attachments");
+    const stagedPath = typeof att.staged_path === "string" ? att.staged_path.trim() : "";
+    if (!stagedPath || stagedPath !== att.staged_path || hasControlChars(stagedPath) || !path.isAbsolute(stagedPath)) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Attachment staged_path must be a clean local absolute path");
     }
-    const stagedPath = typeof att.staged_path === "string" ? att.staged_path : "";
-    if (!stagedPath) {
-      throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Attachment staged_path is required on loopback");
+    if (isUncOrDevicePath(stagedPath)) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", "UNC or device path is forbidden for staged attachments");
     }
     const expectedBytes = Number(att.bytes);
     if (!Number.isInteger(expectedBytes) || expectedBytes <= 0) {
@@ -882,23 +1003,38 @@ export class CatLinkMediaStore {
       throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Valid 64-hex sha256 is required for ${att.name ?? "file"}`);
     }
 
+    let rawLinkStat;
     let realStaged;
     try {
+      rawLinkStat = await fs.lstat(stagedPath);
+      if (rawLinkStat.isSymbolicLink() || !rawLinkStat.isFile()) {
+        throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment must be a regular non-symlink file: ${att.name ?? "file"}`);
+      }
       realStaged = await fs.realpath(stagedPath);
-    } catch {
+    } catch (err) {
+      if (err?.code === "ATTACHMENT_VERIFY_FAILED") throw err;
       throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment not accessible: ${att.name ?? "file"}`);
     }
 
-    let rootAllowed = false;
-    for (const root of this.#allowedStagedRoots) {
-      const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
-      if (isPathInsideRoot(realRoot, realStaged)) {
-        rootAllowed = true;
-        break;
-      }
+    if (isSensitiveAttachmentPath(stagedPath) || isSensitiveAttachmentPath(realStaged)) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment blocked by sensitive path policy: ${att.name ?? "file"}`);
     }
-    if (!rootAllowed) {
-      throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Staged attachment outside allowed roots");
+
+    // Plan 16 alignment:
+    // - Non-empty allowedStagedRoots keeps strict directory allowlist compatibility.
+    // - Empty/unset allowedStagedRoots allows any non-sensitive local regular file (guarded by blacklist + O_NOFOLLOW + nlink===1 + sha256).
+    if (Array.isArray(this.#allowedStagedRoots) && this.#allowedStagedRoots.length > 0) {
+      let rootAllowed = false;
+      for (const root of this.#allowedStagedRoots) {
+        const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
+        if (isPathInsideRoot(realRoot, realStaged)) {
+          rootAllowed = true;
+          break;
+        }
+      }
+      if (!rootAllowed) {
+        throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Staged attachment outside allowed roots");
+      }
     }
 
     const safeName = sanitizeSafeFileName(att.name ?? path.basename(realStaged), "attachment.bin");
@@ -916,11 +1052,13 @@ export class CatLinkMediaStore {
       if (
         !openedStat.isFile() ||
         !linkStat.isFile() ||
+        linkStat.isSymbolicLink() ||
         openedStat.dev !== linkStat.dev ||
         openedStat.ino !== linkStat.ino ||
+        (typeof openedStat.nlink === "number" && openedStat.nlink !== 1) ||
         openedStat.size !== expectedBytes
       ) {
-        throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment size/identity mismatch for ${safeName}`);
+        throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment size/identity/hardlink mismatch for ${safeName}`);
       }
 
       const hash = crypto.createHash("sha256");
