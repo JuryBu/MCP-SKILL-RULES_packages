@@ -34,9 +34,51 @@ export const GEMINI_MODES = Object.freeze({
 });
 
 export const GEMINI_MODELS = Object.freeze({
-  HYDROGEN: '4_hydrogen',
-  NEON: '4_neon',
-  CARBON: '4_carbon',
+  HELIUM: 'helium',
+  NEON: 'neon',
+  CARBON: 'carbon',
+});
+
+/**
+ * V2.2.4 双向兼容的旧模型名映射（仅限 4_neon -> neon 与 4_carbon -> carbon）。
+ * 4_hydrogen / hydrogen 已正式下线，严禁静默映射到 helium。
+ */
+export const LEGACY_GEMINI_MODEL_ALIASES = Object.freeze({
+  '4_neon': GEMINI_MODELS.NEON,
+  '4_carbon': GEMINI_MODELS.CARBON,
+});
+
+export const DEPRECATED_GEMINI_MODELS = Object.freeze([
+  '4_hydrogen',
+  'hydrogen',
+]);
+
+/**
+ * Gemini 网页端 Island 2026 与老 Angular 双槽一致的模型选项 data-test-id / data-mode-id 锚点，
+ * 用于精准选模并严格排除「自动」项（bard-mode-option-1d44b34bcaa1c04d）。
+ */
+export const GEMINI_MODEL_OPTION_TEST_IDS = Object.freeze({
+  [GEMINI_MODELS.HELIUM]: 'bard-mode-option-56fdd199312815e2',
+  [GEMINI_MODELS.NEON]: 'bard-mode-option-797f3d0293f288ad',
+  [GEMINI_MODELS.CARBON]: 'bard-mode-option-95a4c0abcba24364',
+});
+
+export const GEMINI_MODEL_OPTION_MODE_IDS = Object.freeze({
+  [GEMINI_MODELS.HELIUM]: '56fdd199312815e2',
+  [GEMINI_MODELS.NEON]: '797f3d0293f288ad',
+  [GEMINI_MODELS.CARBON]: '95a4c0abcba24364',
+});
+
+export const GEMINI_AUTO_MODEL_OPTION_TEST_ID = 'bard-mode-option-1d44b34bcaa1c04d';
+export const GEMINI_AUTO_MODEL_OPTION_MODE_ID = '1d44b34bcaa1c04d';
+
+/**
+ * V2.2.4 Gemini 网页端对话（chat）模式思考等级白名单枚举（task 模式无思考等级）。
+ */
+export const GEMINI_CHAT_EFFORTS = Object.freeze({
+  LOW: 'low',
+  MEDIUM: 'medium',
+  HIGH: 'high',
 });
 
 /**
@@ -223,4 +265,5 @@ export const ERROR_CODES = Object.freeze({
   APPROVAL_AUTO_APPROVED: 'approval_auto_approved',
   WAITING_APPROVAL: 'waiting_approval',
   PLATFORM_TASK_LIMIT_REACHED: 'PLATFORM_TASK_LIMIT_REACHED',
+  MODEL_UNAVAILABLE: 'MODEL_UNAVAILABLE',
 });

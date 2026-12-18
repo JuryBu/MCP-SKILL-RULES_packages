@@ -33,6 +33,9 @@ import {
   PageGeneratingBusyError,
   PlatformTaskLimitError,
   SlotPausedError,
+  normalizeEffortRequest,
+  normalizeModeLabel,
+  resolveRequestedGeminiModel,
 } from '../browser/gemini-driver.mjs';
 import { GeminiSpeedSampler } from '../sampling/gemini-speed-sampler.mjs';
 import { buildNonCompletedSampleReport } from '../sampling/speed-metrics.mjs';
@@ -233,6 +236,8 @@ export class RunnerEngine {
       manual_login_mode: true,
       job_object_mode: this.jobLauncher.getMode(),
       prefer_ipv4: this.config.preferIpv4,
+      gemini_v2_models: true,
+      gemini_chat_effort: true,
     };
   }
 
@@ -1561,7 +1566,18 @@ export class RunnerEngine {
   async handleSpeedProbe(probe, { heartbeatResp = null, reservedSlots = null, reportToGateway = true, allowLaunch = true } = {}) {
     const probeId = String(probe?.probe_id || '').trim();
     const slotId = String(probe?.slot_id || '').trim();
-    const requestedModel = String(probe?.requested_model || GEMINI_MODELS.CARBON).trim();
+    const rawRequestedModel = String(probe?.requested_model || GEMINI_MODELS.CARBON).trim();
+    const resolvedModel = resolveRequestedGeminiModel(rawRequestedModel);
+    const requestedModel = resolvedModel.ok ? resolvedModel.model : null;
+    const rawPrimaryEffort = probe?.requested_effort !== undefined && probe?.requested_effort !== null && String(probe.requested_effort).trim() !== ''
+      ? probe.requested_effort
+      : null;
+    const rawFallbackEffort = probe?.effort !== undefined && probe?.effort !== null && String(probe.effort).trim() !== ''
+      ? probe.effort
+      : null;
+    const rawRequestedEffort = rawPrimaryEffort ?? rawFallbackEffort;
+    const hasRawEffort = rawRequestedEffort !== null;
+    const requestedEffort = hasRawEffort ? normalizeEffortRequest(rawRequestedEffort) : null;
     const mode = String(probe?.mode || GEMINI_MODES.CHAT).trim().toLowerCase() || GEMINI_MODES.CHAT;
     const promptProfile = String(probe?.prompt_profile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim();
     const targetTokens = probe?.target_tokens ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS;
@@ -1570,12 +1586,13 @@ export class RunnerEngine {
     if (!probeId || !slotId) {
       return { probed: false, skipped: 'invalid_probe_payload', report: null };
     }
-    const validModels = Object.values(GEMINI_MODELS);
-    if (!validModels.includes(requestedModel) || mode !== GEMINI_MODES.CHAT) {
+    if (!requestedModel || mode !== GEMINI_MODES.CHAT || (hasRawEffort && !requestedEffort)) {
       this.eventLogger?.emit('speed_sample_invalid_payload', {
         probe_id: probeId,
         slot_id: slotId,
-        requested_model: requestedModel,
+        requested_model: rawRequestedModel,
+        requested_effort: hasRawEffort ? String(rawRequestedEffort) : null,
+        deprecated_model: Boolean(resolvedModel.deprecated),
         mode,
       }, 'warn');
       return { probed: false, skipped: 'invalid_probe_payload', report: null };
@@ -1590,6 +1607,7 @@ export class RunnerEngine {
         probeId,
         slotId,
         requestedModel,
+        requestedEffort,
         mode,
         promptProfile,
         outcome: SAMPLE_OUTCOMES.SKIPPED,
@@ -1603,6 +1621,7 @@ export class RunnerEngine {
         probe_id: probeId,
         slot_id: slotId,
         requested_model: requestedModel,
+        requested_effort: requestedEffort,
         reason: skipReason,
         reported: Boolean(reportRes.reported),
         applied: Boolean(reportRes.applied),
@@ -1687,6 +1706,7 @@ export class RunnerEngine {
         probeId,
         slotId,
         requestedModel,
+        requestedEffort,
         mode,
         promptProfile,
         targetTokens,
@@ -1711,6 +1731,8 @@ export class RunnerEngine {
         slot_id: slotId,
         requested_model: report.requested_model,
         observed_model: report.observed_model,
+        requested_effort: report.requested_effort ?? null,
+        observed_effort: report.observed_effort ?? null,
         outcome: report.outcome,
         sample_quality: report.sample_quality,
         skip_or_error_reason: report.skip_or_error_reason,
@@ -1752,6 +1774,7 @@ export class RunnerEngine {
    */
   async probeSpeedOnDemand(slotId, {
     model = GEMINI_MODELS.CARBON,
+    effort = null,
     mode = GEMINI_MODES.CHAT,
     promptProfile = SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
     targetTokens = SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS,
@@ -1759,14 +1782,38 @@ export class RunnerEngine {
     allowLaunch = true,
     reportToGateway = false,
   } = {}) {
+    const resolvedModel = resolveRequestedGeminiModel(model);
+    if (!resolvedModel.ok) {
+      throw Object.assign(new Error(resolvedModel.message), {
+        code: resolvedModel.code || ERROR_CODES.MODEL_UNAVAILABLE,
+        statusCode: 400,
+      });
+    }
+    const normMode = normalizeModeLabel(mode);
+    if (normMode !== GEMINI_MODES.CHAT) {
+      throw Object.assign(
+        new Error(`渠道 B 流式测速仅支持 chat 模式，收到非法 mode=${String(mode)}`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
+    }
+    const hasEffort = effort !== null && effort !== undefined && String(effort).trim() !== '';
+    const normEffort = hasEffort ? normalizeEffortRequest(effort) : null;
+    if (hasEffort && !normEffort) {
+      throw Object.assign(
+        new Error(`非法的测速思考等级 effort=${String(effort)}（仅支持 low / medium / high）`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
+    }
+
     const probeId = `local_spd_${crypto.randomBytes(6).toString('hex')}`;
     const res = await this.trackBackgroundWork(
       this.handleSpeedProbe(
         {
           probe_id: probeId,
           slot_id: slotId,
-          requested_model: model,
-          mode,
+          requested_model: resolvedModel.model,
+          ...(normEffort ? { requested_effort: normEffort } : {}),
+          mode: normMode,
           prompt_profile: promptProfile,
           target_tokens: targetTokens,
           max_duration_sec: maxDurationSec,
@@ -2013,13 +2060,90 @@ export class RunnerEngine {
     const actionKind = lease.action_kind || ACTION_KINDS.NEW_CHAT;
     const messageSeq = Number(lease.message_seq ?? 0);
     const opId = lease.op_id || `op_${taskId}_g${leaseGeneration}_m${messageSeq}`;
-    const mode = lease.mode || GEMINI_MODES.TASK;
-    const model = lease.model;
+    const hasRawMode = lease.mode !== undefined && lease.mode !== null;
+    const rawMode = hasRawMode ? String(lease.mode) : GEMINI_MODES.TASK;
+    const rawModel = lease.model;
+    const rawEffort = lease.effort ?? null;
     const prompt = appendDeliveryGuardrailToInitialPrompt(
       lease.claim_prompt || lease.prompt || '',
       actionKind,
     );
     const fallbackAttachments = Array.isArray(lease.fallback_attachments) ? lease.fallback_attachments : [];
+
+    // 0. new_chat 前置模式、模型与对话思考等级严校（4_hydrogen 立即拒单 MODEL_UNAVAILABLE 绝不偷换；空白/非法 mode 或空白 model 与 task+effort 零浏览器开销拒单且 retryable=false）
+    let mode = GEMINI_MODES.TASK;
+    let model = rawModel;
+    let effort = null;
+    if (actionKind === ACTION_KINDS.NEW_CHAT) {
+      const normMode = normalizeModeLabel(rawMode);
+      if (!normMode) {
+        await this.reportProgressSafe({
+          taskId,
+          leaseGeneration,
+          messageSeq,
+          opId,
+          slotId,
+          phase: PROGRESS_PHASES.DISPATCH_FAILED,
+          reasonCode: ERROR_CODES.DOM_VERIFICATION_FAILED,
+          retryable: false,
+          detail: `非法的派发模式 mode=${JSON.stringify(lease.mode)}（仅支持 chat / task）`,
+        });
+        return { status: 'failed', reasonCode: ERROR_CODES.DOM_VERIFICATION_FAILED };
+      }
+      mode = normMode;
+
+      if (rawModel !== undefined && rawModel !== null) {
+        const resolvedModel = resolveRequestedGeminiModel(rawModel);
+        if (!resolvedModel.ok) {
+          this.eventLogger?.emit('lease_rejected_model_unavailable', {
+            task_id: taskId,
+            lease_generation: leaseGeneration,
+            message_seq: messageSeq,
+            slot_id: slotId,
+            requested_model: String(rawModel),
+            deprecated: Boolean(resolvedModel.deprecated),
+            reason_code: resolvedModel.code,
+          }, 'warn');
+          await this.reportProgressSafe({
+            taskId,
+            leaseGeneration,
+            messageSeq,
+            opId,
+            slotId,
+            phase: PROGRESS_PHASES.DISPATCH_FAILED,
+            reasonCode: resolvedModel.code,
+            retryable: false,
+            detail: resolvedModel.message,
+          });
+          return { status: 'failed', reasonCode: resolvedModel.code };
+        }
+        model = resolvedModel.model;
+      }
+      const hasRawEffort = rawEffort !== undefined && rawEffort !== null && String(rawEffort).trim() !== '';
+      if (hasRawEffort) {
+        const normEffort = normalizeEffortRequest(rawEffort);
+        if (mode !== GEMINI_MODES.CHAT || !normEffort) {
+          const detail = mode !== GEMINI_MODES.CHAT
+            ? `仅 chat 模式支持思考等级 effort（收到 mode=${mode}, effort=${rawEffort}）`
+            : `非法的对话思考等级 effort=${rawEffort}（仅支持 low / medium / high）`;
+          await this.reportProgressSafe({
+            taskId,
+            leaseGeneration,
+            messageSeq,
+            opId,
+            slotId,
+            phase: PROGRESS_PHASES.DISPATCH_FAILED,
+            reasonCode: ERROR_CODES.DOM_VERIFICATION_FAILED,
+            retryable: false,
+            detail,
+          });
+          return { status: 'failed', reasonCode: ERROR_CODES.DOM_VERIFICATION_FAILED };
+        }
+        effort = normEffort;
+      }
+    } else {
+      mode = normalizeModeLabel(rawMode) || GEMINI_MODES.TASK;
+    }
 
     // 1. 核查本地账本，严防重复点击已放行的同一消息或迟到旧代
     const existingTask = this.ledger.getTask(taskId);
@@ -2188,6 +2312,7 @@ export class RunnerEngine {
         actionKind,
         mode,
         model,
+        effort,
         prompt,
         chatUrl: localChatUrl,
         fallbackFiles: localFiles,
@@ -2856,7 +2981,7 @@ export class RunnerEngine {
       slotId,
       phase: PROGRESS_PHASES.DISPATCH_FAILED,
       reasonCode: gatewayReasonCode,
-      retryable: true,
+      retryable: err?.retryable === false || gatewayReasonCode === ERROR_CODES.MODEL_UNAVAILABLE ? false : true,
       pageOpen: isSoftFollowUpDeferral ? pageStillOpen : null,
       detail: err?.message || 'dispatch_error',
     });

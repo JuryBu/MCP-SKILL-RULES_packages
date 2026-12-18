@@ -30,8 +30,10 @@ import { EventLogger } from '../src/storage/event-logger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
 import { ChromePool } from '../src/browser/chrome-pool.mjs';
 import {
+  DomVerificationError,
   FollowUpApprovalInterceptError,
   GeminiDriver,
+  ModelUnavailableError,
   PageGeneratingBusyError,
   PlatformTaskLimitError,
 } from '../src/browser/gemini-driver.mjs';
@@ -48,11 +50,12 @@ function buildMockGeminiHtml() {
     <button role="tab" aria-selected="false" onclick="setMode(this, '任务')">任务</button>
   </div>
   <div>
-    <button data-test-id="bard-mode-menu-button" id="modelBtn" onclick="document.getElementById('menu').style.display='block'">4 Hydrogen</button>
-    <div id="menu" style="display:none">
-      <button role="menuitem" onclick="setModel('4 Hydrogen')">4 Hydrogen</button>
-      <button role="menuitem" onclick="setModel('4 Neon')">4 Neon</button>
-      <button role="menuitem" onclick="setModel('4 Carbon')">4 Carbon</button>
+    <button data-test-id="bard-mode-menu-button" id="modelBtn" onclick="document.getElementById('menu').style.display='block'">Helium</button>
+    <div id="menu" role="menu" style="display:none">
+      <div role="menuitemradio" data-test-id="bard-mode-option-1d44b34bcaa1c04d" aria-checked="false" onclick="window.__autoClicked=(window.__autoClicked||0)+1; setModel('自动')">自动 根据需求调整回答</div>
+      <div role="menuitemradio" data-test-id="bard-mode-option-56fdd199312815e2" aria-checked="true" onclick="setModel('Helium')">日常帮助 Helium</div>
+      <div role="menuitemradio" data-test-id="bard-mode-option-797f3d0293f288ad" aria-checked="false" onclick="setModel('Neon')">更深入的分析 Neon</div>
+      <div role="menuitemradio" data-test-id="bard-mode-option-95a4c0abcba24364" aria-checked="false" onclick="setModel('Carbon')">代码和复杂工作 Carbon</div>
     </div>
   </div>
   <div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div>
@@ -215,9 +218,10 @@ function buildDelayedGeminiHtml() {
         <div>
           <button class="input-area-switch" aria-label="打开模式选择器，当前模式为“Neon”" id="modelBtn" onclick="document.getElementById('menu').style.display='block'"><span id="modelLabel">Neon</span><mat-icon aria-hidden="true">keyboard_arrow_down</mat-icon></button>
           <div id="menu" style="display:none">
-            <gem-menu-item role="menuitemradio" onclick="setModel('Hydrogen')">日常帮助 4 Hydrogen</gem-menu-item>
-            <gem-menu-item role="menuitemradio" onclick="setModel('Neon')">更深入的分析 4 Neon</gem-menu-item>
-            <gem-menu-item role="menuitemradio" onclick="setModel('Carbon')">代码和复杂工作 4 Carbon</gem-menu-item>
+            <gem-menu-item role="menuitemradio" data-mode-id="1d44b34bcaa1c04d" data-test-id="bard-mode-option-1d44b34bcaa1c04d" onclick="setModel('自动')">自动 根据需求调整回答</gem-menu-item>
+            <gem-menu-item role="menuitemradio" data-mode-id="56fdd199312815e2" data-test-id="bard-mode-option-56fdd199312815e2" onclick="setModel('Helium')">日常帮助 Helium</gem-menu-item>
+            <gem-menu-item role="menuitemradio" data-mode-id="797f3d0293f288ad" data-test-id="bard-mode-option-797f3d0293f288ad" onclick="setModel('Neon')">更深入的分析 Neon</gem-menu-item>
+            <gem-menu-item role="menuitemradio" data-mode-id="95a4c0abcba24364" data-test-id="bard-mode-option-95a4c0abcba24364" onclick="setModel('Carbon')">代码和复杂工作 Carbon</gem-menu-item>
           </div>
         </div>\`;
     }, 800);
@@ -1518,6 +1522,236 @@ function buildTooltipOverlayBlockingEditorHtml() {
 </html>`;
 }
 
+function buildV224DualMenuHtml(variant = 'island') {
+  const isAngular = variant === 'angular';
+  const hasEffortMenu = variant !== 'no_effort';
+  const staleEffort = variant === 'stale_effort';
+  const taskModeStuckChat = variant === 'task_mode_stuck_chat';
+  const startAuto = variant === 'island_start_auto';
+  const hasMentionMenu = variant === 'island' || variant === 'angular' || variant === 'island_start_auto';
+  const initModelName = startAuto ? '自动' : 'Carbon';
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini V2.2.4 ${variant}</title></head>
+<body>
+  <nav>
+    <div role="option" onclick="window.__sidenavClicked=(window.__sidenavClicked||0)+1">历史任务列表</div>
+  </nav>
+  <div id="modeBar">
+    ${isAngular
+      ? `<gem-segmented-button><button class="gem-segmented-button-action" aria-pressed="true" onclick="setMode('chat', this)">对话</button></gem-segmented-button>
+         <gem-segmented-button><button class="gem-segmented-button-action" aria-pressed="false" onclick="setMode('task', this)">任务</button></gem-segmented-button>`
+      : `<button role="tab" aria-selected="true" onclick="setMode('chat', this)">对话</button>
+         <button role="tab" aria-selected="false" onclick="setMode('task', this)">任务</button>`}
+  </div>
+  <div>
+    <button data-test-id="bard-mode-menu-button" id="modelBtn"
+      aria-label="${isAngular ? `打开模式选择器，当前模式为“${initModelName}”` : `已选模型：${initModelName}`}"
+      onclick="toggleMenu()">
+      <span id="modelLabel">${initModelName}</span>${isAngular ? '' : '<span aria-hidden="true">keyboard_arrow_down</span>'}
+    </button>
+    <div id="menuWrapper" style="opacity:0;pointer-events:none;display:none">
+      <div id="menu" ${isAngular ? '' : 'role="menu"'}>
+        ${isAngular
+          ? `<gem-menu-item id="optAuto" role="menuitemradio" data-mode-id="1d44b34bcaa1c04d" data-test-id="bard-mode-option-1d44b34bcaa1c04d" aria-checked="${startAuto ? 'true' : 'false'}" onclick="window.__autoClicked=(window.__autoClicked||0)+1; setModel('自动')">自动<br>根据需求调整回答</gem-menu-item>
+             <gem-menu-item id="optHelium" role="menuitemradio" data-mode-id="56fdd199312815e2" data-test-id="bard-mode-option-56fdd199312815e2" aria-checked="false" onclick="setModel('Helium')">日常帮助<br>Helium</gem-menu-item>
+             <gem-menu-item id="optNeon" role="menuitemradio" data-mode-id="797f3d0293f288ad" data-test-id="bard-mode-option-797f3d0293f288ad" aria-checked="false" onclick="setModel('Neon')">更深入的分析<br>Neon</gem-menu-item>
+             <gem-menu-item id="optCarbon" role="menuitemradio" data-mode-id="95a4c0abcba24364" data-test-id="bard-mode-option-95a4c0abcba24364" aria-checked="${startAuto ? 'false' : 'true'}" onclick="setModel('Carbon')">代码和复杂工作<br>Carbon</gem-menu-item>
+             ${hasEffortMenu ? `<gem-menu-item id="thinkTrigger" role="menuitem" aria-haspopup="true" aria-expanded="false" aria-controls="thinkSub" onmouseenter="openThinkSub()" onclick="openThinkSub()">思考等级<mat-icon aria-hidden="true">arrow_right</mat-icon></gem-menu-item>` : ''}`
+          : `<div id="optAuto" role="menuitemradio" data-test-id="bard-mode-option-1d44b34bcaa1c04d" aria-checked="${startAuto ? 'true' : 'false'}" onclick="window.__autoClicked=(window.__autoClicked||0)+1; setModel('自动')">自动<br>根据需求调整回答</div>
+             <div id="optHelium" role="menuitemradio" data-test-id="bard-mode-option-56fdd199312815e2" aria-checked="false" onclick="setModel('Helium')">日常帮助<br>Helium</div>
+             <div id="optNeon" role="menuitemradio" data-test-id="bard-mode-option-797f3d0293f288ad" aria-checked="false" onclick="setModel('Neon')">更深入的分析<br>Neon</div>
+             <div id="optCarbon" role="menuitemradio" data-test-id="bard-mode-option-95a4c0abcba24364" aria-checked="${startAuto ? 'false' : 'true'}" onclick="setModel('Carbon')">check_small<br>代码和复杂工作<br>Carbon</div>
+             ${hasEffortMenu ? `<div id="thinkTrigger" role="menuitem" aria-haspopup="menu" aria-expanded="false" aria-controls="thinkSub" onmouseenter="openThinkSub()" onclick="openThinkSub()">思考等级<br>低<br><span class="google-symbols" aria-hidden="true">keyboard_arrow_right</span></div>` : ''}`}
+      </div>
+    </div>
+    ${hasEffortMenu
+      ? `<div id="thinkSubWrapper" style="opacity:0;pointer-events:none;display:none">
+           <div id="thinkSub" ${isAngular ? '' : 'role="menu"'}>
+             ${isAngular
+               ? `<gem-menu-item role="menuitemradio" data-eff="low" aria-checked="true" onclick="setEffort('low')">低<br>快速、高效</gem-menu-item>
+                  <gem-menu-item role="menuitemradio" data-eff="medium" aria-checked="false" onclick="setEffort('medium')">中<br>深度适中</gem-menu-item>
+                  <gem-menu-item role="menuitemradio" data-eff="high" aria-checked="false" onclick="setEffort('high')">高<br>超级详尽</gem-menu-item>`
+               : `<div role="menuitemradio" data-eff="low" aria-checked="true" onclick="setEffort('low')"><span class="google-symbols" aria-hidden="true">check_small</span>低<br>快速、高效</div>
+                  <div role="menuitemradio" data-eff="medium" aria-checked="false" onclick="setEffort('medium')">中<br>深度适中</div>
+                  <div role="menuitemradio" data-eff="high" aria-checked="false" onclick="setEffort('high')">高<br>超级详尽</div>`}
+           </div>
+         </div>`
+      : ''}
+  </div>
+  <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+  ${hasMentionMenu
+    ? `<div id="mentionMenu" role="menu" style="display:none;border:1px solid #333;padding:4px;">
+         <button role="menuitem" onclick="window.__wrongMentionClicks=(window.__wrongMentionClicks||0)+1">Google Workspace</button>
+         <button role="menuitem" id="mentionSuperswarm" onclick="selectMentionMcp()">Superswarm Mcp</button>
+       </div>`
+    : ''}
+  <button aria-label="发送" id="sendBtn" onclick="doSend()">发送</button>
+  <div id="resp"></div>
+  <script>
+    const IS_ANGULAR = ${JSON.stringify(isAngular)};
+    const STALE_EFFORT = ${JSON.stringify(staleEffort)};
+    const TASK_MODE_STUCK_CHAT = ${JSON.stringify(taskModeStuckChat)};
+    const HAS_MENTION_MENU = ${JSON.stringify(hasMentionMenu)};
+    let curMode = 'chat';
+    let curModel = ${JSON.stringify(initModelName)};
+    let curEffort = 'low';
+    window.__autoClicked = 0;
+    window.__thinkOpenedCount = 0;
+    window.__effortClickedCount = 0;
+    window.__sidenavClicked = 0;
+    window.__mentionOpenedCount = 0;
+    window.__mentionSelectedCount = 0;
+    window.__wrongMentionClicks = 0;
+    window.__lastSentText = '';
+    window.__lastSentHasEntity = false;
+    const composerEl = document.getElementById('composer');
+    if (HAS_MENTION_MENU) {
+      composerEl.addEventListener('beforeinput', (e) => {
+        const strong = composerEl.querySelector('strong[data-lexical-text="true"]');
+        const span = composerEl.querySelector('span[data-lexical-text="true"]');
+        if (strong && span && e.inputType === 'insertText' && typeof e.data === 'string') {
+          e.preventDefault();
+          span.textContent = (span.textContent || '') + e.data;
+          const sel = window.getSelection();
+          if (sel && span.firstChild) {
+            const range = document.createRange();
+            range.setStart(span.firstChild, span.firstChild.textContent.length);
+            range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+      });
+      composerEl.addEventListener('input', () => {
+        const txt = composerEl.innerText || composerEl.textContent || '';
+        const mm = document.getElementById('mentionMenu');
+        if (mm && txt.trim().startsWith('@') && !composerEl.querySelector('strong[data-lexical-text], .inline-chip[data-chip-raw-text]')) {
+          if (mm.style.display === 'none') window.__mentionOpenedCount += 1;
+          mm.style.display = 'block';
+        }
+      });
+    }
+    function selectMentionMcp() {
+      window.__mentionSelectedCount += 1;
+      const mm = document.getElementById('mentionMenu');
+      if (mm) mm.style.display = 'none';
+      composerEl.focus();
+      if (IS_ANGULAR) {
+        composerEl.innerHTML = '<p><span class="inline-chip" data-chip-raw-text="@Superswarm Mcp">\ufeff<span contenteditable="false"><span class="inline-chip-pill" dir="auto" data-at-mention-chip="true" data-doc-chip-title="Superswarm Mcp"><span class="inline-chip-label">Superswarm Mcp</span></span></span>\ufeff</span> </p>';
+        const p = composerEl.querySelector('p');
+        const sel = window.getSelection();
+        if (p && p.lastChild && sel) {
+          const range = document.createRange();
+          range.setStart(p.lastChild, p.lastChild.textContent.length);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } else {
+        composerEl.innerHTML = '<p class="x1ghz6dp"><strong dir="auto" data-lexical-text="true" style="unicode-bidi: isolate;">@Superswarm Mcp</strong><span data-lexical-text="true"> </span></p>';
+        const span = composerEl.querySelector('span[data-lexical-text="true"]');
+        const sel = window.getSelection();
+        if (span && span.firstChild && sel) {
+          const range = document.createRange();
+          range.setStart(span.firstChild, span.firstChild.textContent.length);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      }
+    }
+    function showBox(id, vis) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.style.display = vis ? 'block' : 'none';
+      el.style.opacity = vis ? '1' : '0';
+      el.style.pointerEvents = vis ? 'auto' : 'none';
+    }
+    function refreshBtn() {
+      const effZh = curEffort === 'high' ? ' 高' : (curEffort === 'medium' ? ' 中' : '');
+      const text = curMode === 'chat' && curModel !== '自动' ? (curModel + effZh) : curModel;
+      document.getElementById('modelLabel').textContent = text;
+      document.getElementById('modelBtn').setAttribute(
+        'aria-label',
+        IS_ANGULAR ? ('打开模式选择器，当前模式为“' + text + '”') : ('已选模型：' + text),
+      );
+      const optAuto = document.getElementById('optAuto');
+      if (optAuto) optAuto.style.display = curMode === 'chat' ? '' : 'none';
+      const thinkTrigger = document.getElementById('thinkTrigger');
+      if (thinkTrigger) thinkTrigger.style.display = curMode === 'chat' ? '' : 'none';
+    }
+    function setMode(m, btn) {
+      if (TASK_MODE_STUCK_CHAT && m === 'task') {
+        return; // 模拟切换任务模式失败，页面仍滞留在对话模式
+      }
+      curMode = m;
+      if (IS_ANGULAR) {
+        document.querySelectorAll('#modeBar button').forEach((b) => b.setAttribute('aria-pressed', 'false'));
+        btn.setAttribute('aria-pressed', 'true');
+      } else {
+        document.querySelectorAll('#modeBar [role="tab"]').forEach((b) => b.setAttribute('aria-selected', 'false'));
+        btn.setAttribute('aria-selected', 'true');
+      }
+      refreshBtn();
+    }
+    function toggleMenu() {
+      const w = document.getElementById('menuWrapper');
+      const open = w.style.display === 'block' && w.style.opacity !== '0';
+      showBox('menuWrapper', !open);
+      showBox('thinkSubWrapper', false);
+    }
+    function setModel(name) {
+      curModel = name;
+      refreshBtn();
+      showBox('menuWrapper', false);
+      showBox('thinkSubWrapper', false);
+    }
+    function openThinkSub() {
+      window.__thinkOpenedCount += 1;
+      showBox('thinkSubWrapper', true);
+      const tr = document.getElementById('thinkTrigger');
+      if (tr) tr.setAttribute('aria-expanded', 'true');
+    }
+    function setEffort(eff) {
+      window.__effortClickedCount += 1;
+      if (!STALE_EFFORT) {
+        curEffort = eff;
+        const zh = eff === 'low' ? '低' : (eff === 'medium' ? '中' : '高');
+        const tr = document.getElementById('thinkTrigger');
+        if (tr && !IS_ANGULAR) {
+          tr.innerHTML = '思考等级<br>' + zh + '<br><span class="google-symbols" aria-hidden="true">keyboard_arrow_right</span>';
+        }
+        document.querySelectorAll('#thinkSub [role="menuitemradio"]').forEach((el) => {
+          el.setAttribute('aria-checked', el.getAttribute('data-eff') === eff ? 'true' : 'false');
+        });
+        refreshBtn();
+      }
+      showBox('menuWrapper', false);
+      showBox('thinkSubWrapper', false);
+    }
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        showBox('menuWrapper', false);
+        showBox('thinkSubWrapper', false);
+        const mm = document.getElementById('mentionMenu');
+        if (mm) mm.style.display = 'none';
+      }
+    });
+    function doSend() {
+      window.__lastSentText = (composerEl.innerText || composerEl.textContent || '').replace(/\\s+/g, ' ').trim();
+      window.__lastSentHasEntity = Boolean(composerEl.querySelector('strong[data-lexical-text], .inline-chip[data-chip-raw-text]'));
+      const id = 'thread_v224_' + Math.random().toString(36).slice(2, 10);
+      history.pushState({}, '', '/app/' + id);
+      const node = document.createElement('model-response');
+      node.textContent = 'ok:' + curMode + ':' + curModel + ':' + curEffort;
+      document.getElementById('resp').appendChild(node);
+    }
+  </script>
+</body>
+</html>`;
+}
+
 function buildSpeedSampleIslandHtml(scenario) {
   return `<!doctype html>
 <html>
@@ -1532,13 +1766,20 @@ function buildSpeedSampleIslandHtml(scenario) {
             <button class="gem-segmented-button-action" aria-pressed="false" onclick="setMode(this)">任务</button>
           </gem-segmented-button>
           <bard-mode-switcher>
-            <button data-test-id="bard-mode-menu-button" id="modelBtn" onclick="document.getElementById('menu').style.display='block'">
-              <span id="modelLabel">4 Carbon</span><mat-icon>keyboard_arrow_down</mat-icon>
+            <button data-test-id="bard-mode-menu-button" id="modelBtn" onclick="toggleSpeedMenu()">
+              <span id="modelLabel">Carbon</span><mat-icon>keyboard_arrow_down</mat-icon>
             </button>
-            <div id="menu" style="display:none">
-              <button role="menuitemradio" onclick="setModel('4 Hydrogen')">4 Hydrogen</button>
-              <button role="menuitemradio" onclick="setModel('4 Neon')">4 Neon</button>
-              <button role="menuitemradio" onclick="setModel('4 Carbon')">4 Carbon</button>
+            <div id="menu" role="menu" style="display:none">
+              <div role="menuitemradio" data-test-id="bard-mode-option-1d44b34bcaa1c04d" aria-checked="false" onclick="setModel('自动')">自动\n根据需求调整回答</div>
+              <div role="menuitemradio" data-test-id="bard-mode-option-56fdd199312815e2" aria-checked="false" onclick="setModel('Helium')">日常帮助\nHelium</div>
+              <div role="menuitemradio" data-test-id="bard-mode-option-797f3d0293f288ad" aria-checked="false" onclick="setModel('Neon')">更深入的分析\nNeon</div>
+              <div role="menuitemradio" data-test-id="bard-mode-option-95a4c0abcba24364" aria-checked="true" onclick="setModel('Carbon')">代码和复杂工作\nCarbon</div>
+              <div role="menuitem" id="speedThinkTrigger" aria-haspopup="menu" aria-expanded="false" aria-controls="speedThinkSub" onmouseenter="openSpeedThink()" onclick="openSpeedThink()">思考等级\n低\nkeyboard_arrow_right</div>
+            </div>
+            <div id="speedThinkSub" role="menu" style="display:none">
+              <div role="menuitemradio" data-eff="low" aria-checked="true" onclick="setSpeedEffort('low')">低\n快速、高效</div>
+              <div role="menuitemradio" data-eff="medium" aria-checked="false" onclick="setSpeedEffort('medium')">中\n深度适中</div>
+              <div role="menuitemradio" data-eff="high" aria-checked="false" onclick="setSpeedEffort('high')">高\n超级详尽</div>
             </div>
           </bard-mode-switcher>
         </div>
@@ -1554,6 +1795,33 @@ function buildSpeedSampleIslandHtml(scenario) {
   <script>
     const SCENARIO = ${JSON.stringify(scenario)};
     window.__continueClicked = 0;
+    let speedEffort = 'low';
+    function toggleSpeedMenu() {
+      const m = document.getElementById('menu');
+      const open = m.style.display === 'block';
+      m.style.display = open ? 'none' : 'block';
+      document.getElementById('speedThinkSub').style.display = 'none';
+    }
+    function openSpeedThink() {
+      document.getElementById('speedThinkSub').style.display = 'block';
+      document.getElementById('speedThinkTrigger').setAttribute('aria-expanded', 'true');
+    }
+    function setSpeedEffort(eff) {
+      speedEffort = eff;
+      const zh = eff === 'low' ? '低' : (eff === 'medium' ? '中' : '高');
+      document.getElementById('speedThinkTrigger').textContent = '思考等级\\n' + zh + '\\nkeyboard_arrow_right';
+      document.querySelectorAll('#speedThinkSub [role="menuitemradio"]').forEach((el) => {
+        el.setAttribute('aria-checked', el.getAttribute('data-eff') === eff ? 'true' : 'false');
+      });
+      document.getElementById('menu').style.display = 'none';
+      document.getElementById('speedThinkSub').style.display = 'none';
+    }
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        document.getElementById('menu').style.display = 'none';
+        document.getElementById('speedThinkSub').style.display = 'none';
+      }
+    });
     function setMode(btn) {
       document.querySelectorAll('gem-segmented-button button').forEach(b => b.setAttribute('aria-pressed', 'false'));
       btn.setAttribute('aria-pressed', 'true');
@@ -1561,6 +1829,7 @@ function buildSpeedSampleIslandHtml(scenario) {
     function setModel(name) {
       document.getElementById('modelLabel').textContent = name;
       document.getElementById('menu').style.display = 'none';
+      document.getElementById('speedThinkSub').style.display = 'none';
     }
     function makeHighEntropyChunk(idx) {
       const uniqueParagraphs = [
@@ -2043,6 +2312,11 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       res.end(buildClassicAngularQuillFilterReattachHtml());
       return;
     }
+    if (req.url && req.url.startsWith('/v224/')) {
+      const variant = req.url.slice('/v224/'.length).split('?')[0] || 'island';
+      res.end(buildV224DualMenuHtml(variant));
+      return;
+    }
     if (req.url && req.url.startsWith('/speed/')) {
       const scenario = req.url.slice('/speed/'.length).split('?')[0] || 'steady';
       res.end(buildSpeedSampleIslandHtml(scenario));
@@ -2127,7 +2401,7 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.ok(['confirmed_sent', 'unknown'].includes(inspectRes.outcome));
     assert.equal((await listPageTargets()).length, pagesBeforeInspect);
 
-    // 4. 验证门控被拒时不点击并自动关闭临时页，不留僵尸 Tab
+    // 4. 验证门控被拒时不点击并自动关闭临时页，不留僵尸 Tab（改用新正式名 helium）
     const pagesBeforeDeny = (await listPageTargets()).length;
     const denyRes = await driver.executeDispatch({
       slotId: 'smoke-1',
@@ -2136,7 +2410,7 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       messageSeq: 0,
       actionKind: ACTION_KINDS.NEW_CHAT,
       mode: 'task',
-      model: '4_hydrogen',
+      model: 'helium',
       prompt: '被拒不应发送',
       beforeClickSend: async () => ({ permitGranted: false, reason: 'task_cancelled' }),
     });
@@ -2167,8 +2441,8 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       });
       assert.equal(delayedRes.sent, true);
       assert.match(delayedRes.chatUrl, /\/app\/thread_/);
-      assert.deepEqual(capturedObservedInBeginSend, { model: '4_carbon', mode: 'task' });
-      assert.deepEqual(delayedRes.observedRuntime, { model: '4_carbon', mode: 'task' });
+      assert.deepEqual(capturedObservedInBeginSend, { model: 'carbon', mode: 'task' });
+      assert.deepEqual(delayedRes.observedRuntime, { model: 'carbon', mode: 'task' });
 
       // 等待后台观察器自动点掉 Google 推广广告弹窗「以后再说」；默认 autoApproveSuperswarmMcpTool=false 严禁自动点击任何 MCP 或 Gmail 工具确认卡！
       await new Promise((r) => setTimeout(r, 1500));
@@ -3206,7 +3480,7 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
 
     // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：
     //    9A) 正常匀速流 + 折叠思考头（过滤 Unicode 省略号与图标占位防假 0ms 首字）+ 正文精确剔除按钮/sr-only/状态栏/工具栏杂字 -> sample_quality="ok" 且 0 残留页；
-    const runSpeedScenario = async (scenario, targetTokens = 1500, model = '4_carbon') => {
+    const runSpeedScenario = async (scenario, targetTokens = 1500, model = 'carbon', requestedEffort = null) => {
       const scConfig = { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/speed/${scenario}` };
       const scDriver = new GeminiDriver({ config: scConfig, chromePool: pool, eventLogger });
       const sampler = new GeminiSpeedSampler({ config: scConfig, chromePool: pool, driver: scDriver, eventLogger });
@@ -3215,6 +3489,7 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
         probeId: `spd_smoke_${scenario}`,
         slotId: 'smoke-1',
         requestedModel: model,
+        requestedEffort,
         mode: 'chat',
         promptProfile: 'high_entropy_zh_en_v1',
         targetTokens,
@@ -3244,8 +3519,8 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     ].map((txt, i) => `【段${i + 1}】${txt}`).join('\n');
     const expectedPureCharLen = Array.from(expected16PureParagraphs).length;
 
-    const spSteady = await runSpeedScenario('steady', 1200, '4_carbon');
-    assert.equal(Object.keys(spSteady.report).length, 29);
+    const spSteady = await runSpeedScenario('steady', 1200, '4_carbon', 'high');
+    assert.equal(Object.keys(spSteady.report).length, 31);
     assert.doesNotThrow(() => assertSampleReportContract(spSteady.report));
     assert.equal(spSteady.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
     assert.equal(spSteady.report.sample_quality, SAMPLE_QUALITIES.OK, `9A 稳态流式样本应为 ok，实测=${JSON.stringify(spSteady.report)}`);
@@ -3256,7 +3531,10 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       expectedPureCharLen,
       `9A 必须精确剔除所有按钮/sr-only/status/toolbar 杂字，期望=${expectedPureCharLen} 实测=${spSteady.report.answer_chars}`,
     );
-    assert.equal(spSteady.report.observed_model, '4_carbon');
+    assert.equal(spSteady.report.requested_model, 'carbon');
+    assert.equal(spSteady.report.observed_model, 'carbon');
+    assert.equal(spSteady.report.requested_effort, 'high');
+    assert.equal(spSteady.report.observed_effort, 'high');
     assert.ok(spSteady.report.t_req_to_think_ms >= 80, `应排除 Unicode 省略号与图标占位避免 0ms 假首字，实测 t_think=${spSteady.report.t_req_to_think_ms}`);
     assert.ok(spSteady.report.t_req_to_answer_ms > spSteady.report.t_req_to_think_ms, '正文首字必晚于思考首字');
     assert.ok(spSteady.report.chunk_count >= 10, `应抓到 >=10 个流式块，实测=${spSteady.report.chunk_count}`);
@@ -3282,18 +3560,20 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.equal(continueBtnClickCount, 0, '严禁自动点击继续生成按钮');
     assert.equal((await listPageTargets()).length, 1, '9C 采样完毕临时页必须 0 残留');
 
-    //    9D) 复读机低熵输出 -> dup_ngram_ratio > 0.25 精准标 low_entropy；
-    const spLowEnt = await runSpeedScenario('low_entropy', 1200, '4_hydrogen');
+    //    9D) 复读机低熵输出（helium）-> dup_ngram_ratio > 0.25 精准标 low_entropy；
+    const spLowEnt = await runSpeedScenario('low_entropy', 1200, 'helium');
     assert.doesNotThrow(() => assertSampleReportContract(spLowEnt.report));
     assert.equal(spLowEnt.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
     assert.equal(spLowEnt.report.sample_quality, SAMPLE_QUALITIES.LOW_ENTROPY);
     assert.ok(spLowEnt.report.dup_ngram_ratio > 0.25);
-    assert.equal(spLowEnt.report.observed_model, '4_hydrogen');
+    assert.equal(spLowEnt.report.observed_model, 'helium');
+    assert.equal(spLowEnt.report.requested_effort, null);
+    assert.equal(spLowEnt.report.observed_effort, 'low');
     assert.equal((await listPageTargets()).length, 1, '9D 采样完毕临时页必须 0 残留');
 
     //    9E) 真实 CDP Network 捕获 HTTP 429 限流 -> 跳过 clickSend 8.6s 死等，真正在 <5s 内快败上报 rate_limited，0 残留；
     const t429Start = Date.now();
-    const spRate = await runSpeedScenario('rate_limit', 1200, '4_carbon');
+    const spRate = await runSpeedScenario('rate_limit', 1200, 'carbon');
     const t429Elapsed = Date.now() - t429Start;
     assert.doesNotThrow(() => assertSampleReportContract(spRate.report));
     assert.equal(spRate.report.outcome, SAMPLE_OUTCOMES.FAILED);
@@ -3302,12 +3582,12 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.ok(t429Elapsed < 5000, `429 必须跳过 8.6s 死等并秒级快败，实测耗时=${t429Elapsed}ms`);
     assert.equal((await listPageTargets()).length, 1, '9E 429 快败后临时页必须 0 残留');
 
-    //    9F) 无思考块 4_hydrogen 正常匀速流 + 隐藏 sr-only 防假首字 -> t_req_to_think_ms=null, sample_quality=ok, 精确字符数；
-    const spNoThink = await runSpeedScenario('no_thought_hydrogen', 1200, '4_hydrogen');
+    //    9F) 无思考块 helium 正常匀速流 + 隐藏 sr-only 防假首字 -> t_req_to_think_ms=null, sample_quality=ok, 精确字符数；
+    const spNoThink = await runSpeedScenario('no_thought_hydrogen', 1200, 'helium');
     assert.doesNotThrow(() => assertSampleReportContract(spNoThink.report));
     assert.equal(spNoThink.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
     assert.equal(spNoThink.report.sample_quality, SAMPLE_QUALITIES.OK, `9F 实测=${JSON.stringify(spNoThink.report)}`);
-    assert.equal(spNoThink.report.observed_model, '4_hydrogen');
+    assert.equal(spNoThink.report.observed_model, 'helium');
     assert.equal(spNoThink.report.t_req_to_think_ms, null, '无思考块模型不得伪造 t_req_to_think_ms');
     assert.equal(spNoThink.report.answer_chars, expectedPureCharLen);
     assert.equal((await listPageTargets()).length, 1, '9F 采样完毕临时页必须 0 残留');
@@ -3349,6 +3629,327 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.equal(spFallbackThink.report.answer_chars, expectedPureCharLen);
     assert.equal(spFallbackThink.pageClosed, true);
     assert.equal((await listPageTargets()).length, 1, '9I 采样完毕临时页必须 0 残留');
+
+    // 10. V2.2.4 真实系统 Chrome 158 双槽架构（Island 2026 & 老 Angular）选 Helium + chat 思考等级低/中/高 + 必红反例
+    for (const variant of ['island', 'angular']) {
+      const v224Driver = new GeminiDriver({
+        config: { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/v224/${variant}` },
+        chromePool: pool,
+        eventLogger,
+      });
+      try {
+        // 10A) chat + helium + high / medium / low + 省略 effort 只读回读
+        for (const eff of ['high', 'medium', 'low']) {
+          let capturedRt = null;
+          const r = await v224Driver.executeDispatch({
+            slotId: 'smoke-1',
+            taskId: `task_v224_${variant}_${eff}`,
+            leaseGeneration: 1,
+            messageSeq: 0,
+            actionKind: ACTION_KINDS.NEW_CHAT,
+            mode: 'chat',
+            model: 'helium',
+            effort: eff,
+            prompt: `V224 ${variant} ${eff}`,
+            beforeClickSend: async ({ observedRuntime } = {}) => {
+              capturedRt = observedRuntime;
+              return { permitGranted: true };
+            },
+          });
+          assert.equal(r.sent, true);
+          assert.deepEqual(capturedRt, { model: 'helium', mode: 'chat', effort: eff });
+          assert.deepEqual(r.observedRuntime, { model: 'helium', mode: 'chat', effort: eff });
+          const entry = v224Driver.activePages.get(`task_v224_${variant}_${eff}`);
+          const autoClicked = await entry.page.evaluate(() => window.__autoClicked || 0);
+          assert.equal(autoClicked, 0, `${variant} 严禁误点「自动」选项`);
+          await v224Driver.releasePage(`task_v224_${variant}_${eff}`);
+        }
+
+        // 10B) chat 省略 effort -> 零点击只读回读网页默认 low（严验证 effortClickedCount === 0 消除假绿）
+        const rOmit = await v224Driver.executeDispatch({
+          slotId: 'smoke-1',
+          taskId: `task_v224_${variant}_omit`,
+          leaseGeneration: 1,
+          messageSeq: 0,
+          actionKind: ACTION_KINDS.NEW_CHAT,
+          mode: 'chat',
+          model: '4_neon',
+          prompt: `V224 ${variant} omit`,
+          beforeClickSend: async () => ({ permitGranted: true }),
+        });
+        assert.deepEqual(rOmit.observedRuntime, { model: 'neon', mode: 'chat', effort: 'low' });
+        const omitEntry = v224Driver.activePages.get(`task_v224_${variant}_omit`);
+        assert.equal(
+          await omitEntry.page.evaluate(() => window.__effortClickedCount || 0),
+          0,
+          `${variant} 省略 effort 只读回读严禁点击任何思考等级单选项`,
+        );
+        await v224Driver.releasePage(`task_v224_${variant}_omit`);
+
+        // 10C) task + helium -> 0 次触碰思考等级菜单，observed_runtime 绝不带 effort
+        const rTask = await v224Driver.executeDispatch({
+          slotId: 'smoke-1',
+          taskId: `task_v224_${variant}_task`,
+          leaseGeneration: 1,
+          messageSeq: 0,
+          actionKind: ACTION_KINDS.NEW_CHAT,
+          mode: 'task',
+          model: 'helium',
+          prompt: `V224 ${variant} task`,
+          beforeClickSend: async () => ({ permitGranted: true }),
+        });
+        assert.deepEqual(rTask.observedRuntime, { model: 'helium', mode: 'task' });
+        assert.equal('effort' in rTask.observedRuntime, false);
+        const taskEntry = v224Driver.activePages.get(`task_v224_${variant}_task`);
+        const thinkOpenedInTask = await taskEntry.page.evaluate(() => window.__thinkOpenedCount || 0);
+        assert.equal(thinkOpenedInTask, 0, `${variant} task 模式严禁触发思考等级菜单`);
+        await v224Driver.releasePage(`task_v224_${variant}_task`);
+
+        // 10D) 必红反例：下发 4_hydrogen 必抛 ModelUnavailableError 且 0 发送、0 残留页
+        let hBeginCalled = 0;
+        await assert.rejects(
+          () => v224Driver.executeDispatch({
+            slotId: 'smoke-1',
+            taskId: `task_v224_${variant}_dep_h`,
+            leaseGeneration: 1,
+            messageSeq: 0,
+            actionKind: ACTION_KINDS.NEW_CHAT,
+            mode: 'chat',
+            model: '4_hydrogen',
+            prompt: '绝不可发',
+            beforeClickSend: async () => { hBeginCalled += 1; return { permitGranted: true }; },
+          }),
+          ModelUnavailableError,
+        );
+        assert.equal(hBeginCalled, 0);
+      } finally {
+        await v224Driver.closeAllPages().catch(() => {});
+      }
+      assert.equal((await listPageTargets()).length, 1, `10-${variant} 验证完必须 0 残留页`);
+    }
+
+    // 10E) 无思考等级菜单页面：显式传 effort="high" 必抛 DomVerificationError 禁发送；省略 effort 放行且不瞎填 low
+    const noEffDriver = new GeminiDriver({
+      config: { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/v224/no_effort` },
+      chromePool: pool,
+      eventLogger,
+    });
+    try {
+      let badBeginCalled = 0;
+      await assert.rejects(
+        () => noEffDriver.executeDispatch({
+          slotId: 'smoke-1',
+          taskId: 'task_v224_no_eff_strict',
+          leaseGeneration: 1,
+          messageSeq: 0,
+          actionKind: ACTION_KINDS.NEW_CHAT,
+          mode: 'chat',
+          model: 'helium',
+          effort: 'high',
+          prompt: '不可证绝不发送',
+          beforeClickSend: async () => { badBeginCalled += 1; return { permitGranted: true }; },
+        }),
+        DomVerificationError,
+      );
+      assert.equal(badBeginCalled, 0, '思考等级不可证时严禁进入 begin_send 或点击发送');
+
+      const rNoEffOmit = await noEffDriver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_v224_no_eff_omit',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        actionKind: ACTION_KINDS.NEW_CHAT,
+        mode: 'chat',
+        model: 'helium',
+        prompt: '省略 effort 不可证不瞎填',
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      assert.deepEqual(rNoEffOmit.observedRuntime, { model: 'helium', mode: 'chat' });
+      assert.equal('effort' in rNoEffOmit.observedRuntime, false, '不可证绝不得瞎填 low');
+      await noEffDriver.releasePage('task_v224_no_eff_omit');
+    } finally {
+      await noEffDriver.closeAllPages().catch(() => {});
+    }
+    assert.equal((await listPageTargets()).length, 1, '10E 验证完必须 0 残留页');
+
+    // 10F) 初始停在「自动」-> 精准切 helium 且绝不误点「自动」与侧边栏；
+    const autoStartDriver = new GeminiDriver({
+      config: { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/v224/island_start_auto` },
+      chromePool: pool,
+      eventLogger,
+    });
+    try {
+      const rFromAuto = await autoStartDriver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_v224_from_auto',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        actionKind: ACTION_KINDS.NEW_CHAT,
+        mode: 'chat',
+        model: 'helium',
+        effort: 'medium',
+        prompt: '从自动切到 Helium 中',
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      assert.deepEqual(rFromAuto.observedRuntime, { model: 'helium', mode: 'chat', effort: 'medium' });
+      const autoEntry = autoStartDriver.activePages.get('task_v224_from_auto');
+      assert.equal(await autoEntry.page.evaluate(() => window.__autoClicked || 0), 0);
+      assert.equal(await autoEntry.page.evaluate(() => window.__sidenavClicked || 0), 0);
+      await autoStartDriver.releasePage('task_v224_from_auto');
+    } finally {
+      await autoStartDriver.closeAllPages().catch(() => {});
+    }
+    assert.equal((await listPageTargets()).length, 1, '10F 验证完必须 0 残留页');
+
+    // 10G) 必红反例：点击「高」后网页吞掉变更（aria-checked 仍停在低）-> 二次读回必抛 DomVerificationError 且 0 begin_send；
+    const staleEffDriver = new GeminiDriver({
+      config: { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/v224/stale_effort` },
+      chromePool: pool,
+      eventLogger,
+    });
+    try {
+      let staleBeginCalled = 0;
+      await assert.rejects(
+        () => staleEffDriver.executeDispatch({
+          slotId: 'smoke-1',
+          taskId: 'task_v224_stale_eff',
+          leaseGeneration: 1,
+          messageSeq: 0,
+          actionKind: ACTION_KINDS.NEW_CHAT,
+          mode: 'chat',
+          model: 'helium',
+          effort: 'high',
+          prompt: '二次读回不符必拦截',
+          beforeClickSend: async () => { staleBeginCalled += 1; return { permitGranted: true }; },
+        }),
+        DomVerificationError,
+      );
+      assert.equal(staleBeginCalled, 0, '二次读回思考等级不符严禁进入 begin_send');
+    } finally {
+      await staleEffDriver.closeAllPages().catch(() => {});
+    }
+    assert.equal((await listPageTargets()).length, 1, '10G 验证完必须 0 残留页');
+
+    // 10H) 必红反例：请求 task 模式但页面切换任务模式失败滞留 chat -> 立即早退，0 次触碰思考等级菜单且抛 DomVerificationError；
+    const stuckTaskDriver = new GeminiDriver({
+      config: { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/v224/task_mode_stuck_chat` },
+      chromePool: pool,
+      eventLogger,
+    });
+    try {
+      const adapterForStuck = stuckTaskDriver._getAdapter();
+      const { page: stuckPage, browser: stuckBrowser } = await adapterForStuck.openPage({
+        cdpPort: 19248,
+        url: `http://127.0.0.1:${htmlPort}/v224/task_mode_stuck_chat`,
+        skipComposerWait: false,
+      });
+      try {
+        const stuckObs = await adapterForStuck.selectModeAndModel(stuckPage, {
+          mode: 'task',
+          model: 'helium',
+          effort: null,
+        });
+        assert.equal(stuckObs.observedEffort, null, 'task 切模式失败时绝不可返回 effort');
+      assert.equal(await stuckPage.evaluate(() => window.__thinkOpenedCount || 0), 0);
+      assert.equal(await stuckPage.evaluate(() => window.__mentionOpenedCount || 0), 0);
+      } finally {
+        await stuckPage.close({ runBeforeUnload: true }).catch(() => {});
+        await stuckBrowser.close().catch(() => {});
+      }
+    } finally {
+      await stuckTaskDriver.closeAllPages().catch(() => {});
+    }
+    assert.equal((await listPageTargets()).length, 1, '10H 验证完必须 0 残留页');
+
+    // 10I) 真实 Chrome 158 V2.2.4 chat 模式首发 new_chat 自动挂载 @Superswarm Mcp（Island & 老 Angular 双槽）+ task 模式 0 触碰 @ 菜单
+    for (const v of ['island', 'angular']) {
+      const chatAttachDriver = new GeminiDriver({
+        config: { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/v224/${v}` },
+        chromePool: pool,
+        eventLogger,
+      });
+      try {
+        let capturedBeginRt = null;
+        const rChat = await chatAttachDriver.executeDispatch({
+          slotId: 'smoke-1',
+          taskId: `task_v224_chat_mcp_${v}`,
+          leaseGeneration: 1,
+          messageSeq: 0,
+          actionKind: ACTION_KINDS.NEW_CHAT,
+          mode: 'chat',
+          model: 'carbon',
+          effort: 'high',
+          prompt: `CHAT_MCP_BODY_${v}`,
+          beforeClickSend: async ({ observedRuntime }) => {
+            capturedBeginRt = observedRuntime;
+            return { permitGranted: true };
+          },
+        });
+        assert.equal(rChat.sent, true);
+        assert.deepEqual(capturedBeginRt, { model: 'carbon', mode: 'chat', effort: 'high' });
+        assert.equal(rChat.mcpReattach?.reattached, true, `10I-${v} chat 首发必须命中 @Superswarm Mcp 挂载`);
+        const chatEntry = chatAttachDriver.activePages.get(`task_v224_chat_mcp_${v}`);
+        const chatSnap = await chatEntry.page.evaluate(() => ({
+          opened: window.__mentionOpenedCount || 0,
+          selected: window.__mentionSelectedCount || 0,
+          wrong: window.__wrongMentionClicks || 0,
+          sentHasEntity: window.__lastSentHasEntity,
+          sentText: window.__lastSentText,
+        }));
+        assert.equal(chatSnap.opened, 1, `10I-${v} 必须打开 1 次 @ 菜单`);
+        assert.equal(chatSnap.selected, 1, `10I-${v} 必须选中 1 次 Superswarm Mcp`);
+        assert.equal(chatSnap.wrong, 0, `10I-${v} 绝不可误点其他扩展`);
+        assert.equal(chatSnap.sentHasEntity, true, `10I-${v} 发送时必须保留结构化 @Superswarm Mcp 实体`);
+        assert.ok(chatSnap.sentText.includes(`CHAT_MCP_BODY_${v}`), `10I-${v} 发送正文必须完整保留`);
+        await chatAttachDriver.releasePage(`task_v224_chat_mcp_${v}`);
+
+        // 同夹具下 task 模式严禁打开 @ 菜单、严禁返回 mcpReattach
+        const rTask = await chatAttachDriver.executeDispatch({
+          slotId: 'smoke-1',
+          taskId: `task_v224_task_nomcp_${v}`,
+          leaseGeneration: 1,
+          messageSeq: 0,
+          actionKind: ACTION_KINDS.NEW_CHAT,
+          mode: 'task',
+          model: 'helium',
+          prompt: `TASK_NOMCP_BODY_${v}`,
+          beforeClickSend: async () => ({ permitGranted: true }),
+        });
+        assert.equal(rTask.sent, true);
+        assert.equal(rTask.mcpReattach, undefined, `10I-${v} task 模式绝不可走 mcpReattach`);
+        const taskEntry = chatAttachDriver.activePages.get(`task_v224_task_nomcp_${v}`);
+        const taskSnap = await taskEntry.page.evaluate(() => ({
+          opened: window.__mentionOpenedCount || 0,
+          selected: window.__mentionSelectedCount || 0,
+          sentHasEntity: window.__lastSentHasEntity,
+          sentText: window.__lastSentText,
+        }));
+        assert.equal(taskSnap.opened, 0, `10I-${v} task 模式绝不可打开 @ 菜单`);
+        assert.equal(taskSnap.selected, 0, `10I-${v} task 模式绝不可选中 @Superswarm Mcp`);
+        assert.equal(taskSnap.sentHasEntity, false);
+        assert.equal(taskSnap.sentText, `TASK_NOMCP_BODY_${v}`);
+        await chatAttachDriver.releasePage(`task_v224_task_nomcp_${v}`);
+      } finally {
+        await chatAttachDriver.closeAllPages().catch(() => {});
+      }
+    }
+    const newChatMcpEvts = fs.readFileSync(config.paths.eventLogPath, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l))
+      .filter((e) => e.event_type === 'new_chat_mcp_attached' && String(e.details?.task_id || '').startsWith('task_v224_chat_mcp_'));
+    assert.equal(newChatMcpEvts.length, 2, `10I 必须落盘 2 条 new_chat_mcp_attached 审计事件，实测=${newChatMcpEvts.length}`);
+    assert.equal(newChatMcpEvts.every((e) => e.details?.reattached === true && e.details?.mode === 'chat'), true);
+    assert.equal(
+      fs.readFileSync(config.paths.eventLogPath, 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l))
+        .some((e) => e.event_type === 'new_chat_mcp_attached' && String(e.details?.task_id || '').startsWith('task_v224_task_nomcp_')),
+      false,
+      '10I task 模式绝不可落盘 new_chat_mcp_attached',
+    );
+    assert.equal((await listPageTargets()).length, 1, '10I 验证完必须 0 残留页');
   } finally {
     await driver.closeAllPages().catch(() => {});
     await pool.shutdownAll();

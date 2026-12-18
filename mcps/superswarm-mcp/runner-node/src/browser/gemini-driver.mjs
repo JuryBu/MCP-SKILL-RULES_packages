@@ -16,11 +16,30 @@ import {
   APPROVAL_OUTCOMES,
   DEFAULTS,
   ERROR_CODES,
+  GEMINI_AUTO_MODEL_OPTION_MODE_ID,
+  GEMINI_AUTO_MODEL_OPTION_TEST_ID,
+  GEMINI_CHAT_EFFORTS,
   GEMINI_MODELS,
   GEMINI_MODES,
   SLOT_STATES,
 } from '../constants.mjs';
 import { parseGeminiUsagePageText } from './quota-parser.mjs';
+import {
+  DomVerificationError,
+  MATERIAL_ICON_LIGATURE_PATTERN,
+  ModelUnavailableError,
+  buildModeCandidates,
+  buildModelCandidates,
+  buildModelSelectorSpec,
+  buildObservedRuntime,
+  isDeprecatedGeminiModel,
+  normalizeEffortLabel,
+  normalizeEffortRequest,
+  normalizeModeLabel,
+  normalizeModelLabel,
+  resolveRequestedGeminiModel,
+  verifySelectedModeAndModel,
+} from './model-effort-policy.mjs';
 import {
   ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN,
   BLACKLIST_HARD_GUARD_RULES,
@@ -39,15 +58,29 @@ import {
 export {
   ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN,
   BLACKLIST_HARD_GUARD_RULES,
+  DomVerificationError,
+  MATERIAL_ICON_LIGATURE_PATTERN,
   MCP_APPROVE_ONCE_BTN_PATTERN,
+  ModelUnavailableError,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   SUPERSWARM_MCP_APP_NAME_PATTERN,
+  buildModeCandidates,
+  buildModelCandidates,
+  buildModelSelectorSpec,
+  buildObservedRuntime,
   classifyBlacklistCloudToolCard,
   classifyIdleWithoutComplete,
   classifySuperswarmMcpApprovalCard,
   extractSuperswarmMcpToolName,
+  isDeprecatedGeminiModel,
   matchBlacklistHardGuard,
+  normalizeEffortLabel,
+  normalizeEffortRequest,
   normalizeMcpToolName,
+  normalizeModeLabel,
+  normalizeModelLabel,
+  resolveRequestedGeminiModel,
+  verifySelectedModeAndModel,
 };
 
 /**
@@ -61,21 +94,6 @@ export class SlotPausedError extends Error {
     this.code = code;
     this.reason = reason || message || '槽位已暂停';
     this.slotId = slotId;
-  }
-}
-
-/**
- * 模式或模型 DOM 二次核验未命中预期值时抛出的错误。
- */
-export class DomVerificationError extends Error {
-  constructor(message, { observedMode = null, observedModel = null, expectedMode = null, expectedModel = null } = {}) {
-    super(message || 'DOM 模式或模型二次核验失败');
-    this.name = 'DomVerificationError';
-    this.code = ERROR_CODES.DOM_VERIFICATION_FAILED;
-    this.observedMode = observedMode;
-    this.observedModel = observedModel;
-    this.expectedMode = expectedMode;
-    this.expectedModel = expectedModel;
   }
 }
 
@@ -459,133 +477,6 @@ export function isSpecificChatUrl(candidateUrl, baseUrl = DEFAULTS.GEMINI_BASE_U
   } catch {
     return false;
   }
-}
-
-/**
- * 将网页中英文模式标签标准化为协议枚举（chat / task）。
- */
-export function normalizeModeLabel(raw) {
-  if (raw === null || raw === undefined) return null;
-  const cleaned = String(raw).trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
-  if (!cleaned) return null;
-
-  if (
-    cleaned === 'chat' ||
-    cleaned === 'chat mode' ||
-    cleaned === '对话' ||
-    cleaned === '对话模式' ||
-    cleaned === '聊天'
-  ) {
-    return GEMINI_MODES.CHAT;
-  }
-  if (
-    cleaned === 'task' ||
-    cleaned === 'tasks' ||
-    cleaned === 'task mode' ||
-    cleaned === '任务' ||
-    cleaned === '任务模式'
-  ) {
-    return GEMINI_MODES.TASK;
-  }
-
-  const hasChat = /\bchat\b/.test(cleaned) || cleaned.includes('对话') || cleaned.includes('聊天');
-  const hasTask = /\btasks?\b/.test(cleaned) || cleaned.includes('任务');
-  if (hasChat && !hasTask) return GEMINI_MODES.CHAT;
-  if (hasTask && !hasChat) return GEMINI_MODES.TASK;
-  return null;
-}
-
-const MATERIAL_ICON_LIGATURE_PATTERN =
-  /(?:keyboard[\s_-]*arrow[\s_-]*(?:down|up|left|right)|arrow[\s_-]*drop[\s_-]*(?:down|up)|expand[\s_-]*(?:more|less)|chevron[\s_-]*(?:right|left)|unfold[\s_-]*more|check[\s_-]*circle)\b/gi;
-
-/**
- * 将网页中英文模型标签标准化为协议枚举（4_hydrogen / 4_neon / 4_carbon）。
- * 先剥离常见 Material Icon 粘连字形词（如 Carbonkeyboard_arrow_down -> Carbon），防止图标名破坏单词边界。
- */
-export function normalizeModelLabel(raw) {
-  if (raw === null || raw === undefined) return null;
-  const stripped = String(raw).replace(MATERIAL_ICON_LIGATURE_PATTERN, ' ');
-  const cleaned = stripped.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
-  if (!cleaned) return null;
-
-  const hasHydrogen = /\bhydrogen\b/.test(cleaned);
-  const hasNeon = /\bneon\b/.test(cleaned);
-  const hasCarbon = /\bcarbon\b/.test(cleaned);
-  const matchedCount = Number(hasHydrogen) + Number(hasNeon) + Number(hasCarbon);
-  if (matchedCount !== 1) {
-    return null;
-  }
-
-  if (hasHydrogen) return GEMINI_MODELS.HYDROGEN;
-  if (hasNeon) return GEMINI_MODELS.NEON;
-  if (hasCarbon) return GEMINI_MODELS.CARBON;
-  return null;
-}
-
-/**
- * 对网页 DOM 实际回读的模式与模型执行严格二次核验，不匹配立即抛出 DomVerificationError。
- */
-export function verifySelectedModeAndModel({
-  observedMode,
-  observedModel,
-  expectedMode,
-  expectedModel,
-} = {}) {
-  const normObservedMode = normalizeModeLabel(observedMode);
-  const normObservedModel = normalizeModelLabel(observedModel);
-  const normExpectedMode = expectedMode ? normalizeModeLabel(expectedMode) : null;
-  const normExpectedModel = expectedModel ? normalizeModelLabel(expectedModel) : null;
-
-  if (expectedMode !== undefined && expectedMode !== null && String(expectedMode).trim() !== '') {
-    if (!normExpectedMode || normObservedMode !== normExpectedMode) {
-      throw new DomVerificationError(
-        `模式 DOM 二次核验失败：预期 ${expectedMode}（标准化=${normExpectedMode}），实际观察 ${observedMode}（标准化=${normObservedMode}）`,
-        {
-          observedMode: normObservedMode,
-          observedModel: normObservedModel,
-          expectedMode: normExpectedMode,
-          expectedModel: normExpectedModel,
-        },
-      );
-    }
-  }
-
-  if (expectedModel !== undefined && expectedModel !== null && String(expectedModel).trim() !== '') {
-    if (!normExpectedModel || normObservedModel !== normExpectedModel) {
-      throw new DomVerificationError(
-        `模型 DOM 二次核验失败：预期 ${expectedModel}（标准化=${normExpectedModel}），实际观察 ${observedModel}（标准化=${normObservedModel}）`,
-        {
-          observedMode: normObservedMode,
-          observedModel: normObservedModel,
-          expectedMode: normExpectedMode,
-          expectedModel: normExpectedModel,
-        },
-      );
-    }
-  }
-
-  return {
-    ok: true,
-    mode: normObservedMode,
-    model: normObservedModel,
-  };
-}
-
-const VALID_OBSERVED_MODELS = new Set(Object.values(GEMINI_MODELS));
-const VALID_OBSERVED_MODES = new Set(Object.values(GEMINI_MODES));
-
-/**
- * 基于 DOM 二次核验通过的标准枚举构造严格 2 键白名单 observed_runtime 对象（零自由文本）。
- */
-export function buildObservedRuntime({ mode, model } = {}) {
-  const normModel = normalizeModelLabel(model);
-  const normMode = normalizeModeLabel(mode);
-  if (!normModel || !VALID_OBSERVED_MODELS.has(normModel)) return null;
-  if (!normMode || !VALID_OBSERVED_MODES.has(normMode)) return null;
-  return {
-    model: normModel,
-    mode: normMode,
-  };
 }
 
 const NON_GENERATION_STOP_PATTERNS = [
@@ -1342,31 +1233,6 @@ export function selectFileUploadPlan(inputDescriptors = [], filePaths = []) {
   return steps;
 }
 
-function buildModeCandidates(expectedMode) {
-  const norm = normalizeModeLabel(expectedMode);
-  if (norm === GEMINI_MODES.TASK) {
-    return ['任务', 'Task', 'Tasks'];
-  }
-  if (norm === GEMINI_MODES.CHAT) {
-    return ['对话', 'Chat'];
-  }
-  return [];
-}
-
-function buildModelCandidates(expectedModel) {
-  const norm = normalizeModelLabel(expectedModel);
-  if (norm === GEMINI_MODELS.HYDROGEN) {
-    return ['4 Hydrogen', 'Hydrogen'];
-  }
-  if (norm === GEMINI_MODELS.NEON) {
-    return ['4 Neon', 'Neon'];
-  }
-  if (norm === GEMINI_MODELS.CARBON) {
-    return ['4 Carbon', 'Carbon'];
-  }
-  return [];
-}
-
 /**
  * 内置 Playwright CDP 真实页面适配器。
  * 仅在未注入测试 pageAdapter 且真正操作浏览器时惰性加载 playwright-core。
@@ -1577,22 +1443,612 @@ class PlaywrightPageAdapter {
     return { isGenerating: false, indicator: null };
   }
 
-  async selectModeAndModel(page, { mode, model }) {
+  _buildModelTriggerLocator(page) {
+    const NOT_IN_SIDENAV = ':not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
+    return page
+      .locator(
+        [
+          `[data-test-id="bard-mode-menu-button"]${NOT_IN_SIDENAV}`,
+          `bard-mode-switcher button${NOT_IN_SIDENAV}`,
+          `button[aria-label*="模式选择器"]${NOT_IN_SIDENAV}`,
+          `button.input-area-switch${NOT_IN_SIDENAV}`,
+          `button[aria-label*="mode picker" i]${NOT_IN_SIDENAV}`,
+          `button[data-test-id*="model"]${NOT_IN_SIDENAV}`,
+          `button[aria-label*="model" i]${NOT_IN_SIDENAV}`,
+          `button[aria-label*="模型"]${NOT_IN_SIDENAV}`,
+        ].join(', '),
+      )
+      .first();
+  }
+
+  async _isModelDropdownOpen(page) {
+    return page
+      .evaluate(() => {
+        const SIDENAV = 'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
+        const isVis = (el) => {
+          if (!el || el.nodeType !== 1 || el.closest(SIDENAV)) return false;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+            const st = window.getComputedStyle(cur);
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+            cur = cur.parentElement;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        for (const el of document.querySelectorAll('[data-test-id^="bard-mode-option-"], [data-mode-id], gem-menu-item[role="menuitemradio"], [role="menu"] [role="menuitemradio"]')) {
+          if (isVis(el)) return true;
+        }
+        return false;
+      })
+      .catch(() => false);
+  }
+
+  async _closeModelDropdownCleanly(page) {
+    for (let i = 0; i < 3; i += 1) {
+      const stillOpen = await page
+        .evaluate(() => {
+          const SIDENAV = 'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
+          const isVis = (el) => {
+            if (!el || el.nodeType !== 1 || el.closest(SIDENAV)) return false;
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+              const st = window.getComputedStyle(cur);
+              if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+              cur = cur.parentElement;
+            }
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          for (const el of document.querySelectorAll(
+            '[data-test-id^="bard-mode-option-"], [data-mode-id], gem-menu-item[role="menuitemradio"], gem-menu-item[role="menuitem"], [role="menu"] [role="menuitemradio"], [role="menu"] [role="menuitem"]',
+          )) {
+            if (isVis(el)) return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+      if (!stillOpen) break;
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.waitForTimeout(140).catch(() => {});
+    }
+    await this._dismissBlockingOverlayBackdrop(page);
+  }
+
+  /**
+   * 在已展开的模型下拉菜单中精准点击目标模型：
+   * 1) 优先命中双槽（Island 2026 & 老 Angular）一致的 data-test-id / data-mode-id 锚点；
+   * 2) 兜底遍历可见菜单项并用 normalizeModelLabel 严格校验，同时硬排除「自动」项（1d44b34bcaa1c04d）与侧边栏。
+   */
+  async _clickModelOptionInOpenMenu(page, modelSpec) {
+    if (!modelSpec) return false;
+    const NOT_IN_SIDENAV = ':not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
+    const exactSelectors = [];
+    if (modelSpec.dataTestId) {
+      exactSelectors.push(`[role="menuitemradio"][data-test-id="${modelSpec.dataTestId}"]${NOT_IN_SIDENAV}`);
+      exactSelectors.push(`[data-test-id="${modelSpec.dataTestId}"]${NOT_IN_SIDENAV}`);
+    }
+    if (modelSpec.dataModeId) {
+      exactSelectors.push(`[role="menuitemradio"][data-mode-id="${modelSpec.dataModeId}"]${NOT_IN_SIDENAV}`);
+      exactSelectors.push(`[data-mode-id="${modelSpec.dataModeId}"]${NOT_IN_SIDENAV}`);
+    }
+    for (const sel of exactSelectors) {
+      const loc = page.locator(sel).first();
+      if (await loc.isVisible().catch(() => false)) {
+        const disabled = await loc
+          .evaluate((el) => Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'))
+          .catch(() => false);
+        if (!disabled) {
+          const clicked = await loc.click({ timeout: 3000 }).then(() => true).catch(() => false);
+          if (clicked) return true;
+          const jsClicked = await loc.evaluate((el) => { el.click(); return true; }).catch(() => false);
+          if (jsClicked) return true;
+        }
+      }
+    }
+
+    // 兜底：遍历可见非自动菜单项，严格按 normalizeModelLabel === modelSpec.model 精确命中（先克隆剥离图标节点防字形粘连）
+    const candidates = await page
+      .evaluate(({ autoTestId, autoModeId }) => {
+        const SIDENAV = 'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
+        const ICON_SKIP = 'mat-icon, gem-icon, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, svg, [aria-hidden="true"]';
+        const isVis = (el) => {
+          if (!el || el.nodeType !== 1 || el.closest(SIDENAV)) return false;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+            const st = window.getComputedStyle(cur);
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+            cur = cur.parentElement;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const extractCleanText = (el) => {
+          const clone = el.cloneNode(true);
+          for (const icon of clone.querySelectorAll(ICON_SKIP)) icon.remove();
+          return (clone.innerText || clone.textContent || '').trim();
+        };
+        const out = [];
+        let seq = 0;
+        for (const el of document.querySelectorAll('[data-ss-model-opt]')) {
+          el.removeAttribute('data-ss-model-opt');
+        }
+        const nodes = document.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"]');
+        for (const el of nodes) {
+          if (!isVis(el)) continue;
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+          const dtid = el.getAttribute('data-test-id') || '';
+          const dmid = el.getAttribute('data-mode-id') || '';
+          if ((autoTestId && dtid === autoTestId) || (autoModeId && dmid === autoModeId)) continue;
+          const tagId = `m_${seq}`;
+          seq += 1;
+          el.setAttribute('data-ss-model-opt', tagId);
+          out.push({
+            tagId,
+            text: extractCleanText(el) || (el.innerText || el.textContent || '').trim(),
+            ariaLabel: (el.getAttribute('aria-label') || '').trim(),
+          });
+        }
+        return out;
+      }, {
+        autoTestId: GEMINI_AUTO_MODEL_OPTION_TEST_ID,
+        autoModeId: GEMINI_AUTO_MODEL_OPTION_MODE_ID,
+      })
+      .catch(() => []);
+
+    try {
+      const matched = candidates.find(
+        (c) => normalizeModelLabel(c.text) === modelSpec.model || normalizeModelLabel(c.ariaLabel) === modelSpec.model,
+      );
+      if (!matched) return false;
+      const loc = page.locator(`[data-ss-model-opt="${matched.tagId}"]`).first();
+      if (await loc.isVisible().catch(() => false)) {
+        const clicked = await loc.click({ timeout: 3000 }).then(() => true).catch(() => false);
+        if (clicked) return true;
+        return await loc.evaluate((el) => { el.click(); return true; }).catch(() => false);
+      }
+      return false;
+    } finally {
+      await page
+        .evaluate(() => {
+          for (const el of document.querySelectorAll('[data-ss-model-opt]')) {
+            el.removeAttribute('data-ss-model-opt');
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * 定位已展开模型菜单中的「思考等级 / Thinking level」一级菜单项。
+   */
+  async _findThinkingLevelMenuItem(page) {
+    return page
+      .evaluate(() => {
+        const SIDENAV = 'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
+        const ICON_SKIP = 'mat-icon, gem-icon, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, svg, [aria-hidden="true"]';
+        const isVis = (el) => {
+          if (!el || el.nodeType !== 1 || el.closest(SIDENAV)) return false;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+            const st = window.getComputedStyle(cur);
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+            cur = cur.parentElement;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const extractCleanText = (el) => {
+          const clone = el.cloneNode(true);
+          for (const icon of clone.querySelectorAll(ICON_SKIP)) icon.remove();
+          for (const br of clone.querySelectorAll('br')) br.replaceWith('\n');
+          const parts = [];
+          const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+          let n = walker.nextNode();
+          while (n) {
+            const p = String(n.nodeValue || '').trim();
+            if (p) parts.push(p);
+            n = walker.nextNode();
+          }
+          return parts.join('\n').trim();
+        };
+        for (const el of document.querySelectorAll('[data-ss-think-trigger]')) {
+          el.removeAttribute('data-ss-think-trigger');
+        }
+        const nodes = document.querySelectorAll('gem-menu-item[role="menuitem"], [role="menuitem"][aria-haspopup], [role="menuitem"]');
+        for (const el of nodes) {
+          if (!isVis(el)) continue;
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+          const text = extractCleanText(el) || (el.innerText || el.textContent || '').trim();
+          const aria = (el.getAttribute('aria-label') || '').trim();
+          if (/(?:思考等级|thinking\s*level)/i.test(text) || /(?:思考等级|thinking\s*level)/i.test(aria)) {
+            el.setAttribute('data-ss-think-trigger', '1');
+            return {
+              found: true,
+              text,
+              ariaLabel: aria,
+              ariaControls: el.getAttribute('aria-controls') || null,
+              ariaExpanded: el.getAttribute('aria-expanded') || null,
+            };
+          }
+        }
+        return { found: false, text: '', ariaLabel: '', ariaControls: null, ariaExpanded: null };
+      })
+      .catch(() => ({ found: false, text: '', ariaLabel: '', ariaControls: null, ariaExpanded: null }));
+  }
+
+  /**
+   * 扫描当前可见的「思考等级」二级单选项（严格排除模型项 bard-mode-option-* 与侧边栏，遍历祖先可见性并克隆剥离图标节点），
+   * 返回解析后的全部档位项与唯一 aria-checked="true" 的实证档位。
+   */
+  async _readEffortSubmenuItems(page, ariaControls = null) {
+    const rawItems = await page
+      .evaluate(({ controlsId }) => {
+        const SIDENAV = 'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
+        const ICON_SKIP = 'mat-icon, gem-icon, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, svg, [aria-hidden="true"]';
+        const isVis = (el) => {
+          if (!el || el.nodeType !== 1 || el.closest(SIDENAV)) return false;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+            const st = window.getComputedStyle(cur);
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+            cur = cur.parentElement;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const extractCleanText = (el) => {
+          const clone = el.cloneNode(true);
+          for (const icon of clone.querySelectorAll(ICON_SKIP)) icon.remove();
+          for (const br of clone.querySelectorAll('br')) br.replaceWith('\n');
+          const parts = [];
+          const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+          let n = walker.nextNode();
+          while (n) {
+            const p = String(n.nodeValue || '').trim();
+            if (p) parts.push(p);
+            n = walker.nextNode();
+          }
+          return parts.join('\n').trim();
+        };
+        for (const el of document.querySelectorAll('[data-ss-effort-opt]')) {
+          el.removeAttribute('data-ss-effort-opt');
+        }
+
+        let scopeRoot = null;
+        if (controlsId) {
+          const ctrlEl = document.getElementById(controlsId);
+          if (ctrlEl && isVis(ctrlEl) && ctrlEl.querySelector('[role="menuitemradio"]')) {
+            scopeRoot = ctrlEl;
+          }
+        }
+        const candidates = scopeRoot
+          ? Array.from(scopeRoot.querySelectorAll('[role="menuitemradio"]'))
+          : Array.from(document.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menu"] [role="menuitemradio"], [role="menuitemradio"]'));
+
+        const out = [];
+        let seq = 0;
+        for (const el of candidates) {
+          if (!isVis(el)) continue;
+          const dtid = el.getAttribute('data-test-id') || '';
+          const dmid = el.getAttribute('data-mode-id') || '';
+          if (dtid.startsWith('bard-mode-option-') || dmid) continue;
+          const tagId = `e_${seq}`;
+          seq += 1;
+          el.setAttribute('data-ss-effort-opt', tagId);
+          out.push({
+            tagId,
+            text: extractCleanText(el) || (el.innerText || el.textContent || '').trim(),
+            ariaLabel: (el.getAttribute('aria-label') || '').trim(),
+            ariaChecked: el.getAttribute('aria-checked') === 'true',
+            disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+          });
+        }
+        return out;
+      }, { controlsId: ariaControls || null })
+      .catch(() => []);
+
+    const parsed = [];
+    const distinctEfforts = new Set();
+    const checkedEfforts = new Set();
+    for (const item of rawItems) {
+      const eff = normalizeEffortLabel(item.text) || normalizeEffortLabel(item.ariaLabel);
+      if (!eff) continue;
+      parsed.push({ ...item, effort: eff });
+      distinctEfforts.add(eff);
+      if (item.ariaChecked) {
+        checkedEfforts.add(eff);
+      }
+    }
+    return {
+      items: parsed,
+      distinctCount: distinctEfforts.size,
+      checkedEffort: checkedEfforts.size === 1 ? Array.from(checkedEfforts)[0] : null,
+    };
+  }
+
+  /**
+   * 展开「思考等级」二级菜单并返回已解析的二级单选项（先 hover，未展开再 click，兼容 Island 与老 Angular）。
+   */
+  async _openThinkingLevelSubmenu(page, thinkInfo) {
+    const pre = await this._readEffortSubmenuItems(page, thinkInfo?.ariaControls);
+    if (pre.distinctCount >= 2) {
+      return pre;
+    }
+
+    const triggerLoc = page.locator('[data-ss-think-trigger="1"]').first();
+    if (await triggerLoc.isVisible().catch(() => false)) {
+      await triggerLoc.hover({ timeout: 2000 }).catch(() => {});
+      const hoverDeadline = Date.now() + 650;
+      let lastRefreshed = thinkInfo;
+      while (Date.now() < hoverDeadline) {
+        lastRefreshed = await this._findThinkingLevelMenuItem(page);
+        const sub = await this._readEffortSubmenuItems(page, lastRefreshed.ariaControls || thinkInfo?.ariaControls);
+        if (sub.distinctCount >= 2) return sub;
+        await page.waitForTimeout(100);
+      }
+
+      // 若 hover 已触发 aria-expanded="true" 则短暂等待其淡入动画完成，避免 toggle 式 click 反向关闭刚展开的子菜单
+      if (lastRefreshed?.ariaExpanded === 'true') {
+        const animDeadline = Date.now() + 450;
+        while (Date.now() < animDeadline) {
+          const sub = await this._readEffortSubmenuItems(page, lastRefreshed.ariaControls || thinkInfo?.ariaControls);
+          if (sub.distinctCount >= 2) return sub;
+          await page.waitForTimeout(100);
+        }
+      }
+
+      const clickLoc = page.locator('[data-ss-think-trigger="1"]').first();
+      if (await clickLoc.isVisible().catch(() => false)) {
+        const preClickSub = await this._readEffortSubmenuItems(page, lastRefreshed?.ariaControls || thinkInfo?.ariaControls);
+        if (preClickSub.distinctCount >= 2) return preClickSub;
+        const clicked = await clickLoc.click({ timeout: 2000 }).then(() => true).catch(() => false);
+        if (!clicked) {
+          await clickLoc.evaluate((el) => el.click()).catch(() => {});
+        }
+      }
+      const clickDeadline = Date.now() + 1800;
+      while (Date.now() < clickDeadline) {
+        const refreshed = await this._findThinkingLevelMenuItem(page);
+        const sub = await this._readEffortSubmenuItems(page, refreshed.ariaControls || thinkInfo?.ariaControls);
+        if (sub.distinctCount >= 2) return sub;
+        await page.waitForTimeout(120);
+      }
+    }
+    return this._readEffortSubmenuItems(page, thinkInfo?.ariaControls);
+  }
+
+  /**
+   * 仅在 chat 模式下处理「思考等级」：
+   * - 显式传入 expectedEffort（low|medium|high）时：展开模型下拉 -> 思考等级二级菜单 -> 选中目标档 -> 关闭并重开二次读回校验；
+   * - 省略 expectedEffort（null）时：零点击任何选项，仅只读回读当前网页生效档位（Island 可直接从一级项读回，老 Angular 仅展开二级菜单只读 aria-checked="true"），不可证返回 null 绝不瞎填 low。
+   */
+  async _clickModelTriggerOnce(page, modelTrigger) {
+    if (!modelTrigger) return;
+    if (page?.mouse && typeof page.mouse.move === 'function') {
+      await page.mouse.move(4, 4).catch(() => {});
+    }
+    await modelTrigger.scrollIntoViewIfNeeded().catch(() => {});
+    const clicked = await modelTrigger.click({ timeout: 1800 }).then(() => true).catch(() => false);
+    if (!clicked) {
+      await modelTrigger.evaluate((el) => el.click()).catch(() => {});
+    }
+  }
+
+  /**
+   * 可靠展开模型选择器下拉菜单：移鼠避 Tooltip、检测未展开时自动重试点击（含 DOM el.click 兜底），
+   * 彻底规避刚切完模型/关闭菜单瞬间的重绘吞点击竞态。
+   */
+  async _openModelDropdownReliably(page, modelTrigger, { timeoutMs = 3600 } = {}) {
+    if (await this._isModelDropdownOpen(page)) return true;
+    let lastClickAt = 0;
+    let clickAttempts = 0;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await this._isModelDropdownOpen(page)) return true;
+      if (clickAttempts < 4 && (lastClickAt === 0 || Date.now() - lastClickAt >= 550)) {
+        clickAttempts += 1;
+        lastClickAt = Date.now();
+        await this._clickModelTriggerOnce(page, modelTrigger);
+      }
+      await page.waitForTimeout(120);
+    }
+    return this._isModelDropdownOpen(page);
+  }
+
+  async _selectOrReadChatEffort(page, { modelTrigger, expectedEffort = null }) {
+    const ensureMenuOpenWithThinkItem = async () => {
+      let think = await this._findThinkingLevelMenuItem(page);
+      if (think.found) return think;
+      let lastClickAt = 0;
+      let clickAttempts = 0;
+      const deadline = Date.now() + 3600;
+      let menuSeenAt = 0;
+      while (Date.now() < deadline) {
+        think = await this._findThinkingLevelMenuItem(page);
+        if (think.found) return think;
+        const openNow = await this._isModelDropdownOpen(page);
+        if (openNow) {
+          if (!menuSeenAt) {
+            menuSeenAt = Date.now();
+          } else if (Date.now() - menuSeenAt >= 700) {
+            // 菜单已展开且稳定无「思考等级」项（例如兼容旧页/受控测试页），立即退出防空等
+            break;
+          }
+        } else {
+          menuSeenAt = 0;
+          if (clickAttempts < 4 && (lastClickAt === 0 || Date.now() - lastClickAt >= 550)) {
+            clickAttempts += 1;
+            lastClickAt = Date.now();
+            await this._clickModelTriggerOnce(page, modelTrigger);
+          }
+        }
+        await page.waitForTimeout(120);
+      }
+      return this._findThinkingLevelMenuItem(page);
+    };
+
+    const cleanupTempAttrs = async () => {
+      await page
+        .evaluate(() => {
+          for (const el of document.querySelectorAll('[data-ss-think-trigger], [data-ss-effort-opt]')) {
+            el.removeAttribute('data-ss-think-trigger');
+            el.removeAttribute('data-ss-effort-opt');
+          }
+        })
+        .catch(() => {});
+    };
+
+    try {
+      // 场景 1：省略 effort -> 零点击只读回读，不可证忠实返回 null
+      if (!expectedEffort) {
+        const think = await ensureMenuOpenWithThinkItem();
+        if (!think.found) {
+          return null;
+        }
+        const fromTrigger = normalizeEffortLabel(think.text) || normalizeEffortLabel(think.ariaLabel);
+        if (fromTrigger) {
+          return fromTrigger;
+        }
+        const sub = await this._openThinkingLevelSubmenu(page, think);
+        return sub.checkedEffort || null;
+      }
+
+      // 场景 2：显式指定 effort -> 选择 + 二次读回核验（最多 2 轮）
+      let verifiedEffort = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const think = await ensureMenuOpenWithThinkItem();
+        if (!think.found) {
+          // 仅在确认菜单实际展开却无「思考等级」项时提前退出；若只是展开抖动则允许进入下一轮重试
+          if (await this._isModelDropdownOpen(page)) {
+            verifiedEffort = null;
+            break;
+          }
+          await this._closeModelDropdownCleanly(page);
+          await page.waitForTimeout(220);
+          continue;
+        }
+        const sub = await this._openThinkingLevelSubmenu(page, think);
+        if (sub.distinctCount < 2) {
+          await this._closeModelDropdownCleanly(page);
+          await page.waitForTimeout(200);
+          continue;
+        }
+        if (sub.checkedEffort === expectedEffort) {
+          verifiedEffort = sub.checkedEffort;
+          break;
+        }
+        const targetItem = sub.items.find((it) => it.effort === expectedEffort && !it.disabled);
+        if (!targetItem) {
+          verifiedEffort = sub.checkedEffort || null;
+          break;
+        }
+        const targetLoc = page.locator(`[data-ss-effort-opt="${targetItem.tagId}"]`).first();
+        const clicked = await targetLoc.click({ timeout: 2500 }).then(() => true).catch(() => false);
+        if (!clicked) {
+          await targetLoc.evaluate((el) => el.click()).catch(() => {});
+        }
+        await page.waitForTimeout(280);
+        // 收起可能残余的旧浮层并稍候卸载动画结束后重新展开，完成真正的二次 DOM 读回核验
+        await this._closeModelDropdownCleanly(page);
+        await page.waitForTimeout(220);
+
+        const verifyThink = await ensureMenuOpenWithThinkItem();
+        if (verifyThink.found) {
+          const verifySub = await this._openThinkingLevelSubmenu(page, verifyThink);
+          // 若二级菜单已展开（distinctCount >= 2），仅信任唯一 aria-checked="true" 的实证档位，绝不降级采信一级项文本
+          verifiedEffort = verifySub.distinctCount >= 2
+            ? (verifySub.checkedEffort || null)
+            : (normalizeEffortLabel(verifyThink.text) || null);
+        } else {
+          verifiedEffort = null;
+        }
+        if (verifiedEffort === expectedEffort) {
+          break;
+        }
+        await this._closeModelDropdownCleanly(page);
+        await page.waitForTimeout(220);
+      }
+      return verifiedEffort;
+    } finally {
+      await cleanupTempAttrs();
+      await this._closeModelDropdownCleanly(page);
+    }
+  }
+
+  async selectModeAndModel(page, { mode, model, effort = null }) {
     let observedMode = null;
     let observedModel = null;
+    let observedEffort = null;
 
-    if (mode) {
-      const candidates = buildModeCandidates(mode);
-      const expectedNormMode = normalizeModeLabel(mode);
+    const hasModeParam = mode !== undefined && mode !== null && String(mode).trim() !== '';
+    const expectedNormMode = hasModeParam ? normalizeModeLabel(mode) : null;
+    const hasExplicitEffort = effort !== undefined && effort !== null && String(effort).trim() !== '';
+    const expectedNormEffort = hasExplicitEffort ? normalizeEffortRequest(effort) : null;
+    const hasModelParam = model !== undefined && model !== null && String(model).trim() !== '';
+
+    // 入口前置护栏：非法 mode / task+effort / 非法 effort / 已下线 4_hydrogen 立刻 Fail-Closed
+    if (hasModeParam && !expectedNormMode) {
+      throw new DomVerificationError(`非法的目标模式 mode：${mode}（仅支持 chat / task）`, {
+        expectedMode: null,
+        retryable: false,
+      });
+    }
+    if (hasExplicitEffort && expectedNormMode === GEMINI_MODES.TASK) {
+      throw new DomVerificationError(`task 模式不支持思考等级 effort（收到：${effort}）`, {
+        expectedMode: expectedNormMode,
+        expectedEffort: String(effort),
+        retryable: false,
+      });
+    }
+    if (hasExplicitEffort && !expectedNormEffort) {
+      throw new DomVerificationError(`非法的目标思考等级 effort：${effort}（仅支持 low / medium / high）`, {
+        expectedMode: expectedNormMode,
+        expectedEffort: String(effort),
+        retryable: false,
+      });
+    }
+    const modelSpec = hasModelParam ? buildModelSelectorSpec(model) : null;
+    if (hasModelParam && !modelSpec) {
+      const resolvedReqModel = resolveRequestedGeminiModel(model);
+      throw new ModelUnavailableError(resolvedReqModel.message, {
+        expectedModel: String(model),
+        deprecated: Boolean(resolvedReqModel.deprecated),
+      });
+    }
+
+    const NOT_IN_SIDENAV = ':not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
+    const MODE_EXACT_SELECTOR = [
+      `gem-segmented-button button[aria-pressed]${NOT_IN_SIDENAV}`,
+      `button.gem-segmented-button-action${NOT_IN_SIDENAV}`,
+      `button[aria-pressed]${NOT_IN_SIDENAV}`,
+      `[role="tab"]${NOT_IN_SIDENAV}`,
+      `[role="radio"]${NOT_IN_SIDENAV}`,
+    ].join(', ');
+    const MODE_FALLBACK_SELECTOR = [
+      `button[aria-pressed]${NOT_IN_SIDENAV}`,
+      `[role="tab"]${NOT_IN_SIDENAV}`,
+      `[role="radio"]${NOT_IN_SIDENAV}`,
+      `[role="menuitem"]${NOT_IN_SIDENAV}`,
+      `[role="option"]${NOT_IN_SIDENAV}`,
+    ].join(', ');
+
+    if (expectedNormMode) {
+      const candidates = buildModeCandidates(expectedNormMode);
       const modeDeadline = Date.now() + 15000;
       let targetLocator = null;
 
-      // Gemini SPA 在输入框骨架屏渲染后约 2～4s 才异步水合模式按钮，必须显式等待控件出现
+      // Gemini SPA 在输入框骨架屏渲染后约 2～4s 才异步水合模式按钮，必须显式等待控件出现（严排侧边栏）
       while (Date.now() < modeDeadline && !targetLocator) {
         for (const label of candidates) {
           const exactPattern = new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`, 'i');
           const exactLocator = page
-            .locator('gem-segmented-button button[aria-pressed], button.gem-segmented-button-action, button[aria-pressed], [role="tab"], [role="radio"]')
+            .locator(MODE_EXACT_SELECTOR)
             .filter({ hasText: exactPattern })
             .first();
           if (await exactLocator.isVisible().catch(() => false)) {
@@ -1604,7 +2060,7 @@ class PlaywrightPageAdapter {
 
         for (const label of candidates) {
           const fallbackLocator = page
-            .locator('button[aria-pressed], [role="tab"], [role="radio"], [role="menuitem"], [role="option"]')
+            .locator(MODE_FALLBACK_SELECTOR)
             .filter({ hasText: label })
             .first();
           if (await fallbackLocator.isVisible().catch(() => false)) {
@@ -1620,7 +2076,7 @@ class PlaywrightPageAdapter {
         // 最多 3 轮抗水合抖动点击重试，防止 SPA 刚水合完成瞬间首次点击丢事件或被短暂动画遮挡
         for (let attempt = 0; attempt < 3; attempt += 1) {
           observedMode = await this._readActiveMode(page);
-          if (expectedNormMode && normalizeModeLabel(observedMode) === expectedNormMode) {
+          if (normalizeModeLabel(observedMode) === expectedNormMode) {
             break;
           }
           // 每轮重新定位目标按钮，避免节点在 Angular 重绘后失效
@@ -1628,7 +2084,7 @@ class PlaywrightPageAdapter {
           for (const label of candidates) {
             const exactPattern = new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`, 'i');
             const refreshed = page
-              .locator('gem-segmented-button button[aria-pressed], button.gem-segmented-button-action, button[aria-pressed], [role="tab"], [role="radio"]')
+              .locator(MODE_EXACT_SELECTOR)
               .filter({ hasText: exactPattern })
               .first();
             if (await refreshed.isVisible().catch(() => false)) {
@@ -1644,12 +2100,12 @@ class PlaywrightPageAdapter {
           const verifyDeadline = Date.now() + 1200;
           while (Date.now() < verifyDeadline) {
             observedMode = await this._readActiveMode(page);
-            if (expectedNormMode && normalizeModeLabel(observedMode) === expectedNormMode) {
+            if (normalizeModeLabel(observedMode) === expectedNormMode) {
               break;
             }
             await page.waitForTimeout(150);
           }
-          if (expectedNormMode && normalizeModeLabel(observedMode) === expectedNormMode) {
+          if (normalizeModeLabel(observedMode) === expectedNormMode) {
             break;
           }
           await page.waitForTimeout(250);
@@ -1657,81 +2113,99 @@ class PlaywrightPageAdapter {
       } else {
         observedMode = await this._readActiveMode(page);
       }
+    } else {
+      observedMode = await this._readActiveMode(page);
     }
 
-    if (model) {
-      const expectedNormModel = normalizeModelLabel(model);
-      const NOT_IN_SIDENAV = ':not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
-      const modelTrigger = page
-        .locator(
-          [
-            `[data-test-id="bard-mode-menu-button"]${NOT_IN_SIDENAV}`,
-            `bard-mode-switcher button${NOT_IN_SIDENAV}`,
-            `button[aria-label*="模式选择器"]${NOT_IN_SIDENAV}`,
-            `button.input-area-switch${NOT_IN_SIDENAV}`,
-            `button[aria-label*="mode picker" i]${NOT_IN_SIDENAV}`,
-            `button[data-test-id*="model"]${NOT_IN_SIDENAV}`,
-            `button[aria-label*="model" i]${NOT_IN_SIDENAV}`,
-            `button[aria-label*="模型"]${NOT_IN_SIDENAV}`,
-          ].join(', '),
-        )
-        .first();
-      const triggerVisible = await modelTrigger
+    const normObservedMode = normalizeModeLabel(observedMode);
+    const modeMatched = !expectedNormMode || normObservedMode === expectedNormMode;
+    // 若显式要求切模式但切换失败（如要求 task 仍卡在 chat），立即早退：绝不误触碰模型菜单或 chat 思考等级菜单！
+    if (!modeMatched) {
+      observedModel = await this._readActiveModel(page);
+      return { observedMode, observedModel, observedEffort: null };
+    }
+
+    const effectiveMode = normObservedMode || expectedNormMode;
+    let modelTrigger = null;
+    let triggerVisible = false;
+
+    if (modelSpec || effectiveMode === GEMINI_MODES.CHAT) {
+      modelTrigger = this._buildModelTriggerLocator(page);
+      triggerVisible = await modelTrigger
         .waitFor({ state: 'visible', timeout: 12000 })
         .then(() => true)
         .catch(() => false);
-
-      observedModel = await this._readActiveModel(page);
-      const alreadyTargetModel = Boolean(expectedNormModel && normalizeModelLabel(observedModel) === expectedNormModel);
-
-      if (triggerVisible && !alreadyTargetModel) {
-        const candidates = buildModelCandidates(model);
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          const menuAlreadyOpen = await page
-            .locator('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"]')
-            .first()
-            .isVisible()
-            .catch(() => false);
-          if (!menuAlreadyOpen) {
-            await modelTrigger.scrollIntoViewIfNeeded().catch(() => {});
-            await modelTrigger.click({ timeout: 3000 }).catch(() => {});
-          }
-          const menuDeadline = Date.now() + 4000;
-          let clickedOption = false;
-          while (Date.now() < menuDeadline && !clickedOption) {
-            for (const label of candidates) {
-              const option = page
-                .locator('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button, li')
-                .filter({ hasText: label })
-                .first();
-              if (await option.isVisible().catch(() => false)) {
-                await option.click({ timeout: 3000 }).catch(() => {});
-                clickedOption = true;
-                break;
-              }
-            }
-            if (!clickedOption) {
-              await page.waitForTimeout(150);
-            }
-          }
-          const verifyDeadline = Date.now() + 1800;
-          while (Date.now() < verifyDeadline) {
-            observedModel = await this._readActiveModel(page);
-            if (expectedNormModel && normalizeModelLabel(observedModel) === expectedNormModel) {
-              break;
-            }
-            await page.waitForTimeout(150);
-          }
-          if (expectedNormModel && normalizeModelLabel(observedModel) === expectedNormModel) {
-            break;
-          }
-          await page.waitForTimeout(250);
-        }
-      }
-      await this._dismissBlockingOverlayBackdrop(page);
     }
 
-    return { observedMode, observedModel };
+    if (modelSpec) {
+      const expectedNormModel = modelSpec.model;
+      observedModel = await this._readActiveModel(page);
+      const alreadyTargetModel = Boolean(normalizeModelLabel(observedModel) === expectedNormModel);
+
+      if (triggerVisible && !alreadyTargetModel) {
+        try {
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            await this._openModelDropdownReliably(page, modelTrigger, { timeoutMs: 3600 });
+            const menuDeadline = Date.now() + 3600;
+            let clickedOption = false;
+            while (Date.now() < menuDeadline && !clickedOption) {
+              clickedOption = await this._clickModelOptionInOpenMenu(page, modelSpec);
+              if (!clickedOption) {
+                if (!(await this._isModelDropdownOpen(page))) {
+                  await this._openModelDropdownReliably(page, modelTrigger, { timeoutMs: 1800 });
+                } else {
+                  await page.waitForTimeout(150);
+                }
+              }
+            }
+            const verifyDeadline = Date.now() + 1800;
+            while (Date.now() < verifyDeadline) {
+              observedModel = await this._readActiveModel(page);
+              if (normalizeModelLabel(observedModel) === expectedNormModel) {
+                break;
+              }
+              await page.waitForTimeout(150);
+            }
+            if (normalizeModelLabel(observedModel) === expectedNormModel) {
+              break;
+            }
+            await this._closeModelDropdownCleanly(page);
+            await page.waitForTimeout(220);
+          }
+        } finally {
+          await this._closeModelDropdownCleanly(page);
+        }
+      } else {
+        await this._closeModelDropdownCleanly(page);
+      }
+    } else {
+      observedModel = await this._readActiveModel(page);
+    }
+
+    const modelMatched = !modelSpec || normalizeModelLabel(observedModel) === modelSpec.model;
+    // 仅在模式与模型均已命中且最终模式确为 chat 时才操作/只读回读思考等级；
+    // task 模式与选模失败路径严格 0 额外点击、绝不污染错误模型偏好、绝不报 effort
+    if (modelMatched && expectedNormMode !== GEMINI_MODES.TASK && effectiveMode === GEMINI_MODES.CHAT && triggerVisible) {
+      observedEffort = await this._selectOrReadChatEffort(page, {
+        modelTrigger,
+        expectedEffort: expectedNormEffort,
+      });
+      // 操作完思考等级菜单后再复读一次模型按钮，防止菜单切换意外带偏活跃模型
+      const recheckedModel = await this._readActiveModel(page);
+      if (recheckedModel) {
+        observedModel = recheckedModel;
+      }
+    } else if (hasExplicitEffort && effectiveMode !== GEMINI_MODES.CHAT) {
+      throw new DomVerificationError(`仅 chat 模式支持思考等级 effort（当前实核模式=${effectiveMode}）`, {
+        observedMode,
+        observedModel,
+        expectedMode: expectedNormMode,
+        expectedEffort: expectedNormEffort,
+        retryable: false,
+      });
+    }
+
+    return { observedMode, observedModel, observedEffort };
   }
 
   /**
@@ -2428,6 +2902,78 @@ class PlaywrightPageAdapter {
     }
   }
 
+  /**
+   * 在已注入结构化 `@Superswarm Mcp` 实体后写入正文：
+   * - 单行文本直接沿用 page.keyboard.insertText（零额外开销）；
+   * - 多行文本（含 \r/\n）：Gemini 2026 Island Lexical 对 CDP insertText 含换行会在首个 \n 处截断后段，
+   *   因此优先派发原生合成 ClipboardEvent('paste') 原子粘贴（双槽实测 ~20ms 完整保实体保换行），
+   *   若编辑器未消费合成粘贴事件（如裸 contenteditable 测试页），自动回退逐行 insertText + Shift+Enter（绝不按裸 Enter）。
+   */
+  async _insertTextAfterMentionEntity(page, editor, textToInsert) {
+    const raw = String(textToInsert ?? '');
+    if (!raw) return { method: 'empty' };
+    if (!/[\r\n]/.test(raw)) {
+      await page.keyboard.insertText(raw);
+      return { method: 'insert_text' };
+    }
+
+    const normalized = raw.replace(/\r\n?/g, '\n');
+    const normExpected = normalized.replace(/\s+/g, ' ').trim();
+    const isPayloadPresent = (editorText) => {
+      const normEditor = String(editorText || '').replace(/\s+/g, ' ').trim();
+      if (!normExpected) return true;
+      if (normEditor.includes(normExpected)) return true;
+      return (
+        normExpected.length > 160
+        && normEditor.includes(normExpected.slice(0, 80))
+        && normEditor.includes(normExpected.slice(-80))
+        && normEditor.length >= normExpected.length
+      );
+    };
+
+    const beforePasteText = await editor.evaluate((el) => (el.innerText || el.textContent || '')).catch(() => '');
+    const pastedDispatched = await editor
+      .evaluate((el, txt) => {
+        try {
+          if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', txt);
+            el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+            return true;
+          }
+        } catch {
+          // 降级逐行输入
+        }
+        return false;
+      }, normalized)
+      .catch(() => false);
+
+    if (pastedDispatched) {
+      await page.waitForTimeout(120);
+      const afterPasteText = await editor.evaluate((el) => (el.innerText || el.textContent || '')).catch(() => '');
+      if (isPayloadPresent(afterPasteText)) {
+        return { method: 'clipboard_paste' };
+      }
+      // 若已写入部分内容（而非完全未消费），严禁叠加逐行双写，交由后续完整性校验安全兜底
+      if (afterPasteText.trim().length > beforePasteText.trim().length) {
+        return { method: 'clipboard_paste_partial' };
+      }
+    }
+
+    // 回退逐行输入（Shift+Enter 换行，绝不误按裸 Enter 触发提前发送）
+    await this._ensureCaretAfterMentionEntity(editor);
+    const lines = normalized.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      if (i > 0) {
+        await page.keyboard.press('Shift+Enter');
+      }
+      if (lines[i].length > 0) {
+        await page.keyboard.insertText(lines[i]);
+      }
+    }
+    return { method: 'line_by_line_shift_enter' };
+  }
+
   async fillPrompt(page, prompt, options = {}) {
     const text = String(prompt ?? '');
     const reattachSuperswarmMcp = Boolean(options?.reattachSuperswarmMcp);
@@ -2471,11 +3017,11 @@ class PlaywrightPageAdapter {
 
       if (reattachResult.reattached) {
         // 严禁对已注入结构化实体的 Lexical 编辑器调 editor.fill()（会清空实体）：
-        // 优先保活 Lexical 点选后的原生末尾光标（异常时精准折到 <p> 末且实体外），以 textContent 精确核对尾随空格后用 insertText 完整写入原正文。
+        // 优先保活 Lexical 点选后的原生末尾光标（异常时精准折到 <p> 末且实体外），以 textContent 精确核对尾随空格后写入原正文（多行优先原子粘贴防 Island Lexical 首换行截断）。
         await this._ensureCaretAfterMentionEntity(editor);
         const beforeInsertText = await editor.evaluate((el) => (el.textContent || el.innerText || '')).catch(() => '');
         const needsSpace = beforeInsertText.length > 0 && !/[\s\u00a0]$/.test(beforeInsertText);
-        await page.keyboard.insertText(needsSpace ? ` ${text}` : text);
+        await this._insertTextAfterMentionEntity(page, editor, needsSpace ? ` ${text}` : text);
         await page.waitForTimeout(200);
 
         // 写后完整性复核：确认实体仍在且原正文已完整落盘，否则安全清理并降级纯文本写入
@@ -4081,6 +4627,7 @@ export class GeminiDriver {
     actionKind,
     mode,
     model,
+    effort = null,
     prompt,
     chatUrl = null,
     fallbackFiles = [],
@@ -4101,6 +4648,47 @@ export class GeminiDriver {
 
     if (typeof beforeClickSend !== 'function') {
       throw new Error('executeDispatch 必须提供点击发送前门控回调 beforeClickSend');
+    }
+
+    // new_chat 入口零浏览器开销前置契约拦截：下线模型 4_hydrogen、非法/空白 mode、task+effort 或非法 effort 绝不白开浏览器页
+    if (actionKind === ACTION_KINDS.NEW_CHAT) {
+      if (mode !== undefined && mode !== null) {
+        const normMode = normalizeModeLabel(mode);
+        if (!normMode) {
+          throw new DomVerificationError(`非法的目标模式 mode：${String(mode)}（仅支持 chat / task）`, {
+            expectedMode: null,
+            retryable: false,
+          });
+        }
+      }
+      if (model !== undefined && model !== null) {
+        const resolvedModel = resolveRequestedGeminiModel(model);
+        if (!resolvedModel.ok) {
+          throw new ModelUnavailableError(resolvedModel.message, {
+            expectedModel: String(model),
+            deprecated: Boolean(resolvedModel.deprecated),
+          });
+        }
+      }
+      const hasEffort = effort !== undefined && effort !== null && String(effort).trim() !== '';
+      if (hasEffort) {
+        const normMode = mode !== undefined && mode !== null ? normalizeModeLabel(mode) : GEMINI_MODES.TASK;
+        const normEffort = normalizeEffortRequest(effort);
+        if (normMode !== GEMINI_MODES.CHAT) {
+          throw new DomVerificationError(`task 模式不支持思考等级 effort（收到：${String(effort)}）`, {
+            expectedMode: normMode,
+            expectedEffort: String(effort),
+            retryable: false,
+          });
+        }
+        if (!normEffort) {
+          throw new DomVerificationError(`非法的对话思考等级 effort：${String(effort)}（仅支持 low / medium / high）`, {
+            expectedMode: normMode,
+            expectedEffort: String(effort),
+            retryable: false,
+          });
+        }
+      }
     }
 
     const adapter = this._getAdapter();
@@ -4199,21 +4787,24 @@ export class GeminiDriver {
         }
       }
 
-      // 仅新建对话时切换模式与模型并完成 DOM 二次核验，构造严格 2 键白名单 observedRuntime
+      // 仅新建对话时切换模式、模型与（仅 chat 模式）思考等级并完成 DOM 二次核验，构造白名单 observedRuntime
       let observedRuntime = null;
       if (actionKind === ACTION_KINDS.NEW_CHAT) {
         const observed = typeof adapter.selectModeAndModel === 'function'
-          ? await adapter.selectModeAndModel(page, { mode, model })
-          : { observedMode: null, observedModel: null };
+          ? await adapter.selectModeAndModel(page, { mode, model, effort })
+          : { observedMode: null, observedModel: null, observedEffort: null };
         const verified = verifySelectedModeAndModel({
           observedMode: observed?.observedMode,
           observedModel: observed?.observedModel,
+          observedEffort: observed?.observedEffort ?? null,
           expectedMode: mode,
           expectedModel: model,
+          expectedEffort: effort,
         });
         observedRuntime = buildObservedRuntime({
           mode: verified.mode,
           model: verified.model,
+          effort: verified.effort,
         });
       }
 
@@ -4248,7 +4839,9 @@ export class GeminiDriver {
         throw new Error('当前页面适配器未实现 fillPrompt');
       }
       let mcpReattach = null;
-      if (actionKind === ACTION_KINDS.FOLLOW_UP) {
+      const isFollowUp = actionKind === ACTION_KINDS.FOLLOW_UP;
+      const isNewChatModeChat = actionKind === ACTION_KINDS.NEW_CHAT && observedRuntime?.mode === GEMINI_MODES.CHAT;
+      if (isFollowUp || isNewChatModeChat) {
         const mentionMenuWaitMs = Number(
           this.config.followUpMcpReattachMenuWaitMs ?? DEFAULTS.FOLLOW_UP_MCP_REATTACH_MENU_WAIT_MS,
         );
@@ -4267,11 +4860,12 @@ export class GeminiDriver {
               entityTag: null,
               elapsedMs: null,
             };
-        this._emitEvent('follow_up_mcp_reattached', {
+        this._emitEvent(isFollowUp ? 'follow_up_mcp_reattached' : 'new_chat_mcp_attached', {
           task_id: taskId,
           slot_id: slotId,
           lease_generation: leaseGeneration,
           message_seq: messageSeq,
+          ...(isNewChatModeChat ? { mode: GEMINI_MODES.CHAT } : {}),
           attempted: Boolean(mcpReattach.attempted),
           reattached: Boolean(mcpReattach.reattached),
           degraded: !mcpReattach.reattached,

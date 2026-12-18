@@ -247,6 +247,7 @@ export class LocalBridgeServer {
         }
         const opts = {
           model: searchParams.get('model') || undefined,
+          effort: searchParams.get('effort') || searchParams.get('requestedEffort') || undefined,
           mode: searchParams.get('mode') || undefined,
           promptProfile: searchParams.get('promptProfile') || undefined,
           targetTokens: searchParams.get('targetTokens') ? Number(searchParams.get('targetTokens')) : undefined,
@@ -257,7 +258,8 @@ export class LocalBridgeServer {
         const result = await this.onProbeSpeed(slotId, opts);
         this._emitEvent('local_bridge_probe_speed', {
           slot_id: slotId,
-          model: opts.model || '4_carbon',
+          model: opts.model || 'carbon',
+          effort: opts.effort || null,
           allow_launch: opts.allowLaunch,
         });
         const payload = result && typeof result === 'object' && !Array.isArray(result)

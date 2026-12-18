@@ -9,6 +9,7 @@ import {
   ADMIT_REASONS,
   APPROVAL_KINDS,
   APPROVAL_OUTCOMES,
+  GEMINI_CHAT_EFFORTS,
   GEMINI_MODELS,
   GEMINI_MODES,
   PROTOCOL_VERSION,
@@ -23,7 +24,8 @@ import { LogicalIngressHttpClient } from './ipv4-client.mjs';
 const ALLOWED_ADMIT_REASONS = new Set(Object.values(ADMIT_REASONS));
 const ALLOWED_OBSERVED_MODELS = new Set(Object.values(GEMINI_MODELS));
 const ALLOWED_OBSERVED_MODES = new Set(Object.values(GEMINI_MODES));
-const ALLOWED_OBSERVED_RUNTIME_KEYS = new Set(['model', 'mode']);
+const ALLOWED_OBSERVED_EFFORTS = new Set(Object.values(GEMINI_CHAT_EFFORTS));
+const ALLOWED_OBSERVED_RUNTIME_KEYS = new Set(['model', 'mode', 'effort']);
 const ALLOWED_APPROVAL_REPORT_KEYS = new Set([
   'session_gen',
   'task_id',
@@ -34,7 +36,7 @@ const ALLOWED_APPROVAL_REPORT_KEYS = new Set([
 ]);
 const ALLOWED_APPROVAL_OUTCOMES = new Set(Object.values(APPROVAL_OUTCOMES));
 const ALLOWED_APPROVAL_KINDS = new Set(Object.values(APPROVAL_KINDS));
-const ALLOWED_SAMPLE_REPORT_KEYS = new Set([
+const REQUIRED_SAMPLE_REPORT_KEYS = new Set([
   'session_gen',
   'probe_id',
   'slot_id',
@@ -65,6 +67,14 @@ const ALLOWED_SAMPLE_REPORT_KEYS = new Set([
   'dup_ngram_ratio',
   'observed_at',
 ]);
+const OPTIONAL_SAMPLE_REPORT_KEYS = new Set([
+  'requested_effort',
+  'observed_effort',
+]);
+const ALLOWED_SAMPLE_REPORT_KEYS = new Set([
+  ...REQUIRED_SAMPLE_REPORT_KEYS,
+  ...OPTIONAL_SAMPLE_REPORT_KEYS,
+]);
 const ALLOWED_SAMPLE_OUTCOMES = new Set(Object.values(SAMPLE_OUTCOMES));
 const ALLOWED_SAMPLE_QUALITIES = new Set(Object.values(SAMPLE_QUALITIES));
 const ALLOWED_SAMPLE_SKIP_OR_ERROR_REASONS = new Set(Object.values(SAMPLE_SKIP_OR_ERROR_REASONS));
@@ -91,7 +101,7 @@ const SAMPLE_NULLABLE_FLOAT_FIELDS = [
 ];
 
 /**
- * 严格校验 POST /runner/v1/sample_report 29 键脱敏契约与组合不变量（严禁任何原文、URL、路径或多余键）。
+ * 严格校验 POST /runner/v1/sample_report 脱敏契约与组合不变量（29 必填键 + 可选 requested_effort / observed_effort，严禁原文、URL、路径或多余键）。
  */
 export function assertSampleReportContract(payload, currentPath = '$') {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -103,7 +113,7 @@ export function assertSampleReportContract(payload, currentPath = '$') {
       throw new Error(`协议契约拦截：sample_report 包含未授权字段 ${currentPath}.${key}`);
     }
   }
-  for (const requiredKey of ALLOWED_SAMPLE_REPORT_KEYS) {
+  for (const requiredKey of REQUIRED_SAMPLE_REPORT_KEYS) {
     if (!(requiredKey in payload)) {
       throw new Error(`协议契约拦截：sample_report 缺少必填字段 ${currentPath}.${requiredKey}`);
     }
@@ -122,8 +132,30 @@ export function assertSampleReportContract(payload, currentPath = '$') {
   if (!ALLOWED_OBSERVED_MODES.has(payload.mode)) {
     throw new Error(`协议契约拦截：${currentPath}.mode 必须为白名单模式枚举，收到：${String(payload.mode)}`);
   }
+  if (payload.mode !== GEMINI_MODES.CHAT) {
+    if (
+      ('requested_effort' in payload && payload.requested_effort !== null) ||
+      ('observed_effort' in payload && payload.observed_effort !== null)
+    ) {
+      throw new Error(`协议契约拦截：仅 mode=chat 允许携带非空 requested_effort/observed_effort，当前 mode=${payload.mode}`);
+    }
+  }
   if (payload.observed_model !== null && (typeof payload.observed_model !== 'string' || !ALLOWED_OBSERVED_MODELS.has(payload.observed_model))) {
     throw new Error(`协议契约拦截：${currentPath}.observed_model 非法：${String(payload.observed_model)}`);
+  }
+  if (
+    'requested_effort' in payload &&
+    payload.requested_effort !== null &&
+    (typeof payload.requested_effort !== 'string' || !ALLOWED_OBSERVED_EFFORTS.has(payload.requested_effort))
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.requested_effort 非法：${String(payload.requested_effort)}`);
+  }
+  if (
+    'observed_effort' in payload &&
+    payload.observed_effort !== null &&
+    (typeof payload.observed_effort !== 'string' || !ALLOWED_OBSERVED_EFFORTS.has(payload.observed_effort))
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.observed_effort 非法：${String(payload.observed_effort)}`);
   }
   if (typeof payload.outcome !== 'string' || !ALLOWED_SAMPLE_OUTCOMES.has(payload.outcome)) {
     throw new Error(`协议契约拦截：${currentPath}.outcome 非法：${String(payload.outcome)}`);
@@ -165,6 +197,11 @@ export function assertSampleReportContract(payload, currentPath = '$') {
 
   // 三态联动不变量与字符计数自洽守卫
   if (payload.outcome === SAMPLE_OUTCOMES.COMPLETED) {
+    if (payload.observed_model === null || payload.observed_model !== payload.requested_model) {
+      throw new Error(
+        `协议契约拦截：outcome=completed 时 observed_model（${String(payload.observed_model)}）必须非空且严格等于 requested_model（${String(payload.requested_model)}）`,
+      );
+    }
     if (payload.skip_or_error_reason !== null) {
       throw new Error(`协议契约拦截：outcome=completed 时 skip_or_error_reason 必须为 null`);
     }
@@ -178,6 +215,13 @@ export function assertSampleReportContract(payload, currentPath = '$') {
       payload.chars_cjk + payload.chars_ascii > payload.answer_chars
     ) {
       throw new Error(`协议契约拦截：chars_cjk + chars_ascii 超过 answer_chars`);
+    }
+    if (
+      'requested_effort' in payload &&
+      payload.requested_effort !== null &&
+      payload.observed_effort !== payload.requested_effort
+    ) {
+      throw new Error(`协议契约拦截：outcome=completed 且显式指定 requested_effort=${payload.requested_effort} 时 observed_effort 必须严格匹配`);
     }
   } else {
     if (payload.outcome === SAMPLE_OUTCOMES.SKIPPED && payload.sample_quality !== SAMPLE_QUALITIES.SKIPPED) {
@@ -194,6 +238,9 @@ export function assertSampleReportContract(payload, currentPath = '$') {
     }
     if (payload.observed_model !== null) {
       throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 observed_model 必须为 null`);
+    }
+    if ('observed_effort' in payload && payload.observed_effort !== null) {
+      throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 observed_effort 必须为 null`);
     }
     for (const field of [...SAMPLE_NULLABLE_INT_FIELDS, ...SAMPLE_NULLABLE_FLOAT_FIELDS]) {
       if (payload[field] !== null) {
@@ -272,7 +319,7 @@ export function assertAdmitReasonContract(val, currentPath = '$.admit_reason') {
 }
 
 /**
- * 严格校验 observed_runtime 2 键白名单契约（仅限 3 模型 + 2 模式，严禁自由文本与多余键）。
+ * 严格校验 observed_runtime 白名单契约（{model, mode, effort?}：仅限 3 模型 + 2 模式，仅 mode==="chat" 且实读时允许 effort，严禁自由文本与多余键）。
  */
 export function assertObservedRuntimeContract(val, currentPath = '$.observed_runtime') {
   if (!val || typeof val !== 'object' || Array.isArray(val)) {
@@ -289,6 +336,14 @@ export function assertObservedRuntimeContract(val, currentPath = '$.observed_run
   }
   if (typeof val.mode !== 'string' || !ALLOWED_OBSERVED_MODES.has(val.mode)) {
     throw new Error(`协议契约拦截：字段 ${currentPath}.mode 必须为白名单模式枚举，收到：${String(val.mode)}`);
+  }
+  if ('effort' in val) {
+    if (val.mode !== GEMINI_MODES.CHAT) {
+      throw new Error(`协议契约拦截：字段 ${currentPath}.effort 仅允许在 mode=chat 时出现，当前 mode=${val.mode}`);
+    }
+    if (typeof val.effort !== 'string' || !ALLOWED_OBSERVED_EFFORTS.has(val.effort)) {
+      throw new Error(`协议契约拦截：字段 ${currentPath}.effort 必须为白名单思考等级枚举（low/medium/high），收到：${String(val.effort)}`);
+    }
   }
 }
 
@@ -511,7 +566,7 @@ export class GatewayClient {
   /**
    * 5. POST /runner/v1/begin_send（点击发送按钮前一瞬的两阶段持久防双投门控）
    * 严禁跨入口自动 failover 重发（failoverOnError: false），防止入口 1 落盘后断流引发跨入口隐蔽双投。
-   * 同步主路径携带 DOM 二次核验后的严格 2 键 observed_runtime，避免极速模型先认领交卷导致未核实。
+   * 同步主路径携带 DOM 二次核验后的白名单 observed_runtime（{model, mode, effort?}），避免极速模型先认领交卷导致未核实。
    */
   async beginSend({
     sessionGen,
@@ -627,7 +682,7 @@ export class GatewayClient {
   }
 
   /**
-   * 9. POST /runner/v1/sample_report（V2.2 渠道 B 双锚流式测速严格 29 键脱敏上报）
+   * 9. POST /runner/v1/sample_report（V2.2 / V2.2.4 渠道 B 双锚流式测速脱敏上报：29 必填键 + 可选 requested_effort/observed_effort）
    * 严禁跨入口自动重试（failoverOnError: false），必带私有请求头 X-Sample-Ref: <probe_id> 供核心一次性幂等消费。
    */
   async reportSample(report, { sampleRef = null } = {}) {

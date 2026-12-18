@@ -443,13 +443,15 @@ export function buildSpeedSamplePrompt({
 }
 
 /**
- * 构造符合板 #60 严格 29 键脱敏契约的空/非完成上报载荷（skipped / timeout / failed）。
+ * 构造符合 V2.2 / V2.2.4 脱敏契约的空/非完成上报载荷（skipped / timeout / failed）。
+ * 同名回显 requested_effort（未要求传 null），非 completed 时 observed_effort 必为 null。
  */
 export function buildNonCompletedSampleReport({
   sessionGen,
   probeId,
   slotId,
   requestedModel,
+  requestedEffort = null,
   mode,
   promptProfile,
   outcome,
@@ -466,6 +468,8 @@ export function buildNonCompletedSampleReport({
     slot_id: String(slotId),
     requested_model: String(requestedModel),
     observed_model: null,
+    requested_effort: requestedEffort ?? null,
+    observed_effort: null,
     mode: String(mode || 'chat'),
     prompt_profile: String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE),
     outcome,

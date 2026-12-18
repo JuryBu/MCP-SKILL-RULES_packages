@@ -90,7 +90,8 @@ export class MockGatewayServer {
     actionKind = ACTION_KINDS.NEW_CHAT,
     messageSeq = 0,
     mode = 'task',
-    model = '4_neon',
+    model = 'neon',
+    effort = null,
     claimPrompt = '请领取任务并交卷',
     opId = null,
     pinnedRunnerId = null,
@@ -118,6 +119,7 @@ export class MockGatewayServer {
       opId,
       mode,
       model,
+      effort,
       claimPrompt,
       fallbackAttachments,
       leaseTtlSec,
@@ -521,6 +523,7 @@ export class MockGatewayServer {
       op_id: pickedTask.opId || undefined,
       mode: pickedTask.mode,
       model: pickedTask.model,
+      ...(pickedTask.effort ? { effort: pickedTask.effort } : {}),
       claim_prompt: pickedTask.claimPrompt,
       claim_token_hint: `claim_${pickedTask.taskId}_g${pickedTask.leaseGeneration}`,
       fallback_attachments: pickedTask.fallbackAttachments,
@@ -637,7 +640,7 @@ export class MockGatewayServer {
   }
 
   onSampleReport(body, runnerIdHeader, req, res) {
-    const allowedKeys = new Set([
+    const requiredKeys = new Set([
       'session_gen',
       'probe_id',
       'slot_id',
@@ -668,8 +671,9 @@ export class MockGatewayServer {
       'dup_ngram_ratio',
       'observed_at',
     ]);
+    const allowedKeys = new Set([...requiredKeys, 'requested_effort', 'observed_effort']);
     const keys = Object.keys(body || {});
-    if (keys.length !== allowedKeys.size || keys.some((k) => !allowedKeys.has(k))) {
+    if (keys.some((k) => !allowedKeys.has(k)) || Array.from(requiredKeys).some((k) => !(k in (body || {})))) {
       return this.sendJson(res, 400, { ok: false, error: 'invalid_sample_report_keys' });
     }
     const sampleRef = String(req.headers['x-sample-ref'] || '').trim();

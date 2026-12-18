@@ -16,9 +16,13 @@ import {
   SPEED_SAMPLE_DEFAULTS,
 } from '../constants.mjs';
 import {
+  ModelUnavailableError,
   checkPageForAuthOrChallenge,
+  normalizeEffortLabel,
+  normalizeEffortRequest,
   normalizeModeLabel,
   normalizeModelLabel,
+  resolveRequestedGeminiModel,
 } from '../browser/gemini-driver.mjs';
 import {
   buildNonCompletedSampleReport,
@@ -624,13 +628,14 @@ export class GeminiSpeedSampler {
   }
 
   /**
-   * 执行单次无侵入 Gemini 纯文本流式测速采样，返回严格 29 键脱敏载荷（原文在函数返回前必经 try/finally 清零）。
+   * 执行单次无侵入 Gemini 纯文本流式测速采样，返回符合 V2.2 / V2.2.4 契约的脱敏载荷（含可选 requested_effort / observed_effort，原文在函数返回前必经 try/finally 清零）。
    */
   async runSpeedSample({
     sessionGen = 0,
     probeId,
     slotId,
     requestedModel,
+    requestedEffort = null,
     mode = GEMINI_MODES.CHAT,
     promptProfile = SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
     targetTokens = SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS,
@@ -643,28 +648,33 @@ export class GeminiSpeedSampler {
     // 渠道 B 纯文本测速仅允许 chat 模式，严禁切入 task 模式误触发云端工具或代理操作
     const rawMode = normalizeModeLabel(mode) || String(mode || '').trim().toLowerCase();
     const normalizedMode = GEMINI_MODES.CHAT;
-    const normalizedRequestedModel = normalizeModelLabel(requestedModel) || null;
+    const resolvedModel = resolveRequestedGeminiModel(requestedModel);
+    const normalizedRequestedModel = resolvedModel.ok ? resolvedModel.model : null;
+    const hasExplicitEffort = requestedEffort !== undefined && requestedEffort !== null && String(requestedEffort).trim() !== '';
+    const normalizedRequestedEffort = hasExplicitEffort ? normalizeEffortRequest(requestedEffort) : null;
     const normalizedProfile = String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim();
     const safeMaxDurationSec = clampDurationSec(maxDurationSec);
     const safeTargetTokens = Number.isFinite(Number(targetTokens)) && Number(targetTokens) > 0
       ? Math.round(Number(targetTokens))
       : SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS;
 
-    if (!normalizedRequestedModel || (rawMode && rawMode !== GEMINI_MODES.CHAT)) {
-      return {
-        report: buildNonCompletedSampleReport({
-          sessionGen,
-          probeId,
-          slotId,
-          requestedModel: normalizedRequestedModel || GEMINI_MODELS.CARBON,
-          mode: normalizedMode,
-          promptProfile: normalizedProfile,
-          outcome: SAMPLE_OUTCOMES.SKIPPED,
-          skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY,
-        }),
-        pageClosed: true,
-        netAnchorMode: 'none',
-      };
+    if (!resolvedModel.ok) {
+      throw new ModelUnavailableError(resolvedModel.message, {
+        expectedModel: String(requestedModel ?? ''),
+        deprecated: Boolean(resolvedModel.deprecated),
+      });
+    }
+    if (rawMode && rawMode !== GEMINI_MODES.CHAT) {
+      throw Object.assign(
+        new Error(`渠道 B 流式测速仅支持 chat 模式，收到非法 mode=${String(mode)}`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
+    }
+    if (hasExplicitEffort && !normalizedRequestedEffort) {
+      throw Object.assign(
+        new Error(`非法的测速思考等级 requestedEffort=${String(requestedEffort)}（仅支持 low / medium / high）`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
     }
 
     // 单元测试注入快速通道：若 adapter 直接提供 runSpeedSamplePage，则走受控模拟
@@ -674,6 +684,7 @@ export class GeminiSpeedSampler {
         probeId,
         slotId,
         requestedModel: normalizedRequestedModel,
+        requestedEffort: normalizedRequestedEffort,
         mode: normalizedMode,
         promptProfile: normalizedProfile,
         targetTokens: safeTargetTokens,
@@ -694,6 +705,7 @@ export class GeminiSpeedSampler {
             probeId,
             slotId,
             requestedModel: normalizedRequestedModel,
+            requestedEffort: normalizedRequestedEffort,
             mode: normalizedMode,
             promptProfile: normalizedProfile,
             outcome: mockRes.outcome,
@@ -704,13 +716,19 @@ export class GeminiSpeedSampler {
         };
       }
       const observedModel = normalizeModelLabel(mockRes?.observedModel) || null;
-      if (!observedModel) {
+      const observedEffort = normalizeEffortLabel(mockRes?.observedEffort) || null;
+      if (
+        !observedModel ||
+        observedModel !== normalizedRequestedModel ||
+        (normalizedRequestedEffort && observedEffort !== normalizedRequestedEffort)
+      ) {
         return {
           report: buildNonCompletedSampleReport({
             sessionGen,
             probeId,
             slotId,
             requestedModel: normalizedRequestedModel,
+            requestedEffort: normalizedRequestedEffort,
             mode: normalizedMode,
             promptProfile: normalizedProfile,
             outcome: SAMPLE_OUTCOMES.FAILED,
@@ -738,6 +756,8 @@ export class GeminiSpeedSampler {
           slot_id: String(slotId),
           requested_model: normalizedRequestedModel,
           observed_model: observedModel,
+          requested_effort: normalizedRequestedEffort,
+          observed_effort: observedEffort,
           mode: normalizedMode,
           prompt_profile: normalizedProfile,
           outcome: SAMPLE_OUTCOMES.COMPLETED,
@@ -756,6 +776,7 @@ export class GeminiSpeedSampler {
           probeId,
           slotId,
           requestedModel: normalizedRequestedModel,
+          requestedEffort: normalizedRequestedEffort,
           mode: normalizedMode,
           promptProfile: normalizedProfile,
           outcome: SAMPLE_OUTCOMES.FAILED,
@@ -810,6 +831,7 @@ export class GeminiSpeedSampler {
               probeId,
               slotId,
               requestedModel: normalizedRequestedModel,
+              requestedEffort: normalizedRequestedEffort,
               mode: normalizedMode,
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.SKIPPED,
@@ -966,6 +988,7 @@ export class GeminiSpeedSampler {
               probeId,
               slotId,
               requestedModel: normalizedRequestedModel,
+              requestedEffort: normalizedRequestedEffort,
               mode: normalizedMode,
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
@@ -982,6 +1005,7 @@ export class GeminiSpeedSampler {
               probeId,
               slotId,
               requestedModel: normalizedRequestedModel,
+              requestedEffort: normalizedRequestedEffort,
               mode: normalizedMode,
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
@@ -993,16 +1017,19 @@ export class GeminiSpeedSampler {
         }
       }
 
-      // 切换到目标模式（chat）与模型，并做真实 DOM 二次核验（严禁伪造 observed_model）
+      // 切换到目标模式（chat）、模型与（可选）思考等级，并做真实 DOM 二次核验（严禁伪造 observed_model / observed_effort）
       let observedMode = null;
       let observedModel = null;
+      let observedEffort = null;
       if (typeof adapter.selectModeAndModel === 'function') {
         const sel = await adapter.selectModeAndModel(page, {
           mode: normalizedMode,
           model: normalizedRequestedModel,
+          effort: normalizedRequestedEffort,
         });
         observedMode = normalizeModeLabel(sel?.observedMode) || null;
         observedModel = normalizeModelLabel(sel?.observedModel) || null;
+        observedEffort = normalizeEffortLabel(sel?.observedEffort) || null;
       }
       if ((!observedModel || !observedMode) && typeof adapter.readActiveRuntime === 'function') {
         const rt = await adapter.readActiveRuntime(page).catch(() => null);
@@ -1010,14 +1037,21 @@ export class GeminiSpeedSampler {
         if (!observedModel) observedModel = normalizeModelLabel(rt?.observedModel) || null;
       }
 
-      // 若模式未实核为目标模式，或完全未观测到合法白名单模型，立即失败报 dom_error，绝不伪造回退
-      if (!observedModel || (observedMode && observedMode !== normalizedMode)) {
+      // 若模式未实核为 chat、模型未实核匹配目标模型，或显式要求了思考等级但未实核匹配（不可证/不符），立即失败报 dom_error，绝不伪造回退
+      if (
+        !observedMode ||
+        observedMode !== normalizedMode ||
+        !observedModel ||
+        observedModel !== normalizedRequestedModel ||
+        (normalizedRequestedEffort && observedEffort !== normalizedRequestedEffort)
+      ) {
         result = {
           report: buildNonCompletedSampleReport({
             sessionGen,
             probeId,
             slotId,
             requestedModel: normalizedRequestedModel,
+            requestedEffort: normalizedRequestedEffort,
             mode: normalizedMode,
             promptProfile: normalizedProfile,
             outcome: SAMPLE_OUTCOMES.FAILED,
@@ -1147,6 +1181,7 @@ export class GeminiSpeedSampler {
             probeId,
             slotId,
             requestedModel: normalizedRequestedModel,
+            requestedEffort: normalizedRequestedEffort,
             mode: normalizedMode,
             promptProfile: normalizedProfile,
             outcome: finalOutcome,
@@ -1165,6 +1200,7 @@ export class GeminiSpeedSampler {
             probeId,
             slotId,
             requestedModel: normalizedRequestedModel,
+            requestedEffort: normalizedRequestedEffort,
             mode: normalizedMode,
             promptProfile: normalizedProfile,
             outcome: SAMPLE_OUTCOMES.FAILED,
@@ -1184,6 +1220,7 @@ export class GeminiSpeedSampler {
               probeId,
               slotId,
               requestedModel: normalizedRequestedModel,
+              requestedEffort: normalizedRequestedEffort,
               mode: normalizedMode,
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
@@ -1200,6 +1237,7 @@ export class GeminiSpeedSampler {
               probeId,
               slotId,
               requestedModel: normalizedRequestedModel,
+              requestedEffort: normalizedRequestedEffort,
               mode: normalizedMode,
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
@@ -1216,6 +1254,7 @@ export class GeminiSpeedSampler {
               probeId,
               slotId,
               requestedModel: normalizedRequestedModel,
+              requestedEffort: normalizedRequestedEffort,
               mode: normalizedMode,
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
@@ -1236,6 +1275,7 @@ export class GeminiSpeedSampler {
                 probeId,
                 slotId,
                 requestedModel: normalizedRequestedModel,
+                requestedEffort: normalizedRequestedEffort,
                 mode: normalizedMode,
                 promptProfile: normalizedProfile,
                 outcome: SAMPLE_OUTCOMES.FAILED,
@@ -1324,6 +1364,8 @@ export class GeminiSpeedSampler {
           slot_id: String(slotId),
           requested_model: normalizedRequestedModel,
           observed_model: observedModel,
+          requested_effort: normalizedRequestedEffort,
+          observed_effort: observedEffort,
           mode: normalizedMode,
           prompt_profile: normalizedProfile,
           outcome: SAMPLE_OUTCOMES.COMPLETED,
@@ -1361,6 +1403,7 @@ export class GeminiSpeedSampler {
           probeId,
           slotId,
           requestedModel: normalizedRequestedModel,
+          requestedEffort: normalizedRequestedEffort,
           mode: normalizedMode,
           promptProfile: normalizedProfile,
           outcome: reason === SAMPLE_SKIP_OR_ERROR_REASONS.TIMEOUT

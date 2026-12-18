@@ -11,6 +11,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -25,6 +26,10 @@ import {
   APPROVAL_KINDS,
   APPROVAL_OUTCOMES,
   ERROR_CODES,
+  GEMINI_AUTO_MODEL_OPTION_TEST_ID,
+  GEMINI_CHAT_EFFORTS,
+  GEMINI_MODEL_OPTION_TEST_IDS,
+  GEMINI_MODELS,
   PORT_RANGES,
   PROGRESS_PHASES,
   SAMPLE_OUTCOMES,
@@ -61,6 +66,8 @@ import { RunnerLedger } from '../src/storage/runner-ledger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
 import { buildChromeLaunchArgs, ChromePool } from '../src/browser/chrome-pool.mjs';
 import {
+  buildModelCandidates,
+  buildModelSelectorSpec,
   buildObservedRuntime,
   canSafelyRetryBlockedSend,
   checkPageForAuthOrChallenge,
@@ -80,16 +87,21 @@ import {
   GeminiDriver,
   hasValidSandboxCwd,
   isAllowedSandboxCwdPath,
+  isDeprecatedGeminiModel,
   isExactSuperswarmMcpMentionLabel,
   isRelevantApprovalPostRequest,
   isSpecificChatUrl,
   isTaskOnboardingDialog,
   matchBlacklistHardGuard,
+  ModelUnavailableError,
+  normalizeEffortLabel,
+  normalizeEffortRequest,
   normalizeMcpMentionLabel,
   normalizeModelLabel,
   PageGeneratingBusyError,
   partitionUploadFilesByType,
   PlatformTaskLimitError,
+  resolveRequestedGeminiModel,
   selectFileUploadPlan,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   verifyLexicalMcpMentionEntity,
@@ -464,13 +476,22 @@ test('GeminiDriver 风控/登录精准检测（聊天正文不误熔断）、裸
     DomVerificationError,
   );
 
-  // 中文界面真实按钮回读短名（Neon / Hydrogen / Carbon）与图片/文档上传分流
+  // 中文界面真实按钮回读短名（Helium / Neon / Carbon）；4_hydrogen 必须明确报 ModelUnavailableError 绝不偷换
   assert.doesNotThrow(() => verifySelectedModeAndModel({
     observedMode: '任务',
-    observedModel: 'Hydrogen',
+    observedModel: 'Helium',
     expectedMode: 'task',
-    expectedModel: '4_hydrogen',
+    expectedModel: 'helium',
   }));
+  assert.throws(
+    () => verifySelectedModeAndModel({
+      observedMode: '任务',
+      observedModel: 'Helium',
+      expectedMode: 'task',
+      expectedModel: '4_hydrogen',
+    }),
+    ModelUnavailableError,
+  );
   const partitioned = partitionUploadFilesByType([
     'a.png',
     'b.JPG',
@@ -1740,24 +1761,26 @@ test('实战三项硬升级：follow_up 生成态防误杀（page_generating_bus
   );
 
   // 2. observed_runtime 构造与出站白名单必红 + admit_reason 枚举必红 + Material Icon 粘连词剥离双保险
-  assert.equal(normalizeModelLabel('Carbonkeyboard_arrow_down'), '4_carbon');
-  assert.equal(normalizeModelLabel('4 Neonarrow_drop_down'), '4_neon');
-  assert.equal(normalizeModelLabel('Hydrogenexpand_more'), '4_hydrogen');
+  assert.equal(normalizeModelLabel('Carbonkeyboard_arrow_down'), 'carbon');
+  assert.equal(normalizeModelLabel('4 Neonarrow_drop_down'), 'neon');
+  assert.equal(normalizeModelLabel('Heliumexpand_more'), 'helium');
+  assert.equal(normalizeModelLabel('Hydrogenexpand_more'), null);
   assert.equal(normalizeModelLabel('Carbon Neonkeyboard_arrow_down'), null);
-  assert.deepEqual(buildObservedRuntime({ mode: '任务', model: 'Carbonkeyboard_arrow_down' }), { model: '4_carbon', mode: 'task' });
-  assert.deepEqual(buildObservedRuntime({ mode: '任务', model: 'Carbon' }), { model: '4_carbon', mode: 'task' });
-  assert.deepEqual(buildObservedRuntime({ mode: 'Chat', model: '4 Hydrogen' }), { model: '4_hydrogen', mode: 'chat' });
+  assert.deepEqual(buildObservedRuntime({ mode: '任务', model: 'Carbonkeyboard_arrow_down' }), { model: 'carbon', mode: 'task' });
+  assert.deepEqual(buildObservedRuntime({ mode: '任务', model: 'Carbon' }), { model: 'carbon', mode: 'task' });
+  assert.deepEqual(buildObservedRuntime({ mode: 'Chat', model: 'Helium' }), { model: 'helium', mode: 'chat' });
+  assert.equal(buildObservedRuntime({ mode: 'Chat', model: '4 Hydrogen' }), null);
   assert.equal(buildObservedRuntime({ mode: 'task', model: 'unknown' }), null);
   assert.equal(buildObservedRuntime({ mode: null, model: '4_neon' }), null);
 
   assert.doesNotThrow(() => assertOutboundPrivacy({
     admit_reason: ADMIT_REASONS.MAX_BROWSER_PAGES_REACHED,
-    observed_runtime: { model: '4_carbon', mode: 'task' },
+    observed_runtime: { model: 'carbon', mode: 'task' },
   }));
   assert.throws(() => assertAdmitReasonContract('free_text_reason'), /协议契约拦截/);
   assert.throws(() => assertOutboundPrivacy({ admit_reason: 'ram_low_freeform' }), /协议契约拦截/);
   assert.throws(
-    () => assertOutboundPrivacy({ observed_runtime: { model: '4_carbon', mode: 'task', raw: '禁止自由文本' } }),
+    () => assertOutboundPrivacy({ observed_runtime: { model: 'carbon', mode: 'task', raw: '禁止自由文本' } }),
     /未授权字段/,
   );
   assert.throws(
@@ -1765,15 +1788,15 @@ test('实战三项硬升级：follow_up 生成态防误杀（page_generating_bus
     /白名单模型枚举/,
   );
   assert.throws(
-    () => assertOutboundPrivacy({ observed_runtime: { model: '4_carbon', mode: 'agent' } }),
+    () => assertOutboundPrivacy({ observed_runtime: { model: 'carbon', mode: 'agent' } }),
     /白名单模式枚举/,
   );
   assert.throws(
-    () => assertObservedRuntimeContract({ model: '4_carbon' }),
+    () => assertObservedRuntimeContract({ model: 'carbon' }),
     /白名单模式枚举/,
   );
   assert.throws(
-    () => assertObservedRuntimeContract('4_carbon'),
+    () => assertObservedRuntimeContract('carbon'),
     /纯对象/,
   );
 
@@ -1923,8 +1946,8 @@ test('实战三项硬升级：follow_up 生成态防误杀（page_generating_bus
     assert.ok(initBeginSend, 'new_chat 必须发送 begin_send');
     assert.deepEqual(
       initBeginSend.observed_runtime,
-      { model: '4_carbon', mode: 'task' },
-      'observed_runtime 必须随 begin_send 主路径上报',
+      { model: 'carbon', mode: 'task' },
+      'observed_runtime 必须随 begin_send 主路径上报规范新名',
     );
     const initSentProg = gw.progressReports.find(
       (r) => r.task_id === 'task_upg_1' && r.message_seq === 0 && r.phase === PROGRESS_PHASES.PROMPT_SENT_UNCONFIRMED,
@@ -1932,7 +1955,7 @@ test('实战三项硬升级：follow_up 生成态防误杀（page_generating_bus
     assert.ok(initSentProg);
     assert.deepEqual(
       initSentProg.observed_runtime,
-      { model: '4_carbon', mode: 'task' },
+      { model: 'carbon', mode: 'task' },
       'progress(prompt_sent_unconfirmed) 应同带 observed_runtime 兜底',
     );
 
@@ -3015,13 +3038,13 @@ test('V2.2 渠道 B 纯函数 tok_est_v1（汉字 0.70）、4-gram 重复率、�
   assert.equal(p1.includes('@'), false, '提示词严禁包含 @ 符号防触发 MCP 扩展');
   assert.equal(p1.includes('```'), false, '提示词严禁包含代码块标记');
 
-  // 5. assertSampleReportContract 严格 29 键与必红反例
+  // 5. assertSampleReportContract 严格 29 必填键 + 可选 requested_effort/observed_effort 与必红反例
   const validCompleted = {
     session_gen: 2,
     probe_id: 'spd_001',
     slot_id: 'gemini-1',
-    requested_model: '4_carbon',
-    observed_model: '4_carbon',
+    requested_model: 'carbon',
+    observed_model: 'carbon',
     mode: 'chat',
     prompt_profile: 'high_entropy_zh_v1',
     outcome: SAMPLE_OUTCOMES.COMPLETED,
@@ -3040,17 +3063,23 @@ test('V2.2 渠道 B 纯函数 tok_est_v1（汉字 0.70）、4-gram 重复率、�
     sessionGen: 2,
     probeId: 'spd_002',
     slotId: 'gemini-1',
-    requestedModel: '4_carbon',
+    requestedModel: 'carbon',
     mode: 'chat',
     promptProfile: 'high_entropy_zh_v1',
     outcome: SAMPLE_OUTCOMES.SKIPPED,
     skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD,
   });
-  assert.equal(Object.keys(validSkip).length, 29);
+  assert.equal(Object.keys(validSkip).length, 31);
+  assert.equal(validSkip.requested_effort, null);
+  assert.equal(validSkip.observed_effort, null);
   assert.doesNotThrow(() => assertSampleReportContract(validSkip));
   assert.throws(
-    () => assertSampleReportContract({ ...validSkip, observed_model: '4_carbon' }),
+    () => assertSampleReportContract({ ...validSkip, observed_model: 'carbon' }),
     /observed_model 必须为 null/,
+  );
+  assert.throws(
+    () => assertSampleReportContract({ ...validSkip, observed_effort: 'low' }),
+    /observed_effort 必须为 null/,
   );
   assert.throws(
     () => assertSampleReportContract({ ...validSkip, est_tokens: 100 }),
@@ -3304,7 +3333,7 @@ test('V2.2 渠道 B RunnerEngine 心跳 speed_probes 硬准入、单槽锁、app
     assert.equal(okRec.sampleRef, 'spd_live_1');
     assert.equal(okRec.body.outcome, SAMPLE_OUTCOMES.COMPLETED);
     assert.equal(okRec.body.sample_quality, SAMPLE_QUALITIES.OK);
-    assert.equal(okRec.body.observed_model, '4_carbon');
+    assert.equal(okRec.body.observed_model, 'carbon');
 
     // 场景 B：硬准入门禁全量必红反例（probe_expired / ram_below_threshold / queue_not_empty / slot_not_ready）
     const expiredRes = await engine.handleSpeedProbe({
@@ -3423,7 +3452,7 @@ test('V2.2 渠道 B RunnerEngine 心跳 speed_probes 硬准入、单槽锁、app
     const notAppliedRes = await engine.handleSpeedProbe({
       probe_id: 'spd_not_applied',
       slot_id: 'gemini-1',
-      requested_model: '4_hydrogen',
+      requested_model: 'helium',
       mode: 'chat',
       prompt_profile: 'high_entropy_zh_v1',
       target_tokens: 2000,
@@ -3560,27 +3589,48 @@ test('V2.2 渠道 B RunnerEngine 心跳 speed_probes 硬准入、单槽锁、app
     const speedPromptCheck = buildSpeedSamplePrompt({ targetTokens: 1200 });
     assert.ok(!speedPromptCheck.includes('complete_task') && !speedPromptCheck.includes('Canvas'), 'chat 测速探针不得含业务护栏');
 
-    // 场景 D2c：GeminiSpeedSampler 独立入口对非法 requestedModel 与非 chat 模式须返回 skipped 合规报告绝不抛 ReferenceError
-    const badModelSamplerRes = await engine.speedSampler.runSpeedSample({
-      sessionGen: 1,
-      probeId: 'spd_invalid_model',
-      slotId: 'gemini-1',
-      requestedModel: 'invalid_model',
-      mode: 'chat',
-    });
-    assert.equal(badModelSamplerRes.report.outcome, SAMPLE_OUTCOMES.SKIPPED);
-    assert.equal(badModelSamplerRes.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY);
-    assert.doesNotThrow(() => assertSampleReportContract(badModelSamplerRes.report));
-    const badModeSamplerRes = await engine.speedSampler.runSpeedSample({
-      sessionGen: 1,
-      probeId: 'spd_invalid_mode',
-      slotId: 'gemini-1',
-      requestedModel: '4_carbon',
-      mode: 'task',
-    });
-    assert.equal(badModeSamplerRes.report.outcome, SAMPLE_OUTCOMES.SKIPPED);
-    assert.equal(badModeSamplerRes.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY);
-    assert.doesNotThrow(() => assertSampleReportContract(badModeSamplerRes.report));
+    // 场景 D2c：GeminiSpeedSampler 独立入口对 4_hydrogen/非法模型与非 chat 模式须明确拒收抛受控错误，绝不偷换 carbon 或抛 ReferenceError
+    await assert.rejects(
+      () => engine.speedSampler.runSpeedSample({
+        sessionGen: 1,
+        probeId: 'spd_dep_hydrogen',
+        slotId: 'gemini-1',
+        requestedModel: '4_hydrogen',
+        mode: 'chat',
+      }),
+      (err) => err instanceof ModelUnavailableError && err.code === ERROR_CODES.MODEL_UNAVAILABLE && /helium/.test(err.message),
+    );
+    await assert.rejects(
+      () => engine.speedSampler.runSpeedSample({
+        sessionGen: 1,
+        probeId: 'spd_invalid_model',
+        slotId: 'gemini-1',
+        requestedModel: 'invalid_model',
+        mode: 'chat',
+      }),
+      ModelUnavailableError,
+    );
+    await assert.rejects(
+      () => engine.speedSampler.runSpeedSample({
+        sessionGen: 1,
+        probeId: 'spd_invalid_mode',
+        slotId: 'gemini-1',
+        requestedModel: '4_carbon',
+        mode: 'task',
+      }),
+      (err) => err.code === 'INVALID_ARGUMENT',
+    );
+    await assert.rejects(
+      () => engine.speedSampler.runSpeedSample({
+        sessionGen: 1,
+        probeId: 'spd_invalid_eff',
+        slotId: 'gemini-1',
+        requestedModel: 'helium',
+        requestedEffort: 'ultra',
+        mode: 'chat',
+      }),
+      (err) => err.code === 'INVALID_ARGUMENT',
+    );
 
     // 场景 D3：新版 StyleX Island 审批卡（isIslandConfirmationCard=true）四重白名单单元正反例
     const islandSandboxCwd = ['', 'home', 'spark', 'work'].join('/');
@@ -3676,7 +3726,7 @@ test('V2.2 渠道 B RunnerEngine 心跳 speed_probes 硬准入、单槽锁、app
       const body = await resp.json();
       assert.equal(body.ok, true);
       assert.equal(body.probed, true);
-      assert.equal(body.report.observed_model, '4_neon');
+      assert.equal(body.report.observed_model, 'neon');
       assert.equal(body.report.sample_quality, SAMPLE_QUALITIES.OK);
       assert.equal(gw.sampleReports.length, reportsBeforeBridge, '本地桥默认仅返回脱敏结果不主动上报网关');
     } finally {
@@ -3701,7 +3751,7 @@ test('V2.2.1 纯 Bug 根修必红回归：辅助心跳统一消费回包防吞�
     sessionGen: 1,
     probeId: 'spd_prof_check',
     slotId: 'gemini-1',
-    requestedModel: '4_carbon',
+    requestedModel: 'carbon',
     mode: 'chat',
     outcome: SAMPLE_OUTCOMES.SKIPPED,
     skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY,
@@ -3911,7 +3961,7 @@ test('V2.2.1 纯 Bug 根修必红回归：辅助心跳统一消费回包防吞�
         resp.speed_probes = [{
           probe_id: 'spd_from_before_reap_quota_hb',
           slot_id: 'gemini-2',
-          requested_model: '4_hydrogen',
+          requested_model: 'helium',
           mode: 'chat',
           prompt_profile: 'high_entropy_zh_en_v1',
           target_tokens: 300,
@@ -5656,7 +5706,7 @@ test('平台 15 并发硬上限秒检速败：分类器正反例、零 UNKNOWN_N
       hasActivePage: (tid) => openPages.has(tid),
       getActivePageCount: () => openPages.size,
       executeDispatch: async ({ taskId, slotId, beforeClickSend }) => {
-        const permit = await beforeClickSend({ observedRuntime: { model: '4_carbon', mode: 'task' } });
+        const permit = await beforeClickSend({ observedRuntime: { model: 'carbon', mode: 'task' } });
         assert.equal(permit.permitGranted, true);
         if (modeNext === 'throw_post_send') {
           const err = new PlatformTaskLimitError('平台 15 任务并发上限拒单', {
@@ -5675,7 +5725,7 @@ test('平台 15 并发硬上限秒检速败：分类器正反例、零 UNKNOWN_N
         return {
           sent: true,
           chatUrl: `https://gemini.google.com/app/thread_ok_${taskId}`,
-          observedRuntime: { model: '4_carbon', mode: 'task' },
+          observedRuntime: { model: 'carbon', mode: 'task' },
         };
       },
       releasePage: async (tid) => openPages.delete(tid),
@@ -6266,5 +6316,824 @@ test('ipv4-client downloadStreamToFile 幂等下载瞬态断流/5xx/429 有界�
     await new Promise((r) => srv1.close(r));
     await new Promise((r) => srv2.close(r));
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.4 纯策略与契约必红：正式目录 helium/neon/carbon、双读兼容、4_hydrogen 禁偷换、防误点自动与 chat 思考等级严校', () => {
+  // 1. 正式目录与双槽一致锚点
+  assert.deepEqual(Object.values(GEMINI_MODELS), ['helium', 'neon', 'carbon']);
+  assert.deepEqual(Object.values(GEMINI_CHAT_EFFORTS), ['low', 'medium', 'high']);
+  assert.equal(GEMINI_MODEL_OPTION_TEST_IDS.helium, 'bard-mode-option-56fdd199312815e2');
+  assert.equal(GEMINI_MODEL_OPTION_TEST_IDS.neon, 'bard-mode-option-797f3d0293f288ad');
+  assert.equal(GEMINI_MODEL_OPTION_TEST_IDS.carbon, 'bard-mode-option-95a4c0abcba24364');
+  assert.equal(GEMINI_AUTO_MODEL_OPTION_TEST_ID, 'bard-mode-option-1d44b34bcaa1c04d');
+
+  // 2. normalizeModelLabel 与 resolveRequestedGeminiModel（覆盖 Island check_small / 老 Angular aria-label / 4_hydrogen 禁偷换）
+  assert.equal(normalizeModelLabel('日常帮助\nHelium'), 'helium');
+  assert.equal(normalizeModelLabel('check_small\n代码和复杂工作\nCarbon'), 'carbon');
+  assert.equal(normalizeModelLabel('已选模型：Helium'), 'helium');
+  assert.equal(normalizeModelLabel('打开模式选择器，当前模式为“Neon”'), 'neon');
+  assert.equal(normalizeModelLabel('Carbon keyboard_arrow_down'), 'carbon');
+  assert.equal(normalizeModelLabel('check_smallHelium'), 'helium');
+  assert.equal(normalizeModelLabel('check_smallCarbon'), 'carbon');
+  assert.equal(normalizeModelLabel('keyboard_arrow_downHelium'), 'helium');
+  assert.equal(normalizeModelLabel('4_carbon'), 'carbon');
+  assert.equal(normalizeModelLabel('4_neon'), 'neon');
+  assert.equal(normalizeModelLabel('自动\n根据需求调整回答'), null);
+  assert.equal(normalizeModelLabel('4_hydrogen'), null);
+  assert.equal(normalizeModelLabel('4 Hydrogen'), null);
+  assert.equal(isDeprecatedGeminiModel('4_hydrogen'), true);
+  assert.equal(isDeprecatedGeminiModel('hydrogen'), true);
+  assert.equal(isDeprecatedGeminiModel('helium'), false);
+
+  assert.deepEqual(resolveRequestedGeminiModel('helium'), { ok: true, model: 'helium', deprecated: false, legacyAlias: false });
+  assert.deepEqual(resolveRequestedGeminiModel('4_carbon'), { ok: true, model: 'carbon', deprecated: false, legacyAlias: true });
+  assert.deepEqual(resolveRequestedGeminiModel('4_neon'), { ok: true, model: 'neon', deprecated: false, legacyAlias: true });
+  const depH = resolveRequestedGeminiModel('4_hydrogen');
+  assert.equal(depH.ok, false);
+  assert.equal(depH.deprecated, true);
+  assert.equal(depH.code, ERROR_CODES.MODEL_UNAVAILABLE);
+  assert.match(depH.message, /helium/);
+  assert.equal(resolveRequestedGeminiModel('hydrogen').deprecated, true);
+  assert.equal(resolveRequestedGeminiModel('5_carbon').ok, false);
+  assert.equal(resolveRequestedGeminiModel('auto').ok, false);
+
+  // 3. buildModelSelectorSpec 与防误点「自动」
+  const heliumSpec = buildModelSelectorSpec('helium');
+  assert.equal(heliumSpec.dataTestId, 'bard-mode-option-56fdd199312815e2');
+  assert.equal(heliumSpec.dataModeId, '56fdd199312815e2');
+  assert.deepEqual(heliumSpec.excludedDataTestIds, ['bard-mode-option-1d44b34bcaa1c04d']);
+  assert.deepEqual(buildModelCandidates('helium'), ['Helium']);
+  assert.deepEqual(buildModelCandidates('4_hydrogen'), []);
+  assert.equal(buildModelSelectorSpec('4_hydrogen'), null);
+
+  // 4. normalizeEffortLabel 严防「低 / 快速、高效」副标题中含「高」字误判 & 老 Angular 空白主项绝不瞎填 low
+  assert.equal(normalizeEffortRequest('low'), 'low');
+  assert.equal(normalizeEffortRequest('MEDIUM'), 'medium');
+  assert.equal(normalizeEffortRequest('high'), 'high');
+  assert.equal(normalizeEffortRequest('低'), null);
+  assert.equal(normalizeEffortRequest('ultra'), null);
+
+  assert.equal(normalizeEffortLabel('check_small\n低\n快速、高效'), 'low', '副标题「快速、高效」含「高」字绝不可误判为 high 或冲突 null');
+  assert.equal(normalizeEffortLabel('低\n快速、高效'), 'low');
+  assert.equal(normalizeEffortLabel('低 快速、高效'), 'low');
+  assert.equal(normalizeEffortLabel('中\n深度适中'), 'medium');
+  assert.equal(normalizeEffortLabel('高\n超级详尽'), 'high');
+  assert.equal(normalizeEffortLabel('思考等级\n低\nkeyboard_arrow_right'), 'low');
+  assert.equal(normalizeEffortLabel('思考等级\n中\nkeyboard_arrow_right'), 'medium');
+  assert.equal(normalizeEffortLabel('思考等级\n高\nkeyboard_arrow_right'), 'high');
+  assert.equal(normalizeEffortLabel('Thinking level\nHigh'), 'high');
+  assert.equal(normalizeEffortLabel('Thinking level - High'), 'high');
+  assert.equal(normalizeEffortLabel('Thinking level, Low'), 'low');
+  assert.equal(normalizeEffortLabel('思考等级，高'), 'high');
+  assert.equal(normalizeEffortLabel('check_smallLow\nFast, efficient'), 'low');
+  assert.equal(normalizeEffortLabel('Low - Fast, efficient'), 'low');
+  assert.equal(normalizeEffortLabel('低快速、高效'), 'low');
+  assert.equal(normalizeEffortLabel('Low\nFast, efficient'), 'low');
+  assert.equal(normalizeEffortLabel('Medium\nBalanced depth'), 'medium');
+  assert.equal(normalizeEffortLabel('High\nSuper thorough'), 'high');
+  assert.equal(normalizeEffortLabel('思考等级'), null, '老 Angular 一级菜单项仅写「思考等级」无档位时必须返回 null，绝不瞎填 low');
+  assert.equal(normalizeEffortLabel('低 快速、高效\n中 深度适中\n高 超级详尽'), null, '整块多档文本必须返回 null');
+  assert.equal(normalizeEffortLabel('Low Fast, efficient Medium Balanced depth High Super thorough'), null, '英文单行多档拼接绝不可穿透误判为 low');
+  assert.equal(normalizeEffortLabel('Low Fast High'), null);
+  assert.equal(normalizeEffortLabel('Medium Balanced Low'), null);
+  assert.equal(normalizeEffortLabel('High Deep Low'), null);
+  assert.equal(normalizeEffortLabel('自动\n根据需求调整回答'), null);
+
+  // 5. verifySelectedModeAndModel / buildObservedRuntime / assertObservedRuntimeContract 全组合正反例
+  assert.deepEqual(
+    verifySelectedModeAndModel({
+      observedMode: '任务',
+      observedModel: 'Helium',
+      observedEffort: 'low', // 即使意外传入，task 模式下也必被剥离为 null
+      expectedMode: 'task',
+      expectedModel: 'helium',
+    }),
+    { ok: true, mode: 'task', model: 'helium', effort: null },
+  );
+  assert.throws(
+    () => verifySelectedModeAndModel({
+      observedMode: '任务',
+      observedModel: 'Carbon',
+      observedEffort: 'high',
+      expectedMode: 'task',
+      expectedModel: 'carbon',
+      expectedEffort: 'high',
+    }),
+    DomVerificationError,
+    'task 模式显式要求 effort 必须抛 DomVerificationError',
+  );
+  assert.deepEqual(
+    verifySelectedModeAndModel({
+      observedMode: '对话',
+      observedModel: 'Helium',
+      observedEffort: '高\n超级详尽',
+      expectedMode: 'chat',
+      expectedModel: 'helium',
+      expectedEffort: 'high',
+    }),
+    { ok: true, mode: 'chat', model: 'helium', effort: 'high' },
+  );
+  assert.throws(
+    () => verifySelectedModeAndModel({
+      observedMode: '对话',
+      observedModel: 'Helium',
+      observedEffort: '低\n快速、高效',
+      expectedMode: 'chat',
+      expectedModel: 'helium',
+      expectedEffort: 'high',
+    }),
+    DomVerificationError,
+    'chat 模式显式要求 effort 与实读不符必须抛 DomVerificationError',
+  );
+  assert.throws(
+    () => verifySelectedModeAndModel({
+      observedMode: '对话',
+      observedModel: 'Helium',
+      observedEffort: null,
+      expectedMode: 'chat',
+      expectedModel: 'helium',
+      expectedEffort: 'medium',
+    }),
+    DomVerificationError,
+    'chat 模式显式要求 effort 但网页不可证必须抛 DomVerificationError',
+  );
+  assert.deepEqual(
+    verifySelectedModeAndModel({
+      observedMode: '对话',
+      observedModel: 'Helium',
+      observedEffort: null,
+      expectedMode: 'chat',
+      expectedModel: 'helium',
+    }),
+    { ok: true, mode: 'chat', model: 'helium', effort: null },
+    'chat 模式省略 effort 且不可证时允许放行但 effort 必须为 null（绝不瞎填 low）',
+  );
+
+  assert.deepEqual(buildObservedRuntime({ mode: 'task', model: 'helium', effort: 'high' }), { model: 'helium', mode: 'task' });
+  assert.deepEqual(buildObservedRuntime({ mode: 'chat', model: 'helium', effort: 'medium' }), { model: 'helium', mode: 'chat', effort: 'medium' });
+  assert.deepEqual(buildObservedRuntime({ mode: 'chat', model: 'helium', effort: null }), { model: 'helium', mode: 'chat' });
+
+  assert.doesNotThrow(() => assertObservedRuntimeContract({ model: 'helium', mode: 'chat', effort: 'high' }));
+  assert.doesNotThrow(() => assertObservedRuntimeContract({ model: 'helium', mode: 'chat' }));
+  assert.doesNotThrow(() => assertObservedRuntimeContract({ model: 'carbon', mode: 'task' }));
+  assert.throws(
+    () => assertObservedRuntimeContract({ model: 'carbon', mode: 'task', effort: 'low' }),
+    /仅允许在 mode=chat/,
+    'task 模式带 effort 必须被契约守卫拦截',
+  );
+  assert.throws(
+    () => assertObservedRuntimeContract({ model: 'helium', mode: 'chat', effort: null }),
+    /白名单思考等级枚举/,
+    'observed_runtime 中不可证应省略 effort 键，不得传 effort: null',
+  );
+  assert.throws(
+    () => assertObservedRuntimeContract({ model: 'helium', mode: 'chat', effort: 'ultra' }),
+    /白名单思考等级枚举/,
+  );
+
+  // 6. assertSampleReportContract 可选 requested_effort / observed_effort 组合必红
+  const baseSample = {
+    session_gen: 1,
+    probe_id: 'spd_v224_1',
+    slot_id: 'gemini-1',
+    requested_model: 'helium',
+    observed_model: 'helium',
+    requested_effort: 'high',
+    observed_effort: 'high',
+    mode: 'chat',
+    prompt_profile: 'high_entropy_zh_en_v1',
+    outcome: SAMPLE_OUTCOMES.COMPLETED,
+    sample_quality: SAMPLE_QUALITIES.OK,
+    skip_or_error_reason: null,
+    t_req_to_think_ms: 800,
+    t_req_to_answer_ms: 1200,
+    t_10_90_ms: 2000,
+    t_total_ms: 3500,
+    render_lag_ms: 50,
+    first_chunk_chars: 24,
+    chunk_count: 15,
+    max_chunk_jump_ratio: 0.1,
+    ols_r2: 0.99,
+    answer_chars: 2000,
+    chars_cjk: 1800,
+    chars_ascii: 200,
+    utf8_bytes: 5600,
+    tokenizer_version: 'tok_est_v1',
+    est_tokens: 1310,
+    steady_cps: 50,
+    steady_est_tps: 32.75,
+    dup_ngram_ratio: 0.02,
+    observed_at: Date.now(),
+  };
+  assert.doesNotThrow(() => assertSampleReportContract(baseSample));
+  assert.doesNotThrow(() => assertSampleReportContract({ ...baseSample, requested_effort: null, observed_effort: 'low' }));
+  assert.doesNotThrow(() => assertSampleReportContract({ ...baseSample, requested_effort: null, observed_effort: null }));
+  assert.throws(
+    () => assertSampleReportContract({ ...baseSample, requested_effort: 'high', observed_effort: 'low' }),
+    /observed_effort 必须严格匹配/,
+  );
+  assert.throws(
+    () => assertSampleReportContract({ ...baseSample, requested_effort: 'high', observed_effort: null }),
+    /observed_effort 必须严格匹配/,
+  );
+  assert.throws(
+    () => assertSampleReportContract({ ...baseSample, requested_effort: 'invalid' }),
+    /requested_effort 非法/,
+  );
+  assert.throws(
+    () => assertSampleReportContract({ ...baseSample, requested_model: 'helium', observed_model: 'carbon' }),
+    /observed_model.*严格等于 requested_model/,
+    'completed 下 observed_model !== requested_model 必须被契约守卫拦截',
+  );
+  assert.throws(
+    () => assertSampleReportContract({ ...baseSample, observed_model: null }),
+    /observed_model.*必须非空/,
+    'completed 下 observed_model=null 必须被契约守卫拦截',
+  );
+  assert.throws(
+    () => assertSampleReportContract({ ...baseSample, mode: 'task', requested_effort: 'high', observed_effort: 'high' }),
+    /仅 mode=chat 允许携带/,
+    '非 chat 模式禁止携带非空 requested_effort/observed_effort',
+  );
+});
+
+test('V2.2.4 端到端集成：register 能力协商、双读兼容与 4_hydrogen 拒单、chat 思考等级透传与测速 effort 全闭环', async () => {
+  const tmpRoot = makeTempDir('v224-e2e');
+  const gw = new MockGatewayServer({ expectedToken: 'tok-v224', earlyCloseVerified: true });
+  await gw.start();
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v224',
+      runnerToken: 'tok-v224',
+      logicalIngressUrls: [gw.baseUrl],
+      allowHttpLocalhost: true,
+      maxBrowserPages: 2,
+      minAvailRamMb: 3584,
+      slots: [
+        { slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true },
+        { slot_id: 'gemini-2', cdp_port: 19231, keep_warm: false },
+      ],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    const memoryGuard = new MemoryGuard({
+      minAvailRamMb: cfg.minAvailRamMb,
+      sampler: () => ({
+        totalRamMb: 24120,
+        availRamMb: 8192,
+        memLoadPct: 50,
+        source: 'test_v224',
+        sampledAt: new Date().toISOString(),
+      }),
+    });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    chromePool.ensureSlotBrowser = async (slotId) => ({
+      slotId,
+      cdpPort: slotId === 'gemini-1' ? 19230 : 19231,
+      wsEndpoint: `ws://127.0.0.1:${slotId === 'gemini-1' ? 19230 : 19231}/devtools/browser/sim`,
+      reused: true,
+    });
+
+    const selectCalls = [];
+    let nextObservedEffort = 'low';
+    let nextSampleObservedModel = null;
+    let nextSampleObservedEffort = 'medium';
+    const highEntropySampleText = Array.from({ length: 180 }, (_, idx) => `第${idx + 1}段高熵测试文本校验速率稳定输出信号特征`).join('');
+    const steadySamples = Array.from({ length: 20 }, (_, i) => ({
+      t_ms: 400 + i * 100,
+      answer_chars: Math.round((highEntropySampleText.length * (i + 1)) / 20),
+    }));
+
+    const pageAdapter = {
+      async openPage({ slotId, url, taskId, actionKind }) {
+        const page = { slotId, url, taskId, actionKind, closed: false, isClosed: () => page.closed };
+        return { page, browser: null };
+      },
+      async inspectPage(page) {
+        return { url: page.url, title: 'Gemini', bodyText: 'ready', hasComposer: true };
+      },
+      async selectModeAndModel(_page, { mode, model, effort }) {
+        selectCalls.push({ mode, model, effort });
+        const modelLabelMap = { helium: 'Helium', neon: 'Neon', carbon: 'Carbon' };
+        return {
+          observedMode: mode === 'task' ? '任务' : '对话',
+          observedModel: modelLabelMap[model] || model,
+          observedEffort: mode === 'chat' ? (effort || nextObservedEffort) : null,
+        };
+      },
+      async fillPrompt() {},
+      async clickSend(page) {
+        const nextUrl = `https://gemini.google.com/app/thread_${page.taskId}`;
+        page.url = nextUrl;
+        return { chatUrl: nextUrl };
+      },
+      async closePage(page) {
+        if (page) page.closed = true;
+      },
+      async runSpeedSamplePage({ requestedModel }) {
+        return {
+          observedModel: nextSampleObservedModel ?? requestedModel,
+          observedEffort: nextSampleObservedEffort,
+          samples: steadySamples,
+          answerText: highEntropySampleText,
+          tReqMs: 0,
+          tThinkMs: 120,
+          tAnswerMs: 400,
+          tDomEndMs: 2400,
+          tNetEndMs: 2350,
+          pageClosed: true,
+          netAnchorMode: 'primary_stream',
+        };
+      },
+    };
+
+    const driver = new GeminiDriver({ config: cfg, chromePool, eventLogger, pageAdapter });
+    const gateway = new GatewayClient({ config: cfg });
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver,
+      eventLogger,
+    });
+
+    // 1. register 必须上报 gemini_v2_models=true 与 gemini_chat_effort=true
+    await engine.registerAndReconcile();
+    const regReq = gw.requests.find((r) => r.path === '/runner/v1/register');
+    assert.ok(regReq, '必须收到 register 请求');
+    assert.equal(regReq.body.capabilities.gemini_v2_models, true);
+    assert.equal(regReq.body.capabilities.gemini_chat_effort, true);
+
+    // 2. 收到已下线 4_hydrogen 立即前置拒单 MODEL_UNAVAILABLE（retryable=false，0 浏览器选模调用，绝不偷换 helium）
+    gw.enqueueTask({
+      taskId: 'task_v224_dep_h',
+      slotId: 'gemini-1',
+      mode: 'task',
+      model: '4_hydrogen',
+      claimPrompt: '测试拒收下线模型',
+    });
+    const depRes = await engine.pullAndProcessOnce();
+    assert.equal(depRes.pulled, true);
+    assert.equal(depRes.outcome.status, 'failed');
+    assert.equal(depRes.outcome.reasonCode, ERROR_CODES.MODEL_UNAVAILABLE);
+    assert.equal(selectCalls.length, 0, '4_hydrogen 前置拒单绝不可打开或触碰浏览器');
+    const depProg = gw.progressReports.find((p) => p.task_id === 'task_v224_dep_h' && p.phase === PROGRESS_PHASES.DISPATCH_FAILED);
+    assert.equal(depProg.reason_code, ERROR_CODES.MODEL_UNAVAILABLE);
+    assert.equal(depProg.retryable, false);
+
+    // 3. task 模式带 effort 前置拒单（retryable=false，0 浏览器调用）
+    gw.enqueueTask({
+      taskId: 'task_v224_task_eff',
+      slotId: 'gemini-1',
+      mode: 'task',
+      model: 'helium',
+      effort: 'high',
+      claimPrompt: 'task 模式禁止传 effort',
+    });
+    const taskEffRes = await engine.pullAndProcessOnce();
+    assert.equal(taskEffRes.outcome.status, 'failed');
+    assert.equal(taskEffRes.outcome.reasonCode, ERROR_CODES.DOM_VERIFICATION_FAILED);
+    assert.equal(selectCalls.length, 0);
+
+    // 3B. 空白 mode / 非法 mode / 空白 model / chat+非法 effort 均必须零浏览器开销前置拒单且 retryable=false
+    for (const badCase of [
+      { id: 'task_v224_blank_mode', mode: '   ', model: 'helium', expectedCode: ERROR_CODES.DOM_VERIFICATION_FAILED },
+      { id: 'task_v224_invalid_mode', mode: 'invalid_mode', model: 'helium', expectedCode: ERROR_CODES.DOM_VERIFICATION_FAILED },
+      { id: 'task_v224_blank_model', mode: 'chat', model: '   ', expectedCode: ERROR_CODES.MODEL_UNAVAILABLE },
+      { id: 'task_v224_bad_effort', mode: 'chat', model: 'helium', effort: 'ultra', expectedCode: ERROR_CODES.DOM_VERIFICATION_FAILED },
+    ]) {
+      gw.enqueueTask({
+        taskId: badCase.id,
+        slotId: 'gemini-1',
+        mode: badCase.mode,
+        model: badCase.model,
+        effort: badCase.effort ?? null,
+        claimPrompt: '非法参数必前置拒单',
+      });
+      const rBad = await engine.pullAndProcessOnce();
+      assert.equal(rBad.outcome.status, 'failed', `${badCase.id} 应前置拒单`);
+      assert.equal(rBad.outcome.reasonCode, badCase.expectedCode);
+      const pBad = gw.progressReports.find((p) => p.task_id === badCase.id && p.phase === PROGRESS_PHASES.DISPATCH_FAILED);
+      assert.equal(pBad.retryable, false, `${badCase.id} 必须不可重试`);
+    }
+    assert.equal(selectCalls.length, 0, '全部非法参数拒单绝不可触碰浏览器');
+
+    // 4. chat 模式显式指定 effort="high" + 新名 helium -> 透传并在 observed_runtime 上报 {model:"helium", mode:"chat", effort:"high"}
+    gw.enqueueTask({
+      taskId: 'task_v224_chat_high',
+      slotId: 'gemini-1',
+      mode: 'chat',
+      model: 'helium',
+      effort: 'high',
+      claimPrompt: '测试 chat high',
+    });
+    const chatHighRes = await engine.pullAndProcessOnce();
+    assert.equal(chatHighRes.outcome.status, 'prompt_sent_unconfirmed');
+    assert.deepEqual(selectCalls[selectCalls.length - 1], { mode: 'chat', model: 'helium', effort: 'high' });
+    const bsHigh = gw.beginSendRequests.find((r) => r.task_id === 'task_v224_chat_high');
+    assert.deepEqual(bsHigh.observed_runtime, { model: 'helium', mode: 'chat', effort: 'high' });
+    await driver.releasePage('task_v224_chat_high');
+    chromePool.markSlotIdle('gemini-1', 'task_v224_chat_high');
+
+    // 5. chat 模式省略 effort 且不可证（null）+ 旧名 4_carbon 兼容 -> observed_runtime 为 {model:"carbon", mode:"chat"}（绝不瞎填 low！）
+    nextObservedEffort = null;
+    gw.enqueueTask({
+      taskId: 'task_v224_chat_omit',
+      slotId: 'gemini-2',
+      mode: 'chat',
+      model: '4_carbon',
+      claimPrompt: '测试 chat 省略 effort 不可证不瞎填',
+    });
+    const chatOmitRes = await engine.pullAndProcessOnce();
+    assert.equal(chatOmitRes.outcome.status, 'prompt_sent_unconfirmed');
+    assert.deepEqual(selectCalls[selectCalls.length - 1], { mode: 'chat', model: 'carbon', effort: null });
+    const bsOmit = gw.beginSendRequests.find((r) => r.task_id === 'task_v224_chat_omit');
+    assert.deepEqual(bsOmit.observed_runtime, { model: 'carbon', mode: 'chat' });
+    assert.equal('effort' in bsOmit.observed_runtime, false, '不可证绝不得瞎填 effort');
+    await driver.releasePage('task_v224_chat_omit');
+    chromePool.markSlotIdle('gemini-2', 'task_v224_chat_omit');
+
+    // 6. 心跳 speed_probes 兼容 requested_effort 与 effort，拒收 4_hydrogen，显式不符报 failed/dom_error
+    const depSpdRes = await engine.handleSpeedProbe({
+      probe_id: 'spd_v224_dep_h',
+      slot_id: 'gemini-1',
+      requested_model: '4_hydrogen',
+      mode: 'chat',
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(depSpdRes.skipped, 'invalid_probe_payload', '测速收到 4_hydrogen 必须拒收绝不偷换 helium');
+
+    nextSampleObservedEffort = 'medium';
+    const spdOk = await engine.handleSpeedProbe({
+      probe_id: 'spd_v224_med',
+      slot_id: 'gemini-1',
+      requested_model: 'helium',
+      requested_effort: 'medium',
+      mode: 'chat',
+      target_tokens: 1200,
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(spdOk.probed, true);
+    assert.equal(spdOk.report.requested_model, 'helium');
+    assert.equal(spdOk.report.observed_model, 'helium');
+    assert.equal(spdOk.report.requested_effort, 'medium');
+    assert.equal(spdOk.report.observed_effort, 'medium');
+
+    // 显式 requested_effort=high 但实读 medium -> 必须失败报 dom_error 且 observed_effort=null
+    nextSampleObservedEffort = 'medium';
+    const spdMismatch = await engine.handleSpeedProbe({
+      probe_id: 'spd_v224_mismatch',
+      slot_id: 'gemini-1',
+      requested_model: '4_neon',
+      effort: 'high', // 验证兼容 effort 字段名
+      mode: 'chat',
+      target_tokens: 1200,
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(spdMismatch.probed, false);
+    assert.equal(spdMismatch.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(spdMismatch.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.DOM_ERROR);
+    assert.equal(spdMismatch.report.requested_model, 'neon');
+    assert.equal(spdMismatch.report.requested_effort, 'high');
+    assert.equal(spdMismatch.report.observed_effort, null);
+
+    // 省略 requested_effort 且不可证（null）-> completed，requested_effort=null, observed_effort=null
+    nextSampleObservedEffort = null;
+    const spdUnproven = await engine.handleSpeedProbe({
+      probe_id: 'spd_v224_unproven',
+      slot_id: 'gemini-1',
+      requested_model: 'helium',
+      mode: 'chat',
+      target_tokens: 1200,
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(spdUnproven.probed, true);
+    assert.equal(spdUnproven.report.requested_effort, null);
+    assert.equal(spdUnproven.report.observed_effort, null);
+
+    // 6B. requested_effort 为空串时应正确回退到 probe.effort；模拟测速模型错配必须报 failed/dom_error
+    nextSampleObservedEffort = 'high';
+    const spdEmptyFallback = await engine.handleSpeedProbe({
+      probe_id: 'spd_v224_empty_req_eff',
+      slot_id: 'gemini-1',
+      requested_model: 'helium',
+      requested_effort: '',
+      effort: 'high',
+      mode: 'chat',
+      target_tokens: 1200,
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(spdEmptyFallback.probed, true);
+    assert.equal(spdEmptyFallback.report.requested_effort, 'high');
+    assert.equal(spdEmptyFallback.report.observed_effort, 'high');
+
+    nextSampleObservedModel = 'carbon';
+    const spdModelMismatch = await engine.handleSpeedProbe({
+      probe_id: 'spd_v224_model_mismatch',
+      slot_id: 'gemini-1',
+      requested_model: 'helium',
+      mode: 'chat',
+      target_tokens: 1200,
+      expires_at: Date.now() + 60000,
+    });
+    nextSampleObservedModel = null;
+    assert.equal(spdModelMismatch.probed, false);
+    assert.equal(spdModelMismatch.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(spdModelMismatch.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.DOM_ERROR);
+    assert.equal(spdModelMismatch.report.observed_model, null);
+
+    // 7. 本地桥 POST /slots/gemini-1/probe-speed 正例 + 4_hydrogen / 非法 effort / mode=task 返回 HTTP 400 ok=false
+    nextSampleObservedEffort = 'high';
+    const bridge = new LocalBridgeServer({
+      host: '127.0.0.1',
+      port: 0,
+      allowCustomPorts: true,
+      getStatus: () => engine.getLocalStatusSnapshot(),
+      getSlots: () => chromePool.getDetailedLocalStatus(),
+      onProbeSpeed: (sid, opts) => engine.probeSpeedOnDemand(sid, opts),
+      eventLogger,
+    });
+    const addr = await bridge.start();
+    try {
+      const resp = await fetch(
+        `http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&effort=high&targetTokens=1200`,
+        { method: 'POST' },
+      );
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.probed, true);
+      assert.equal(body.report.requested_model, 'helium');
+      assert.equal(body.report.observed_model, 'helium');
+      assert.equal(body.report.requested_effort, 'high');
+      assert.equal(body.report.observed_effort, 'high');
+
+      // 本地桥非法参数必回 HTTP 400 ok=false，绝不回 HTTP 200
+      const respH = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=4_hydrogen`, { method: 'POST' });
+      assert.equal(respH.status, 400);
+      const bodyH = await respH.json();
+      assert.equal(bodyH.ok, false);
+      assert.equal(bodyH.error, ERROR_CODES.MODEL_UNAVAILABLE);
+      assert.match(bodyH.message, /helium/);
+
+      const respBadEff = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&effort=ultra`, { method: 'POST' });
+      assert.equal(respBadEff.status, 400);
+      assert.equal((await respBadEff.json()).ok, false);
+
+      const respBadMode = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&mode=task`, { method: 'POST' });
+      assert.equal(respBadMode.status, 400);
+      assert.equal((await respBadMode.json()).ok, false);
+    } finally {
+      await bridge.stop();
+    }
+
+    // 8. CLI probe-speed 参数校验真实子进程必红（4_hydrogen / 非法 --effort / --effort= / --mode task / 空 --model）
+    const runnerRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+    for (const cliCase of [
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', '4_hydrogen'], expect: /helium/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model=4_hydrogen'], expect: /helium/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', ''], expect: /模型名为空/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--effort', 'ultra'], expect: /low \/ medium \/ high/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--effort=ultra'], expect: /low \/ medium \/ high/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--mode', 'task'], expect: /--mode chat/ },
+    ]) {
+      const proc = spawnSync(process.execPath, cliCase.args, { cwd: runnerRoot, encoding: 'utf8' });
+      assert.notEqual(proc.status, 0, `CLI 非法参数 ${cliCase.args.join(' ')} 必须非 0 退出`);
+      assert.match(`${proc.stdout}\n${proc.stderr}`, cliCase.expect);
+    }
+
+    // 9. V2.2.4 chat 模式首发 new_chat 结构化 @Superswarm Mcp 挂载边界：
+    //    - new_chat && mode==='chat' 必传 reattachSuperswarmMcp:true，记录 new_chat_mcp_attached（含无匹配降级不阻断）；
+    //    - new_chat && mode==='task' 严禁传 reattachSuperswarmMcp，0 额外点击且不发 new_chat_mcp_attached；
+    //    - 测速通道 GeminiSpeedSampler 严禁传 reattachSuperswarmMcp。
+    {
+      const fillCalls = [];
+      let nextFillRes = {
+        attempted: true,
+        reattached: true,
+        reason: 'ok',
+        matchedItemText: 'Superswarm Mcp',
+        menuItemCount: 3,
+        entityTag: 'strong',
+        filterApplied: false,
+        elapsedMs: 120,
+      };
+      const chatMcpEvents = [];
+      const chatMcpDriver = new GeminiDriver({
+        config: cfg,
+        chromePool: {
+          ensureSlotBrowser: async () => ({ cdpPort: 19230 }),
+        },
+        eventLogger: {
+          emit: (eventType, details) => chatMcpEvents.push({ eventType, details }),
+        },
+        pageAdapter: {
+          openPage: async () => ({ page: { url: () => 'https://gemini.google.com/app/thread_chat_mcp' }, browser: { close: async () => {} } }),
+          inspectPage: async () => ({
+            url: 'https://gemini.google.com/app',
+            title: 'Gemini',
+            hasComposer: true,
+            visibleText: '',
+            hasLoginButton: false,
+            hasSignInPrompt: false,
+            hasCaptchaFrame: false,
+            hasRiskPrompt: false,
+          }),
+          selectModeAndModel: async (_p, { mode, model, effort }) => ({
+            observedMode: mode,
+            observedModel: model,
+            observedEffort: mode === 'chat' ? (effort || 'low') : null,
+          }),
+          fillPrompt: async (_p, promptText, opts) => {
+            fillCalls.push({ promptText, opts });
+            return opts?.reattachSuperswarmMcp ? { ...nextFillRes } : undefined;
+          },
+          clickSend: async () => {},
+          waitForThreadUrl: async () => 'https://gemini.google.com/app/thread_chat_mcp',
+          closePage: async () => {},
+        },
+      });
+
+      // 9A. new_chat + chat 命中挂载 -> reattachSuperswarmMcp:true + new_chat_mcp_attached(reattached=true)
+      const rChatOk = await chatMcpDriver.executeDispatch({
+        slotId: 'gemini-1',
+        taskId: 'task_v224_chat_mcp_ok',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        actionKind: ACTION_KINDS.NEW_CHAT,
+        mode: 'chat',
+        model: 'carbon',
+        effort: 'high',
+        prompt: 'chat 首发带 @Superswarm Mcp',
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      assert.equal(rChatOk.sent, true);
+      assert.deepEqual(rChatOk.observedRuntime, { model: 'carbon', mode: 'chat', effort: 'high' });
+      assert.equal(fillCalls.at(-1).opts?.reattachSuperswarmMcp, true, 'new_chat+chat 必须传 reattachSuperswarmMcp: true');
+      assert.equal(rChatOk.mcpReattach?.reattached, true);
+      const evtChatOk = chatMcpEvents.find((e) => e.eventType === 'new_chat_mcp_attached' && e.details.task_id === 'task_v224_chat_mcp_ok');
+      assert.ok(evtChatOk, 'new_chat+chat 必须落盘 new_chat_mcp_attached 审计事件');
+      assert.equal(evtChatOk.details.mode, 'chat');
+      assert.equal(evtChatOk.details.reattached, true);
+      assert.equal(evtChatOk.details.degraded, false);
+      await chatMcpDriver.releasePage('task_v224_chat_mcp_ok');
+
+      // 9B. new_chat + chat 无匹配降级 -> degraded=true 但绝不阻断发送
+      nextFillRes = {
+        attempted: true,
+        reattached: false,
+        reason: 'menu_item_not_found',
+        matchedItemText: null,
+        menuItemCount: 4,
+        entityTag: null,
+        filterApplied: true,
+        elapsedMs: 250,
+      };
+      const rChatDeg = await chatMcpDriver.executeDispatch({
+        slotId: 'gemini-1',
+        taskId: 'task_v224_chat_mcp_deg',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        actionKind: ACTION_KINDS.NEW_CHAT,
+        mode: 'chat',
+        model: 'neon',
+        prompt: 'chat 首发降级不阻断',
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      assert.equal(rChatDeg.sent, true, 'chat 首发 @Superswarm Mcp 无匹配降级绝不可阻断发送');
+      assert.equal(rChatDeg.mcpReattach?.reattached, false);
+      const evtChatDeg = chatMcpEvents.find((e) => e.eventType === 'new_chat_mcp_attached' && e.details.task_id === 'task_v224_chat_mcp_deg');
+      assert.ok(evtChatDeg);
+      assert.equal(evtChatDeg.details.degraded, true);
+      assert.equal(evtChatDeg.details.reason, 'menu_item_not_found');
+      await chatMcpDriver.releasePage('task_v224_chat_mcp_deg');
+
+      // 9C. new_chat + task 严禁触发 reattachSuperswarmMcp，0 额外点击且绝不发 new_chat_mcp_attached
+      const rTaskClean = await chatMcpDriver.executeDispatch({
+        slotId: 'gemini-1',
+        taskId: 'task_v224_task_no_mcp',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        actionKind: ACTION_KINDS.NEW_CHAT,
+        mode: 'task',
+        model: 'helium',
+        prompt: 'task 模式严禁 @Superswarm Mcp',
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      assert.equal(rTaskClean.sent, true);
+      assert.equal(fillCalls.at(-1).opts, undefined, 'task 模式 fillPrompt 绝不可传入 reattachSuperswarmMcp');
+      assert.equal(rTaskClean.mcpReattach, undefined);
+      assert.equal(
+        chatMcpEvents.some((e) => e.details?.task_id === 'task_v224_task_no_mcp' && /mcp_/.test(e.eventType)),
+        false,
+        'task 模式绝不可发射 mcp 挂载审计事件',
+      );
+      await chatMcpDriver.releasePage('task_v224_task_no_mcp');
+
+      // 9D. 测速通道 GeminiSpeedSampler 源码级零 reattachSuperswarmMcp 红线核验
+      const samplerSrc = fs.readFileSync(path.join(runnerRoot, 'src', 'sampling', 'gemini-speed-sampler.mjs'), 'utf8');
+      assert.equal(/reattachSuperswarmMcp/.test(samplerSrc), false, 'gemini-speed-sampler.mjs 纯文本测速绝不可插 @Superswarm Mcp');
+
+      // 9E. Island Lexical 多行正文写入（_insertTextAfterMentionEntity）：
+      //     - 单行直走 insertText；
+      //     - 多行优先 ClipboardEvent('paste') 原子粘贴；
+      //     - 未消费 paste 时回退逐行 insertText + Shift+Enter（严禁裸 Enter）；
+      //     - 部分粘贴绝不叠加逐行双写。
+      const realAdapter = new GeminiDriver({ config: cfg, chromePool: {} })._getAdapter();
+      const multilineSample = '第一段：认领任务\n\n第二段：极轻验真\n第三段：正式交卷';
+
+      // 9E-1 单行快路径
+      const singleTyped = [];
+      const singlePage = {
+        keyboard: { insertText: async (s) => singleTyped.push(s), press: async () => { throw new Error('单行不应按键'); } },
+        waitForTimeout: async () => {},
+      };
+      const singleRes = await realAdapter._insertTextAfterMentionEntity(singlePage, {}, '单行提示词');
+      assert.equal(singleRes.method, 'insert_text');
+      assert.deepEqual(singleTyped, ['单行提示词']);
+
+      // 9E-2 多行原子粘贴命中（0 insertText / 0 press）
+      let pasteBuf = '@Superswarm Mcp ';
+      const pasteEditor = {
+        evaluate: async (fn, arg) => {
+          if (arg !== undefined) {
+            pasteBuf += arg;
+            return true;
+          }
+          return pasteBuf;
+        },
+      };
+      const pastePage = {
+        keyboard: {
+          insertText: async () => { throw new Error('原子粘贴成功时不应回退 insertText'); },
+          press: async () => { throw new Error('原子粘贴成功时不应回退 press'); },
+        },
+        waitForTimeout: async () => {},
+      };
+      const pasteRes = await realAdapter._insertTextAfterMentionEntity(pastePage, pasteEditor, multilineSample);
+      assert.equal(pasteRes.method, 'clipboard_paste');
+
+      // 9E-3 未消费 paste -> 自动回退逐行 insertText + Shift+Enter（绝不按裸 Enter）
+      const fbOps = [];
+      const origEnsure = realAdapter._ensureCaretAfterMentionEntity.bind(realAdapter);
+      realAdapter._ensureCaretAfterMentionEntity = async () => {};
+      try {
+        const fbEditor = {
+          evaluate: async (_fn, arg) => (arg !== undefined ? true : '@Superswarm Mcp '),
+        };
+        const fbPage = {
+          keyboard: {
+            insertText: async (s) => fbOps.push(['insert', s]),
+            press: async (k) => fbOps.push(['press', k]),
+          },
+          waitForTimeout: async () => {},
+        };
+        const fbRes = await realAdapter._insertTextAfterMentionEntity(fbPage, fbEditor, multilineSample);
+        assert.equal(fbRes.method, 'line_by_line_shift_enter');
+        assert.deepEqual(fbOps, [
+          ['insert', '第一段：认领任务'],
+          ['press', 'Shift+Enter'],
+          ['press', 'Shift+Enter'],
+          ['insert', '第二段：极轻验真'],
+          ['press', 'Shift+Enter'],
+          ['insert', '第三段：正式交卷'],
+        ]);
+        assert.equal(fbOps.some(([op, v]) => op === 'press' && v === 'Enter'), false, '绝不可误按裸 Enter 触发提前发送');
+
+        // 9E-4 部分粘贴 -> 不叠加逐行双写
+        let partialCall = 0;
+        const partialEditor = {
+          evaluate: async (_fn, arg) => {
+            if (arg !== undefined) return true;
+            partialCall += 1;
+            return partialCall === 1 ? '@Superswarm Mcp ' : '@Superswarm Mcp 第一段：认领任务';
+          },
+        };
+        const partialPage = {
+          keyboard: {
+            insertText: async () => { throw new Error('部分粘贴时严禁叠加双写'); },
+            press: async () => { throw new Error('部分粘贴时严禁叠加双写'); },
+          },
+          waitForTimeout: async () => {},
+        };
+        const partialRes = await realAdapter._insertTextAfterMentionEntity(partialPage, partialEditor, multilineSample);
+        assert.equal(partialRes.method, 'clipboard_paste_partial');
+      } finally {
+        realAdapter._ensureCaretAfterMentionEntity = origEnsure;
+      }
+    }
+
+    assert.equal(gw.privacyViolations.length, 0);
+    engine.running = false;
+    gateway.destroy();
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

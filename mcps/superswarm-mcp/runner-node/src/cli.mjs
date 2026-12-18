@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
 import {
+  GEMINI_MODELS,
   SAMPLE_OUTCOMES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
   SPEED_SAMPLE_DEFAULTS,
@@ -25,7 +26,12 @@ import { RunnerLedger } from './storage/runner-ledger.mjs';
 import { MemoryGuard, probeWin32GlobalMemoryStatusEx, sampleSystemMemory } from './system/memory-guard.mjs';
 import { JobLauncher } from './system/job-launcher.mjs';
 import { ChromePool } from './browser/chrome-pool.mjs';
-import { GeminiDriver } from './browser/gemini-driver.mjs';
+import {
+  GeminiDriver,
+  normalizeEffortRequest,
+  normalizeModeLabel,
+  resolveRequestedGeminiModel,
+} from './browser/gemini-driver.mjs';
 import { GeminiSpeedSampler } from './sampling/gemini-speed-sampler.mjs';
 import { buildNonCompletedSampleReport } from './sampling/speed-metrics.mjs';
 import { LocalBridgeServer } from './control/local-bridge.mjs';
@@ -40,13 +46,18 @@ function parseCliArgs(argv) {
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
     if (token.startsWith('--')) {
-      const key = token.slice(2);
+      const rawKey = token.slice(2);
+      const eqIdx = rawKey.indexOf('=');
+      if (eqIdx !== -1) {
+        flags[rawKey.slice(0, eqIdx)] = rawKey.slice(eqIdx + 1);
+        continue;
+      }
       const next = rest[i + 1];
-      if (next && !next.startsWith('--')) {
-        flags[key] = next;
+      if (next !== undefined && !next.startsWith('--')) {
+        flags[rawKey] = next;
         i += 1;
       } else {
-        flags[key] = true;
+        flags[rawKey] = true;
       }
     } else {
       positional.push(token);
@@ -190,12 +201,31 @@ async function cmdProbeUsage(config, slotId, flags = {}) {
 async function cmdProbeSpeed(config, slotId, flags = {}) {
   const targetSlotId = slotId || config.slots[0]?.slotId;
   if (!targetSlotId) {
-    throw new Error('请指定槽位标识，例如：node ./src/cli.mjs probe-speed gemini-1 --model 4_carbon');
+    throw new Error('请指定槽位标识，例如：node ./src/cli.mjs probe-speed gemini-1 --model carbon');
+  }
+  const hasModelFlag = Object.prototype.hasOwnProperty.call(flags, 'model');
+  const rawModel = hasModelFlag ? (flags['model'] === true ? '' : String(flags['model'])) : GEMINI_MODELS.CARBON;
+  const resolvedModel = resolveRequestedGeminiModel(rawModel);
+  if (!resolvedModel.ok) {
+    throw new Error(resolvedModel.message);
+  }
+  const hasModeFlag = Object.prototype.hasOwnProperty.call(flags, 'mode');
+  const rawMode = hasModeFlag ? (flags['mode'] === true ? '' : String(flags['mode']).trim()) : 'chat';
+  const resolvedMode = normalizeModeLabel(rawMode);
+  if (resolvedMode !== 'chat') {
+    throw new Error(`渠道 B 流式测速仅支持 --mode chat，收到非法 --mode ${rawMode || '(空)'}`);
+  }
+  const hasEffortFlag = Object.prototype.hasOwnProperty.call(flags, 'effort');
+  const rawEffort = hasEffortFlag ? (flags['effort'] === true ? '' : String(flags['effort']).trim()) : '';
+  const resolvedEffort = rawEffort ? normalizeEffortRequest(rawEffort) : null;
+  if (hasEffortFlag && !resolvedEffort) {
+    throw new Error(`非法的思考等级 --effort ${rawEffort || '(空)'}（仅支持 low / medium / high）`);
   }
   const allowLaunch = flags['no-launch'] ? false : true;
   const qs = new URLSearchParams();
-  if (flags['model']) qs.set('model', String(flags['model']));
-  if (flags['mode']) qs.set('mode', String(flags['mode']));
+  qs.set('model', resolvedModel.model);
+  qs.set('mode', resolvedMode);
+  if (resolvedEffort) qs.set('effort', resolvedEffort);
   if (flags['target-tokens']) qs.set('targetTokens', String(flags['target-tokens']));
   if (flags['max-duration-sec']) qs.set('maxDurationSec', String(flags['max-duration-sec']));
   if (flags['prompt-profile']) qs.set('promptProfile', String(flags['prompt-profile']));
@@ -238,7 +268,8 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
       sessionGen: 0,
       probeId: `cli_spd_${Date.now()}`,
       slotId: targetSlotId,
-      requestedModel: flags['model'] || '4_carbon',
+      requestedModel: resolvedModel.model,
+      requestedEffort: resolvedEffort,
       mode: flags['mode'] || 'chat',
       promptProfile: flags['prompt-profile'] || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
       outcome: SAMPLE_OUTCOMES.SKIPPED,
@@ -259,7 +290,8 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
       sessionGen: 0,
       probeId: `cli_spd_${Date.now()}`,
       slotId: targetSlotId,
-      requestedModel: flags['model'] || '4_carbon',
+      requestedModel: resolvedModel.model,
+      requestedEffort: resolvedEffort,
       mode: flags['mode'] || 'chat',
       promptProfile: flags['prompt-profile'] || undefined,
       targetTokens: flags['target-tokens'] ? Number(flags['target-tokens']) : undefined,
