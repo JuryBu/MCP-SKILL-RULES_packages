@@ -149,6 +149,149 @@ export class PlatformTaskLimitError extends Error {
   }
 }
 
+const MCP_MENTION_FORBIDDEN_ITEM_PATTERN =
+  /(?:gmail|google\s*(?:drive|keep|docs|sheets|slides|calendar|workspace|maps|flights|hotels)|云端硬盘|联系人|contacts|youtube|notebook|library|查看所有|关联应用|\bskill\b|样式|monochrome|goldenhour)/i;
+
+/**
+ * 规范化 Gemini 输入框 `@` 关联应用菜单项文本（去前导 @、折叠空白、转小写）。
+ */
+export function normalizeMcpMentionLabel(rawText) {
+  return String(rawText ?? '')
+    .replace(/[\u200b\ufeff\u00a0]/g, ' ')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * 严格判定菜单项文本是否精确等于目标连接器名（默认 Superswarm Mcp）。
+ * 绝不放行 Gmail / Drive / Workspace / 含额外后缀的变体或包含多项文本的父容器。
+ */
+export function isExactSuperswarmMcpMentionLabel(
+  rawText,
+  targetAppName = DEFAULTS.FOLLOW_UP_MCP_REATTACH_APP_NAME,
+) {
+  const raw = String(rawText ?? '').replace(/[\u200b\ufeff\u00a0]/g, ' ').trim();
+  if (!raw || raw.length > 48) return false;
+  if (MCP_MENTION_FORBIDDEN_ITEM_PATTERN.test(raw)) return false;
+  const norm = normalizeMcpMentionLabel(raw);
+  const normTarget = normalizeMcpMentionLabel(targetAppName);
+  if (!norm || !normTarget) return false;
+  return norm === normTarget || norm.replace(/\s+/g, '') === normTarget.replace(/\s+/g, '');
+}
+
+/**
+ * 从 `@` 弹出菜单的可见候选项中严格筛选唯一精确匹配的 Superswarm Mcp 菜单项。
+ * 优先级：button[role="menuitem"] > 其他 [role="menuitem"] > [role="option"]；绝不误点其他扩展。
+ */
+export function findSuperswarmMcpMentionCandidate(
+  candidates = [],
+  targetAppName = DEFAULTS.FOLLOW_UP_MCP_REATTACH_APP_NAME,
+) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const matched = [];
+  for (const item of candidates) {
+    if (!item || !item.visible || item.disabled) continue;
+    const role = String(item.role || '').toLowerCase();
+    const tag = String(item.tag || '').toLowerCase();
+    if (role !== 'menuitem' && role !== 'option') continue;
+
+    const cleanText = String(item.cleanText ?? '').trim();
+    const titleText = String(item.titleText ?? '').trim();
+    const rawText = String(item.rawText ?? '').trim();
+    const ariaLabel = String(item.ariaLabel ?? '').trim();
+    let matchedLabel = null;
+    for (const textCand of [cleanText, titleText, rawText, ariaLabel]) {
+      if (textCand && isExactSuperswarmMcpMentionLabel(textCand, targetAppName)) {
+        matchedLabel = textCand;
+        break;
+      }
+    }
+    if (!matchedLabel) continue;
+
+    const priority = role === 'menuitem' && tag === 'button'
+      ? 0
+      : (role === 'menuitem' ? 1 : 2);
+    matched.push({
+      ...item,
+      matchedLabel,
+      _priority: priority,
+      _len: matchedLabel.length,
+    });
+  }
+  if (matched.length === 0) return null;
+  matched.sort((a, b) => (a._priority - b._priority) || (a._len - b._len));
+  const best = matched[0];
+  return {
+    domIndex: best.domIndex,
+    tag: best.tag,
+    role: best.role,
+    matchedLabel: best.matchedLabel,
+  };
+}
+
+/**
+ * 核实编辑器中已真实注入结构化 `@Superswarm Mcp` 实体节点：
+ * - 兼容 Gemini 2026 Island Lexical：`<strong dir="auto" data-lexical-text="true">@Superswarm Mcp</strong>`；
+ * - 兼容老 Angular Quill：`<span class="inline-chip" data-chip-raw-text="@Superswarm Mcp">` / `<span data-at-mention-chip="true" data-doc-chip-title="Superswarm Mcp">`；
+ * 严禁把未经菜单绑定的纯文本 `<p>@Superswarm Mcp</p>` 或无 `@` 的普通加粗词误判为热重挂成功。
+ */
+export function verifyLexicalMcpMentionEntity(
+  snapshot,
+  targetAppName = DEFAULTS.FOLLOW_UP_MCP_REATTACH_APP_NAME,
+) {
+  const entities = Array.isArray(snapshot?.entities) ? snapshot.entities : [];
+  for (const ent of entities) {
+    if (!ent) continue;
+    const tag = String(ent.tag || '').toLowerCase();
+
+    // 1. 老 Angular Quill inline-chip：凭 data-chip-raw-text="@Superswarm Mcp" 精确校验
+    const chipRaw = String(ent.chipRawText ?? '').replace(/[\u200b\ufeff\u00a0]/g, ' ').trim();
+    if (chipRaw && chipRaw.startsWith('@') && isExactSuperswarmMcpMentionLabel(chipRaw, targetAppName)) {
+      return {
+        verified: true,
+        entityTag: 'inline-chip',
+        entityText: chipRaw,
+      };
+    }
+
+    // 2. 老 Angular Quill at-mention-chip 节点：凭 data-at-mention-chip="true" + 精确标题/文本校验
+    if (ent.isAtMentionChip) {
+      const chipTitle = String(ent.docChipTitle ?? ent.text ?? '').replace(/[\u200b\ufeff\u00a0]/g, ' ').trim();
+      if (chipTitle && isExactSuperswarmMcpMentionLabel(chipTitle, targetAppName)) {
+        return {
+          verified: true,
+          entityTag: 'at-mention-chip',
+          entityText: chipTitle.startsWith('@') ? chipTitle : `@${chipTitle}`,
+        };
+      }
+    }
+
+    // 3. Gemini 2026 Island Lexical：要求带前导 @ 且具备 <strong> / data-lexical-text / mention 结构化标记
+    const raw = String(ent.text ?? '').replace(/[\u200b\ufeff\u00a0]/g, ' ').trim();
+    if (!raw.startsWith('@')) continue;
+    if (!isExactSuperswarmMcpMentionLabel(raw, targetAppName)) continue;
+    const isStructured = tag === 'strong'
+      || Boolean(ent.isLexicalText)
+      || Boolean(ent.isMentionAttr)
+      || ent.contentEditable === 'false';
+    if (isStructured) {
+      return {
+        verified: true,
+        entityTag: tag || 'strong',
+        entityText: raw,
+      };
+    }
+  }
+  return {
+    verified: false,
+    entityTag: null,
+    entityText: null,
+  };
+}
+
 const CHALLENGE_URL_PATTERNS = [
   /google\.com\/sorry(?:\/|\?|$)/i,
   /\/sorry\/index/i,
@@ -1857,8 +2000,437 @@ class PlaywrightPageAdapter {
     throw new Error('触发上传按钮后仍未检测到文件选择器或文件输入框');
   }
 
-  async fillPrompt(page, prompt) {
+  async _clearContentEditableEditor(page, editor) {
+    try {
+      await editor.focus({ timeout: 2500 }).catch(() => {});
+      const initial = await editor.evaluate((el) => (el.innerText || el.textContent || '')).catch(() => '');
+      if (initial.length > 0 && initial.length <= 8) {
+        for (let i = 0; i < initial.length; i += 1) {
+          await page.keyboard.press('Backspace').catch(() => {});
+        }
+      }
+      const afterBs = await editor.evaluate((el) => (el.innerText || el.textContent || '').trim()).catch(() => '');
+      if (afterBs.length > 0) {
+        await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A').catch(() => {});
+        await page.keyboard.press('Backspace').catch(() => {});
+      }
+      const afterSelectClear = await editor.evaluate((el) => (el.innerText || el.textContent || '').trim()).catch(() => '');
+      if (afterSelectClear.length > 0) {
+        await editor.evaluate((el) => {
+          el.textContent = '';
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+        }).catch(() => {});
+      }
+    } catch {
+      // 忽略清理异常，由外层纯文本写入继续兜底
+    }
+  }
+
+  async _ensureCaretAfterMentionEntity(editor) {
+    await editor.evaluate((el) => {
+      const sel = window.getSelection();
+      const activeInside = el === document.activeElement || el.contains(document.activeElement);
+      const anchorNode = sel && sel.rangeCount > 0 ? sel.anchorNode : null;
+      const anchorEl = anchorNode
+        ? (anchorNode.nodeType === Node.ELEMENT_NODE ? anchorNode : anchorNode.parentElement)
+        : null;
+      const insideEntity = Boolean(
+        anchorEl && anchorEl.closest('strong, [data-lexical-mention], [data-mention], [data-at-mention-chip="true"], [data-chip-raw-text], .inline-chip, [contenteditable="false"]'),
+      );
+      if (activeInside && anchorNode && el.contains(anchorNode) && !insideEntity) {
+        return;
+      }
+      el.focus();
+      if (!sel) return;
+      const range = document.createRange();
+      const lastP = el.lastElementChild && el.lastElementChild.tagName.toLowerCase() === 'p'
+        ? el.lastElementChild
+        : el;
+      range.selectNodeContents(lastP);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }).catch(() => {});
+  }
+
+  async _readMentionEntitySnapshot(editor) {
+    return editor.evaluate((el) => {
+      const nodes = Array.from(
+        el.querySelectorAll(
+          'strong, [data-lexical-mention], [data-mention], [data-at-mention-chip="true"], [data-chip-raw-text], [contenteditable="false"]',
+        ),
+      );
+      const entities = nodes.map((n) => ({
+        tag: n.tagName.toLowerCase(),
+        text: (n.innerText || n.textContent || '').trim(),
+        isLexicalText: n.getAttribute('data-lexical-text') === 'true',
+        isMentionAttr: n.hasAttribute('data-lexical-mention') || n.hasAttribute('data-mention'),
+        isAtMentionChip: n.getAttribute('data-at-mention-chip') === 'true',
+        chipRawText: n.getAttribute('data-chip-raw-text') || null,
+        docChipTitle: n.getAttribute('data-doc-chip-title') || null,
+        contentEditable: n.getAttribute('contenteditable'),
+      }));
+      return {
+        editorText: el.innerText || el.textContent || '',
+        entities,
+      };
+    }).catch(() => ({ editorText: '', entities: [] }));
+  }
+
+  /**
+   * follow_up 填入正文前尝试经 `@` 关联应用菜单严格精确点选 `Superswarm Mcp`，
+   * 同时兼容 Gemini 2026 Island Lexical `<strong>` 与老 Angular Quill `inline-chip`（裸 `@` 截断前 5 项时自动追打 `Super` 过滤）。
+   * 任何环节未命中或老 DOM 无菜单时安全关闭菜单、彻底清理残留 `@` / `@Super` 并返回降级原因，绝不阻断续聊。
+   */
+  async _tryReattachSuperswarmMcpMention(
+    page,
+    editor,
+    {
+      mentionMenuWaitMs = DEFAULTS.FOLLOW_UP_MCP_REATTACH_MENU_WAIT_MS,
+      targetAppName = DEFAULTS.FOLLOW_UP_MCP_REATTACH_APP_NAME,
+    } = {},
+  ) {
+    const startedAt = Date.now();
+    const waitMs = Math.max(300, Number(mentionMenuWaitMs) || DEFAULTS.FOLLOW_UP_MCP_REATTACH_MENU_WAIT_MS);
+    let sawMenu = false;
+    let lastMenuItemCount = 0;
+    let filterApplied = false;
+
+    const scanVisibleMentionMenus = () => page.evaluate(() => {
+      const isInSidenav = (el) => Boolean(
+        el.closest('bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item'),
+      );
+      const isVisible = (el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const st = window.getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+      };
+      const menus = Array.from(document.querySelectorAll('[role="menu"], [role="listbox"]'))
+        .filter((m) => !isInSidenav(m) && isVisible(m));
+      const items = [];
+      let domIndex = 0;
+      for (const m of menus) {
+        const els = Array.from(m.querySelectorAll('button[role="menuitem"], [role="menuitem"], [role="option"]'));
+        for (const el of els) {
+          const idx = domIndex;
+          domIndex += 1;
+          if (!isVisible(el)) continue;
+          const rawText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          const titleEl = el.querySelector('.at-mentions-v2-item-title');
+          const titleText = titleEl ? (titleEl.innerText || titleEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+          const ariaLabel = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          const clone = el.cloneNode(true);
+          if (clone && typeof clone.querySelectorAll === 'function') {
+            clone.querySelectorAll('[aria-hidden="true"], mat-icon, svg').forEach((n) => n.remove());
+          }
+          const cleanText = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+          items.push({
+            domIndex: idx,
+            tag: el.tagName.toLowerCase(),
+            role: el.getAttribute('role') || '',
+            disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+            visible: true,
+            rawText,
+            cleanText,
+            titleText,
+            ariaLabel,
+          });
+        }
+      }
+      return {
+        menuCount: menus.length,
+        items,
+      };
+    }).catch(() => ({ menuCount: 0, items: [] }));
+
+    try {
+      await this._clearContentEditableEditor(page, editor);
+      await editor.focus({ timeout: 2500 }).catch(() => {});
+      await page.keyboard.type('@', { delay: 30 });
+      await page.waitForTimeout(120);
+
+      const textAfterAt = await editor.evaluate((el) => (el.innerText || el.textContent || '')).catch(() => '');
+      if (!textAfterAt.includes('@')) {
+        return {
+          attempted: true,
+          reattached: false,
+          reason: 'at_trigger_not_inserted',
+          matchedItemText: null,
+          menuItemCount: 0,
+          entityTag: null,
+          filterApplied: false,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+
+      const deadline = Date.now() + waitMs;
+      let menuFirstSeenAt = null;
+      let chosen = null;
+
+      while (true) {
+        const menuScan = await scanVisibleMentionMenus();
+        if (menuScan.menuCount > 0) {
+          sawMenu = true;
+          lastMenuItemCount = menuScan.items.length;
+          if (menuFirstSeenAt === null && menuScan.items.length > 0) {
+            menuFirstSeenAt = Date.now();
+          }
+          const candidate = findSuperswarmMcpMentionCandidate(menuScan.items, targetAppName);
+          if (candidate) {
+            chosen = candidate;
+            break;
+          }
+          // 裸 `@` 已弹出菜单但未直接见到 Superswarm Mcp（如老 Angular 默认截断只显示前 5 个关联应用）：
+          // 稳定 250ms 后补键入 `Super` 触发过滤再扫，仍无精确匹配则安全降级，绝不误点其他扩展。
+          if (!filterApplied && menuFirstSeenAt !== null && Date.now() - menuFirstSeenAt >= 250) {
+            filterApplied = true;
+            await editor.focus({ timeout: 2000 }).catch(() => {});
+            await page.keyboard.type('Super', { delay: 25 });
+            const filterDeadline = Math.min(Date.now() + Math.min(1000, waitMs), startedAt + waitMs + 900);
+            while (true) {
+              await page.waitForTimeout(100);
+              const filteredScan = await scanVisibleMentionMenus();
+              if (filteredScan.menuCount > 0) {
+                lastMenuItemCount = filteredScan.items.length;
+                const filteredCand = findSuperswarmMcpMentionCandidate(filteredScan.items, targetAppName);
+                if (filteredCand) {
+                  chosen = filteredCand;
+                  break;
+                }
+              }
+              if (Date.now() >= filterDeadline) {
+                break;
+              }
+            }
+            break;
+          }
+        }
+
+        if (Date.now() >= deadline) {
+          break;
+        }
+        await page.waitForTimeout(100);
+      }
+
+      if (!chosen) {
+        return {
+          attempted: true,
+          reattached: false,
+          reason: sawMenu ? 'menu_item_not_found' : 'menu_not_opened',
+          matchedItemText: null,
+          menuItemCount: lastMenuItemCount,
+          entityTag: null,
+          filterApplied,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+
+      // 标记唯一精确匹配节点并用 Playwright 发起真实点击，finally 中必移除临时标记属性
+      const marked = await page.evaluate((targetIdx) => {
+        const isInSidenav = (el) => Boolean(
+          el.closest('bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item'),
+        );
+        const isVisible = (el) => {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          const st = window.getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+        };
+        document.querySelectorAll('[data-superswarm-reattach-target]').forEach((n) => {
+          n.removeAttribute('data-superswarm-reattach-target');
+        });
+        const menus = Array.from(document.querySelectorAll('[role="menu"], [role="listbox"]'))
+          .filter((m) => !isInSidenav(m) && isVisible(m));
+        let idx = 0;
+        for (const m of menus) {
+          const els = Array.from(m.querySelectorAll('button[role="menuitem"], [role="menuitem"], [role="option"]'));
+          for (const el of els) {
+            if (idx === targetIdx) {
+              if (!isVisible(el)) return false;
+              el.setAttribute('data-superswarm-reattach-target', '1');
+              return true;
+            }
+            idx += 1;
+          }
+        }
+        return false;
+      }, chosen.domIndex).catch(() => false);
+
+      if (!marked) {
+        return {
+          attempted: true,
+          reattached: false,
+          reason: 'menu_item_detached',
+          matchedItemText: chosen.matchedLabel,
+          menuItemCount: lastMenuItemCount,
+          entityTag: null,
+          filterApplied,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+
+      let clickedOk = false;
+      try {
+        const targetLoc = page.locator('[data-superswarm-reattach-target="1"]').first();
+        try {
+          await targetLoc.click({ timeout: 2500 });
+          clickedOk = true;
+        } catch {
+          clickedOk = await page.evaluate(() => {
+            const el = document.querySelector('[data-superswarm-reattach-target="1"]');
+            if (!el) return false;
+            el.click();
+            return true;
+          }).catch(() => false);
+        }
+      } finally {
+        await page.evaluate(() => {
+          document.querySelectorAll('[data-superswarm-reattach-target]').forEach((n) => {
+            n.removeAttribute('data-superswarm-reattach-target');
+          });
+        }).catch(() => {});
+      }
+
+      if (!clickedOk) {
+        return {
+          attempted: true,
+          reattached: false,
+          reason: 'click_failed',
+          matchedItemText: chosen.matchedLabel,
+          menuItemCount: lastMenuItemCount,
+          entityTag: null,
+          filterApplied,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+
+      // 短轮询核实编辑器已真实注入结构化实体（Island Lexical <strong> 或老 Angular Quill inline-chip）
+      const verifyDeadline = Date.now() + 1000;
+      let verified = { verified: false, entityTag: null, entityText: null };
+      while (true) {
+        const snap = await this._readMentionEntitySnapshot(editor);
+        verified = verifyLexicalMcpMentionEntity(snap, targetAppName);
+        if (verified.verified) break;
+        if (Date.now() >= verifyDeadline) break;
+        await page.waitForTimeout(100);
+      }
+
+      if (!verified.verified) {
+        return {
+          attempted: true,
+          reattached: false,
+          reason: 'entity_not_verified',
+          matchedItemText: chosen.matchedLabel,
+          menuItemCount: lastMenuItemCount,
+          entityTag: null,
+          filterApplied,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+
+      return {
+        attempted: true,
+        reattached: true,
+        reason: 'ok',
+        matchedItemText: chosen.matchedLabel,
+        menuItemCount: lastMenuItemCount,
+        entityTag: verified.entityTag,
+        filterApplied,
+        elapsedMs: Date.now() - startedAt,
+      };
+    } catch {
+      return {
+        attempted: true,
+        reattached: false,
+        reason: 'reattach_exception',
+        matchedItemText: null,
+        menuItemCount: lastMenuItemCount,
+        entityTag: null,
+        filterApplied,
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  async _fillPlainPromptToEditor(page, editor, tagName, text) {
+    if (tagName === 'textarea' || tagName === 'input') {
+      await editor.fill(text);
+    } else {
+      try {
+        await editor.fill(text);
+      } catch {
+        // 兼容 Angular/Quill 富文本编辑器：清空后走原生 keyboard.insertText 触发完整输入事件
+        await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A').catch(() => {});
+        await page.keyboard.press('Backspace').catch(() => {});
+        await page.keyboard.insertText(text);
+      }
+    }
+  }
+
+  /**
+   * 聚焦输入区编辑器：若带附件上传后鼠标悬停触发了 Angular Material 文件名 tooltip（.mat-mdc-tooltip-surface）
+   * 或其它透明遮罩挡住点击中心，先将指针移至中性空白区消隐 tooltip，仍被纯提示层遮挡时自动降级 focus()/force 点击，
+   * 避免 editor.click() 卡满 5000ms 超时引发无谓 DISPATCH_ERROR。
+   */
+  async _focusPromptEditorSafely(page, editor) {
+    const checkBlockingTooltip = () => page.evaluate(() => {
+      const tips = Array.from(document.querySelectorAll('.mat-mdc-tooltip-surface, .mdc-tooltip__surface, [role="tooltip"]'));
+      return tips.some((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const st = window.getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+      });
+    }).catch(() => false);
+
+    let hasBlockingTooltip = await checkBlockingTooltip();
+    if (hasBlockingTooltip && page.mouse && typeof page.mouse.move === 'function') {
+      await page.mouse.move(1, 1).catch(() => {});
+      await page.waitForTimeout(150).catch(() => {});
+      hasBlockingTooltip = await checkBlockingTooltip();
+    }
+
+    // 若移开指针后纯文件名 tooltip 仍顽固盖住输入区，先直接 focus()，失败再回退常规 click
+    if (hasBlockingTooltip) {
+      const focusedFast = await editor.evaluate((el) => {
+        el.focus();
+        return el === document.activeElement || el.contains(document.activeElement);
+      }).catch(() => false);
+      if (focusedFast) {
+        return;
+      }
+    }
+
+    try {
+      await editor.click({ timeout: 2500 });
+      return;
+    } catch {
+      await this._dismissBlockingOverlayBackdrop(page);
+      if (page.mouse && typeof page.mouse.move === 'function') {
+        await page.mouse.move(1, 1).catch(() => {});
+      }
+      await page.waitForTimeout(150).catch(() => {});
+    }
+
+    try {
+      await editor.click({ timeout: 2000 });
+      return;
+    } catch {
+      const focused = await editor.evaluate((el) => {
+        el.focus();
+        return el === document.activeElement || el.contains(document.activeElement);
+      }).catch(() => false);
+      if (focused) {
+        return;
+      }
+      await editor.click({ timeout: 2500, force: true });
+    }
+  }
+
+  async fillPrompt(page, prompt, options = {}) {
     const text = String(prompt ?? '');
+    const reattachSuperswarmMcp = Boolean(options?.reattachSuperswarmMcp);
     const NOT_IN_SIDENAV = ':not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
     const editor = page
       .locator(
@@ -1873,26 +2445,81 @@ class PlaywrightPageAdapter {
 
     await this._dismissBlockingOverlayBackdrop(page);
     await editor.waitFor({ state: 'visible', timeout: 10000 });
-    try {
-      await editor.click({ timeout: 5000 });
-    } catch {
-      await this._dismissBlockingOverlayBackdrop(page);
-      await editor.click({ timeout: 5000 });
-    }
+    await this._focusPromptEditorSafely(page, editor);
     const tagName = await editor.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'div');
-    if (tagName === 'textarea' || tagName === 'input') {
-      await editor.fill(text);
-    } else {
-      try {
-        await editor.fill(text);
-      } catch {
-        // 兼容 Angular/Quill 富文本编辑器：清空后走原生 keyboard.insertText 触发完整输入事件
-        await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A').catch(() => {});
-        await page.keyboard.press('Backspace').catch(() => {});
-        await page.keyboard.insertText(text);
+
+    if (reattachSuperswarmMcp) {
+      const targetAppName = options?.targetAppName || DEFAULTS.FOLLOW_UP_MCP_REATTACH_APP_NAME;
+      if (tagName === 'textarea' || tagName === 'input') {
+        await this._fillPlainPromptToEditor(page, editor, tagName, text);
+        await page.waitForTimeout(200);
+        return {
+          attempted: true,
+          reattached: false,
+          reason: 'plain_textarea_unsupported',
+          matchedItemText: null,
+          menuItemCount: 0,
+          entityTag: null,
+          elapsedMs: 0,
+        };
       }
+
+      const reattachResult = await this._tryReattachSuperswarmMcpMention(page, editor, {
+        mentionMenuWaitMs: options?.mentionMenuWaitMs,
+        targetAppName,
+      });
+
+      if (reattachResult.reattached) {
+        // 严禁对已注入结构化实体的 Lexical 编辑器调 editor.fill()（会清空实体）：
+        // 优先保活 Lexical 点选后的原生末尾光标（异常时精准折到 <p> 末且实体外），以 textContent 精确核对尾随空格后用 insertText 完整写入原正文。
+        await this._ensureCaretAfterMentionEntity(editor);
+        const beforeInsertText = await editor.evaluate((el) => (el.textContent || el.innerText || '')).catch(() => '');
+        const needsSpace = beforeInsertText.length > 0 && !/[\s\u00a0]$/.test(beforeInsertText);
+        await page.keyboard.insertText(needsSpace ? ` ${text}` : text);
+        await page.waitForTimeout(200);
+
+        // 写后完整性复核：确认实体仍在且原正文已完整落盘，否则安全清理并降级纯文本写入
+        const afterSnap = await this._readMentionEntitySnapshot(editor);
+        const entityStillPresent = verifyLexicalMcpMentionEntity(afterSnap, targetAppName).verified;
+        const normPrompt = text.replace(/\s+/g, ' ').trim();
+        const normEditor = String(afterSnap.editorText || '').replace(/\s+/g, ' ').trim();
+        const promptPresent = !normPrompt
+          || normEditor.includes(normPrompt)
+          || (
+            normPrompt.length > 160
+            && normEditor.includes(normPrompt.slice(0, 80))
+            && normEditor.includes(normPrompt.slice(-80))
+            && normEditor.length >= normPrompt.length
+          );
+
+        if (entityStillPresent && promptPresent) {
+          return reattachResult;
+        }
+
+        // 极罕见异常兜底：实体丢失或正文未完整写入，清理后无损降级纯文本发送
+        await page.keyboard.press('Escape').catch(() => {});
+        await this._clearContentEditableEditor(page, editor);
+        await this._fillPlainPromptToEditor(page, editor, tagName, text);
+        await page.waitForTimeout(200);
+        return {
+          ...reattachResult,
+          reattached: false,
+          reason: 'post_insert_verify_failed',
+        };
+      }
+
+      // 安全降级：关掉可能残留的菜单、彻底清除残留 `@` 后无损写入原纯文本正文
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.waitForTimeout(100);
+      await this._clearContentEditableEditor(page, editor);
+      await this._fillPlainPromptToEditor(page, editor, tagName, text);
+      await page.waitForTimeout(200);
+      return reattachResult;
     }
+
+    await this._fillPlainPromptToEditor(page, editor, tagName, text);
     await page.waitForTimeout(200);
+    return null;
   }
 
   /**
@@ -3620,7 +4247,44 @@ export class GeminiDriver {
       if (typeof adapter.fillPrompt !== 'function') {
         throw new Error('当前页面适配器未实现 fillPrompt');
       }
-      await adapter.fillPrompt(page, prompt);
+      let mcpReattach = null;
+      if (actionKind === ACTION_KINDS.FOLLOW_UP) {
+        const mentionMenuWaitMs = Number(
+          this.config.followUpMcpReattachMenuWaitMs ?? DEFAULTS.FOLLOW_UP_MCP_REATTACH_MENU_WAIT_MS,
+        );
+        const fillRes = await adapter.fillPrompt(page, prompt, {
+          reattachSuperswarmMcp: true,
+          mentionMenuWaitMs,
+        });
+        mcpReattach = fillRes && typeof fillRes === 'object' && 'attempted' in fillRes
+          ? fillRes
+          : {
+              attempted: false,
+              reattached: false,
+              reason: 'adapter_not_supported',
+              matchedItemText: null,
+              menuItemCount: 0,
+              entityTag: null,
+              elapsedMs: null,
+            };
+        this._emitEvent('follow_up_mcp_reattached', {
+          task_id: taskId,
+          slot_id: slotId,
+          lease_generation: leaseGeneration,
+          message_seq: messageSeq,
+          attempted: Boolean(mcpReattach.attempted),
+          reattached: Boolean(mcpReattach.reattached),
+          degraded: !mcpReattach.reattached,
+          reason: mcpReattach.reason || 'unknown',
+          matched_item_text: mcpReattach.matchedItemText || null,
+          menu_item_count: Number.isFinite(mcpReattach.menuItemCount) ? mcpReattach.menuItemCount : 0,
+          entity_tag: mcpReattach.entityTag || null,
+          filter_applied: Boolean(mcpReattach.filterApplied),
+          elapsed_ms: Number.isFinite(mcpReattach.elapsedMs) ? mcpReattach.elapsedMs : null,
+        });
+      } else {
+        await adapter.fillPrompt(page, prompt);
+      }
 
       // 点击发送前一瞬执行两阶段持久门控：主路径附带 DOM 核验后的 observedRuntime，被拒绝不点击发送并立即关闭临时页
       const permit = await beforeClickSend({ observedRuntime });
@@ -3728,6 +4392,7 @@ export class GeminiDriver {
         sent: true,
         chatUrl: finalChatUrl,
         observedRuntime,
+        ...(mcpReattach ? { mcpReattach } : {}),
       };
     } catch (err) {
       if (!registered) {

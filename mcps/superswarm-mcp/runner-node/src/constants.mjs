@@ -111,6 +111,8 @@ export const DEFAULTS = Object.freeze({
   APPROVAL_IDLE_VERIFY_WAIT_MS: 2500, // 静默巡检二次复核网页确已停笔无增长的等待时长（覆盖工具切换与思考停顿防误报）
   PLATFORM_TASK_LIMIT_COOLDOWN_MS: 60000, // 命中 Gemini 平台 15 并发任务上限拒单后的单槽轻量冷却毫秒数
   PLATFORM_TASK_LIMIT_CHECK_WAIT_MS: 2500, // 发单后快速检测平台并发上限拒单的等待窗口（见 Stop/实质输出立刻退出）
+  FOLLOW_UP_MCP_REATTACH_MENU_WAIT_MS: 1800, // follow_up 键入 @ 后等待关联应用菜单弹出的短超时（超时无损降级纯文本）
+  FOLLOW_UP_MCP_REATTACH_APP_NAME: 'Superswarm Mcp', // follow_up 自动热重挂时严格精确匹配的关联应用名称
   HEARTBEAT_INTERVAL_SEC: 15,
   OFFLINE_THRESHOLD_SEC: 60,
   PULL_LEASE_TIMEOUT_MS: 25000, // 长轮询上限 <= 25s

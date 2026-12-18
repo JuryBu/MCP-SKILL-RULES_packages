@@ -1244,6 +1244,280 @@ function buildPlatformTaskLimitDelayedWatcherHtml() {
 </html>`;
 }
 
+function buildFollowUpMcpReattachScenarioHtml(variant) {
+  // variant: 'with_superswarm' | 'without_superswarm' | 'no_menu_legacy'
+  const showMenu = variant !== 'no_menu_legacy';
+  const includeSuperswarm = variant === 'with_superswarm';
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>FollowUp MCP 热重挂场景 (${variant}) - Google Gemini</title></head>
+<body>
+  <bard-sidenav>
+    <nav>
+      <div role="menu" style="display:block">
+        <button role="menuitem" onclick="reportWrong('sidenav_item')">Superswarm Mcp</button>
+      </div>
+    </nav>
+  </bard-sidenav>
+  <declared-route-island-page>
+    <div id="thread">
+      <section data-test-id="model-response" aria-label="Gemini">
+        <div>已完成内容，等待后续指令。</div>
+        <div role="toolbar"><button aria-label="答得好">thumb_up</button><button aria-label="复制回答">content_copy</button></div>
+      </section>
+    </div>
+    <div id="mentionMenu" role="menu" style="display:none;border:1px solid #ccc;padding:6px;background:#fff;">
+      <button role="menuitem" onclick="reportWrong('Gmail')">Gmail</button>
+      <button role="menuitem" onclick="reportWrong('Google Drive')">Google Drive</button>
+      <button role="menuitem" onclick="reportWrong('Google 云端硬盘')">Google 云端硬盘</button>
+      <button role="menuitem" onclick="reportWrong('Google Workspace')">Google Workspace</button>
+      <button role="menuitem" onclick="reportWrong('Superswarm Mcp Helper')">Superswarm Mcp Helper</button>
+      ${includeSuperswarm ? '<button role="menuitem" id="mcpItem" onclick="selectSuperswarmMcp()">Superswarm Mcp</button>' : ''}
+      <button role="menuitem" onclick="reportWrong('查看所有关联应用')">查看所有关联应用</button>
+    </div>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送消息" id="sendBtn" onclick="submitFollowUp()">发送</button>
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    const SHOW_MENU = ${JSON.stringify(showMenu)};
+    const VARIANT = ${JSON.stringify(variant)};
+    const composer = document.getElementById('composer');
+    const menu = document.getElementById('mentionMenu');
+
+    function reportWrong(name) {
+      fetch('/api/mock-reattach-wrong-ext?name=' + encodeURIComponent(name)).catch(() => {});
+      menu.style.display = 'none';
+    }
+
+    function selectSuperswarmMcp() {
+      menu.style.display = 'none';
+      composer.innerHTML = '<p class="x1ghz6dp"><strong dir="auto" data-lexical-text="true" style="unicode-bidi: isolate;">@Superswarm Mcp</strong><span data-lexical-text="true"> </span></p>';
+      composer.focus();
+      const span = composer.querySelector('span[data-lexical-text="true"]');
+      const sel = window.getSelection();
+      if (span && span.firstChild && sel) {
+        const range = document.createRange();
+        range.setStart(span.firstChild, span.firstChild.textContent.length);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
+
+    // 复刻真实 Gemini Lexical 行为：结构化 mention <strong> 保持独立，后续 insertText 写入其后的 <span> 文本节点
+    composer.addEventListener('beforeinput', (e) => {
+      const strong = composer.querySelector('strong[data-lexical-text="true"]');
+      const span = composer.querySelector('span[data-lexical-text="true"]');
+      if (strong && span && e.inputType === 'insertText' && typeof e.data === 'string') {
+        e.preventDefault();
+        span.textContent = (span.textContent || '') + e.data;
+        const sel = window.getSelection();
+        if (sel && span.firstChild) {
+          const range = document.createRange();
+          range.setStart(span.firstChild, span.firstChild.textContent.length);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      }
+    });
+
+    composer.addEventListener('input', () => {
+      if (!SHOW_MENU) return;
+      const txt = (composer.innerText || composer.textContent || '').trim();
+      if (txt === '@') {
+        setTimeout(() => {
+          const cur = (composer.innerText || composer.textContent || '').trim();
+          if (cur === '@') {
+            menu.style.display = 'block';
+          }
+        }, 140);
+      } else {
+        menu.style.display = 'none';
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        menu.style.display = 'none';
+      }
+    });
+
+    function submitFollowUp() {
+      const strong = composer.querySelector('strong[data-lexical-text="true"]');
+      const payload = {
+        variant: VARIANT,
+        hasStrongEntity: Boolean(strong),
+        strongText: strong ? (strong.innerText || strong.textContent || '').trim() : null,
+        fullText: (composer.innerText || composer.textContent || '').replace(/\\u00a0/g, ' ').trim(),
+        menuStillOpen: menu.style.display !== 'none',
+      };
+      fetch('/api/mock-reattach-submitted', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+      const uq = document.createElement('user-query');
+      uq.textContent = payload.fullText;
+      document.getElementById('thread').appendChild(uq);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildClassicAngularQuillFilterReattachHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>老 Angular Quill @Super 过滤热重挂 - Google Gemini</title></head>
+<body>
+  <div id="thread">
+    <model-response>
+      <div>老版对话已暂停，等待续聊重挂。</div>
+      <message-actions><button aria-label="复制">content_copy</button></message-actions>
+    </model-response>
+  </div>
+  <div id="qlMentionMenu" role="menu" class="at-mentions-v2-panel" style="display:none;border:1px solid #ccc;padding:6px;background:#fff;"></div>
+  <input-container>
+    <rich-textarea>
+      <div contenteditable="true" role="textbox" class="ql-editor textarea new-input-ui" id="composer" style="min-height:40px;border:1px solid #888;"></div>
+    </rich-textarea>
+    <button aria-label="发送消息" id="sendBtn" onclick="submitQlFollowUp()">发送</button>
+  </input-container>
+  <script>
+    const composer = document.getElementById('composer');
+    const menu = document.getElementById('qlMentionMenu');
+    const ALL_TOP5 = [
+      { title: 'Google Keep', sub: 'Create and edit notes in Google Keep' },
+      { title: 'Google Tasks', sub: 'Retrieve and edit tasks' },
+      { title: 'Google 云端硬盘', sub: '随时检索需要的文件' },
+      { title: '联系人', sub: '获取个性化见解' },
+      { title: 'Gemini Notebook', sub: '整理项目笔记本' },
+      { title: 'monochrome', sub: '' },
+      { title: 'goldenhour', sub: '' },
+      { title: 'motionblur', sub: '' },
+      { title: 'bluehour', sub: '' },
+      { title: 'nighttime', sub: '' },
+    ];
+
+    function reportWrong(name) {
+      fetch('/api/mock-reattach-wrong-ext?name=' + encodeURIComponent(name)).catch(() => {});
+      menu.style.display = 'none';
+    }
+
+    function renderItems(mode) {
+      menu.innerHTML = '';
+      if (mode === 'top10') {
+        for (const it of ALL_TOP5) {
+          const b = document.createElement('button');
+          b.setAttribute('role', 'menuitem');
+          b.setAttribute('aria-label', it.sub ? (it.title + ', ' + it.sub) : it.title);
+          b.innerHTML = '<div aria-hidden="true" class="at-mentions-v2-item-content"><span class="at-mentions-v2-item-title">' + it.title + '</span>' + (it.sub ? '<span class="at-mentions-v2-item-subtitle">' + it.sub + '</span>' : '') + '</div>';
+          b.onclick = () => reportWrong(it.title);
+          menu.appendChild(b);
+        }
+      } else if (mode === 'filtered_super') {
+        const b = document.createElement('button');
+        b.setAttribute('role', 'menuitem');
+        b.setAttribute('aria-label', 'Superswarm Mcp');
+        b.innerHTML = '<div aria-hidden="true" class="at-mentions-v2-item-content"><span class="at-mentions-v2-item-title">Superswarm Mcp</span></div>';
+        b.onclick = selectQlSuperswarmMcp;
+        menu.appendChild(b);
+      }
+      menu.style.display = 'block';
+    }
+
+    function selectQlSuperswarmMcp() {
+      menu.style.display = 'none';
+      composer.innerHTML = '<p><span class="inline-chip" data-chip-raw-text="@Superswarm Mcp">\ufeff<span contenteditable="false"><span class="inline-chip-pill" dir="auto" data-at-mention-chip="true" data-doc-chip-title="Superswarm Mcp"><span class="inline-chip-label">Superswarm Mcp</span></span></span>\ufeff</span> </p>';
+      composer.focus();
+      const p = composer.querySelector('p');
+      const tailText = p && p.lastChild;
+      const sel = window.getSelection();
+      if (tailText && tailText.nodeType === 3 && sel) {
+        const range = document.createRange();
+        range.setStart(tailText, tailText.textContent.length);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
+
+    composer.addEventListener('input', () => {
+      const txt = (composer.innerText || composer.textContent || '').trim();
+      if (txt === '@') {
+        setTimeout(() => {
+          if ((composer.innerText || composer.textContent || '').trim() === '@') {
+            renderItems('top10');
+          }
+        }, 120);
+      } else if (/^@super$/i.test(txt)) {
+        setTimeout(() => {
+          if (/^@super$/i.test((composer.innerText || composer.textContent || '').trim())) {
+            renderItems('filtered_super');
+          }
+        }, 120);
+      } else if (!txt.startsWith('@')) {
+        menu.style.display = 'none';
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') menu.style.display = 'none';
+    });
+
+    function submitQlFollowUp() {
+      const chip = composer.querySelector('span.inline-chip[data-chip-raw-text]');
+      const pill = composer.querySelector('span[data-at-mention-chip="true"]');
+      const payload = {
+        variant: 'classic_ql_super_filter',
+        hasInlineChip: Boolean(chip),
+        chipRawText: chip ? chip.getAttribute('data-chip-raw-text') : null,
+        hasAtMentionPill: Boolean(pill),
+        docChipTitle: pill ? pill.getAttribute('data-doc-chip-title') : null,
+        fullText: (composer.innerText || composer.textContent || '').replace(/[\\u200b\\ufeff\\u00a0]/g, ' ').replace(/\\s+/g, ' ').trim(),
+        menuStillOpen: menu.style.display !== 'none',
+      };
+      fetch('/api/mock-reattach-submitted', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+      const uq = document.createElement('user-query');
+      uq.textContent = payload.fullText;
+      document.getElementById('thread').appendChild(uq);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildTooltipOverlayBlockingEditorHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Material Tooltip 遮挡输入框防回归 - Google Gemini</title></head>
+<body style="margin:0;padding:40px;">
+  <div class="cdk-overlay-container" style="position:fixed;inset:0;pointer-events:none;z-index:9999;">
+    <div id="stickyTip" class="mat-mdc-tooltip-surface mdc-tooltip__surface" role="tooltip"
+         style="position:fixed;left:40px;top:40px;width:460px;height:80px;background:#333;color:#fff;pointer-events:auto;display:flex;align-items:center;justify-content:center;">
+      file_085557e107826bbe026c35315939a4a9_reference.png
+    </div>
+  </div>
+  <declared-route-island-page>
+    <input-container>
+      <rich-textarea>
+        <div contenteditable="true" role="textbox" id="composer"
+             style="position:fixed;left:40px;top:40px;width:460px;height:80px;border:1px solid #888;"></div>
+      </rich-textarea>
+      <button aria-label="发送消息" id="sendBtn" style="position:fixed;left:520px;top:60px;" onclick="window.__sentText = document.getElementById('composer').innerText.trim();">发送</button>
+    </input-container>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
 function buildSpeedSampleIslandHtml(scenario) {
   return `<!doctype html>
 <html>
@@ -1474,6 +1748,8 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
   let delayedRpcStarted = 0;
   let delayedRpcCompleted = 0;
   let delayedRpcAborted = 0;
+  const reattachWrongExtClicks = [];
+  const reattachSubmissions = [];
   const htmlServer = http.createServer((req, res) => {
     if (req.url && req.url.startsWith('/_/BardChatUi/data/batchexecute')) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1568,6 +1844,27 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       blacklistBlockedClickCount += 1;
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok');
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-reattach-wrong-ext')) {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      reattachWrongExtClicks.push(u.searchParams.get('name') || 'unknown');
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-reattach-submitted')) {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        try {
+          reattachSubmissions.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch {
+          reattachSubmissions.push({ parseError: true });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
       return;
     }
     if (req.url && req.url.startsWith('/gen_204')) {
@@ -1724,6 +2021,26 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/app/thread_platform_limit_delayed_watcher')) {
       res.end(buildPlatformTaskLimitDelayedWatcherHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_reattach_with_superswarm')) {
+      res.end(buildFollowUpMcpReattachScenarioHtml('with_superswarm'));
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_reattach_without_superswarm')) {
+      res.end(buildFollowUpMcpReattachScenarioHtml('without_superswarm'));
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_reattach_no_menu_legacy')) {
+      res.end(buildFollowUpMcpReattachScenarioHtml('no_menu_legacy'));
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_tooltip_blocking_editor')) {
+      res.end(buildTooltipOverlayBlockingEditorHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_reattach_classic_ql_filter')) {
+      res.end(buildClassicAngularQuillFilterReattachHtml());
       return;
     }
     if (req.url && req.url.startsWith('/speed/')) {
@@ -2708,6 +3025,184 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       await watcherLimitDriver.closeAllPages().catch(() => {});
     }
     assert.equal((await listPageTargets()).length, 1, '8P-3 观察器兜底验证完必须 0 残留页');
+
+    //    8Q) 真实 Chrome 158 V2.2.3 follow_up `@Superswarm Mcp` 自动热重挂与安全降级（正反例全覆 + 0 残留）：
+    //        8Q-1 正例：侧边栏混淆陷阱 + 多扩展菜单（Gmail/Drive/Workspace/Helper/Superswarm Mcp），
+    //             必须严格精确点选 `button[role="menuitem"]` 中的 `Superswarm Mcp`（零误点其他扩展），
+    //             核实 Lexical `<strong data-lexical-text="true">@Superswarm Mcp</strong>` 结构化实体 + 原正文完整发送！
+    reattachWrongExtClicks.length = 0;
+    reattachSubmissions.length = 0;
+    const reattachDriver = new GeminiDriver({
+      config: { ...config, followUpMcpReattachMenuWaitMs: 1200 },
+      chromePool: pool,
+      eventLogger,
+    });
+    try {
+      const followUpBodyOk = '请调用 heartbeat_task 确认连接器恢复，并将定稿写入 outbox 后 complete_task 交卷。';
+      const q1Res = await reattachDriver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_smoke_reattach_ok',
+        leaseGeneration: 1,
+        messageSeq: 2,
+        actionKind: ACTION_KINDS.FOLLOW_UP,
+        chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_reattach_with_superswarm`,
+        prompt: followUpBodyOk,
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(q1Res.sent, true);
+      assert.equal(q1Res.mcpReattach?.reattached, true, `8Q-1 必须热重挂成功，实测=${JSON.stringify(q1Res.mcpReattach)}`);
+      assert.equal(q1Res.mcpReattach?.reason, 'ok');
+      assert.equal(q1Res.mcpReattach?.entityTag, 'strong');
+      assert.equal(q1Res.mcpReattach?.matchedItemText, 'Superswarm Mcp');
+      assert.deepEqual(reattachWrongExtClicks, [], '8Q-1 绝不可误点侧边栏或 Gmail/Drive/Workspace/Helper 等其他扩展');
+      const sub1 = reattachSubmissions.find((s) => s.variant === 'with_superswarm');
+      assert.ok(sub1, '8Q-1 必须捕获到提交报文');
+      assert.equal(sub1.hasStrongEntity, true, '8Q-1 编辑器必须保留 Lexical <strong> 结构化实体');
+      assert.equal(sub1.strongText, '@Superswarm Mcp');
+      assert.equal(sub1.fullText, `@Superswarm Mcp ${followUpBodyOk}`, '8Q-1 必须完整保留 @Superswarm Mcp 实体 + 空格 + 原正文');
+      assert.equal(sub1.menuStillOpen, false);
+      assert.equal(await reattachDriver.releasePage('task_smoke_reattach_ok'), true);
+      assert.equal((await listPageTargets()).length, 1, '8Q-1 验证完必须 0 残留页');
+
+      //        8Q-2 反例 A：弹出多扩展菜单但不含精确 `Superswarm Mcp`（含 Gmail/Drive/Workspace/Helper）->
+      //             零误点其他扩展、按 Escape 关菜单、退格清干净残留 `@` 并无损降级纯文本完整发送！
+      const followUpBodyNoItem = '无精确匹配项时应安全降级并完整发出纯文本正文。';
+      const q2Res = await reattachDriver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_smoke_reattach_no_item',
+        leaseGeneration: 1,
+        messageSeq: 3,
+        actionKind: ACTION_KINDS.FOLLOW_UP,
+        chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_reattach_without_superswarm`,
+        prompt: followUpBodyNoItem,
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(q2Res.sent, true, '8Q-2 降级绝不可阻断正常续聊');
+      assert.equal(q2Res.mcpReattach?.reattached, false);
+      assert.equal(q2Res.mcpReattach?.reason, 'menu_item_not_found');
+      assert.deepEqual(reattachWrongExtClicks, [], '8Q-2 找不到精确项时绝不可误点任何其他扩展');
+      const sub2 = reattachSubmissions.find((s) => s.variant === 'without_superswarm');
+      assert.ok(sub2, '8Q-2 必须捕获到降级提交报文');
+      assert.equal(sub2.hasStrongEntity, false);
+      assert.equal(sub2.menuStillOpen, false, '8Q-2 降级后必须关闭残留菜单');
+      assert.equal(sub2.fullText, followUpBodyNoItem, '8Q-2 必须彻底清理残留 @ 并原样发出纯文本正文');
+      assert.equal(sub2.fullText.startsWith('@'), false);
+      assert.equal(await reattachDriver.releasePage('task_smoke_reattach_no_item'), true);
+      assert.equal((await listPageTargets()).length, 1, '8Q-2 验证完必须 0 残留页');
+
+      //        8Q-3 反例 B：老 DOM 键入 `@` 无菜单弹出 -> 短超时安全退格清除 `@` 并无损降级发送 + 审计落盘！
+      const followUpBodyLegacy = '老版界面无关联应用菜单也必须无损降级续发。';
+      const q3Res = await reattachDriver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_smoke_reattach_legacy',
+        leaseGeneration: 1,
+        messageSeq: 4,
+        actionKind: ACTION_KINDS.FOLLOW_UP,
+        chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_reattach_no_menu_legacy`,
+        prompt: followUpBodyLegacy,
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(q3Res.sent, true);
+      assert.equal(q3Res.mcpReattach?.reattached, false);
+      assert.equal(q3Res.mcpReattach?.reason, 'menu_not_opened');
+      const sub3 = reattachSubmissions.find((s) => s.variant === 'no_menu_legacy');
+      assert.ok(sub3, '8Q-3 必须捕获到老 DOM 降级提交报文');
+      assert.equal(sub3.hasStrongEntity, false);
+      assert.equal(sub3.fullText, followUpBodyLegacy, '8Q-3 老 DOM 必须清除残留 @ 并原样发出纯文本正文');
+      assert.equal(await reattachDriver.releasePage('task_smoke_reattach_legacy'), true);
+
+      // 核查审计日志精确落盘 3 条 follow_up_mcp_reattached
+      const qEvents = fs.readFileSync(config.paths.eventLogPath, 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l))
+        .filter((e) => e.event_type === 'follow_up_mcp_reattached' && String(e.details?.task_id || '').startsWith('task_smoke_reattach_'));
+      assert.equal(qEvents.length, 3, `8Q 必须落盘 3 条 follow_up_mcp_reattached 审计事件，实测=${qEvents.length}`);
+      assert.equal(qEvents.find((e) => e.details.task_id === 'task_smoke_reattach_ok')?.details.reattached, true);
+      assert.equal(qEvents.find((e) => e.details.task_id === 'task_smoke_reattach_no_item')?.details.reason, 'menu_item_not_found');
+      assert.equal(qEvents.find((e) => e.details.task_id === 'task_smoke_reattach_legacy')?.details.reason, 'menu_not_opened');
+    } finally {
+      await reattachDriver.closeAllPages().catch(() => {});
+    }
+    assert.equal((await listPageTargets()).length, 1, '8Q 全套验证完必须 0 残留页');
+
+    //        8Q-4 真实 Chrome 158 复刻附件文件名 Material Tooltip (.mat-mdc-tooltip-surface) 死盖输入框中心：
+    //             fillPrompt 必须不卡满 5000ms 超时，安全绕开/focus 聚焦并完整写入正文，0 残留页！
+    const tipOpened = await uploadAdapter.openPage({
+      slotId: 'smoke-1',
+      cdpPort: uploadBrowserInfo.cdpPort,
+      wsEndpoint: uploadBrowserInfo.wsEndpoint,
+      url: `http://127.0.0.1:${htmlPort}/app/thread_tooltip_blocking_editor`,
+      taskId: 'task_smoke_tooltip_blocking_editor',
+      readonly: false,
+      skipComposerWait: false,
+    });
+    try {
+      const tipPrompt = 'tooltip 遮挡输入框时绝不可卡死超时';
+      const tTipStart = Date.now();
+      await uploadAdapter.fillPrompt(tipOpened.page, tipPrompt);
+      const tTipElapsed = Date.now() - tTipStart;
+      const tipEditorText = await tipOpened.page.evaluate(() => (document.getElementById('composer')?.innerText || '').trim());
+      assert.equal(tipEditorText, tipPrompt, '8Q-4 被 mat-mdc-tooltip-surface 盖住输入框时仍须完整写入正文');
+      assert.ok(tTipElapsed < 3000, `8Q-4 移鼠+focus 兜底应秒级完成而非卡满超时，实测=${tTipElapsed}ms`);
+    } finally {
+      await uploadAdapter.closePage(tipOpened.page, tipOpened.browser);
+    }
+    assert.equal((await listPageTargets()).length, 1, '8Q-4 验证完必须 0 残留页');
+
+    //        8Q-5 真实 Chrome 158 复刻老 Angular Quill（gemini-2）裸 `@` 截断前 5 关联应用 + 5 样式（不含 Superswarm Mcp）
+    //             -> 自动追打 `Super` 精准滤出唯一项 `Superswarm Mcp`（0 误点前 10 项）-> 插入 Quill `inline-chip` 实体并带完整原正文发出！
+    reattachWrongExtClicks.length = 0;
+    const qlReattachDriver = new GeminiDriver({
+      config: { ...config, followUpMcpReattachMenuWaitMs: 1200 },
+      chromePool: pool,
+      eventLogger,
+    });
+    try {
+      const qlPrompt = '老版 Quill 追打 Super 过滤热重挂后请立刻调用 complete_task 交卷。';
+      const q5Res = await qlReattachDriver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_smoke_reattach_ql_filter',
+        leaseGeneration: 1,
+        messageSeq: 5,
+        actionKind: ACTION_KINDS.FOLLOW_UP,
+        chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_reattach_classic_ql_filter`,
+        prompt: qlPrompt,
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(q5Res.sent, true);
+      assert.equal(q5Res.mcpReattach?.reattached, true, `8Q-5 老 Angular 过滤热重挂必须成功，实测=${JSON.stringify(q5Res.mcpReattach)}`);
+      assert.equal(q5Res.mcpReattach?.reason, 'ok');
+      assert.equal(q5Res.mcpReattach?.filterApplied, true, '8Q-5 必须记录触发了 @Super 过滤路径');
+      assert.equal(q5Res.mcpReattach?.entityTag, 'inline-chip');
+      assert.deepEqual(reattachWrongExtClicks, [], '8Q-5 绝不可误点截断前 10 项中的任何其他扩展');
+      const sub5 = reattachSubmissions.find((s) => s.variant === 'classic_ql_super_filter');
+      assert.ok(sub5, '8Q-5 必须捕获老 Angular Quill 提交报文');
+      assert.equal(sub5.hasInlineChip, true);
+      assert.equal(sub5.chipRawText, '@Superswarm Mcp');
+      assert.equal(sub5.hasAtMentionPill, true);
+      assert.equal(sub5.docChipTitle, 'Superswarm Mcp');
+      assert.equal(sub5.menuStillOpen, false);
+      assert.equal(sub5.fullText, `Superswarm Mcp ${qlPrompt}`, '8Q-5 必须完整保留 Quill 芯片 + 空格 + 原正文');
+      assert.equal(await qlReattachDriver.releasePage('task_smoke_reattach_ql_filter'), true);
+
+      const q5Evt = fs.readFileSync(config.paths.eventLogPath, 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l))
+        .find((e) => e.event_type === 'follow_up_mcp_reattached' && e.details?.task_id === 'task_smoke_reattach_ql_filter');
+      assert.ok(q5Evt, '8Q-5 必须落盘 follow_up_mcp_reattached 审计事件');
+      assert.equal(q5Evt.details.reattached, true);
+      assert.equal(q5Evt.details.filter_applied, true);
+      assert.equal(q5Evt.details.entity_tag, 'inline-chip');
+    } finally {
+      await qlReattachDriver.closeAllPages().catch(() => {});
+    }
+    assert.equal((await listPageTargets()).length, 1, '8Q-5 验证完必须 0 残留页');
 
     // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：
     //    9A) 正常匀速流 + 折叠思考头（过滤 Unicode 省略号与图标占位防假 0ms 首字）+ 正文精确剔除按钮/sr-only/状态栏/工具栏杂字 -> sample_quality="ok" 且 0 残留页；

@@ -69,20 +69,24 @@ import {
   DomVerificationError,
   evaluateApprovalCards,
   extractSuperswarmMcpToolName,
+  findSuperswarmMcpMentionCandidate,
   FollowUpApprovalInterceptError,
   GeminiDriver,
   hasValidSandboxCwd,
   isAllowedSandboxCwdPath,
+  isExactSuperswarmMcpMentionLabel,
   isRelevantApprovalPostRequest,
   isSpecificChatUrl,
   isTaskOnboardingDialog,
   matchBlacklistHardGuard,
+  normalizeMcpMentionLabel,
   normalizeModelLabel,
   PageGeneratingBusyError,
   partitionUploadFilesByType,
   PlatformTaskLimitError,
   selectFileUploadPlan,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
+  verifyLexicalMcpMentionEntity,
   verifySelectedModeAndModel,
 } from '../src/browser/gemini-driver.mjs';
 import {
@@ -5794,5 +5798,242 @@ test('平台 15 并发硬上限秒检速败：分类器正反例、零 UNKNOWN_N
   } finally {
     await gw.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.3 follow_up @Superswarm Mcp 精确匹配、结构化实体核实、防误点与审计事件全链路回归', async () => {
+  // 1. 纯函数精确/规范化匹配：严守只命中 Superswarm Mcp，绝不误点 Gmail/Drive/Workspace/衍生变体或父容器
+  assert.equal(normalizeMcpMentionLabel('  @Superswarm   MCP \u00a0'), 'superswarm mcp');
+  assert.equal(isExactSuperswarmMcpMentionLabel('Superswarm Mcp'), true);
+  assert.equal(isExactSuperswarmMcpMentionLabel('  @Superswarm   MCP '), true);
+  assert.equal(isExactSuperswarmMcpMentionLabel('SuperswarmMcp'), true);
+
+  for (const bad of [
+    '',
+    'Gmail',
+    'Google Drive',
+    'Google 云端硬盘',
+    'Google Workspace',
+    'Google Keep',
+    'Google Docs',
+    'Superswarm Mcp Helper',
+    'Superswarm Mcp 2',
+    'Superswarm Mcp library 查看所有关联应用',
+    '关联应用 Superswarm Mcp',
+    'Gmail Superswarm Mcp',
+  ]) {
+    assert.equal(isExactSuperswarmMcpMentionLabel(bad), false, `绝不可误匹配: ${bad}`);
+  }
+
+  // 2. 候选项筛选优先级：button[role="menuitem"] 优先，严格忽略禁用项、不可见项、非菜单角色与其他扩展
+  const picked = findSuperswarmMcpMentionCandidate([
+    { domIndex: 0, tag: 'button', role: 'menuitem', disabled: false, visible: true, rawText: 'Gmail', cleanText: 'Gmail' },
+    { domIndex: 1, tag: 'button', role: 'menuitem', disabled: false, visible: true, rawText: 'Google Drive', cleanText: 'Google Drive' },
+    { domIndex: 2, tag: 'button', role: 'menuitem', disabled: false, visible: true, rawText: 'Google Workspace', cleanText: 'Google Workspace' },
+    { domIndex: 3, tag: 'button', role: 'menuitem', disabled: true, visible: true, rawText: 'Superswarm Mcp', cleanText: 'Superswarm Mcp' },
+    { domIndex: 4, tag: 'div', role: 'option', disabled: false, visible: true, rawText: 'Superswarm Mcp', cleanText: 'Superswarm Mcp' },
+    { domIndex: 5, tag: 'button', role: 'menuitem', disabled: false, visible: true, rawText: 'icon Superswarm Mcp', cleanText: 'Superswarm Mcp' },
+    { domIndex: 6, tag: 'div', role: 'menuitem', disabled: false, visible: true, rawText: 'Superswarm Mcp Helper', cleanText: 'Superswarm Mcp Helper' },
+  ]);
+  assert.ok(picked);
+  assert.equal(picked.domIndex, 5, '必须优先精确选中可见非禁用的 button[role="menuitem"]');
+  assert.equal(picked.matchedLabel, 'Superswarm Mcp');
+
+  const noMatch = findSuperswarmMcpMentionCandidate([
+    { domIndex: 0, tag: 'button', role: 'menuitem', disabled: false, visible: true, rawText: 'Gmail', cleanText: 'Gmail' },
+    { domIndex: 1, tag: 'button', role: 'menuitem', disabled: false, visible: true, rawText: 'Google Drive', cleanText: 'Google Drive' },
+    { domIndex: 2, tag: 'button', role: 'menuitem', disabled: false, visible: true, rawText: 'Superswarm Mcp Helper', cleanText: 'Superswarm Mcp Helper' },
+  ]);
+  assert.equal(noMatch, null, '不含精确匹配项时必须返回 null，绝不误点其他扩展');
+
+  // 3. 结构化实体核实：双兼容 Island Lexical <strong> 与老 Angular Quill inline-chip/at-mention-chip，绝不把裸纯文本当成功
+  assert.deepEqual(
+    verifyLexicalMcpMentionEntity({
+      editorText: '@Superswarm Mcp ',
+      entities: [{ tag: 'strong', text: '@Superswarm Mcp', isLexicalText: true, isMentionAttr: false, contentEditable: null }],
+    }),
+    { verified: true, entityTag: 'strong', entityText: '@Superswarm Mcp' },
+  );
+  assert.deepEqual(
+    verifyLexicalMcpMentionEntity({
+      editorText: '\ufeffSuperswarm Mcp\ufeff ',
+      entities: [
+        { tag: 'span', text: '\ufeffSuperswarm Mcp\ufeff', isLexicalText: false, isMentionAttr: false, isAtMentionChip: false, chipRawText: '@Superswarm Mcp', docChipTitle: null, contentEditable: null },
+      ],
+    }),
+    { verified: true, entityTag: 'inline-chip', entityText: '@Superswarm Mcp' },
+  );
+  assert.deepEqual(
+    verifyLexicalMcpMentionEntity({
+      editorText: '\ufeffSuperswarm Mcp\ufeff ',
+      entities: [
+        { tag: 'span', text: 'Superswarm Mcp', isLexicalText: false, isMentionAttr: false, isAtMentionChip: true, chipRawText: null, docChipTitle: 'Superswarm Mcp', contentEditable: null },
+      ],
+    }),
+    { verified: true, entityTag: 'at-mention-chip', entityText: '@Superswarm Mcp' },
+  );
+  assert.equal(
+    verifyLexicalMcpMentionEntity({
+      editorText: '\ufeffGoogle Keep\ufeff ',
+      entities: [
+        { tag: 'span', text: 'Google Keep', isLexicalText: false, isMentionAttr: false, isAtMentionChip: true, chipRawText: '@Google Keep', docChipTitle: 'Google Keep', contentEditable: null },
+      ],
+    }).verified,
+    false,
+    '其他扩展的 Quill 芯片绝不可误判为 Superswarm Mcp 实体',
+  );
+  // 老 Angular 菜单内 aria-hidden 内容被剥空时，仍须凭 titleText/ariaLabel 严格精确匹配
+  const qlPicked = findSuperswarmMcpMentionCandidate([
+    { domIndex: 0, tag: 'button', role: 'menuitem', disabled: false, visible: true, rawText: 'Google Keep Create notes', cleanText: '', titleText: 'Google Keep', ariaLabel: 'Google Keep, Create notes' },
+    { domIndex: 1, tag: 'button', role: 'menuitem', disabled: false, visible: true, rawText: 'Superswarm Mcp', cleanText: '', titleText: 'Superswarm Mcp', ariaLabel: 'Superswarm Mcp' },
+  ]);
+  assert.ok(qlPicked);
+  assert.equal(qlPicked.domIndex, 1);
+  assert.equal(qlPicked.matchedLabel, 'Superswarm Mcp');
+  assert.equal(
+    verifyLexicalMcpMentionEntity({
+      editorText: '@Superswarm Mcp ',
+      entities: [{ tag: 'span', text: '@Superswarm Mcp', isLexicalText: false, isMentionAttr: false, contentEditable: null }],
+    }).verified,
+    false,
+    '无结构化标记的普通 span 绝不可误判为热重挂成功',
+  );
+  assert.equal(
+    verifyLexicalMcpMentionEntity({
+      editorText: 'Superswarm Mcp',
+      entities: [{ tag: 'strong', text: 'Superswarm Mcp', isLexicalText: true, isMentionAttr: false, contentEditable: null }],
+    }).verified,
+    false,
+    '缺少 @ 前缀的加粗词绝不可误判为关联应用实体',
+  );
+  assert.equal(
+    verifyLexicalMcpMentionEntity({
+      editorText: '@Gmail ',
+      entities: [{ tag: 'strong', text: '@Gmail', isLexicalText: true, isMentionAttr: false, contentEditable: null }],
+    }).verified,
+    false,
+  );
+
+  // 4. GeminiDriver.executeDispatch 链路：仅 follow_up 触发 reattachSuperswarmMcp 并落脱敏审计事件 follow_up_mcp_reattached
+  const tmpDir = makeTempDir('reattach-driver');
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpDir,
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19246, keep_warm: true }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const chromePool = {
+      ensureSlotBrowser: async () => ({ cdpPort: 19246, profileDir: tmpDir }),
+      markSlotActive: () => {},
+      pauseSlot: () => {},
+    };
+    const fillCalls = [];
+    let nextFillReturn = {
+      attempted: true,
+      reattached: true,
+      reason: 'ok',
+      matchedItemText: 'Superswarm Mcp',
+      menuItemCount: 7,
+      entityTag: 'strong',
+      elapsedMs: 320,
+    };
+    const mockAdapter = {
+      openPage: async (_cdpPort, url) => ({
+        browser: {},
+        page: { url: () => url, isClosed: () => false, close: async () => {} },
+      }),
+      closePage: async () => {},
+      inspectPage: async () => ({ url: 'https://gemini.google.com/app/thread_reattach_1', title: 'Gemini', bodyText: '' }),
+      detectGeneratingState: async () => ({ isGenerating: false, indicator: null }),
+      inspectApprovalCards: async () => ({ cards: [], allCardsCount: 0 }),
+      selectModeAndModel: async () => ({ observedMode: 'task', observedModel: '4_carbon' }),
+      fillPrompt: async (_page, prompt, options) => {
+        fillCalls.push({ prompt, options });
+        return options?.reattachSuperswarmMcp ? nextFillReturn : null;
+      },
+      clickSend: async () => ({ chatUrl: 'https://gemini.google.com/app/thread_reattach_1' }),
+      getUrl: async () => 'https://gemini.google.com/app/thread_reattach_1',
+    };
+    const driver = new GeminiDriver({
+      config: cfg,
+      chromePool,
+      pageAdapter: mockAdapter,
+      eventLogger,
+    });
+
+    // 4A) new_chat 绝不传 reattachSuperswarmMcp，也不发 follow_up_mcp_reattached
+    const ncRes = await driver.executeDispatch({
+      slotId: 'gemini-1',
+      taskId: 'task_reattach_nc',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      actionKind: ACTION_KINDS.NEW_CHAT,
+      mode: 'task',
+      model: '4_carbon',
+      prompt: '新建任务正文',
+      beforeClickSend: async () => ({ permitGranted: true }),
+    });
+    assert.equal(ncRes.sent, true);
+    assert.equal(fillCalls[0].options, undefined);
+    await driver.releasePage('task_reattach_nc');
+
+    // 4B) follow_up 正例热重挂
+    const fuOk = await driver.executeDispatch({
+      slotId: 'gemini-1',
+      taskId: 'task_reattach_fu_ok',
+      leaseGeneration: 1,
+      messageSeq: 2,
+      actionKind: ACTION_KINDS.FOLLOW_UP,
+      chatUrl: 'https://gemini.google.com/app/thread_reattach_1',
+      prompt: '请检查并交卷',
+      beforeClickSend: async () => ({ permitGranted: true }),
+    });
+    assert.equal(fuOk.sent, true);
+    assert.equal(fillCalls[1].options?.reattachSuperswarmMcp, true);
+    assert.equal(fuOk.mcpReattach?.reattached, true);
+    assert.equal(fuOk.mcpReattach?.reason, 'ok');
+    await driver.releasePage('task_reattach_fu_ok');
+
+    // 4C) follow_up 降级反例（无精确菜单项）
+    nextFillReturn = {
+      attempted: true,
+      reattached: false,
+      reason: 'menu_item_not_found',
+      matchedItemText: null,
+      menuItemCount: 5,
+      entityTag: null,
+      elapsedMs: 520,
+    };
+    const fuDeg = await driver.executeDispatch({
+      slotId: 'gemini-1',
+      taskId: 'task_reattach_fu_deg',
+      leaseGeneration: 1,
+      messageSeq: 3,
+      actionKind: ACTION_KINDS.FOLLOW_UP,
+      chatUrl: 'https://gemini.google.com/app/thread_reattach_1',
+      prompt: '降级纯文本照常发送',
+      beforeClickSend: async () => ({ permitGranted: true }),
+    });
+    assert.equal(fuDeg.sent, true);
+    assert.equal(fuDeg.mcpReattach?.reattached, false);
+    assert.equal(fuDeg.mcpReattach?.reason, 'menu_item_not_found');
+    await driver.releasePage('task_reattach_fu_deg');
+
+    const evts = fs.readFileSync(cfg.paths.eventLogPath, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l))
+      .filter((e) => e.event_type === 'follow_up_mcp_reattached');
+    assert.equal(evts.length, 2, '仅 2 次 follow_up 应记录 follow_up_mcp_reattached，new_chat 不记');
+    assert.equal(evts[0].details.reattached, true);
+    assert.equal(evts[0].details.degraded, false);
+    assert.equal(evts[0].details.reason, 'ok');
+    assert.equal(evts[0].details.entity_tag, 'strong');
+    assert.equal(evts[1].details.reattached, false);
+    assert.equal(evts[1].details.degraded, true);
+    assert.equal(evts[1].details.reason, 'menu_item_not_found');
+    assert.equal(JSON.stringify(evts).includes('thread_reattach_1'), false, '审计事件绝不可泄露 chat_url');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
