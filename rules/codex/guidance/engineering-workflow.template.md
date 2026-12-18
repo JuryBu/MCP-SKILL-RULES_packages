@@ -130,6 +130,8 @@
 
 持续工程在派工或启动长命令前核实本对话的防断续接（干活之前挂上，结束之前拿掉）。核对能回到原对话、查原任务和恢复执行的实际入口，复用仍有效的本任务订阅，不为补新选项重建存量订阅。能列出 `communication_events` 或读列表只说明入口可见或可读；当前连接获准向本对话写入时才订阅。
 
+本机后台 CLI、Sandbox 或 Agent 长任务优先按 `communication-bridges.md`「事件订阅与外部通知」先挂完工提醒，读回过滤条件后再启动。防断定时负责续接，完工提醒只盯指定任务；已在跑的先查原单，补挂后再核一次状态，别漏掉这段空当里的结果。
+
 用真实 `caller` 调 `communication_events(action="subscribe")`，填本任务专属 `alias`，`provider="timer"`，`delivery_policy="when_idle"`，`misfire_policy="skip"`。为兼容旧入口，`targets` 显式只填本对话。支持退订撤待发的核心（含 Rust `366c547`）用：
 
 ```json

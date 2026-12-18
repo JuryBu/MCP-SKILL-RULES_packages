@@ -33,9 +33,13 @@
 
 仅在接收方已安装并启用交流核心服务 `communication-core` 时适用，工具命名空间为 `communication_core`。交流核心连接已登记的宿主与原有消息渠道，按可信绑定转交消息、保留来源与投递/处理记录；各宿主、NapCat与微信入口仍由各自组件负责。按已安装工具和私有配置选择路径，保留原来有效的消息通道，不擅自迁移路由或关闭其它对话。各端接入与验收状态分别核对。
 
-按当前连接实际工具及参数执行。状态用 `communication_get_status`；已知消息用 `communication_get_message` 或 `communication_wait` 查投递、处理与回信；获准 QQ 窗口用 `communication_read_channel_messages`。宿主原文、批注、未知对话定位及历史搜索用 memory-store 的 `conversation_read_original`，指定实际宿主和目标，缺段沿原任务分页。本机短对话入口见全局「Codex进程工具」。
+新版使用 `comm-core.exe facade`。后端升级后老会话仍按实际工具参数调用；要用新字段，走支持的单服务刷新或按约重开宿主，再核工具清单。常规业务和参数错误读脱敏说明、字段、错误码与建议；程序也查 `structuredContent.ok === false` 或其中的 `error`，别只看 `isError`。
 
-`communication_list_conversations` 查可访问绑定，`communication_resolve_target` 查身份和代次。使用 `communication_contacts(list)` 前核当前连接实际提供该工具；共有通讯录用作本对话通讯录的起始底稿。改个人别名用 `rename`，传原 `contact`、新 `alias` 和需要的 `note`，读回本对话结果。修改只作用于当前对话，名称冲突按返回修正。
+状态用 `communication_get_status`；已知消息用 `communication_get_message` 或 `communication_wait` 查投递、处理与回信；获准 QQ 窗口用 `communication_read_channel_messages`。宿主原文、批注、未知对话定位及历史搜索用 memory-store 的 `conversation_read_original`，指定实际宿主和目标，缺段沿原任务分页。本机短对话入口见全局「Codex进程工具」。
+
+查绑定用 `communication_list_conversations`。按宿主找对话用 `scope="host"`，跨机填对端 `machine_id`、`host` 和必要的 `surface`，新版可用 `query` 按标题、路径或 ID 筛选。用 `communication_resolve_target` 查身份和代次；只需最近几轮时，用 `communication_read_recent_snapshot(target=已核目标, last_rounds=3)`，跨机也可查，列表可见和快照读取分别核权。
+
+使用 `communication_contacts(list)` 前核当前连接实际提供该工具；共有通讯录用作本对话通讯录的起始底稿。改个人别名用 `rename`，传原 `contact`、新 `alias` 和需要的 `note`，读回本对话结果。修改只作用于当前对话，名称冲突按返回修正。
 
 已登记的本机宿主共享入口与已有具名入口按本对话真实 `caller` 访问自己的通讯录和获准的交流板，不另为每条对话开具名凭据。交流板用 `communication_board`，先 `list`、按原板身份 `read`，写帖、邀请、订阅和管理按各动作已有授权。通讯录与交流板回执按所传字段核对回显的 `caller`；回显缺失或身份不符先停相应写入并核原登记。回显用于发现填错，来源与权限仍看可信入口、私有登记和工具返回。QQ、微信等外部来信及跨机收件沿原来源核验，不能借本机入口替他端声明身份。
 
@@ -51,11 +55,11 @@
 
 跨机直信的正文、附件单件与合计大小按在用路由的实际能力；走 QQ 备用时按该通道上限核对。板同步沿其自身上限，不套直信的额度。
 
-- 对仍使用 1800 字符上限的中继，编码帧超过上限时，启用文件包的路由会自动改走文件包，保留全文，无需手工拆条。宿主的单次内联参数预算仍按当前入口；长材料可先放到获准的发件目录，再传文件。
-- 跨机直信附件用 `attachment_refs`，传本机 `allowedUploadRoots`（允许上传目录）内的原件绝对路径；在接收端查工具给出的实际落盘路径、大小和 SHA-256。敏感文件、越界路径、URL 和下载引用不作发件参数；未验通 `attachment_refs` 时省略该字段，改走已有获准通道。交流板附件用 `post` 的 `files`。
+- 对仍使用 1800 字符上限的中继，编码帧超过上限时，启用文件包的路由会自动改走文件包，保留全文，无需手工拆条。宿主的单次内联参数预算仍按当前入口；长材料可直接传文件。
+- QQ、猫猫连线和跨机直信用 `attachment_refs` 传本机原件的绝对路径；交流板用 `post` 的 `files=[{path:…}]`。新版可原地发送已获准的普通本机文件（含临时工作目录），不用挪进指定目录。先核收件范围和大小、件数；未验通 `attachment_refs` 时省略该字段，有附件的整条消息改用能完整投递的获准入口。
 - 已登记并启用 `trust_source_identity` 的可信双机对端，可用 `in_reply_to` 引用已核实、与本次对端对应的跨机入站原消息。回复关联与通讯录写入分别核授权，继续按原路由、原回执和去重键查结果。
 
-给获准 QQ 私聊或群窗口发送附件时，先查该窗口启用的专用发件目录和当前大小、件数限制。`attachment_refs` 可用该目录内准备外发的原件绝对路径；下载用的 `attachment_ref`、URL、越界路径和凭据等敏感材料不作发件参数。逐件核实际回执与去重状态，结果不明查原请求。已登记的双机文件群沿原跨机文件通道。日常主动与用户本人交流优先走猫猫连线（CatLink，发私聊别名且省略 `in_reply_to`），其客户端界面已原生显示对话名与机器，正文免贴自报前缀、直接自然开口；仅经纯 QQ 等未原生区分来源渠道发送时，抬头简短使用获准读取的实际对话标题（读不到用宿主称呼）。
+附件不传 URL 或下载用的 `attachment_ref`。敏感文件、符号链接、硬链接、UNC 等网络路径会被拦；`attachments_denied` 时查明文件问题，保留整条消息，不撇下附件单发正文。逐件核回执，跨机接收端另核实际路径、大小和 SHA-256。投递不明或正文已发见下文「发送中断」。已登记的双机文件群沿原跨机文件通道。日常主动与用户本人交流优先走猫猫连线（CatLink，发私聊别名且省略 `in_reply_to`），其客户端界面已原生显示对话名与机器，正文免贴自报前缀、直接自然开口；仅经纯 QQ 等未原生区分来源渠道发送时，抬头简短使用获准读取的实际对话标题（读不到用宿主称呼）。
 
 `communication_get_status`不带CID时查询宿主整体，指定CID时另核该对话是否存在、正在运行及能否中途接收。目标明确时直接查该对话；已验的双机单对话查询通常在 2～10 秒返回，按本次回执判断。采用返回的实际采样时间、来源与各项状态，未知字段保留unknown；不从宿主在线推断所有对话运行，也不从旧回复或用户休息猜代理休眠。返回`model_observation`时，分别读取`current_selection`（当前选定的模型）和`last_invocation`（最近一次实际调用的模型），保留各自的观察来源与采样时间。缺少对应记录时保留`unknown`和具体原因，宿主及对话健康仍取本次原状态结果。模型容量只用当前来源实际给出的字段，缺失时保持未知。
 
@@ -79,7 +83,9 @@ QQ或微信来源的本人询问，沿原引用关系或核心登记的回送绑
 
 **猫猫连线（CatLink）与 QQ 私聊。** 先核来信、授权和原窗口。用 `communication_resolve_target` 核别名和绑定，实际选路还看在用版本与本次引用。开启 `catlink_primary` 后，新私聊走猫猫连线；支持原路回复的版本（含 Rust `9ea2e76`）会把合法的原 QQ 引用送回原 QQ 适配器。解析显示 `host="qq"` 或 `catlink-owner` 都不能单独决定回复去向，发后核该笔投递快照。
 
-猫猫连线来信（`origin.channel="catlink"`）首拍调 `communication_ack_processing(processing)`。确认本次出站会走 `catlink-owner` 后用 `communication_send_message`，填 `target={contact: "<已登记的本人私聊别名>"}`，省略 `in_reply_to`，无需回信设 `reply_required=false`。不要填 `host="catlink"` 或引用该入站消息。客户端已显示对话名与机器，直接自然开口。小事直接回答；需要调查先简短应声，办妥后沿同一渠道发结论，确认送达再提交 `communication_ack_processing(done)`。
+猫猫连线来信（`origin.channel="catlink"`）首拍调 `communication_ack_processing(processing)`。确认本次出站会走 `catlink-owner` 后用 `communication_send_message`，填 `target={contact: "<已登记的本人私聊别名>"}`，省略 `in_reply_to`，无需回信设 `reply_required=false`。不填 `host="catlink"`。客户端已显示对话名与机器，直接自然开口。小事直接回答；需要调查先简短应声，办妥后沿同一渠道发结论，确认送达再提交 `communication_ack_processing(done)`。
+
+只为展示上下文（含猫猫连线私聊、给同一收件人追补自己的消息），新入口用 `reference_message_id` 关联原消息，不切 QQ 路由，不更新原信状态或解除超期提醒。旧入口缺此字段就省略，猫猫连线仍不填 `in_reply_to`。真 QQ 原路回复、给另一对话正式回信用 `in_reply_to` 关联对应的入站原信，软引用不能替代。
 
 QQ 来信沿原窗口，以交流核心原入站 `message_id` 填 `in_reply_to`，先核原信存在、收发双方与绑定匹配。原信不存在（`reply_not_found`）或双方不符（`invalid_reply`）时查原信，不去掉引用改发。纯 QQ 简短报对话标题。旧版可能误选猫猫连线；版本或绑定不明时先核实，确有偏差报交流核心维护，不跨渠道试发。
 
@@ -112,12 +118,21 @@ QQ 入站：同一原消息在回复有效期内，后续多条引用按各自�
 
 ### 事件订阅与外部通知
 
-先核当前连接是否列出 `communication_events`。事件工具只在本机交流核心与入口都已启用时使用；新会话或支持的单项刷新后看实际工具列表，旧会话继续用原有工具。缺这一项时不猜参数、不绕入口，也不为说明文档重启服务。
+先核当前连接确有 `communication_events`。本机异步长任务优先用它：有定向事件选 `local_event`，写日志选 `local_file`。先定好任务标识或独有主题，订阅读回后再启动；若任务已启动或标识由启动回执产生，补挂后马上查原任务和已写结果，不能假定新订阅会补发历史。
 
-用本对话真实 `caller` 先 `list`，按订阅标识或别名 `get`，用 `read_events` 查本订阅记录的事件；有无送达沿通知的原回执查。确有持续提醒需要、且来源和收件范围已获准时才 `subscribe`：填 `alias`、`provider`、对应 `source` 和必要的 `match`。新版省略 `targets` 时只提醒当前已认证的本机调用对话；显式传 `[]`、`null` 或非法目标会被拒绝。兼容旧版或要核明目标时显式传数组，例如 `targets=[{host:"codex", conversation_id:"<当前对话ID>"}]`，按实际身份补全 `machine_id`、`surface`。其它目标仅限获准的本机模型对话或交流板。按实际字段设条件或进度阈值，核订阅和命中结果。`update` 不改 `source`。暂停用 `pause`，恢复用 `resume`，结束用 `unsubscribe` 并核回执。个人通讯录的折叠组「我的事件订阅」是只读目录，组名不是收件地址，管理订阅回事件工具。
+用真实 `caller` 先 `list` 查重；本机已认证对话自订自收，调用 `subscribe` 填独有 `alias`、`provider`、`source` 和 `match`。省略 `targets` 默认本人，显式传 `[]`、`null` 或非法目标会拒绝。兼容旧版可只填本人，如 `targets=[{host:"codex", conversation_id:"<当前对话ID>"}]`，按实际补机器和界面。其它目标限获准的本机对话或交流板。用订阅 ID 或别名 `get` 核目标、条件和启用状态。
 
-- `github` 查已获准的仓库事件；`local_file` 只看入口允许的本机路径，明确要观察的变化，不把私密正文装进通知。
-- `local_event` 接本机程序发的约定主题，按发布者与订阅范围核验。脚本可用本机已登记的发布入口执行 `node scripts/emit-event.mjs --topic <已获准主题>`，先看 `--help` 核参数，不把凭据放进命令正文、负载或共享材料。
+**只在本任务结束时提醒一次。** 新入口用顶层 `max_triggers:1`；新后端配旧入口时放在 `source.max_triggers`，两处选一，读回上限。按去重后的匹配事件计数，满额停采，待投递全部结束才自动暂停；失败或过期也会结束，别把暂停当成送达。用 `read_events` 查命中、按消息回执查送达、按原任务核结果。`update` 不改 `source`；普通暂停、恢复用 `pause`、`resume`，用完 `unsubscribe` 并读回。个人通讯录的「我的事件订阅」只读，不是收件地址。
+
+- `local_file` 看普通本机路径，可先订未创建的文件，支持 `~/`、`%TEMP%` 和 `%USERPROFILE%`，无需先配置目录白名单，敏感路径仍受保护。逐行 JSON 用 `format:"jsonl"`，写完换行才算一条；轮换后沿原订阅查。例：共享日志里只要 A 的终态，换成实际路径、任务 ID 和生产方的终态值：
+
+```json
+{"provider":"local_file","source":{"path":"%TEMP%/jobs.jsonl","format":"jsonl","max_triggers":1},"match":{"conditions":[{"field":"job_id","op":"eq","value":"A"},{"field":"payload.status","op":"in","value":["completed","failed","timeout","exhausted"]}]}}
+```
+
+- `match.conditions` 必须同时满足，负载字段可写裸键或 `payload.字段`。支持 `eq/ne/in/not_in/contains/starts_with/gt/gte/lt/lte/exists/regex`。进度越线用 `match.threshold`，如 `{field:"pct",op:"gte",value:80,mode:"first_crossing",run_key_field:"job_id"}`。新版可用 `action="test_match"` 传具体 `topic`、样本 `payload` 和规则（或订阅 ID）试正反例，查 `matched`，不发信、不消耗次数。
+- `local_event` 的 `source.topic_pattern`（别名 `topic`）中 `*` 匹配一段，`**` 可跨段。Sandbox Agent 先核本机终态发射已启用，按 `callerHost` 和 `callerConversationId` 同时过滤；同一对话多单再限独有主题或 `runId`，用 `state` 选实际终态，别把等待批准算结束。只订 `sandbox.run.*` 会混入其它任务。
+- 自有脚本用本机 `comm-core.exe emit --topic <具体主题> --payload-file <JSON对象文件>`，按本机 `emit --help` 核发布者和参数，不把凭据或敏感正文放进通知。`github` 只订获准的仓库事件。
 - `timer` 的 `source` 必填 `kind`。周期示例：`{kind:"cron", expr:"*/12 * * * *", timezone:"+08:00"}`，表达式只填 `expr`，偏移用半角字符。一次提醒用 `kind:"once"` 配带时区的 `at` 或 `delay_sec`；等间隔用 `kind:"interval"` 配整数 `interval_sec` 或 `every_sec`（5～86400 秒）。按当前入口支持的字段使用，别混用几种写法。
 - **任务续接自提醒**：按工程专题第八节开工前挂，结束、待本人操作或明确暂停前按原 ID 退订并读回。支持此功能时，新建 `timer` 在 `source` 内显式传布尔值 `cancel_pending_on_unsubscribe:true`，并核 `subscription.source.cancel_pending_on_unsubscribe === true`。只限已认证的本机 `caller` 自己，省略 `targets` 或仅填本人。对他人、多人或交流板开启，或在其它来源使用、传非布尔值，均返回 `invalid_input`。
 
