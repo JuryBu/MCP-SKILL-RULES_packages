@@ -27,7 +27,24 @@ import { RelayRingStore } from "./ring-store.mjs";
 import { CloudNodeConnection } from "./node-connection.mjs";
 import { CloudPresenceTracker } from "./presence-tracker.mjs";
 
-const DEFAULT_SEND_TIMEOUT_MS = 1_500;
+const DEFAULT_SEND_TIMEOUT_MS = 3_500;
+const EPHEMERAL_CONTROL_DEFAULT_TTL_SEC = 300;
+const DETERMINISTIC_ENVELOPE_REJECT_CODES = new Set([
+  "ACCESS_PIN_REQUIRED",
+  "TOMBSTONED",
+  "NAMESPACE_FORBIDDEN",
+  "INVALID_SENDER_DEVICE_CERT",
+  "INVALID_ENVELOPE_CRYPTO_META",
+  "INVALID_ENVELOPE",
+  "QUOTA_EXCEEDED",
+  "GUEST_POOL_QUOTA_EXCEEDED",
+  "TENANT_KICKED",
+  "BLOCKED_BY_RECIPIENT",
+  "FRIEND_REMOVED",
+  "FORBIDDEN",
+  "EXPIRED",
+  "INVALID_TIMESTAMP",
+]);
 const DEFAULT_PING_INTERVAL_MS = 25_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
 const DEFAULT_RECONNECT_BASE_MS = 500;
@@ -1275,12 +1292,12 @@ export class CloudRelayPool extends EventEmitter {
       this.emit("domain_event", { nodeId, ...ev });
     });
 
-    conn.on("disconnected", () => {
+    conn.on("disconnected", (info) => {
       if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       entry.failures += 1;
       entry.lastFailureAtMs = Date.now();
       this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
-      this.emit("node_disconnected", { nodeId });
+      this.emit("node_disconnected", { nodeId, reason: info?.reason ?? null });
       this.#scheduleReconnect(nodeId, entry);
     });
   }
@@ -1513,7 +1530,7 @@ export class CloudRelayPool extends EventEmitter {
     dedupeKey = makeId("dedupe"),
     externalEventId = null,
     createdAtMs = Date.now(),
-    ttlSec = 604_800,
+    ttlSec = undefined,
     ephemeral = false,
     compression = "auto",
     accessToken = undefined,
@@ -1541,6 +1558,18 @@ export class CloudRelayPool extends EventEmitter {
       defaultCompression: this.#defaultCompression,
     });
 
+    const isEphemeralControl =
+      Boolean(ephemeral) ||
+      originKind === ORIGIN_KINDS.SYSTEM_CONTROL ||
+      targetEntity === "L_catlink_rpc" ||
+      (typeof targetEntity === "string" && targetEntity.startsWith("L_catlink_rpc:"));
+    const resolvedTtlSec =
+      ttlSec !== undefined && ttlSec !== null
+        ? Number(ttlSec)
+        : isEphemeralControl
+          ? EPHEMERAL_CONTROL_DEFAULT_TTL_SEC
+          : 604_800;
+
     const resolvedAccessToken = accessToken ?? this.#accessTokens[targetEntity];
     const envelope = {
       msg_id: msgId,
@@ -1551,7 +1580,7 @@ export class CloudRelayPool extends EventEmitter {
       origin_kind: originKind,
       external_event_id: externalEventId,
       created_at_ms: createdAtMs,
-      ttl_sec: ttlSec,
+      ttl_sec: resolvedTtlSec,
       compression: encrypted.compression,
       nonce_hex: encrypted.nonce_hex,
       ciphertext_b64: encrypted.ciphertext_b64,
@@ -1663,8 +1692,15 @@ export class CloudRelayPool extends EventEmitter {
         const aggErrors = Array.isArray(aggErr?.errors) ? aggErr.errors : [];
         const pinErr = aggErrors.find((e) => e?.err?.code === "ACCESS_PIN_REQUIRED");
         if (pinErr) {
-          this.#ringStore.deleteEnvelope(msgId);
+          if (!skipRingStore) this.#ringStore.deleteEnvelope(msgId);
           throw pinErr.err;
+        }
+        if (
+          aggErrors.length > 0 &&
+          aggErrors.every((e) => DETERMINISTIC_ENVELOPE_REJECT_CODES.has(e?.err?.code))
+        ) {
+          if (!skipRingStore) this.#ringStore.deleteEnvelope(msgId);
+          throw aggErrors[0].err;
         }
         throw createRelayError(
           "ALL_CLOUD_NODES_FAILED",
@@ -1675,6 +1711,7 @@ export class CloudRelayPool extends EventEmitter {
     }
 
     const errors = [];
+    let firstDeterministicErr = null;
     for (const candidate of ranked) {
       signal?.throwIfAborted();
       try {
@@ -1691,12 +1728,24 @@ export class CloudRelayPool extends EventEmitter {
       } catch (wrapped) {
         const err = wrapped?.err ?? wrapped;
         errors.push({ nodeId: candidate.nodeId, code: err.code, message: err.message });
+        if (!firstDeterministicErr && DETERMINISTIC_ENVELOPE_REJECT_CODES.has(err.code)) {
+          firstDeterministicErr = err;
+        }
         // Fail fast on deterministic access/auth rejection and evict unauthorized local copy.
         if (err.code === "ACCESS_PIN_REQUIRED") {
-          this.#ringStore.deleteEnvelope(msgId);
+          if (!skipRingStore) this.#ringStore.deleteEnvelope(msgId);
           throw err;
         }
       }
+    }
+
+    if (
+      firstDeterministicErr &&
+      errors.length > 0 &&
+      errors.every((e) => DETERMINISTIC_ENVELOPE_REJECT_CODES.has(e.code))
+    ) {
+      if (!skipRingStore) this.#ringStore.deleteEnvelope(msgId);
+      throw firstDeterministicErr;
     }
 
     throw createRelayError(
@@ -1704,6 +1753,134 @@ export class CloudRelayPool extends EventEmitter {
       `Failed to send ${msgId} across ${ranked.length} active nodes: ${errors.map((e) => `${e.nodeId}:${e.code}`).join(", ")}`,
       { msgId, dedupeKey, attempts: errors }
     );
+  }
+
+  /**
+   * Re-dispatches an already locally persisted envelope (preserving identical msg_id & dedupe_key)
+   * to currently authenticated ACTIVE cloud nodes so transient timeouts self-heal quickly without
+   * waiting for the next reconnect RangeSync.
+   */
+  async repushStoredEnvelope(msgId, { fanoutAllNodes = true, timeoutMs = this.#sendTimeoutMs, signal } = {}) {
+    if (this.#closed || !msgId || this.#ringStore.isClosed) {
+      return { ok: false, reason: "POOL_CLOSED", nodes: [], failedTransientNodes: [], attempts: [] };
+    }
+    const stored = this.#ringStore.getEnvelope(msgId);
+    if (!stored?.envelope) {
+      return { ok: false, reason: "NOT_FOUND", nodes: [], failedTransientNodes: [], attempts: [] };
+    }
+    const env = stored.envelope;
+    if (this.#ringStore.isTombstoned(env.msg_id, env.target_entity)) {
+      return { ok: false, reason: "TOMBSTONED", nodes: [], failedTransientNodes: [], attempts: [] };
+    }
+    const ranked = this.rankNodesForMessage();
+    if (ranked.length === 0) {
+      return { ok: false, reason: "NO_ACTIVE_CLOUD_NODES", nodes: [], failedTransientNodes: [], attempts: [] };
+    }
+
+    // Strip any stale req_id so node-connection assigns a fresh unique request id; prefer current rotated PIN.
+    const { req_id: _ignoredReqId, ...cleanEnv } = env;
+    const resolvedAccessToken = this.#accessTokens[env.target_entity] ?? env.access_token;
+    const wireEnv = resolvedAccessToken ? { ...cleanEnv, access_token: resolvedAccessToken } : cleanEnv;
+    const resolvedLogicalEntity = stored.logicalEntity || env.target_entity;
+    const cipherBytes = typeof wireEnv.ciphertext_b64 === "string" ? wireEnv.ciphertext_b64.length : 0;
+    const effectiveTimeoutMs =
+      cipherBytes > 64 * 1024
+        ? Math.max(timeoutMs, Math.min(20_000, 1_500 + Math.ceil(cipherBytes / (128 * 1024)) * 1_500))
+        : timeoutMs;
+
+    const recordCloudStored = (candidate, ack) => {
+      if (this.#closed || this.#ringStore.isClosed) return;
+      if (env.origin_kind === ORIGIN_KINDS.SYSTEM_CONTROL) return;
+      if (resolvedLogicalEntity === TRANSFER_TOMBSTONE_ENTITY_ID || env.target_entity === CATLINK_PEER_SYNC_ENTITY) return;
+      const storedState = {
+        msg_id: env.msg_id,
+        target_entity: env.target_entity,
+        from_peer: env.from_peer || this.#peerId,
+        reporter_peer: candidate.nodeId,
+        stage: DELIVERY_STAGES.CLOUD_STORED,
+        ack_seq: 1,
+        result: null,
+        note: null,
+        meta: {
+          node_seq: ack.node_seq ?? null,
+          status: ack.status,
+          ...(resolvedLogicalEntity && resolvedLogicalEntity !== env.target_entity
+            ? { conversation_entity: resolvedLogicalEntity }
+            : {}),
+        },
+        updated_at_ms: ack.stored_at_ms ?? Date.now(),
+      };
+      const stRes = this.#ringStore.upsertStateTrack(storedState);
+      if (stRes.updated) {
+        this.emit("state_update", stRes.current);
+      }
+    };
+
+    const tryCandidate = async (candidate) => {
+      signal?.throwIfAborted();
+      candidate.entry.lastSelectedAtMs = Date.now();
+      try {
+        const ack = await candidate.conn.sendEnvelope(wireEnv, { timeoutMs: effectiveTimeoutMs, signal });
+        candidate.entry.successCount += 1;
+        candidate.entry.failures = Math.max(0, candidate.entry.failures - 1);
+        recordCloudStored(candidate, ack);
+        return { ok: true, nodeId: candidate.nodeId, ack };
+      } catch (err) {
+        if (err?.name !== "AbortError" && err?.code !== "ABORT_ERR") {
+          candidate.entry.failures += 1;
+          candidate.entry.lastFailureAtMs = Date.now();
+        }
+        return {
+          ok: false,
+          nodeId: candidate.nodeId,
+          code: err?.code ?? "SEND_FAILED",
+          message: err?.message ?? String(err),
+        };
+      }
+    };
+
+    const succeeded = [];
+    const attempts = [];
+    if (fanoutAllNodes) {
+      const results = await Promise.all(ranked.map((candidate) => tryCandidate(candidate)));
+      for (const r of results) {
+        if (r.ok) succeeded.push(r.nodeId);
+        else attempts.push({ nodeId: r.nodeId, code: r.code, message: r.message });
+      }
+    } else {
+      for (const candidate of ranked) {
+        if (signal?.aborted || this.#closed) break;
+        const r = await tryCandidate(candidate);
+        if (r.ok) {
+          succeeded.push(r.nodeId);
+          break;
+        }
+        attempts.push({ nodeId: r.nodeId, code: r.code, message: r.message });
+        if (r.code === "ACCESS_PIN_REQUIRED") break;
+      }
+    }
+
+    const pinRejected = attempts.some((a) => a.code === "ACCESS_PIN_REQUIRED");
+    const allDeterministicReject =
+      succeeded.length === 0 &&
+      attempts.length > 0 &&
+      (pinRejected || attempts.every((a) => DETERMINISTIC_ENVELOPE_REJECT_CODES.has(a.code)));
+    if (allDeterministicReject && !this.#ringStore.isClosed) {
+      try {
+        this.#ringStore.deleteEnvelope(env.msg_id);
+      } catch {}
+    }
+
+    const failedTransientNodes = attempts
+      .filter((a) => !DETERMINISTIC_ENVELOPE_REJECT_CODES.has(a.code) && a.code !== "ABORT_ERR")
+      .map((a) => a.nodeId);
+    return {
+      ok: succeeded.length > 0,
+      nodes: succeeded,
+      failedTransientNodes,
+      attempts,
+      ...(allDeterministicReject ? { deterministicRejected: true } : {}),
+    };
   }
 
   reportStateTrack({

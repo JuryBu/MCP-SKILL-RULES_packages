@@ -612,6 +612,7 @@ export class LocalAppGateway {
     if (this.#server && this.#boundAddress) return this.#boundAddress;
     this.#closed = false;
     this.#closingPromise = null;
+    this.#ownerOutboundBridge?.resetForStart?.();
     this.#deliveryTracker.resetForStart();
     this.#directoryService.resetForStart();
     this.#remoteControl.resetForStart();
@@ -1302,6 +1303,7 @@ export class LocalAppGateway {
     this.#closed = true;
 
     this.#closingPromise = (async () => {
+      this.#ownerOutboundBridge?.close?.();
       this.#peerSync.close();
       this.#directoryService.close();
       this.#diagnosticsStore.close();

@@ -73,7 +73,12 @@ pub async fn handle_http_connection<S>(
 
         let manifest = state.cluster.current_manifest().await;
         let node_state = manifest.node_state(state.cluster.node_id());
-        let stats = state.storage.stats().unwrap_or_default();
+        let st_stats = Arc::clone(&state.storage);
+        let stats = tokio::task::spawn_blocking(move || st_stats.stats())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
         let body = serde_json::json!({
             "ok": true,
             "node_id": state.cluster.node_id(),
@@ -121,7 +126,12 @@ async fn handle_webhook_post<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     // Authenticate webhook token BEFORE allocating or reading any request body (prevents unauth OOM)
-    let hook = match state.storage.get_webhook(hook_token) {
+    let st_hook = Arc::clone(&state.storage);
+    let token_owned = hook_token.to_string();
+    let hook_res = tokio::task::spawn_blocking(move || st_hook.get_webhook(&token_owned))
+        .await
+        .unwrap_or_else(|e| Err(format!("join error: {e}")));
+    let hook = match hook_res {
         Ok(Some(h)) => h,
         Ok(None) => {
             if is_loopback {
@@ -310,7 +320,11 @@ async fn handle_webhook_post<S: AsyncRead + AsyncWrite + Unpin>(
         eph_x25519_pk: None,
     };
 
-    match state.storage.store_envelope(envelope) {
+    let st_store = Arc::clone(&state.storage);
+    let store_res = tokio::task::spawn_blocking(move || st_store.store_envelope(envelope))
+        .await
+        .unwrap_or_else(|e| Err(format!("join error: {e}")));
+    match store_res {
         Ok(StoreEnvelopeOutcome::Stored(stored)) => {
             state.cluster.fanout_envelope(&stored, None).await;
             let _ = write_json_response(

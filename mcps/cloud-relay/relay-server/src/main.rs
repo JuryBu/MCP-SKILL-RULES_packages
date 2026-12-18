@@ -44,6 +44,7 @@ fn main() {
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(config.worker_threads)
+        .max_blocking_threads(24)
         .enable_all()
         .build()
     {

@@ -867,8 +867,15 @@ async function runMainFromCli() {
       })
     );
   });
-  bridge.pool.on("node_disconnected", ({ nodeId }) => {
-    console.error(JSON.stringify({ event: "cloud_node_disconnected", ts: new Date().toISOString(), node_id: nodeId }));
+  bridge.pool.on("node_disconnected", ({ nodeId, reason }) => {
+    console.error(
+      JSON.stringify({
+        event: "cloud_node_disconnected",
+        ts: new Date().toISOString(),
+        node_id: nodeId,
+        ...(reason ? { reason } : {}),
+      })
+    );
   });
   bridge.pool.on("node_connect_error", ({ nodeId, error }) => {
     const code = error?.code ?? "CONNECT_ERROR";

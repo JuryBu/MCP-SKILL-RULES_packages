@@ -75,7 +75,8 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "ADB_SESSION_EXPIRED" ||
     code === "PASS_EXPIRED" ||
     code === "PASS_REVOKED" ||
-    code === "GRANT_EXPIRED"
+    code === "GRANT_EXPIRED" ||
+    code === "TOMBSTONED"
   ) {
     return 410;
   }
@@ -87,7 +88,8 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "TERMINAL_BUSY" ||
     code === "SSH_BUSY" ||
     code === "ADB_BUSY" ||
-    code === "QUOTA_EXCEEDED"
+    code === "QUOTA_EXCEEDED" ||
+    code === "GUEST_POOL_QUOTA_EXCEEDED"
   ) {
     return 429;
   }
@@ -158,7 +160,9 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "ACCOUNT_KEY_MISMATCH" ||
     code === "DEVICE_KEY_MISMATCH" ||
     code === "DEVICE_CERT_VERIFICATION_FAILED" ||
-    code === "TENANT_GRANT_INVALID"
+    code === "TENANT_GRANT_INVALID" ||
+    code === "ACCESS_PIN_REQUIRED" ||
+    code === "INVALID_SENDER_DEVICE_CERT"
   ) {
     return 403;
   }
@@ -202,7 +206,10 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "TERMINAL_ATTR_FAILED" ||
     code === "ADB_UNAVAILABLE" ||
     code === "ADB_RELAY_UNAVAILABLE" ||
-    code === "GATEWAY_CLOSED"
+    code === "GATEWAY_CLOSED" ||
+    code === "ALL_CLOUD_NODES_FAILED" ||
+    code === "REQUEST_TIMEOUT" ||
+    code === "CONNECTION_CLOSED"
   ) {
     return 503;
   }
@@ -278,7 +285,9 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "DOMAIN_FIELD_INVALID" ||
     code === "TENANT_BUNDLE_MUST_BE_CBIN_V2" ||
     code === "INVALID_PERMISSION_MASK" ||
-    code === "PAIRING_QR_INVALID"
+    code === "PAIRING_QR_INVALID" ||
+    code === "INVALID_ENVELOPE" ||
+    code === "INVALID_ENVELOPE_CRYPTO_META"
   ) {
     return 400;
   }

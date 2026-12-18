@@ -309,7 +309,11 @@ export class CatLinkMediaStore {
     const meta = this.#uploadedFiles.get(fileId);
     if (!meta) return false;
     this.#uploadedFiles.delete(fileId);
-    this.#pool.ringStore.deleteUploadCacheEntry(fileId);
+    try {
+      if (!this.#pool.ringStore?.isClosed) {
+        this.#pool.ringStore.deleteUploadCacheEntry(fileId);
+      }
+    } catch {}
     await fs.unlink(meta.filePath).catch(() => {});
     return true;
   }

@@ -12,6 +12,34 @@ import {
   writeJson,
 } from "./http-utils.mjs";
 
+const OWNER_OUTBOUND_SEND_TIMEOUT_MS = 4_500;
+const OWNER_OUTBOUND_BUNDLE_TIMEOUT_MS = 12_000;
+const OWNER_OUTBOUND_BUNDLE_IDLE_TIMEOUT_MS = 8_000;
+const OWNER_OUTBOUND_RECONCILE_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000];
+const OWNER_OUTBOUND_MAX_PENDING_RECONCILES = 256;
+const OWNER_OUTBOUND_FALLBACK_RSYNC_COOLDOWN_MS = 30_000;
+const TRANSIENT_ATTEMPT_CODES = new Set([
+  "NO_ACTIVE_CLOUD_NODES",
+  "REQUEST_TIMEOUT",
+  "CONNECTION_CLOSED",
+  "NOT_AUTHENTICATED",
+  "NODE_DRAINING",
+  "SOCKET_CLOSED",
+  "STORAGE_ERROR",
+]);
+
+function isTransientCloudSendError(err) {
+  const code = typeof err?.code === "string" ? err.code : "";
+  if (!code) return false;
+  if (TRANSIENT_ATTEMPT_CODES.has(code)) return true;
+  if (code === "ALL_CLOUD_NODES_FAILED") {
+    const attempts = Array.isArray(err?.attempts) ? err.attempts : null;
+    if (!attempts || attempts.length === 0) return true;
+    return attempts.some((a) => TRANSIENT_ATTEMPT_CODES.has(a?.code));
+  }
+  return false;
+}
+
 /**
  * Loopback-only internal bridge accepting outbound notifications/replies from `communication-core`
  * (`POST /internal/owner-outbound` & `GET /internal/owner-outbound/:deliveryId`).
@@ -26,6 +54,10 @@ export class CatLinkOwnerOutboundBridge {
   #bundleWorkDir;
   #catlinkBundleTtlSec;
   #inflightDeliveries = new Map();
+  #reconcileTimers = new Map();
+  #closed = false;
+  #abortController = new AbortController();
+  #lastFallbackRsyncAtMs = 0;
 
   constructor({
     pool,
@@ -55,6 +87,75 @@ export class CatLinkOwnerOutboundBridge {
     return this.#pool.ringStore.saveOutboundReceipt(deliveryId, receiptObj, { routeKey });
   }
 
+  resetForStart() {
+    this.#closed = false;
+    this.#abortController = new AbortController();
+  }
+
+  close() {
+    this.#closed = true;
+    try {
+      this.#abortController.abort();
+    } catch {}
+    for (const timer of this.#reconcileTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.#reconcileTimers.clear();
+  }
+
+  #triggerFallbackRangeSyncThrottled() {
+    if (this.#closed || typeof this.#pool.triggerRangeSyncAll !== "function") return;
+    const now = Date.now();
+    if (now - this.#lastFallbackRsyncAtMs < OWNER_OUTBOUND_FALLBACK_RSYNC_COOLDOWN_MS) return;
+    this.#lastFallbackRsyncAtMs = now;
+    if (this.#pool.getAuthenticatedNodeIds().length === 0) return;
+    this.#pool.triggerRangeSyncAll().catch(() => {});
+  }
+
+  #scheduleCloudReconcile(msgId, attempt = 0) {
+    if (this.#closed || !msgId || this.#reconcileTimers.has(msgId)) return;
+    if (typeof this.#pool.repushStoredEnvelope !== "function") return;
+    if (attempt >= OWNER_OUTBOUND_RECONCILE_BACKOFF_MS.length) {
+      this.#triggerFallbackRangeSyncThrottled();
+      return;
+    }
+    if (this.#reconcileTimers.size >= OWNER_OUTBOUND_MAX_PENDING_RECONCILES) {
+      const oldestKey = this.#reconcileTimers.keys().next().value;
+      if (oldestKey !== undefined) {
+        clearTimeout(this.#reconcileTimers.get(oldestKey));
+        this.#reconcileTimers.delete(oldestKey);
+        this.#triggerFallbackRangeSyncThrottled();
+      }
+    }
+    const delayMs = OWNER_OUTBOUND_RECONCILE_BACKOFF_MS[attempt];
+    const timer = setTimeout(() => {
+      this.#reconcileTimers.delete(msgId);
+      if (this.#closed || this.#pool.getAuthenticatedNodeIds().length === 0) return;
+      this.#pool
+        .repushStoredEnvelope(msgId, {
+          fanoutAllNodes: true,
+          timeoutMs: OWNER_OUTBOUND_SEND_TIMEOUT_MS,
+          signal: this.#abortController.signal,
+        })
+        .then((res) => {
+          if (this.#closed || !res || res.deterministicRejected || res.reason === "NOT_FOUND" || res.reason === "TOMBSTONED") {
+            return;
+          }
+          const hasTransientFailures = Array.isArray(res.failedTransientNodes) && res.failedTransientNodes.length > 0;
+          if (!res.ok || hasTransientFailures) {
+            this.#scheduleCloudReconcile(msgId, attempt + 1);
+          }
+        })
+        .catch(() => {
+          if (!this.#closed) {
+            this.#scheduleCloudReconcile(msgId, attempt + 1);
+          }
+        });
+    }, delayMs);
+    timer.unref?.();
+    this.#reconcileTimers.set(msgId, timer);
+  }
+
   #checkAuth(req, res) {
     if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
       writeJson(res, 403, { ok: false, error_code: "LOOPBACK_ONLY", error_message: "Internal endpoint is loopback only" });
@@ -78,6 +179,14 @@ export class CatLinkOwnerOutboundBridge {
 
   async handlePost(req, res) {
     if (!this.#checkAuth(req, res)) return;
+    if (this.#closed) {
+      writeJson(res, 503, {
+        ok: false,
+        error_code: "GATEWAY_CLOSED",
+        error_message: "CatLink owner-outbound bridge is shutting down",
+      });
+      return;
+    }
 
     const body = await readJsonBody(req);
     const deliveryId = typeof body.delivery_id === "string" ? body.delivery_id.trim() : "";
@@ -172,6 +281,8 @@ export class CatLinkOwnerOutboundBridge {
             targetEntity: this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY,
             expectedReceivers: [],
             ttlSec: this.#catlinkBundleTtlSec,
+            timeoutMs: OWNER_OUTBOUND_BUNDLE_TIMEOUT_MS,
+            idleTimeoutMs: OWNER_OUTBOUND_BUNDLE_IDLE_TIMEOUT_MS,
           });
           bundleRef = {
             bundle_id: uploaded.bundle_id,
@@ -226,19 +337,36 @@ export class CatLinkOwnerOutboundBridge {
       let localCursorSeq = null;
       const nowMs = receivedAtMs;
       const cloudTargetEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+      let cloudSync = "synced";
 
       if (this.#pool.getAuthenticatedNodeIds().length > 0) {
-        const sent = await this.#pool.sendMessage({
-          targetEntity: cloudTargetEntity,
-          logicalEntity,
-          payload: plainPayload,
-          originKind: ORIGIN_KINDS.AGENT_PEER,
-          dedupeKey,
-          msgId: persistedMsgId,
-          fanoutAllNodes: true,
-        });
-        persistedMsgId = sent.msg_id;
-        localCursorSeq = sent.local_cursor_seq ?? null;
+        try {
+          const sent = await this.#pool.sendMessage({
+            targetEntity: cloudTargetEntity,
+            logicalEntity,
+            payload: plainPayload,
+            originKind: ORIGIN_KINDS.AGENT_PEER,
+            dedupeKey,
+            msgId: persistedMsgId,
+            fanoutAllNodes: true,
+            timeoutMs: OWNER_OUTBOUND_SEND_TIMEOUT_MS,
+          });
+          persistedMsgId = sent.msg_id;
+          localCursorSeq = sent.local_cursor_seq ?? null;
+        } catch (err) {
+          const persisted =
+            !this.#closed && !this.#pool.ringStore.isClosed && isTransientCloudSendError(err)
+              ? this.#pool.ringStore.getEnvelope(persistedMsgId)
+              : null;
+          if (!persisted) {
+            throw err;
+          }
+          // Envelope is already durably stored in local ringStore (and may already be in flight to peers);
+          // preserve attachments, record outbound_receipts, broadcast local WS, and reconcile cloud asynchronously.
+          persistedMsgId = persisted.envelope?.msg_id || persistedMsgId;
+          localCursorSeq = persisted.localCursorSeq ?? null;
+          cloudSync = "pending_local";
+        }
       } else {
         const localStored = this.#pool.storeLocalMessage({
           targetEntity: cloudTargetEntity,
@@ -252,6 +380,7 @@ export class CatLinkOwnerOutboundBridge {
         });
         persistedMsgId = localStored.msg_id;
         localCursorSeq = localStored.local_cursor_seq ?? null;
+        cloudSync = "pending_local";
       }
 
       const receiptObj = {
@@ -260,6 +389,7 @@ export class CatLinkOwnerOutboundBridge {
         delivery_id: deliveryId,
         receipt_id: `rcpt_${persistedMsgId}`,
         persisted_at: new Date(nowMs).toISOString(),
+        ...(cloudSync !== "synced" ? { cloud_sync: cloudSync } : {}),
       };
       this.#saveReceipt(deliveryId, receiptObj, routeKey);
 
@@ -283,6 +413,10 @@ export class CatLinkOwnerOutboundBridge {
         if (logicalEntity.startsWith("conv:")) {
           this.#deliveryTracker.completeForEntity(logicalEntity, { replyCreatedAtMs: nowMs, note: "对方已回复" });
         }
+      }
+
+      if (cloudSync === "pending_local" && this.#pool.getAuthenticatedNodeIds().length > 0) {
+        this.#scheduleCloudReconcile(persistedMsgId);
       }
 
       return receiptObj;

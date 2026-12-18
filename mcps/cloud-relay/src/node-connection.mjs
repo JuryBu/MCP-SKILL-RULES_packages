@@ -174,7 +174,7 @@ export class CloudNodeConnection extends EventEmitter {
     this.#handshakeTimeoutMs = Number(options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS);
     this.#requestTimeoutMs = Number(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
     this.#pingIntervalMs = Number(options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
-    this.#pingTimeoutMs = Math.max(50, Number(options.pingTimeoutMs ?? 4_000));
+    this.#pingTimeoutMs = Math.max(50, Number(options.pingTimeoutMs ?? 6_000));
     const rawSni = typeof options.servername === "string" ? options.servername.trim() : "";
     // RFC 6066 forbids IP literals in TLS SNI extension.
     this.#servername = rawSni && net.isIP(rawSni) === 0 ? rawSni : null;
@@ -1135,7 +1135,7 @@ export class CloudNodeConnection extends EventEmitter {
     this.#ewmaUploadBps = this.#ewmaUploadBps === null ? bps : this.#ewmaUploadBps * 0.6 + bps * 0.4;
   }
 
-  async ping({ timeoutMs = 4_000, signal } = {}) {
+  async ping({ timeoutMs = this.#pingTimeoutMs, signal } = {}) {
     if (!this.#authenticated) {
       throw createRelayError("NOT_AUTHENTICATED", `Node ${this.#nodeId} is not authenticated`);
     }

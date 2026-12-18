@@ -612,6 +612,20 @@ impl ClusterManager {
         if incoming_tombstones.is_empty() {
             return Ok(None);
         }
+        // Fast read-lock pre-check so routine unchanged RangeSyncs never take manifest.write().
+        {
+            let guard = self.manifest.read().await;
+            let needs_merge = incoming_tombstones.iter().any(|inc| {
+                !guard.tombstones.iter().any(|cur| {
+                    cur.kind == inc.kind
+                        && cur.target_id == inc.target_id
+                        && cur.deleted_at_ms >= inc.deleted_at_ms
+                })
+            });
+            if !needs_merge {
+                return Ok(None);
+            }
+        }
         let updated = {
             let mut guard = self.manifest.write().await;
             let mut merged: BTreeMap<(String, String), i64> = BTreeMap::new();
@@ -638,12 +652,18 @@ impl ClusterManager {
             if next_tombstones == guard.tombstones {
                 None
             } else {
-                guard.tombstones = next_tombstones;
-                guard.epoch = guard.epoch.saturating_add(1);
-                guard.updated_at_ms = now_ms();
-                sign_manifest(&self.cluster_secret, &mut guard);
-                self.storage.save_manifest(&guard)?;
-                Some(guard.clone())
+                let mut candidate = guard.clone();
+                candidate.tombstones = next_tombstones;
+                candidate.epoch = candidate.epoch.saturating_add(1);
+                candidate.updated_at_ms = now_ms();
+                sign_manifest(&self.cluster_secret, &mut candidate);
+                let st_save = Arc::clone(&self.storage);
+                let to_save = candidate.clone();
+                tokio::task::spawn_blocking(move || st_save.save_manifest(&to_save))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("save_manifest join error: {e}")))?;
+                *guard = candidate.clone();
+                Some(candidate)
             }
         };
         if let Some(ref manifest) = updated {
@@ -709,7 +729,11 @@ impl ClusterManager {
             "inspect_status" => {
                 let manifest = self.current_manifest().await;
                 let state = manifest.node_state(&self.node_id);
-                let stats = match self.storage.stats() {
+                let st_stats = Arc::clone(&self.storage);
+                let stats_res = tokio::task::spawn_blocking(move || st_stats.stats())
+                    .await
+                    .unwrap_or_else(|e| Err(format!("stats join error: {e}")));
+                let stats = match stats_res {
                     Ok(s) => s,
                     Err(e) => return AdminResult::err(req_id, action, "STORAGE_ERROR", e),
                 };

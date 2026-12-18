@@ -618,6 +618,9 @@ pub async fn handle_v2_session(
                     role: authed_owner_role.clone(),
                     access_tokens: auth.access_tokens.clone(),
                     tx: tx.clone(),
+                    range_sync_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+                    queued_bytes: Some(Arc::clone(&queued_bytes)),
+                    cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 })
             }
             Err(e) => {
@@ -799,6 +802,7 @@ pub async fn handle_v2_session(
         .unregister_social_conn_with_remaining(session.social_conn_id)
         .await;
     if let Some(ref octx) = session.owner_ctx {
+        octx.cancelled.store(true, Ordering::Release);
         let _ = state
             .cluster
             .unregister_peer_and_broadcast_presence(octx.conn_id)
@@ -844,7 +848,7 @@ async fn dispatch_v2_frame(
             };
             let node_state = state.cluster.current_state().await;
             let free_bytes = if session.is_owner_dual {
-                state.storage.stats().map(|s| s.free_bytes).unwrap_or(0)
+                state.storage.cached_free_bytes()
             } else if session.is_tenant_v3 {
                 let tu = state
                     .domain
@@ -1221,7 +1225,7 @@ async fn dispatch_v2_frame(
                     }
                     let route_social = if !session.is_owner_dual || hdr.namespace.as_deref() == Some("social") {
                         true
-                    } else if state.storage.get_bundle_meta(&hdr.bundle_id).ok().flatten().is_some() {
+                    } else if has_owner_bundle(&state.storage, &hdr.bundle_id).await {
                         false
                     } else {
                         state
@@ -1334,7 +1338,7 @@ async fn dispatch_v2_frame(
             }
             let route_social = if !session.is_owner_dual || req.namespace.as_deref() == Some("social") {
                 true
-            } else if state.storage.get_bundle_meta(&req.bundle_id).ok().flatten().is_some() {
+            } else if has_owner_bundle(&state.storage, &req.bundle_id).await {
                 false
             } else {
                 state
@@ -1426,7 +1430,7 @@ async fn dispatch_v2_frame(
             }
             let route_social = if !session.is_owner_dual || req.namespace.as_deref() == Some("social") {
                 true
-            } else if state.storage.get_bundle_meta(&req.bundle_id).ok().flatten().is_some() {
+            } else if has_owner_bundle(&state.storage, &req.bundle_id).await {
                 false
             } else {
                 state
@@ -1515,7 +1519,7 @@ async fn dispatch_v2_frame(
             }
             let route_social = if !session.is_owner_dual || ack.namespace.as_deref() == Some("social") {
                 true
-            } else if state.storage.get_bundle_meta(&ack.bundle_id).ok().flatten().is_some() {
+            } else if has_owner_bundle(&state.storage, &ack.bundle_id).await {
                 false
             } else {
                 state
@@ -1594,6 +1598,14 @@ async fn dispatch_v2_frame(
             }
         }
     }
+}
+
+async fn has_owner_bundle(storage: &Arc<crate::storage::RelayStorage>, bundle_id: &str) -> bool {
+    let st = Arc::clone(storage);
+    let bid = bundle_id.to_string();
+    tokio::task::spawn_blocking(move || st.get_bundle_meta(&bid).ok().flatten().is_some())
+        .await
+        .unwrap_or(false)
 }
 
 async fn handle_social_envelope(

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +45,8 @@ const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const GLOBAL_PRE_AUTH_CONNS: usize = 48;
+const GLOBAL_OWNER_RANGE_SYNC_CONCURRENCY: usize = 4;
+const MAX_CLIENT_TOMBSTONES_PER_SYNC: usize = 256;
 
 async fn shutdown_with_timeout<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W) {
     let _ = timeout(SHUTDOWN_TIMEOUT, writer.shutdown()).await;
@@ -58,6 +61,7 @@ pub struct ServerState {
     pub social: Arc<SocialService>,
     pub domain: Arc<DomainService>,
     pub global_pre_auth_sem: Arc<tokio::sync::Semaphore>,
+    pub owner_range_sync_sem: Arc<tokio::sync::Semaphore>,
 }
 
 pub struct RelayServer {
@@ -95,6 +99,7 @@ impl RelayServer {
             config.owner_ed25519_pk.as_deref(),
         )?);
         let compact_mutex = Arc::new(std::sync::Mutex::new(()));
+        storage.set_compact_mutex(Arc::clone(&compact_mutex));
         social_storage.set_compact_mutex(Arc::clone(&compact_mutex));
         cluster.set_social_storage(Arc::clone(&social_storage));
         let social = SocialService::new(
@@ -134,6 +139,9 @@ impl RelayServer {
             social,
             domain,
             global_pre_auth_sem: Arc::new(tokio::sync::Semaphore::new(GLOBAL_PRE_AUTH_CONNS)),
+            owner_range_sync_sem: Arc::new(tokio::sync::Semaphore::new(
+                GLOBAL_OWNER_RANGE_SYNC_CONCURRENCY,
+            )),
         });
 
         Ok(Self {
@@ -166,6 +174,17 @@ impl RelayServer {
         let gc_interval = Duration::from_secs(self.state.config.gc_interval_secs);
         let mut gc_stop = bg_stop_rx.clone();
         let gc_handle = tokio::spawn(async move {
+            // Startup grace so reconnecting bridges settle before initial GC/compaction.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                _ = gc_stop.changed() => return,
+            }
+            let st = Arc::clone(&gc_storage);
+            let _ = tokio::task::spawn_blocking(move || st.run_gc(now_ms())).await;
+            let ss = Arc::clone(&gc_social_storage);
+            let _ = tokio::task::spawn_blocking(move || ss.run_gc_blocking(now_ms())).await;
+            let ts = Arc::clone(&gc_tenant_storage);
+            let _ = tokio::task::spawn_blocking(move || ts.run_gc_blocking(now_ms())).await;
             let mut ticker = tokio::time::interval(gc_interval);
             ticker.tick().await;
             loop {
@@ -335,6 +354,7 @@ pub(crate) async fn send_v1_shutdown_error(
 }
 
 #[allow(dead_code)]
+#[derive(Clone)]
 pub(crate) struct SessionContext {
     pub(crate) conn_id: u64,
     pub(crate) peer_id: String,
@@ -342,6 +362,9 @@ pub(crate) struct SessionContext {
     pub(crate) role: String,
     pub(crate) access_tokens: BTreeMap<String, String>,
     pub(crate) tx: mpsc::Sender<Vec<u8>>,
+    pub(crate) range_sync_sem: Arc<tokio::sync::Semaphore>,
+    pub(crate) queued_bytes: Option<Arc<AtomicUsize>>,
+    pub(crate) cancelled: Arc<AtomicBool>,
 }
 
 impl SessionContext {
@@ -350,12 +373,25 @@ impl SessionContext {
     }
 
     async fn send_raw(&self, frame: Vec<u8>) {
-        let _ = self.tx.send(frame).await;
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let len = frame.len();
+        if let Some(ref qb) = self.queued_bytes {
+            qb.fetch_add(len, Ordering::AcqRel);
+        }
+        if self.tx.send(frame).await.is_err() {
+            if let Some(ref qb) = self.queued_bytes {
+                let _ = qb.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(len))
+                });
+            }
+        }
     }
 
     async fn send_json<T: serde::Serialize>(&self, frame_type: u8, val: &T) {
         if let Ok(frame) = encode_json_frame(frame_type, val) {
-            let _ = self.tx.send(frame).await;
+            self.send_raw(frame).await;
         }
     }
 
@@ -554,11 +590,23 @@ async fn handle_binary_session(
         role: auth.role.clone(),
         access_tokens: auth.access_tokens,
         tx,
+        range_sync_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+        queued_bytes: None,
+        cancelled: Arc::new(AtomicBool::new(false)),
     };
 
     let (mut reader, mut writer) = tokio::io::split(stream);
+    let (writer_abort_tx, mut writer_abort_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = &mut writer_abort_rx => break,
+                maybe = out_rx.recv() => match maybe {
+                    Some(f) => f,
+                    None => break,
+                },
+            };
             if writer.write_all(&frame).await.is_err() {
                 break;
             }
@@ -579,13 +627,18 @@ async fn handle_binary_session(
         }
     }
 
-    // Atomically unregister + broadcast resulting 0x08 BEFORE writer_task.await to eliminate TOCTOU races!
+    // Signal any in-flight detached RangeSync task to abort immediately, then unregister BEFORE awaiting writer.
+    session.cancelled.store(true, Ordering::Release);
     let _ = state
         .cluster
         .unregister_peer_and_broadcast_presence(session.conn_id)
         .await;
     drop(session);
-    let _ = writer_task.await;
+    let mut wt = writer_task;
+    if timeout(SHUTDOWN_TIMEOUT, &mut wt).await.is_err() {
+        let _ = writer_abort_tx.send(());
+        let _ = timeout(SHUTDOWN_TIMEOUT, wt).await;
+    }
 }
 
 pub(crate) async fn dispatch_owner_frame_from_dual(
@@ -612,7 +665,7 @@ async fn dispatch_frame(
                 return;
             };
             let node_state = state.cluster.current_state().await;
-            let free_bytes = state.storage.stats().map(|s| s.free_bytes).unwrap_or(0);
+            let free_bytes = state.storage.cached_free_bytes();
             session
                 .send_json(
                     FRAME_PONG,
@@ -674,10 +727,12 @@ async fn dispatch_frame(
             }
             if session.role != "cloud_peer" {
                 let effective_entity = if st.target_entity.trim().is_empty() {
-                    state
-                        .storage
-                        .get_envelope_target_entity(&st.msg_id)
+                    let st_lookup = Arc::clone(&state.storage);
+                    let mid_lookup = st.msg_id.clone();
+                    tokio::task::spawn_blocking(move || st_lookup.get_envelope_target_entity(&mid_lookup))
+                        .await
                         .ok()
+                        .and_then(|r| r.ok())
                         .flatten()
                         .unwrap_or_default()
                 } else {
@@ -700,7 +755,12 @@ async fn dispatch_frame(
                     }
                 }
             }
-            match state.storage.upsert_state_track(&st) {
+            let st_for_write = st.clone();
+            let storage = Arc::clone(&state.storage);
+            let upsert_res = tokio::task::spawn_blocking(move || storage.upsert_state_track(&st_for_write))
+                .await
+                .unwrap_or_else(|e| Err(format!("state track join error: {e}")));
+            match upsert_res {
                 Ok(true) => {
                     state
                         .cluster
@@ -715,7 +775,33 @@ async fn dispatch_frame(
         }
 
         FRAME_RANGE_SYNC_REQ => {
-            handle_range_sync(state, session, &payload).await;
+            // Run owner RangeSync in a bounded per-connection + global task + spawn_blocking so large DB
+            // reconciliations NEVER stall this connection's read loop or PING/PONG heartbeat!
+            let per_conn_permit = session.range_sync_sem.clone().try_acquire_owned();
+            let global_permit = state.owner_range_sync_sem.clone().try_acquire_owned();
+            match (per_conn_permit, global_permit) {
+                (Ok(conn_p), Ok(glob_p)) => {
+                    let st = Arc::clone(state);
+                    let sess = session.clone();
+                    tokio::spawn(async move {
+                        let _conn_p = conn_p;
+                        let _glob_p = glob_p;
+                        handle_range_sync(&st, &sess, &payload).await;
+                    });
+                }
+                _ => {
+                    let req_id = serde_json::from_slice::<RangeSyncReq>(&payload)
+                        .ok()
+                        .map(|r| r.req_id);
+                    session
+                        .send_error(
+                            req_id,
+                            "RATE_LIMITED",
+                            "too many concurrent RANGE_SYNC_REQ",
+                        )
+                        .await;
+                }
+            }
         }
 
         FRAME_BUNDLE_UPLOAD_INIT => {
@@ -725,11 +811,16 @@ async fn dispatch_frame(
         FRAME_BUNDLE_CHUNK => {
             match decode_hybrid_payload::<BundleChunkHeader>(&payload) {
                 Ok((hdr, chunk_bytes)) => {
-                    if let Err(e) =
-                        state
-                            .storage
-                            .write_bundle_chunk(&hdr.bundle_id, hdr.offset, chunk_bytes)
-                    {
+                    let st_chunk = Arc::clone(&state.storage);
+                    let bid = hdr.bundle_id;
+                    let off = hdr.offset;
+                    let bytes_owned = chunk_bytes.to_vec();
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        st_chunk.write_bundle_chunk(&bid, off, &bytes_owned)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("bundle chunk join error: {e}")));
+                    if let Err(e) = write_res {
                         session.send_error(None, "BUNDLE_CHUNK_ERROR", e).await;
                     }
                 }
@@ -758,14 +849,18 @@ async fn dispatch_frame(
             // only cloud_peer drain handoff may replay historical acked_receivers.
             let effective_receiver =
                 if session.role == "cloud_peer" && !ack.receiver_peer.trim().is_empty() {
-                    ack.receiver_peer.as_str()
+                    ack.receiver_peer.clone()
                 } else {
-                    session.peer_id.as_str()
+                    session.peer_id.clone()
                 };
-            match state
-                .storage
-                .ack_bundle_release(&ack.bundle_id, effective_receiver)
-            {
+            let st_rel = Arc::clone(&state.storage);
+            let bid_rel = ack.bundle_id.clone();
+            let rel_res = tokio::task::spawn_blocking(move || {
+                st_rel.ack_bundle_release(&bid_rel, &effective_receiver)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("bundle release join error: {e}")));
+            match rel_res {
                 Ok(outcome) => {
                     if let Some(req_id) = ack.req_id {
                         let status = match outcome {
@@ -1040,7 +1135,11 @@ async fn handle_relay_envelope(
         env.drain_handoff = false;
     }
 
-    match state.storage.store_envelope(env) {
+    let storage = Arc::clone(&state.storage);
+    let store_res = tokio::task::spawn_blocking(move || storage.store_envelope(env))
+        .await
+        .unwrap_or_else(|e| Err(format!("store envelope join error: {e}")));
+    match store_res {
         Ok(StoreEnvelopeOutcome::Stored(stored)) => {
             let seq = stored.node_seq;
             session
@@ -1156,6 +1255,9 @@ async fn handle_range_sync(state: &Arc<ServerState>, session: &SessionContext, p
                 req.entities = authorized_entities;
 
                 if !req.tombstones.is_empty() {
+                    if req.tombstones.len() > MAX_CLIENT_TOMBSTONES_PER_SYNC {
+                        req.tombstones.truncate(MAX_CLIENT_TOMBSTONES_PER_SYNC);
+                    }
                     let mut authorized_tombstones = Vec::with_capacity(req.tombstones.len());
                     for tomb in &req.tombstones {
                         match tomb.kind.as_str() {
@@ -1169,11 +1271,15 @@ async fn handle_range_sync(state: &Arc<ServerState>, session: &SessionContext, p
                                 }
                             }
                             "message" | "msg" => {
-                                let target_entity = state
-                                    .storage
-                                    .get_envelope_target_entity(&tomb.target_id)
-                                    .ok()
-                                    .flatten();
+                                let st_lookup = Arc::clone(&state.storage);
+                                let tid = tomb.target_id.clone();
+                                let target_entity = tokio::task::spawn_blocking(move || {
+                                    st_lookup.get_envelope_target_entity(&tid)
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .flatten();
                                 let allowed = match target_entity {
                                     Some(ent) => {
                                         let tok = session.access_tokens.get(&ent).map(|s| s.as_str());
@@ -1191,9 +1297,25 @@ async fn handle_range_sync(state: &Arc<ServerState>, session: &SessionContext, p
                     req.tombstones = authorized_tombstones;
                 }
             }
-            match state.storage.reconcile_summary(&req, now_ms()) {
-                Ok(res) => {
-                    if !req.tombstones.is_empty() {
+            let st_sync = Arc::clone(&state.storage);
+            let req_for_sync = req.clone();
+            let sync_now = now_ms();
+            let cancel_flag = Arc::clone(&session.cancelled);
+            let reconcile_res = tokio::task::spawn_blocking(move || {
+                st_sync.reconcile_summary_cancellable(
+                    &req_for_sync,
+                    sync_now,
+                    Some(cancel_flag.as_ref()),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("range sync summary join error: {e}")));
+            if session.cancelled.load(Ordering::Acquire) || session.tx.is_closed() {
+                return;
+            }
+            match reconcile_res {
+                Ok((res, tombstones_changed)) => {
+                    if tombstones_changed {
                         let _ = state
                             .cluster
                             .sync_tombstones_into_manifest(res.tombstones.clone())
@@ -1201,6 +1323,7 @@ async fn handle_range_sync(state: &Arc<ServerState>, session: &SessionContext, p
                     }
                     session.send_json(FRAME_RANGE_SYNC_RES, &res).await;
                 }
+                Err(e) if e == "RANGE_SYNC_CANCELLED" => {}
                 Err(e) => {
                     session
                         .send_error(Some(req.req_id), "RANGE_SYNC_ERROR", e)
@@ -1208,7 +1331,14 @@ async fn handle_range_sync(state: &Arc<ServerState>, session: &SessionContext, p
                 }
             }
         }
-        "fetch" => match state.storage.fetch_items(&req, None) {
+        "fetch" => {
+            let st_fetch = Arc::clone(&state.storage);
+            let req_for_fetch = req.clone();
+            let fetch_res =
+                tokio::task::spawn_blocking(move || st_fetch.fetch_items(&req_for_fetch, None))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("range sync fetch join error: {e}")));
+            match fetch_res {
             Ok(mut res) => {
                 if session.role != "cloud_peer" {
                     let mut filtered_envs = Vec::with_capacity(res.envelopes.len());
@@ -1242,7 +1372,7 @@ async fn handle_range_sync(state: &Arc<ServerState>, session: &SessionContext, p
                     .send_error(Some(req.req_id), "RANGE_SYNC_ERROR", e)
                     .await;
             }
-        },
+        }}
         other => {
             session
                 .send_error(
@@ -1339,7 +1469,11 @@ async fn handle_bundle_upload_init(
         completed: false,
     };
 
-    match state.storage.init_bundle_upload(meta) {
+    let st_init = Arc::clone(&state.storage);
+    let init_res = tokio::task::spawn_blocking(move || st_init.init_bundle_upload(meta))
+        .await
+        .unwrap_or_else(|e| Err(format!("bundle init join error: {e}")));
+    match init_res {
         Ok(BundleInitOutcome::ReadyToStream) => {
             session
                 .send_json(
@@ -1401,7 +1535,12 @@ async fn handle_bundle_complete(
         return;
     };
 
-    match state.storage.finalize_bundle_upload(&req.bundle_id) {
+    let st_fin = Arc::clone(&state.storage);
+    let bid_fin = req.bundle_id.clone();
+    let fin_res = tokio::task::spawn_blocking(move || st_fin.finalize_bundle_upload(&bid_fin))
+        .await
+        .unwrap_or_else(|e| Err(format!("bundle finalize join error: {e}")));
+    match fin_res {
         Ok(meta) => {
             session
                 .send_json(
@@ -1454,7 +1593,12 @@ async fn handle_bundle_download(
         return;
     };
 
-    let (meta, bin_path) = match state.storage.get_completed_bundle(&req.bundle_id) {
+    let st_dl = Arc::clone(&state.storage);
+    let bid_dl = req.bundle_id.clone();
+    let dl_res = tokio::task::spawn_blocking(move || st_dl.get_completed_bundle(&bid_dl))
+        .await
+        .unwrap_or_else(|e| Err(format!("bundle lookup join error: {e}")));
+    let (meta, bin_path) = match dl_res {
         Ok(Some(found)) => found,
         Ok(None) => {
             session
