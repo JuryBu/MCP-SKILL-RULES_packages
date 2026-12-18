@@ -11,7 +11,9 @@
  */
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -49,7 +51,11 @@ import {
   estimateTokensV1,
 } from '../src/sampling/speed-metrics.mjs';
 import { GeminiSpeedSampler } from '../src/sampling/gemini-speed-sampler.mjs';
-import { ipv4FirstLookup } from '../src/http/ipv4-client.mjs';
+import {
+  ipv4FirstLookup,
+  isRetryableDownloadError,
+  LogicalIngressHttpClient,
+} from '../src/http/ipv4-client.mjs';
 import { EventLogger, sanitizeEventPayload } from '../src/storage/event-logger.mjs';
 import { RunnerLedger } from '../src/storage/runner-ledger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
@@ -6034,6 +6040,231 @@ test('V2.2.3 follow_up @Superswarm Mcp 精确匹配、结构化实体核实、�
     assert.equal(evts[1].details.reason, 'menu_item_not_found');
     assert.equal(JSON.stringify(evts).includes('thread_reattach_1'), false, '审计事件绝不可泄露 chat_url');
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ipv4-client downloadStreamToFile 幂等下载瞬态断流/5xx/429 有界退避重试、清残 .part 与 4xx/SHA/超限/Abort 0 重试必红', async () => {
+  // 1. 纯函数 isRetryableDownloadError 正反例校验
+  for (const code of ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'ERR_STREAM_PREMATURE_CLOSE']) {
+    const e = new Error('transient');
+    e.code = code;
+    assert.equal(isRetryableDownloadError(e), true, `应重试网络错误 ${code}`);
+  }
+  assert.equal(isRetryableDownloadError(new Error('socket hang up')), true);
+  assert.equal(isRetryableDownloadError(new Error('aborted')), true);
+  for (const st of [429, 500, 502, 503, 504, 530]) {
+    const e = new Error(`HTTP ${st}`);
+    e.statusCode = st;
+    assert.equal(isRetryableDownloadError(e), true, `应重试 HTTP ${st}`);
+  }
+  for (const st of [400, 401, 403, 404, 409, 410, 422]) {
+    const e = new Error(`HTTP ${st}`);
+    e.statusCode = st;
+    assert.equal(isRetryableDownloadError(e), false, `严禁重试 HTTP ${st}`);
+  }
+  for (const code of [ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH, ERROR_CODES.ATTACHMENT_TOO_LARGE, 'ABORT_ERR']) {
+    const e = new Error(code);
+    e.code = code;
+    assert.equal(isRetryableDownloadError(e), false, `严禁重试 ${code}`);
+  }
+
+  // 2. 真实本机 HTTP 夹具测试（覆盖半途 socket.destroy() 断流、503/429、多入口轮转、404/SHA错/超限/AbortSignal 必红）
+  const payload = Buffer.from('SuperSwarm-attachment-payload-0123456789-'.repeat(400), 'utf8');
+  const expectedSha = crypto.createHash('sha256').update(payload).digest('hex');
+  const corruptedPayload = Buffer.from(payload);
+  corruptedPayload[10] ^= 0xff;
+
+  const hits = new Map();
+  const bump = (key) => {
+    const n = (hits.get(key) || 0) + 1;
+    hits.set(key, n);
+    return n;
+  };
+
+  const srv1 = http.createServer((req, res) => {
+    const key = req.url || '/';
+    const n = bump(`s1:${key}`);
+    if (key === '/flaky-destroy-twice') {
+      if (n <= 2) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) });
+        res.write(payload.subarray(0, Math.floor(payload.length * (n === 1 ? 0.25 : 0.6))));
+        setTimeout(() => res.socket?.destroy(), 15);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) });
+      res.end(payload);
+      return;
+    }
+    if (key === '/flaky-503-429') {
+      if (n === 1) {
+        res.writeHead(503, { 'Content-Type': 'text/plain' });
+        res.end('gateway busy');
+        return;
+      }
+      if (n === 2) {
+        res.writeHead(429, { 'Content-Type': 'text/plain' });
+        res.end('rate limited');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) });
+      res.end(payload);
+      return;
+    }
+    if (key === '/multi-ingress-ok') {
+      if (n === 1) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' });
+        res.end('bad gateway');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) });
+      res.end(payload);
+      return;
+    }
+    if (key === '/always-404') {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('not found');
+      return;
+    }
+    if (key === '/always-corrupt-sha') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(corruptedPayload.length) });
+      res.end(corruptedPayload);
+      return;
+    }
+    if (key === '/too-large') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) });
+      res.end(payload);
+      return;
+    }
+    if (key === '/abort-during-backoff') {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('retry later');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const srv2 = http.createServer((req, res) => {
+    const key = req.url || '/';
+    bump(`s2:${key}`);
+    if (key === '/multi-ingress-ok') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) });
+      res.write(payload.subarray(0, 128));
+      setTimeout(() => res.socket?.destroy(), 15);
+      return;
+    }
+    res.writeHead(503);
+    res.end();
+  });
+
+  const tmpDir = makeTempDir('dl-retry-http');
+  await new Promise((r) => srv1.listen(0, '127.0.0.1', r));
+  await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
+  const base1 = `http://127.0.0.1:${srv1.address().port}`;
+  const base2 = `http://127.0.0.1:${srv2.address().port}`;
+  const singleClient = new LogicalIngressHttpClient({ ingressUrls: [base1], preferIpv4: true });
+  const multiClient = new LogicalIngressHttpClient({ ingressUrls: [base1, base2], preferIpv4: true });
+
+  try {
+    // 2A) 单入口前 2 次半途 socket.destroy() 断流 -> 第 3 次满血落盘校验 SHA-256 通过且 0 残留 .part
+    const destDestroy = path.join(tmpDir, 'ok-after-destroy.bin');
+    const rDestroy = await singleClient.downloadStreamToFile('/flaky-destroy-twice', {
+      destPath: destDestroy,
+      expectedSha256: expectedSha,
+      retryDelaysMs: [40, 80],
+    });
+    assert.equal(hits.get('s1:/flaky-destroy-twice'), 3);
+    assert.equal(rDestroy.downloadAttempts, 3);
+    assert.equal(rDestroy.sha256, expectedSha);
+    assert.equal(rDestroy.totalBytes, payload.length);
+    assert.deepEqual(fs.readFileSync(destDestroy), payload);
+    assert.deepEqual(fs.readdirSync(tmpDir).filter((f) => f.includes('.part.')), [], '重试成功后绝不可残留 .part 文件');
+
+    // 2B) 单入口 503 -> 429 -> 200 恢复落盘
+    const dest503 = path.join(tmpDir, 'ok-after-503-429.bin');
+    const r503 = await singleClient.downloadStreamToFile('/flaky-503-429', {
+      destPath: dest503,
+      expectedSha256: expectedSha,
+      retryDelaysMs: [30, 60],
+    });
+    assert.equal(hits.get('s1:/flaky-503-429'), 3);
+    assert.equal(r503.downloadAttempts, 3);
+    assert.equal(r503.sha256, expectedSha);
+
+    // 2C) 多入口轮转 + 瞬态重试：入口 1 (502) -> 快切入口 2 (socket.destroy) -> 退避切回入口 1 (200)
+    const destMulti = path.join(tmpDir, 'ok-multi-ingress.bin');
+    const rMulti = await multiClient.downloadStreamToFile('/multi-ingress-ok', {
+      destPath: destMulti,
+      expectedSha256: expectedSha,
+      retryDelaysMs: [40, 80],
+    });
+    assert.equal(hits.get('s1:/multi-ingress-ok'), 2);
+    assert.equal(hits.get('s2:/multi-ingress-ok'), 1);
+    assert.equal(rMulti.downloadAttempts, 3);
+    assert.equal(rMulti.sha256, expectedSha);
+
+    // 2D) 必红反例：HTTP 404 严格 0 重试秒拒
+    const dest404 = path.join(tmpDir, 'fail-404.bin');
+    await assert.rejects(
+      () => singleClient.downloadStreamToFile('/always-404', {
+        destPath: dest404,
+        expectedSha256: expectedSha,
+        retryDelaysMs: [30, 60],
+      }),
+      (err) => err.statusCode === 404 && err.downloadAttempts === 1,
+    );
+    assert.equal(hits.get('s1:/always-404'), 1, 'HTTP 404 必须 0 重试秒拒');
+    assert.equal(fs.existsSync(dest404), false);
+
+    // 2E) 必红反例：SHA-256 校验错严格 0 重试秒拒且清残
+    const destBadSha = path.join(tmpDir, 'fail-bad-sha.bin');
+    await assert.rejects(
+      () => singleClient.downloadStreamToFile('/always-corrupt-sha', {
+        destPath: destBadSha,
+        expectedSha256: expectedSha,
+        retryDelaysMs: [30, 60],
+      }),
+      (err) => err.code === ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH && err.downloadAttempts === 1,
+    );
+    assert.equal(hits.get('s1:/always-corrupt-sha'), 1, 'SHA-256 校验不匹配必须 0 重试秒拒');
+    assert.equal(fs.existsSync(destBadSha), false);
+
+    // 2F) 必红反例：ATTACHMENT_TOO_LARGE 严格 0 重试秒拒
+    const destLarge = path.join(tmpDir, 'fail-large.bin');
+    await assert.rejects(
+      () => singleClient.downloadStreamToFile('/too-large', {
+        destPath: destLarge,
+        expectedSha256: expectedSha,
+        maxBytes: 1024,
+        retryDelaysMs: [30, 60],
+      }),
+      (err) => err.code === ERROR_CODES.ATTACHMENT_TOO_LARGE && err.downloadAttempts === 1,
+    );
+    assert.equal(hits.get('s1:/too-large'), 1, '超上限必须 0 重试秒拒');
+
+    // 2G) 必红反例：退避等待期间 AbortSignal 取消 -> 立即中止抛 ABORT_ERR 且不发第 2 次请求
+    const ac = new AbortController();
+    const tAbort0 = Date.now();
+    setTimeout(() => ac.abort(), 120);
+    await assert.rejects(
+      () => singleClient.downloadStreamToFile('/abort-during-backoff', {
+        destPath: path.join(tmpDir, 'fail-abort.bin'),
+        expectedSha256: expectedSha,
+        retryDelaysMs: [3000, 3000],
+        signal: ac.signal,
+      }),
+      (err) => err.code === 'ABORT_ERR',
+    );
+    assert.ok(Date.now() - tAbort0 < 1500, '退避期间收到 AbortSignal 必须秒退');
+    assert.equal(hits.get('s1:/abort-during-backoff'), 1, '取消后绝不可继续重试');
+
+    assert.deepEqual(fs.readdirSync(tmpDir).filter((f) => f.includes('.part.')), [], '全部正反例结束后绝不可残留任何 .part 文件');
+  } finally {
+    singleClient.destroy();
+    multiClient.destroy();
+    await new Promise((r) => srv1.close(r));
+    await new Promise((r) => srv2.close(r));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

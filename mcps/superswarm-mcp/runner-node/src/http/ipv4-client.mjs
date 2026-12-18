@@ -15,6 +15,105 @@ import path from 'node:path';
 import tls from 'node:tls';
 import { DEFAULTS, ERROR_CODES } from '../constants.mjs';
 
+const RETRYABLE_DOWNLOAD_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'UND_ERR_SOCKET',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'ERR_SOCKET_CLOSED',
+  'ERR_SSL_UNEXPECTED_EOF_WHILE_READING',
+]);
+
+const RETRYABLE_DOWNLOAD_MESSAGE_PATTERN =
+  /(?:aborted|socket hang up|premature close|econnreset|epipe|etimedout|econnrefused|client network socket disconnected|tls connection|unexpected eof)/i;
+
+/**
+ * 严格判定附件幂等 GET 下载错误是否属于可安全重试的瞬态网络/断流/上游 5xx/429。
+ * 绝不重试非 429 的 4xx、SHA-256 校验不匹配、超限或主动 AbortError。
+ */
+export function isRetryableDownloadError(err) {
+  if (!err) return false;
+  if (
+    err.code === ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH ||
+    err.code === ERROR_CODES.ATTACHMENT_TOO_LARGE ||
+    err.code === 'ABORT_ERR' ||
+    err.name === 'AbortError'
+  ) {
+    return false;
+  }
+  if (Number.isInteger(err.statusCode)) {
+    return err.statusCode === 429 || (err.statusCode >= 500 && err.statusCode < 600);
+  }
+  const code = String(err.code || '').toUpperCase();
+  if (code && RETRYABLE_DOWNLOAD_ERROR_CODES.has(code)) {
+    return true;
+  }
+  return RETRYABLE_DOWNLOAD_MESSAGE_PATTERN.test(String(err.message || ''));
+}
+
+/**
+ * 响应 AbortSignal 的轻量退避等待，取消时立即抛 ABORT_ERR。
+ */
+function sleepWithAbort(delayMs, signal = null) {
+  const waitMs = Math.max(0, Number(delayMs) || 0);
+  if (waitMs === 0) {
+    if (signal?.aborted) {
+      const abortErr = new Error('下载重试等待已被主动中止');
+      abortErr.code = 'ABORT_ERR';
+      return Promise.reject(abortErr);
+    }
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const abortErr = new Error('下载重试等待已被主动中止');
+      abortErr.code = 'ABORT_ERR';
+      reject(abortErr);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const abortErr = new Error('下载重试等待已被主动中止');
+      abortErr.code = 'ABORT_ERR';
+      reject(abortErr);
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, waitMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * 在 Windows 及通用文件系统上尽力清理残留 .part 临时文件（容忍句柄释放短时 EBUSY/EPERM）。
+ */
+function unlinkPartSafeSync(filePath) {
+  for (let i = 0; i <= 5; i += 1) {
+    try {
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+      return;
+    } catch (err) {
+      if ((err?.code === 'EBUSY' || err?.code === 'EPERM') && i < 5) {
+        const buf = new Int32Array(new SharedArrayBuffer(4));
+        Atomics.wait(buf, 0, 0, 20);
+        continue;
+      }
+      return;
+    }
+  }
+}
+
 /**
  * 优先 IPv4 的自定义 DNS lookup。
  * 兼容 Node.js http/https Agent 的单地址与 { all: true } 两种回调契约。
@@ -402,6 +501,8 @@ export class LogicalIngressHttpClient {
 
   /**
    * 流式下载附件至本地临时文件，边写盘边计算 SHA-256 并强制校验上限与哈希。
+   * 对幂等 GET 下载遇瞬态断流/网络错误/上游 5xx/429 执行有界退避重试（单入口首试 + 2 次退避，多入口兼顾轮转），
+   * 每次自动清理残留 .part 文件并严格尊重 AbortSignal；非 429 的 4xx、SHA-256 错、超限与 ABORT_ERR 严格 0 重试秒拒。
    */
   async downloadStreamToFile(routePath, {
     destPath,
@@ -410,6 +511,7 @@ export class LogicalIngressHttpClient {
     headers = {},
     timeoutMs = 60000,
     signal = null,
+    retryDelaysMs = DEFAULTS.ATTACHMENT_DOWNLOAD_RETRY_DELAYS_MS,
   }) {
     if (this.ingressUrls.length === 0) {
       const err = new Error('未配置任何 logical_ingress_urls 逻辑入口');
@@ -420,12 +522,25 @@ export class LogicalIngressHttpClient {
     const normalizedPath = routePath.startsWith('/') ? routePath : `/${routePath}`;
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
 
+    const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : [];
+    const ingressCount = this.ingressUrls.length;
+    const maxAttempts = Math.max(ingressCount, 1 + delays.length);
     let lastError = null;
-    for (let attempt = 0; attempt < this.ingressUrls.length; attempt += 1) {
+    let attemptsUsed = 0;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (signal?.aborted) {
+        const abortErr = new Error('附件下载已被主动中止');
+        abortErr.code = 'ABORT_ERR';
+        abortErr.downloadAttempts = attemptsUsed;
+        throw abortErr;
+      }
+
+      attemptsUsed = attempt + 1;
       const baseUrl = this.getActiveIngressUrl();
       const targetUrl = `${baseUrl}${normalizedPath}`;
       const isHttps = targetUrl.startsWith('https:');
-      const tmpPath = `${destPath}.part.${process.pid}.${Date.now()}`;
+      const tmpPath = `${destPath}.part.${process.pid}.${Date.now()}.${attempt}`;
 
       try {
         const result = await performRawRequest(targetUrl, {
@@ -453,6 +568,11 @@ export class LogicalIngressHttpClient {
                 err.body = Buffer.concat(chunks).toString('utf8').slice(0, 500);
                 reject(err);
               });
+              res.on('aborted', () => {
+                const err = new Error('附件错误响应流被对端异常中止（aborted）');
+                err.code = 'ECONNRESET';
+                reject(err);
+              });
               res.on('error', reject);
               return;
             }
@@ -460,23 +580,26 @@ export class LogicalIngressHttpClient {
             const hash = crypto.createHash('sha256');
             const out = fs.createWriteStream(tmpPath);
             let totalBytes = 0;
-            let failed = false;
+            let settled = false;
+
+            const cleanupTmp = () => {
+              unlinkPartSafeSync(tmpPath);
+            };
 
             const fail = (err) => {
-              if (failed) return;
-              failed = true;
+              if (settled) return;
+              settled = true;
               res.destroy();
-              out.destroy();
-              try {
-                if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-              } catch {
-                // 忽略临时文件清理异常
+              if (!out.destroyed) {
+                out.once('close', cleanupTmp);
+                out.destroy();
               }
+              cleanupTmp();
               reject(err);
             };
 
             res.on('data', (chunk) => {
-              if (failed) return;
+              if (settled) return;
               totalBytes += chunk.length;
               if (totalBytes > maxBytes) {
                 const err = new Error(`附件超过单文件硬上限 ${maxBytes} 字节`);
@@ -491,38 +614,55 @@ export class LogicalIngressHttpClient {
               }
             });
 
+            res.on('aborted', () => {
+              const err = new Error('附件下载流被对端异常中止（aborted）');
+              err.code = 'ECONNRESET';
+              fail(err);
+            });
+
+            res.on('close', () => {
+              if (!settled && !res.complete) {
+                const err = new Error('附件下载连接未完成即关闭（aborted）');
+                err.code = 'ECONNRESET';
+                fail(err);
+              }
+            });
+
             res.on('end', () => {
-              if (failed) return;
+              if (settled) return;
+              if (!res.complete) {
+                const err = new Error('附件下载响应未完整结束即触发 end（aborted）');
+                err.code = 'ECONNRESET';
+                fail(err);
+                return;
+              }
               out.end(() => {
+                if (settled) return;
                 const actualSha256 = hash.digest('hex');
                 if (!expectedSha256 || !/^[0-9a-f]{64}$/i.test(String(expectedSha256))) {
-                  try {
-                    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-                  } catch {
-                    // 忽略临时文件清理异常
-                  }
+                  settled = true;
+                  cleanupTmp();
                   const err = new Error('附件缺少合法 64 位 SHA-256 预期哈希，拒绝落盘');
                   err.code = ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH;
                   reject(err);
                   return;
                 }
                 if (actualSha256.toLowerCase() !== String(expectedSha256).toLowerCase()) {
-                  try {
-                    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-                  } catch {
-                    // 忽略临时文件清理异常
-                  }
+                  settled = true;
+                  cleanupTmp();
                   const err = new Error(`附件 SHA-256 校验不匹配（期望 ${expectedSha256}，实际 ${actualSha256}）`);
                   err.code = ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH;
                   reject(err);
                   return;
                 }
+                settled = true;
                 replaceFileSafeSync(tmpPath, destPath);
                 resolve({
                   destPath,
                   totalBytes,
                   sha256: actualSha256,
                   ingressUrl: baseUrl,
+                  downloadAttempts: attemptsUsed,
                 });
               });
             });
@@ -533,26 +673,34 @@ export class LogicalIngressHttpClient {
         });
         return result;
       } catch (err) {
-        try {
-          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-        } catch {
-          // 忽略临时文件清理异常
+        unlinkPartSafeSync(tmpPath);
+        if (err && typeof err === 'object') {
+          err.downloadAttempts = attemptsUsed;
         }
-        if (
-          err?.code === ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH ||
-          err?.code === ERROR_CODES.ATTACHMENT_TOO_LARGE ||
-          err?.code === 'ABORT_ERR' ||
-          (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500)
-        ) {
+        if (!isRetryableDownloadError(err)) {
           throw err;
         }
         lastError = err;
-        if (attempt + 1 < this.ingressUrls.length) {
+        if (attempt + 1 >= maxAttempts) {
+          break;
+        }
+        if (ingressCount > 1) {
           this.rotateIngress();
+        }
+        // 多入口首轮快速故障切备（不空等），单入口或完成一轮入口切换后按有界退避表等待再重试
+        const shouldWaitBackoff = ingressCount === 1 || attempt + 1 >= ingressCount;
+        if (shouldWaitBackoff && delays.length > 0) {
+          const backoffIdx = ingressCount === 1
+            ? Math.min(attempt, delays.length - 1)
+            : Math.min(attempt + 1 - ingressCount, delays.length - 1);
+          await sleepWithAbort(delays[backoffIdx], signal);
         }
       }
     }
 
+    if (lastError && typeof lastError === 'object') {
+      lastError.downloadAttempts = attemptsUsed;
+    }
     throw lastError || new Error('附件下载失败');
   }
 }

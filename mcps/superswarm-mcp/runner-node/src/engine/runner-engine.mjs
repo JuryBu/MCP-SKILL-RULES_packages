@@ -2551,13 +2551,35 @@ export class RunnerEngine {
     const safeDir = this.resolveSafeTaskAttachmentDir(taskId);
     const paths = [];
     for (const att of attachments) {
-      const dl = await this.gateway.downloadAttachment({
-        taskId,
-        leaseGeneration,
-        attachment: att,
-        destDir: safeDir,
-      });
-      paths.push(dl.destPath);
+      const fileId = String(att?.file_id || 'unknown');
+      try {
+        const dl = await this.gateway.downloadAttachment({
+          taskId,
+          leaseGeneration,
+          attachment: att,
+          destDir: safeDir,
+        });
+        if (Number(dl?.downloadAttempts) > 1) {
+          this.eventLogger?.info('attachment_download_retried', {
+            task_id: taskId,
+            lease_generation: leaseGeneration,
+            file_id: fileId,
+            download_attempts: Number(dl.downloadAttempts),
+            total_bytes: Number(dl.totalBytes) || 0,
+          });
+        }
+        paths.push(dl.destPath);
+      } catch (err) {
+        this.eventLogger?.warn('attachment_download_failed', {
+          task_id: taskId,
+          lease_generation: leaseGeneration,
+          file_id: fileId,
+          download_attempts: Number(err?.downloadAttempts) || 1,
+          error_code: err?.code || null,
+          status_code: Number.isInteger(err?.statusCode) ? err.statusCode : null,
+        });
+        throw err;
+      }
     }
     return paths;
   }

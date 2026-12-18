@@ -117,6 +117,7 @@ export const DEFAULTS = Object.freeze({
   OFFLINE_THRESHOLD_SEC: 60,
   PULL_LEASE_TIMEOUT_MS: 25000, // 长轮询上限 <= 25s
   HTTP_REQUEST_TIMEOUT_MS: 15000,
+  ATTACHMENT_DOWNLOAD_RETRY_DELAYS_MS: Object.freeze([400, 1200]), // 幂等附件 GET 下载遇瞬态断流/5xx/429 的有界退避重试间隔（首试 + 2 次退避共 3 试）
   BACKOFF_BASE_MS: 1000,
   BACKOFF_MAX_MS: 30000,
   EVENT_LOG_MAX_BYTES: 16 * 1024 * 1024, // 16 MiB 单文件上限
