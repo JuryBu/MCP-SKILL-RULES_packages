@@ -211,7 +211,14 @@ pub(super) fn task_error(task: &Value) -> Value {
         } else if cause["stage"] == StopReason::RELEASE_STAGE {
             error["stage"] = json!(StopReason::RELEASE_STAGE);
             if code == "TASK_FAILED" {
-                error["message"] = json!(format!("执行方已退单，原因不详。{files}"));
+                let submitted = task["manifest"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty());
+                error["message"] = json!(if submitted {
+                    "执行方已退单，已提交的文件可取回。"
+                } else {
+                    "执行方已退单，原因不详。未提交文件。"
+                });
             }
         } else if code == "TASK_FAILED" {
             error["message"] = json!(format!("执行失败，原因不详。{files}"));
@@ -435,7 +442,11 @@ pub(super) async fn collect_with_budget(app: &App, args: &Value, envelope: usize
         8
     };
     let selection = Selection::parse(args, default_limit)?;
-    let checks = flag(args, "verify_checksums", view != "compact")?;
+    let checks = if args["verify_checksums"].is_null() {
+        None
+    } else {
+        Some(flag(args, "verify_checksums", false)?)
+    };
     let artifact_offset = uint(args, "artifact_cursor", 0, 0, 1_000_000)? as usize;
     let wait = uint(args, "wait_seconds", 0, 0, 30)?;
     let deadline = Instant::now() + Duration::from_secs(wait);
@@ -456,7 +467,7 @@ pub(super) async fn collect_with_budget(app: &App, args: &Value, envelope: usize
         let at = now();
         if view == "compact" {
             let (page, consumed) = compact::render(&snapshot, at, envelope)?;
-            if checks {
+            if checks == Some(true) {
                 for hit in snapshot.entries[..consumed]
                     .iter()
                     .filter_map(selection::Entry::hit)

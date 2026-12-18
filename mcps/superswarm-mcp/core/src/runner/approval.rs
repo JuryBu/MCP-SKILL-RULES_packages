@@ -233,6 +233,9 @@ pub(super) fn report(
     ensure!(!tx.file_busy(&task), "TASK_IO_BUSY");
     task["approval_probe_pending"] = Value::Null;
     task["last_approval_probe_at"] = json!(at);
+    if follow_up.is_none() && !task["manual_follow_up"].is_null() {
+        task["manual_follow_up"] = Value::Null;
+    }
     task["runner_approval"] = json!({
         "lease_generation": request.lease_generation, "at": at,
         "outcome": request.outcome, "approval_kind": request.approval_kind

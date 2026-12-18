@@ -10,7 +10,72 @@ enum Observation {
     ToolApproved,
     CloudToolApproved,
     Finished(&'static str, u64),
+    Manual {
+        outcome: &'static str,
+        status: &'static str,
+        sequence: u64,
+        auto_nudge_count: u64,
+    },
     Clear,
+}
+
+fn manual_follow_up(task: &Value, generation: u64, observed: u64) -> Option<(&'static str, u64)> {
+    let manual = &task["manual_follow_up"];
+    let sequence = manual["message_seq"].as_u64().filter(|value| *value > 0)?;
+    let stopped = manual["observed_at"].as_u64()?;
+    if manual["lease_generation"] != generation
+        || task["last_auto_nudge_seq"] == sequence
+        || stopped > observed
+        || crate::lifecycle::last_activity_at(task).is_some_and(|last| last > stopped)
+    {
+        return None;
+    }
+    let steer = task["steers"]
+        .as_array()?
+        .iter()
+        .find(|steer| steer["message_seq"] == sequence)?;
+    let op_id = steer["op_id"].as_str()?;
+    let gate = &task["runner_gates"][sequence.to_string().as_str()];
+    if !gate.is_null() && gate["op_id"] != op_id {
+        return None;
+    }
+    let permitted = gate["send_permitted_at"].is_u64();
+    let status = match steer["delivery_route"].as_str()? {
+        "pending_steers" if !permitted => {
+            let heartbeat_seq = steer["heartbeat_seq"].as_u64().unwrap_or(sequence);
+            if task["steer_lease_generation"] == generation
+                && task["acknowledged_steer_seq"]
+                    .as_u64()
+                    .is_some_and(|ack| ack >= heartbeat_seq)
+            {
+                return None;
+            }
+            "manual_pending_steer"
+        }
+        "follow_up" if gate.is_null() => "manual_queued",
+        "follow_up" if gate["route"] == "follow_up" => match (gate["stage"].as_str()?, permitted) {
+            ("reserved" | "dispatching", false) => "manual_queued",
+            ("send_permitted", true) => "manual_send_permitted",
+            ("prompt_sent_unconfirmed", true) => "manual_sent_unconfirmed",
+            ("dispatch_failed" | "slot_paused", false) | ("reconcile_confirmed_failed", true) => {
+                "manual_not_sent"
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((status, sequence))
+}
+
+fn manual_hint(status: &str) -> Option<&'static str> {
+    match status {
+        "manual_queued" => Some("手动催活已排队"),
+        "manual_send_permitted" => Some("手动催活已获发送许可，尚未确认发出"),
+        "manual_sent_unconfirmed" => Some("执行器报告手动催活已发出，尚未确认模型收到"),
+        "manual_pending_steer" => Some("网页未发送，手动催活已转为等待模型取消息"),
+        "manual_not_sent" => Some("手动催活未从网页发出"),
+        _ => None,
+    }
 }
 
 pub(super) struct ApprovalState {
@@ -44,24 +109,37 @@ impl ApprovalState {
             return None;
         }
         let kind = report.get("approval_kind")?;
+        let count = task["auto_nudge_count"].as_u64().unwrap_or_default();
         let observation = match (report["outcome"].as_str()?, kind.as_str()) {
-            ("finished_without_complete", None) if kind.is_null() => {
-                if crate::lifecycle::last_activity_at(task).is_some_and(|at| at > observed) {
-                    return None;
+            (outcome @ ("finished_without_complete" | "clear"), None) if kind.is_null() => {
+                if let Some((status, sequence)) = manual_follow_up(task, generation, observed) {
+                    Observation::Manual {
+                        outcome: if outcome == "clear" {
+                            "clear"
+                        } else {
+                            "finished_without_complete"
+                        },
+                        status,
+                        sequence,
+                        auto_nudge_count: count,
+                    }
+                } else if outcome == "clear" {
+                    Observation::Clear
+                } else {
+                    if crate::lifecycle::last_activity_at(task).is_some_and(|at| at > observed) {
+                        return None;
+                    }
+                    let status = match report["nudge_status"].as_str()? {
+                        "queued" => "queued",
+                        "not_sent" => "not_sent",
+                        "awaiting_result" => "awaiting_result",
+                        "manual_review" => "manual_review",
+                        "cooldown" => "cooldown",
+                        "deferred" => "deferred",
+                        _ => return None,
+                    };
+                    Observation::Finished(status, count)
                 }
-                let status = match report["nudge_status"].as_str()? {
-                    "queued" => "queued",
-                    "not_sent" => "not_sent",
-                    "awaiting_result" => "awaiting_result",
-                    "manual_review" => "manual_review",
-                    "cooldown" => "cooldown",
-                    "deferred" => "deferred",
-                    _ => return None,
-                };
-                Observation::Finished(
-                    status,
-                    task["auto_nudge_count"].as_u64().unwrap_or_default(),
-                )
             }
             ("waiting_approval", Some("sandbox_run_command")) => Observation::WaitingForCommand,
             ("waiting_approval", Some("superswarm_mcp_tool")) => Observation::WaitingForTool,
@@ -70,7 +148,6 @@ impl ApprovalState {
             ("auto_approved", Some("sandbox_run_command")) => Observation::AutoApproved,
             ("auto_approved", Some("superswarm_mcp_tool")) => Observation::ToolApproved,
             ("auto_approved", Some("cloud_tool_action")) => Observation::CloudToolApproved,
-            ("clear", None) if kind.is_null() => Observation::Clear,
             _ => return None,
         };
         Some(Self {
@@ -87,6 +164,19 @@ impl ApprovalState {
                     "outcome":"finished_without_complete", "approval_kind":null,
                     "at":self.at, "auto_count":self.auto_count, "nudge_status":status,
                     "auto_nudge_count":count
+                });
+            }
+            Observation::Manual {
+                outcome,
+                status,
+                sequence,
+                auto_nudge_count,
+            } => {
+                return json!({
+                    "outcome":outcome, "approval_kind":null,
+                    "at":self.at, "auto_count":self.auto_count, "nudge_status":status,
+                    "auto_nudge_count":auto_nudge_count, "manual_message_seq":sequence,
+                    "hint":manual_hint(status)
                 });
             }
             Observation::WaitingForCommand => ("waiting_approval", Some("sandbox_run_command")),
@@ -110,6 +200,7 @@ impl ApprovalState {
             Observation::Finished("awaiting_result", _) => Some("补交提醒已获发送许可，等待交卷"),
             Observation::Finished("manual_review", _) => Some("网页已停笔未交卷，请人工核查"),
             Observation::Finished(_, _) => Some("网页已停笔，等待交卷"),
+            Observation::Manual { status, .. } => manual_hint(status),
             Observation::WaitingForTool => Some("等待网页确认 SuperSwarm 工具操作"),
             Observation::WaitingForCloudTool => Some("等待网页确认云端工具操作"),
             Observation::WaitingForCommand => Some("等待网页确认（运行命令）"),

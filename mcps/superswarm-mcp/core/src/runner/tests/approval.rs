@@ -6,6 +6,7 @@ use crate::lifecycle;
 
 use super::super::approval::PAGE_RESERVATION_MS;
 
+mod manual;
 mod nudge;
 
 struct ApprovalRunner<'app> {

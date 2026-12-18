@@ -134,7 +134,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "单发或批量派单。auto 省略模型与模式用 Dot；只传 mode 选 Gemini。Gemini 默认 4_carbon/task，task 的 subagent_count 建议 1～10，省略按需，整单占一席；chat 仅 1。未指定租期时 task 默认 1800 秒，其余 900 秒。软截止仅建议。工作区读写各用本侧模式，缺省回退 allowed_globs；仅给一侧且无旧模式，另一侧禁止。ro 禁写。",
+            "单发或批量。auto 未传模型和模式走 Dot，只传 mode 走 Gemini。Gemini 默认 4_carbon/task，task 的 subagent_count 建议 1～10，省略按需，整单占一席；chat 仅 1。租期 task 默认 1800 秒，其余 900 秒。软截止仅建议。读写分设，缺省沿用 allowed_globs；仅设一侧且无旧规则则禁另一侧。ro 禁写。",
             spawn,
             false,
             false
@@ -146,7 +146,7 @@ pub(super) fn tools() -> Value {
                 json!({ "task_id": identifier(), "message": string(49152),
                     "attachments": list(attachment(), 0, 64), "idempotency_key": string(160),
                     "delivery_mode": { "type": "string", "enum": ["auto", "steer_only", "reopen_page"], "default": "auto",
-                        "description": "仅用于已领单的 Gemini：auto 在原页未关或空闲≤300秒时随续租/进度回包，否则请求续聊；steer_only 只走回包；reopen_page 请求重开原页。返回 delivery_route 和 idle_sec。" },
+                        "description": "Gemini 已领单：auto 页开或空闲≤300秒随续租/进度回包，否则续聊；steer_only 仅回包；reopen_page 重开原页。返 delivery_route、idle_sec。" },
                 }),
                 &["task_id", "message"]
             ),
@@ -155,13 +155,15 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_collect",
-            "无参查本机活跃任务号、名称和进度，recent 找最近任务。指定任务或组默认 summary。按 next_cursor 和 next_artifact_cursor 分页核齐任务和产物。",
+            "无参查活跃单，recent 查近期。指定任务或组默认 summary。按 next_cursor、next_artifact_cursor 分页收齐任务和产物。",
             object(
                 json!({ "task_ids": list(json!({}), 1, MAX_BATCH), "iteration_group_id": identifier(),
                     "status_filter": {"type":"string","enum":["active","recent"]},
                     "view": { "type": "string", "enum": ["compact", "summary", "tail", "full"],
-                        "description": "compact 用 columns+rows，enum_columns 指定列按 dictionary 零基取值；核实模型见其余视图。" },
-                    "verify_checksums": {"type":"boolean"}, "wait_seconds": integer(30, 0),
+                        "description": "compact 的 enum_columns 按 dictionary 从0取值；其余视图含实核模型。" },
+                    "verify_checksums": {"type":"boolean",
+                        "description":"默认严校 outbox，workspace 逐件标记；compact 默认不验。true 全严校，false 不验。"},
+                    "wait_seconds": integer(30, 0),
                     "cursor": {"anyOf":[{"type":"integer","minimum":0,"maximum":1000000},{"type":"string","pattern":"^[ar]:[0-9]{20}$"}]},
                     "artifact_cursor": integer(1000000, 0), "limit": { "type": "integer", "minimum": 1, "maximum": MAX_BATCH },
                 }),

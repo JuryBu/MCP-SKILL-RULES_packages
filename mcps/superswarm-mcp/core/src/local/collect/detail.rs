@@ -4,7 +4,7 @@ use super::{
     chars_prefix, excerpt, lease_remaining_sec, progress_percent, progress_summary, result_bytes,
     runtime, runtime_comparison,
     selection::{Hit, Snapshot},
-    size, task_error, usage_view, verified_runtime, verify_manifest,
+    size, task_error, usage_view, verified_runtime,
 };
 use crate::App;
 use crate::lifecycle::{GeminiParallelism, verified_value};
@@ -15,6 +15,9 @@ const SUMMARY_MIN_CHARS: usize = 320;
 const SUMMARY_MAX_CHARS: usize = 360;
 const SUMMARY_ARTIFACT_LIMIT: usize = 16;
 const LEGACY_ARTIFACT_LIMIT: usize = 4;
+
+#[cfg(test)]
+mod checks;
 
 fn compact_usage(record: &Value) -> Value {
     if record.is_null() {
@@ -150,7 +153,6 @@ impl<'task> Detail<'task> {
         app: &App,
         hit: &'task Hit,
         summary: bool,
-        checks: bool,
         artifact_offset: usize,
         at: u64,
     ) -> Result<Self> {
@@ -198,7 +200,7 @@ impl<'task> Detail<'task> {
             .map(|item| json!({
                 "artifact_id": item["artifact_id"], "rel_path": item["rel_path"], "sha256": item["sha256"],
                 "total_bytes": item["total_bytes"], "target_root": item["target_root"], "mime_type": item["mime_type"],
-                "checksum_verified": checks.then_some(true),
+                "checksum_verified": null,
             }))
             .collect();
         Ok(Self {
@@ -209,6 +211,38 @@ impl<'task> Detail<'task> {
             artifacts,
             artifact_offset,
         })
+    }
+
+    fn verify(&mut self, app: &App, strict: bool) -> Result<()> {
+        let entries = self.task["manifest"].as_array().into_iter().flatten();
+        for (index, entry) in entries.enumerate() {
+            let visible = index
+                .checked_sub(self.artifact_offset)
+                .and_then(|offset| self.artifacts.get_mut(offset));
+            let editable = !strict && entry["target_root"] == "workspace";
+            if editable && visible.is_none() {
+                continue;
+            }
+            let checked = crate::workspace::verify_artifact_entry(app, self.task, entry);
+            match (checked, visible) {
+                (Ok(()), Some(item)) => item["checksum_verified"] = json!(true),
+                (Ok(()), None) => {}
+                (Err(error), Some(item)) if editable => {
+                    let status = match crate::rpc::error_code(&error).as_str() {
+                        "ARTIFACT_CHECKSUM_MISMATCH" => "changed",
+                        "WORKSPACE_NOT_FOUND" => "missing",
+                        "WORKSPACE_IO_ERROR" | "WORKSPACE_OUT_OF_BOUNDS" | "FILE_TOO_LARGE" => {
+                            "unavailable"
+                        }
+                        _ => return Err(error),
+                    };
+                    item["checksum_verified"] = json!(false);
+                    item["checksum_status"] = json!(status);
+                }
+                (Err(error), _) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     fn set_artifacts(&self, item: &mut Value, count: usize) {
@@ -410,7 +444,7 @@ pub(super) fn render(
     app: &App,
     snapshot: &Snapshot,
     view: &str,
-    checks: bool,
+    checks: Option<bool>,
     artifact_offset: usize,
     at: u64,
     envelope: usize,
@@ -427,7 +461,7 @@ pub(super) fn render(
         let mut candidate = output.clone();
         snapshot.page_metadata(&mut candidate, index + 1);
         if let Some(hit) = entry.hit() {
-            let detail = Detail::prepare(app, hit, summary, checks, artifact_offset, at)?;
+            let mut detail = Detail::prepare(app, hit, summary, artifact_offset, at)?;
             let fits = |item: &Value| {
                 if summary {
                     let mut page = candidate.clone();
@@ -438,11 +472,24 @@ pub(super) fn render(
                 }
             };
             let first = returned_tasks == 0;
-            let item = if summary {
-                detail.summary(first, &fits)
-            } else {
-                detail.legacy(view, first, &fits)
+            let pack = |detail: &Detail<'_>| {
+                if summary {
+                    detail.summary(first, &fits)
+                } else {
+                    detail.legacy(view, first, &fits)
+                }
             };
+            let mut item = pack(&detail);
+            if checks != Some(false)
+                && let Some(row) = &mut item
+            {
+                detail.verify(app, checks == Some(true))?;
+                let count = row["manifest"].as_array().map_or(0, Vec::len);
+                detail.set_artifacts(row, count);
+                if !fits(row) {
+                    item = pack(&detail);
+                }
+            }
             let Some(item) = item else {
                 ensure!(
                     index > 0,
@@ -450,9 +497,6 @@ pub(super) fn render(
                 );
                 break;
             };
-            if checks {
-                verify_manifest(app, &hit.task)?;
-            }
             detail.persist(app, &item)?;
             push_item(&mut candidate, item)?;
             returned_tasks += 1;

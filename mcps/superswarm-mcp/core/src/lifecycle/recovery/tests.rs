@@ -225,6 +225,30 @@ async fn worker_release_classifies_permanent_failures_without_requeue() -> Resul
             "AUTH_FAILED",
             "身份验证失败",
         ),
+        (
+            json!({"code":"PARTIAL_DELIVERY"}),
+            "TASK_FAILED",
+            "PARTIAL_DELIVERY",
+            "只完成了部分交付",
+        ),
+        (
+            json!({"code":"TASK_FAILED","reason_code":"PARTIAL_DELIVERY"}),
+            "TASK_FAILED",
+            "PARTIAL_DELIVERY",
+            "只完成了部分交付",
+        ),
+        (
+            json!({"code":"NEEDS_LOCAL_VERIFICATION"}),
+            "TASK_FAILED",
+            "NEEDS_LOCAL_VERIFICATION",
+            "仍需在本机核验",
+        ),
+        (
+            json!({"reason_code":"NEEDS_LOCAL_VERIFICATION"}),
+            "TASK_FAILED",
+            "NEEDS_LOCAL_VERIFICATION",
+            "仍需在本机核验",
+        ),
     ] {
         let (_root, app) = setup().await?;
         let id = post(&app).await?;
@@ -250,6 +274,13 @@ async fn worker_release_classifies_permanent_failures_without_requeue() -> Resul
         assert!(message.contains(detail));
         assert!(message.ends_with("未提交文件。"));
         assert!(!result.to_string().contains("worker-private"));
+        app.read(|tx| {
+            assert_eq!(tx.require("acct:worker")?["cooldown_until"], 0);
+            let stored = tx.require(&format!("task:{id}"))?;
+            assert!(stored["cooldown_until"].is_null());
+            assert_eq!(stored["retry_count"].as_u64().unwrap_or_default(), 0);
+            Ok(())
+        })?;
         terminated_once(&app, &id)?;
         assert!(worker(&app, "claim_task", json!({"task_id":id})).is_err());
     }
@@ -289,26 +320,57 @@ async fn worker_release_keeps_transient_retry_policy_and_fixed_reasons() -> Resu
 
 #[tokio::test]
 async fn worker_release_unknown_reason_is_not_inferred_from_free_text() -> Result<()> {
-    let (_root, app) = setup().await?;
-    let id = post(&app).await?;
-    let granted = worker(&app, "claim_task", json!({"task_id":id}))?;
-    let response = worker(
-        &app,
-        "release_task",
-        json!({
-            "task_id":id,"lease_token":granted["lease_token"],
-            "error":{"code":"MODEL_NOT_SUPPORTED\u{200b}","message":"AUTH_FAILED https://private.invalid/"}
-        }),
-    )?;
-    assert_eq!(
-        response["task"]["error"],
-        json!({"code":"TASK_FAILED","stage":"worker_release"})
-    );
-    let result = collect(&app, &id).await?;
-    assert_eq!(
-        result["error"],
-        json!({"code":"TASK_FAILED","stage":"worker_release","message":"执行方已退单，原因不详。未提交文件。"})
-    );
+    for (submitted, expected) in [
+        (false, "执行方已退单，原因不详。未提交文件。"),
+        (true, "执行方已退单，已提交的文件可取回。"),
+    ] {
+        let (_root, app) = setup().await?;
+        let id = post(&app).await?;
+        let granted = worker(&app, "claim_task", json!({"task_id":id}))?;
+        let lease = &granted["lease_token"];
+        let content = b"one proof";
+        let common =
+            json!({"task_id":id,"lease_token":lease,"rel_path":"proof.txt","file_id":"proof"});
+        let mut chunk = common.clone();
+        chunk["offset"] = json!(0);
+        chunk["data_base64"] = json!(STANDARD.encode(content));
+        chunk["chunk_sha256"] = json!(sha(content));
+        worker(&app, "workspace_write_chunk", chunk)?;
+        if submitted {
+            let mut commit = common;
+            commit["total_bytes"] = json!(content.len());
+            commit["file_sha256"] = json!(sha(content));
+            worker(&app, "workspace_commit_artifact", commit)?;
+        }
+        let response = worker(
+            &app,
+            "release_task",
+            json!({
+                "task_id":id,"lease_token":lease,
+                "error":{
+                    "code":"PARTIAL_DELIVERY\u{200b}",
+                    "reason_code":"NEEDS_LOCAL_VERIFICATION https://private.invalid/",
+                    "message":"PARTIAL_DELIVERY NEEDS_LOCAL_VERIFICATION AUTH_FAILED"
+                },
+                "partial_artifacts":[{"rel_path":"reported.txt"}]
+            }),
+        )?;
+        assert_eq!(
+            response["task"]["error"],
+            json!({"code":"TASK_FAILED","stage":"worker_release"})
+        );
+        let result = collect(&app, &id).await?;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["artifact_count"], u64::from(submitted));
+        assert_eq!(
+            result["error"],
+            json!({"code":"TASK_FAILED","stage":"worker_release","message":expected})
+        );
+        if submitted {
+            assert_eq!(result["manifest"][0]["sha256"], sha(content));
+        }
+        assert!(!result.to_string().contains("private.invalid"));
+    }
     Ok(())
 }
 
@@ -452,6 +514,16 @@ async fn platform_transient_requires_an_unambiguous_structured_reason() -> Resul
             json!({"code":"PLATFORM_TRANSIENT","reason_code":"MODEL_UNAVAILABLE"}),
             "TASK_FAILED",
             json!("MODEL_UNAVAILABLE"),
+        ),
+        (
+            json!({"code":"PLATFORM_TRANSIENT","reason_code":"PARTIAL_DELIVERY"}),
+            "TASK_FAILED",
+            json!("PARTIAL_DELIVERY"),
+        ),
+        (
+            json!({"code":"NEEDS_LOCAL_VERIFICATION","reason_code":"PLATFORM_TRANSIENT"}),
+            "TASK_FAILED",
+            json!("NEEDS_LOCAL_VERIFICATION"),
         ),
         (
             json!({"code":"WORKER_REFUSED","reason_code":"PLATFORM_TRANSIENT"}),

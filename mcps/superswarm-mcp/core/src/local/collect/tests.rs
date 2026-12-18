@@ -348,7 +348,7 @@ async fn worker_release_collect_redacts_untrusted_details_and_mentions_only_subm
 }
 
 #[tokio::test]
-async fn platform_transient_and_refused_project_only_safe_release_reasons() -> Result<()> {
+async fn collect_and_recent_project_only_safe_release_reasons() -> Result<()> {
     for (cause, code, reason, preview) in [
         (
             json!({"code":"TASK_FAILED","reason_code":"PLATFORM_TRANSIENT","message":"private-error-detail"}),
@@ -374,6 +374,18 @@ async fn platform_transient_and_refused_project_only_safe_release_reasons() -> R
             "WORKER_REFUSED",
             "执行方拒绝了任务，已退回，未提交文件。",
         ),
+        (
+            json!({"code":"PARTIAL_DELIVERY","message":"private-error-detail"}),
+            "TASK_FAILED",
+            "PARTIAL_DELIVERY",
+            "执行方退单：只完成了部分交付。未提交文件。",
+        ),
+        (
+            json!({"code":"TASK_FAILED","reason_code":"NEEDS_LOCAL_VERIFICATION","message":"private-error-detail"}),
+            "TASK_FAILED",
+            "NEEDS_LOCAL_VERIFICATION",
+            "执行方退单：仍需在本机核验。未提交文件。",
+        ),
     ] {
         let (_dir, app) = test_app()?;
         let mut task = fixture(4, now());
@@ -383,13 +395,15 @@ async fn platform_transient_and_refused_project_only_safe_release_reasons() -> R
         task["error"] = cause;
         let id = task["id"].as_str().unwrap();
         app.write(|tx| tx.save_task(&task))?;
-        let page = rpc(&app, json!({"task_ids":[id],"view":"full"})).await?;
-        let error = &page["result"]["structuredContent"]["tasks"][0]["error"];
-        assert_eq!(
-            error,
-            &json!({"code":code,"reason_code":reason,"stage":"worker_release","message":preview})
-        );
-        assert!(!page.to_string().contains("private-error-detail"));
+        for view in ["summary", "tail", "full"] {
+            let page = rpc(&app, json!({"task_ids":[id],"view":view})).await?;
+            let error = &page["result"]["structuredContent"]["tasks"][0]["error"];
+            assert_eq!(
+                error,
+                &json!({"code":code,"reason_code":reason,"stage":"worker_release","message":preview})
+            );
+            assert!(!page.to_string().contains("private-error-detail"));
+        }
         let recent = collect(&app, &json!({"status_filter":"recent"})).await?;
         assert_eq!(cell(&recent, 0, "task_id"), id);
         assert_eq!(cell(&recent, 0, "error_code"), code);

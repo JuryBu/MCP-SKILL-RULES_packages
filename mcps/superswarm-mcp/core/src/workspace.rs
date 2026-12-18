@@ -18,6 +18,7 @@ pub(crate) use cache::cache_created;
 pub(crate) use ownership::undo_inputs;
 pub(crate) use paths::outbox_location;
 pub use storage::sweep;
+pub(crate) use transfer::verify_artifact_entry;
 pub use transfer::{finish, ingest, verify_artifacts};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

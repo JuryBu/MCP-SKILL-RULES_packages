@@ -648,6 +648,48 @@ pub(crate) fn append_steer(
     Ok(Some((sequence, operation)))
 }
 
+fn record_manual_follow_up(task: &mut Value, sequence: u64) {
+    let report = &task["runner_approval"];
+    let generation = &task["lease_generation"];
+    if task["provider"] != "gemini_web"
+        || task["mode"] != "task"
+        || !generation.as_u64().is_some_and(|value| value != 0)
+        || report["lease_generation"] != *generation
+    {
+        return;
+    }
+    let observed = match report["outcome"].as_str() {
+        Some("finished_without_complete") => report["at"].as_u64(),
+        Some("clear") if task["manual_follow_up"]["lease_generation"] == *generation => {
+            task["manual_follow_up"]["observed_at"].as_u64()
+        }
+        _ => None,
+    };
+    let Some(observed) = observed else {
+        return;
+    };
+    if crate::lifecycle::last_activity_at(task).is_some_and(|at| at > observed) {
+        return;
+    }
+    task["manual_follow_up"] = json!({
+        "lease_generation": generation, "message_seq": sequence, "observed_at": observed
+    });
+    if let Some(automatic) = task["last_auto_nudge_seq"]
+        .as_u64()
+        .filter(|auto| *auto < sequence)
+        && task["runner_gates"][automatic.to_string().as_str()]["send_permitted_at"].is_null()
+        && let Some(steer) = task["steers"].as_array_mut().and_then(|steers| {
+            steers.iter_mut().find(|steer| {
+                steer["message_seq"] == automatic
+                    && steer["delivery_route"] == "follow_up"
+                    && steer["delivery_mode"] == "auto"
+            })
+        })
+    {
+        steer["delivery_route"] = json!("nudge_withdrawn");
+    }
+}
+
 pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
     let id = required_id(args, "task_id")?;
     let prompt = optional_text(args, "message", MAX_PROMPT_BYTES)?
@@ -687,6 +729,9 @@ pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
         let attachments = fallback_attachments(&task, &previous, id);
         let (sequence, operation) = append_steer(&mut task, prompt, attachments, route, mode)?
             .ok_or_else(|| anyhow::anyhow!("STEER_LIMIT 已达到该任务的续聊容量"))?;
+        if route == "follow_up" {
+            record_manual_follow_up(&mut task, sequence);
+        }
         revise(&mut task)?;
         tx.save_task(&task)?;
         let response = json!({

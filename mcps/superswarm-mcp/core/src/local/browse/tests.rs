@@ -242,6 +242,72 @@ async fn active_and_recent_use_only_the_safe_approval_preview() -> Result<()> {
 }
 
 #[tokio::test]
+async fn recent_worker_returns_surface_safe_final_hints_without_changing_status() -> Result<()> {
+    let (_temp, app) = test_app()?;
+    for (ordinal, code, detail, submitted, label, preview) in [
+        (
+            1,
+            json!("TASK_FAILED"),
+            json!(PRIVATE),
+            true,
+            "TASK_FAILED",
+            "执行方已退单，已提交的文件可取回。",
+        ),
+        (
+            2,
+            json!("TASK_FAILED"),
+            json!("PARTIAL_DELIVERY\u{200b}"),
+            false,
+            "TASK_FAILED",
+            "执行方已退单，原因不详。未提交文件。",
+        ),
+        (
+            3,
+            json!("TASK_FAILED"),
+            json!("NEEDS_LOCAL_VERIFICATION"),
+            true,
+            "TASK_FAILED",
+            "执行方退单：仍需在本机核验。可查看已提交产物。",
+        ),
+        (
+            4,
+            json!("WORKER_BLOCKED"),
+            json!("PARTIAL_DELIVERY"),
+            false,
+            "WORKER_BLOCKED",
+            "已读取输入，正在核对结果",
+        ),
+        (
+            5,
+            json!(429),
+            json!("PARTIAL_DELIVERY"),
+            false,
+            "ACCOUNT_COOLDOWN",
+            "已读取输入，正在核对结果",
+        ),
+    ] {
+        let mut task = sample(ordinal, "failed");
+        if !submitted {
+            task["manifest"] = json!([]);
+            task["partial_artifacts"] = json!([{"rel_path":PRIVATE}]);
+        }
+        task["error"] = json!({
+            "code":code, "reason_code":detail, "stage":"worker_release", "message":PRIVATE,
+        });
+        app.write(|tx| tx.save_task(&task))?;
+        let recent = list(&app, &json!({"status_filter":"recent","limit":1}), 0).await?;
+        assert_eq!(ids(&recent), [id(ordinal)]);
+        assert_eq!(labels(&recent, 0, 3), "failed");
+        assert_eq!(recent["rows"][0][7], u64::from(submitted));
+        assert_eq!(recent["rows"][0][10], preview);
+        assert_eq!(labels(&recent, 0, 11), label);
+        no_private_fields(&recent);
+        assert!(!recent.to_string().contains('\u{200b}'));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn packing_advances_by_the_last_emitted_sequence() -> Result<()> {
     let (_temp, app) = test_app()?;
     for ordinal in 1..=3 {

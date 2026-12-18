@@ -107,9 +107,10 @@ impl StopReason {
     pub(crate) fn release_reason(cause: &Value) -> Option<(&'static str, &'static str)> {
         ReleaseReason::from_error(cause)
             .map(ReleaseReason::description)
-            .or_else(|| {
-                matches!(Self::returned(cause), Some(Self::Refused))
-                    .then_some(("WORKER_REFUSED", "执行方拒绝了任务"))
+            .or_else(|| match Self::returned(cause) {
+                Some(Self::Refused) => Some(("WORKER_REFUSED", "执行方拒绝了任务")),
+                Some(_) => None,
+                None => delivery_release_reason(cause),
             })
     }
 
@@ -118,6 +119,7 @@ impl StopReason {
             && primary_error_code(cause) != Some("PLATFORM_TRANSIENT")
             && cause["reason_code"] != "PLATFORM_TRANSIENT"
             && !ReleaseReason::from_error(cause).is_some_and(ReleaseReason::requires_change)
+            && delivery_release_reason(cause).is_none()
     }
 
     pub(super) fn release_record(cause: &Value) -> Value {
@@ -165,6 +167,17 @@ impl StopReason {
 
 fn primary_error_code(cause: &Value) -> Option<&str> {
     cause["code"].as_str().or_else(|| cause.as_str())
+}
+
+fn delivery_release_reason(cause: &Value) -> Option<(&'static str, &'static str)> {
+    [primary_error_code(cause), cause["reason_code"].as_str()]
+        .into_iter()
+        .flatten()
+        .find_map(|code| match code {
+            "PARTIAL_DELIVERY" => Some(("PARTIAL_DELIVERY", "只完成了部分交付")),
+            "NEEDS_LOCAL_VERIFICATION" => Some(("NEEDS_LOCAL_VERIFICATION", "仍需在本机核验")),
+            _ => None,
+        })
 }
 
 #[derive(Clone, Copy)]

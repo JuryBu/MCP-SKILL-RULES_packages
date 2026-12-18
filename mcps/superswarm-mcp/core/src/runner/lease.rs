@@ -845,6 +845,7 @@ pub(super) fn begin(
         || operation.expires_at <= at
         || operation.send_permitted_at.is_some()
         || operation.settled()
+        || (operation.route == "follow_up" && task["runner_last_dispatch_seq"] != sequence)
         || (sequence > 0 && task["approval_blocked_follow_up"] == sequence)
         || !operation.bind(&request.attempt.op_id)
     {
@@ -1066,6 +1067,9 @@ pub(super) fn progress(
             slot.save(tx, &slot_id)?;
         }
         save(tx, &mut task)?;
+        return Ok(json!({"ok": true}));
+    }
+    if operation.route == "follow_up" && task["runner_last_dispatch_seq"] != sequence {
         return Ok(json!({"ok": true}));
     }
     if sequence == 0
