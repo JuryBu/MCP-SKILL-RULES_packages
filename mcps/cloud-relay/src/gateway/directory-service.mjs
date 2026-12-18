@@ -392,12 +392,36 @@ export class CatLinkDirectoryService {
     const prefs = this.#pool.listConversationPrefs();
     const prefById = new Map(prefs.map((p) => [p.entity_id, p]));
 
+    const prevFallbackDir = directOnly ? this.#cachedDirectDir : this.#cachedEnrichedDir;
     let coreDir = { conversations: [], boards: [] };
+    let coreDirDegraded = false;
     if (this.#coreBridge) {
       try {
-        coreDir = await this.#coreBridge.getDirectory({ forceRefresh });
+        const fetched = await this.#coreBridge.getDirectory({ forceRefresh });
+        if (fetched && typeof fetched === "object") {
+          coreDir = {
+            conversations: Array.isArray(fetched.conversations) ? fetched.conversations : [],
+            boards: Array.isArray(fetched.boards) ? fetched.boards : [],
+          };
+          if (fetched.stale === true || (Array.isArray(fetched.partial_failures) && fetched.partial_failures.length > 0)) {
+            coreDirDegraded = true;
+          }
+        } else {
+          coreDirDegraded = true;
+        }
       } catch {
-        coreDir = { conversations: [], boards: [] };
+        coreDirDegraded = true;
+      }
+      if (coreDirDegraded && prevFallbackDir && coreDir.conversations.length === 0 && coreDir.boards.length === 0) {
+        const localM = this.#pool.machineId;
+        coreDir = {
+          conversations: (prevFallbackDir.conversations ?? []).filter(
+            (c) => !c?.machine_id || c.machine_id === localM
+          ),
+          boards: (prevFallbackDir.boards ?? []).filter(
+            (b) => !(b?.machine_id || b?.host_machine_id) || (b.machine_id || b.host_machine_id) === localM
+          ),
+        };
       }
     }
 
@@ -707,13 +731,18 @@ export class CatLinkDirectoryService {
     const built = { ownerEntity, summaries, summaryById, prefById, conversations, recent, boards, workspaces };
 
     if (!this.#closed) {
+      // When coreBridge suffered a transient/partial failure, shorten cache freshness timestamp
+      // so the next poll retries promptly while keeping complete non-flashing cached items intact.
+      const nextCacheAt = coreDirDegraded
+        ? Math.max(0, Date.now() - Math.max(0, this.#dirCacheFreshMs - 2_000))
+        : Date.now();
       if (directOnly) {
         this.#cachedDirectDir = { ownerEntity, conversations, recent, boards, workspaces };
-        this.#cachedDirectDirAt = Date.now();
+        this.#cachedDirectDirAt = nextCacheAt;
       } else if (buildGen >= this.#cachedEnrichedDirGen) {
         const nextSig = this.#computeDirectorySignature(built);
         this.#cachedEnrichedDir = { ownerEntity, conversations, recent, boards, workspaces };
-        this.#cachedEnrichedDirAt = Date.now();
+        this.#cachedEnrichedDirAt = nextCacheAt;
         this.#cachedEnrichedDirSig = nextSig;
         this.#cachedEnrichedDirGen = buildGen;
       }

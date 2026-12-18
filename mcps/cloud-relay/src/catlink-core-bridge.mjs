@@ -168,6 +168,10 @@ export class CommunicationCoreBridge {
   #cachedDirGen = 0;
   #nextDirGen = 1;
   #inflightDirectory = null;
+  #lastBoardsSnapshot = null;
+  #lastContactsSnapshot = null;
+  #lastBindingsSnapshot = null;
+  #lastLiveByKey = new Map();
   #surfaceByEntityId = new Map();
   #sendChains = new Map(); // targetKey -> Promise tail (guarantees FIFO burst ordering per conversation)
   #boardMembersCache = new Map(); // `${machineId}:${boardId}` -> { members, fetchedAtMs }
@@ -337,17 +341,60 @@ export class CommunicationCoreBridge {
         this.callTool("communication_list_conversations", { scope: "host", host: "windsurf", limit: 50 }, { timeoutMs: 2_000 }),
       ]);
 
-      const anySuccess =
-        contactsRes.status === "fulfilled" ||
-        bindingsRes.status === "fulfilled" ||
-        boardsRes.status === "fulfilled" ||
-        liveAgRes.status === "fulfilled" ||
-        liveCodexRes.status === "fulfilled" ||
-        liveWsfRes.status === "fulfilled";
+      const boardsOk = boardsRes.status === "fulfilled" && Array.isArray(boardsRes.value?.boards);
+      const contactsData = contactsRes.status === "fulfilled" && contactsRes.value && typeof contactsRes.value === "object"
+        ? contactsRes.value
+        : null;
+      const contactsOk = Boolean(
+        contactsData &&
+          (Array.isArray(contactsData.contacts) ||
+            Array.isArray(contactsData.shared) ||
+            Array.isArray(contactsData.personal) ||
+            Array.isArray(contactsData.entries))
+      );
+      const bindingsData = bindingsRes.status === "fulfilled" && bindingsRes.value && typeof bindingsRes.value === "object"
+        ? bindingsRes.value
+        : null;
+      const bindingsOk = Boolean(
+        bindingsData &&
+          (Array.isArray(bindingsData.targets) ||
+            Array.isArray(bindingsData.conversations) ||
+            Array.isArray(bindingsData.bindings))
+      );
+      const localLiveSpecs = [
+        { host: "antigravity", res: liveAgRes },
+        { host: "codex", res: liveCodexRes },
+        { host: "windsurf", res: liveWsfRes },
+      ];
+      const liveAnyOk = localLiveSpecs.some(
+        ({ res }) => res.status === "fulfilled" && Array.isArray(res.value?.conversations)
+      );
+
+      const anySuccess = boardsOk || contactsOk || bindingsOk || liveAnyOk;
+      const partialFailures = [];
+      if (!boardsOk) partialFailures.push("boards");
+      if (!contactsOk) partialFailures.push("contacts");
+      if (!bindingsOk) partialFailures.push("bindings");
+      for (const { host, res } of localLiveSpecs) {
+        if (!(res.status === "fulfilled" && Array.isArray(res.value?.conversations))) {
+          partialFailures.push(`live:${host}`);
+        }
+      }
+
+      // If every single core query failed and we already have a cached directory, return the stale cache
+      // instead of wiping downstream DirectoryService caches with an empty snapshot!
+      if (!anySuccess && this.#cachedDirectory) {
+        return {
+          ...this.#cachedDirectory,
+          stale: true,
+          partial_failures: partialFailures,
+        };
+      }
 
       const convMap = new Map();
       const boardMap = new Map();
       const nextSurfaces = new Map();
+      const nextLiveUpdates = new Map();
 
       const mergeConv = (item, incomingSource) => {
         if (!item?.conversation_id || !item?.host) return;
@@ -474,59 +521,66 @@ export class CommunicationCoreBridge {
         }
       };
 
-      // 0. Authoritative boards first so floor/unread/member_count are NEVER zeroed by contacts
-      if (boardsRes.status === "fulfilled") {
-        const rawBoards = Array.isArray(boardsRes.value?.boards) ? boardsRes.value.boards : [];
-        for (const b of rawBoards) {
-          mergeBoard(b, { authoritative: true });
-        }
+      // 0. Authoritative boards first so floor/unread/member_count are NEVER zeroed by contacts.
+      // When boardsRes fails transiently while other sub-queries succeed, preserve last valid authoritative
+      // boards instead of wiping all local boards to [].
+      const rawBoards = boardsOk
+        ? boardsRes.value.boards
+        : Array.isArray(this.#lastBoardsSnapshot)
+          ? this.#lastBoardsSnapshot
+          : [];
+      for (const b of rawBoards) {
+        mergeBoard(b, { authoritative: true });
       }
 
       // 1. Shared & personal contacts (`shared_contact`)
-      if (contactsRes.status === "fulfilled") {
-        const cData = contactsRes.value ?? {};
-        const lists = [
-          ...(Array.isArray(cData.contacts) ? cData.contacts : []),
-          ...(Array.isArray(cData.shared) ? cData.shared : []),
-          ...(Array.isArray(cData.personal) ? cData.personal : []),
-          ...(Array.isArray(cData.entries) ? cData.entries : []),
+      let nextContactsLists = null;
+      if (contactsOk) {
+        nextContactsLists = [
+          ...(Array.isArray(contactsData.contacts) ? contactsData.contacts : []),
+          ...(Array.isArray(contactsData.shared) ? contactsData.shared : []),
+          ...(Array.isArray(contactsData.personal) ? contactsData.personal : []),
+          ...(Array.isArray(contactsData.entries) ? contactsData.entries : []),
         ];
-        for (const entry of lists) {
-          if (!entry || typeof entry !== "object") continue;
-          if (entry.entry_kind === "group" || entry.entry_kind === "subscription") continue;
-          const tgt = entry.target;
-          if (!tgt || typeof tgt !== "object") continue;
-          if (entry.entry_kind === "board" || tgt.board_id) {
-            mergeBoard(
-              {
-                board_id: tgt.board_id,
-                host_machine_id: tgt.machine_id || tgt.host_machine_id,
-                title: entry.alias || entry.note || tgt.board_id,
-                alias: entry.alias,
-              },
-              { authoritative: false }
-            );
-            continue;
-          }
-          if (!tgt.conversation_id || !tgt.host) continue;
-          if (tgt.host === "qq" || tgt.host === "board") continue;
-          mergeConv(
+      }
+      const contactLists = nextContactsLists ?? (Array.isArray(this.#lastContactsSnapshot) ? this.#lastContactsSnapshot : []);
+      for (const entry of contactLists) {
+        if (!entry || typeof entry !== "object") continue;
+        if (entry.entry_kind === "group" || entry.entry_kind === "subscription") continue;
+        const tgt = entry.target;
+        if (!tgt || typeof tgt !== "object") continue;
+        if (entry.entry_kind === "board" || tgt.board_id) {
+          mergeBoard(
             {
-              ...tgt,
+              board_id: tgt.board_id,
+              host_machine_id: tgt.machine_id || tgt.host_machine_id,
+              title: entry.alias || entry.note || tgt.board_id,
               alias: entry.alias,
-              title: entry.alias || entry.note || tgt.conversation_id,
-              note: entry.note,
-              group: entry.group ?? (Array.isArray(entry.group_path) ? entry.group_path.join(" / ") : null),
             },
-            "shared_contact"
+            { authoritative: false }
           );
+          continue;
         }
+        if (!tgt.conversation_id || !tgt.host) continue;
+        if (tgt.host === "qq" || tgt.host === "board") continue;
+        mergeConv(
+          {
+            ...tgt,
+            alias: entry.alias,
+            title: entry.alias || entry.note || tgt.conversation_id,
+            note: entry.note,
+            group: entry.group ?? (Array.isArray(entry.group_path) ? entry.group_path.join(" / ") : null),
+          },
+          "shared_contact"
+        );
       }
 
       // 2. Live host conversations across antigravity/codex/windsurf (`recent_live`), including discovered remote machines
-      for (const liveRes of [liveAgRes, liveCodexRes, liveWsfRes]) {
-        if (liveRes.status !== "fulfilled") continue;
-        const list = Array.isArray(liveRes.value?.conversations) ? liveRes.value.conversations : [];
+      for (const { host, res } of localLiveSpecs) {
+        const liveKey = `${this.#localMachineId}:${host}`;
+        const ok = res.status === "fulfilled" && Array.isArray(res.value?.conversations);
+        const list = ok ? res.value.conversations : (this.#lastLiveByKey.get(liveKey) ?? []);
+        if (ok) nextLiveUpdates.set(liveKey, list);
         for (const item of list) {
           if (!item?.conversation_id || !item?.host || item.host === "qq" || item.host === "catlink") continue;
           mergeConv(item, "recent_live");
@@ -555,19 +609,28 @@ export class CommunicationCoreBridge {
           while (cursor < remoteSpecs.length) {
             const idx = cursor++;
             const { rm, h } = remoteSpecs[idx];
+            const liveKey = `${rm}:${h}`;
             try {
               const val = await this.callTool(
                 "communication_list_conversations",
                 { scope: "host", machine_id: rm, host: h, limit: 30 },
                 { timeoutMs: 1_800 }
               );
-              const list = Array.isArray(val?.conversations) ? val.conversations : [];
-              for (const item of list) {
+              const list = Array.isArray(val?.conversations) ? val.conversations : null;
+              if (list) {
+                nextLiveUpdates.set(liveKey, list);
+                for (const item of list) {
+                  if (!item?.conversation_id || !item?.host || item.host === "qq" || item.host === "catlink") continue;
+                  mergeConv(item, "recent_live");
+                }
+              }
+            } catch {
+              // Best-effort remote host pull: preserve last valid entries on transient failure
+              const fallbackList = this.#lastLiveByKey.get(liveKey) ?? [];
+              for (const item of fallbackList) {
                 if (!item?.conversation_id || !item?.host || item.host === "qq" || item.host === "catlink") continue;
                 mergeConv(item, "recent_live");
               }
-            } catch {
-              // Best-effort remote host pull
             }
           }
         };
@@ -575,39 +638,51 @@ export class CommunicationCoreBridge {
       }
 
       // 3. Historical bindings (`binding`)
-      if (bindingsRes.status === "fulfilled") {
-        const bData = bindingsRes.value ?? {};
-        const items = Array.isArray(bData.targets)
-          ? bData.targets
-          : Array.isArray(bData.conversations)
-            ? bData.conversations
-            : Array.isArray(bData.bindings)
-              ? bData.bindings
+      let nextBindingsItems = null;
+      if (bindingsOk) {
+        nextBindingsItems = Array.isArray(bindingsData.targets)
+          ? bindingsData.targets
+          : Array.isArray(bindingsData.conversations)
+            ? bindingsData.conversations
+            : Array.isArray(bindingsData.bindings)
+              ? bindingsData.bindings
               : [];
-        for (const item of items) {
-          const tgt = item?.target ?? item;
-          if (!tgt?.conversation_id || !tgt?.host || tgt.host === "qq" || tgt.host === "catlink") continue;
-          mergeConv(
-            {
-              ...tgt,
-              title: item.title || item.display_name || tgt.conversation_id,
-              workspace: item.workspace ?? null,
-              updated_at: item.updated_at ?? null,
-            },
-            "binding"
-          );
-        }
+      }
+      const bindingItems = nextBindingsItems ?? (Array.isArray(this.#lastBindingsSnapshot) ? this.#lastBindingsSnapshot : []);
+      for (const item of bindingItems) {
+        const tgt = item?.target ?? item;
+        if (!tgt?.conversation_id || !tgt?.host || tgt.host === "qq" || tgt.host === "catlink") continue;
+        mergeConv(
+          {
+            ...tgt,
+            title: item.title || item.display_name || tgt.conversation_id,
+            workspace: item.workspace ?? null,
+            updated_at: item.updated_at ?? null,
+          },
+          "binding"
+        );
       }
 
       const out = {
         conversations: [...convMap.values()],
         boards: [...boardMap.values()],
         updated_at_ms: Date.now(),
+        ...(partialFailures.length > 0 ? { partial_failures: partialFailures } : {}),
       };
       if (anySuccess && myGen >= this.#cachedDirGen) {
+        if (boardsOk) this.#lastBoardsSnapshot = rawBoards;
+        if (contactsOk) this.#lastContactsSnapshot = nextContactsLists;
+        if (bindingsOk) this.#lastBindingsSnapshot = nextBindingsItems;
+        for (const [k, v] of nextLiveUpdates.entries()) {
+          this.#lastLiveByKey.set(k, v);
+        }
         this.#cachedDirGen = myGen;
         this.#cachedDirectory = out;
-        this.#cachedDirectoryAt = out.updated_at_ms;
+        // On partial sub-source failures, shorten cache freshness so the failed slice recovers quickly
+        this.#cachedDirectoryAt =
+          partialFailures.length > 0
+            ? Math.max(0, out.updated_at_ms - Math.max(0, this.#directoryCacheMs - 1_000))
+            : out.updated_at_ms;
         this.#surfaceByEntityId = nextSurfaces;
       }
       return out;

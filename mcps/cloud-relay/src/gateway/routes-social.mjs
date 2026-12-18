@@ -7,7 +7,7 @@ import {
   writeJson,
 } from "./http-utils.mjs";
 
-export const CATLINK_BRIDGE_VERSION = "3.1.1";
+export const CATLINK_BRIDGE_VERSION = "3.1.2";
 export const CATLINK_PROTOCOL_VERSION = "3.0";
 
 /**
