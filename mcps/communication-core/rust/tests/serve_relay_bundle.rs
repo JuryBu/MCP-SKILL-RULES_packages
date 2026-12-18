@@ -153,7 +153,7 @@ fn wire_fixtures(dir: &Path) -> (Vec<BundleFileSpec>, Vec<(Vec<u8>, BundleCompre
             BundleCompression::Lz4,
         ),
         (
-            "data.sqlite",
+            "data.bin",
             b"unknown extension gets a compressibility probe".repeat(6_000),
             BundleCompression::Deflate,
         ),
@@ -765,15 +765,38 @@ fn requires_explicit_roots_and_rejects_adjacent_paths() {
     let rejected =
         pack_bundle(&work, &[unlisted], &roots, BundleCompression::None, &limits).unwrap_err();
     assert_eq!(rejected.code, "relay_attachment_path_not_allowed");
-    let rejected = pack_bundle(
+    // Plan 16: empty roots allows packing ordinary non-sensitive local files while STILL
+    // rejecting sensitive credentials (`.env`, `.sqlite`) and STILL rejecting empty roots on extract!
+    let packed_unrestricted = pack_bundle(
         &work,
         &[legitimate.clone()],
         &[],
         BundleCompression::None,
         &limits,
     )
+    .unwrap();
+    let sensitive = put_file(&allowed, ".env", b"SECRET_TOKEN=demo");
+    let rejected_sensitive = pack_bundle(
+        &work,
+        &[sensitive],
+        &[],
+        BundleCompression::None,
+        &limits,
+    )
     .unwrap_err();
-    assert_eq!(rejected.code, "relay_attachment_path_not_allowed");
+    assert_eq!(rejected_sensitive.code, "relay_attachment_path_not_allowed");
+    let rejected_extract_empty = extract_bundle(
+        &packed_unrestricted.bundle_path,
+        &fixture.path("out-empty"),
+        &[],
+        None,
+        &limits,
+    )
+    .unwrap_err();
+    assert_eq!(
+        rejected_extract_empty.code,
+        "relay_attachment_path_not_allowed"
+    );
     let relative = BundleFileSpec {
         path: PathBuf::from("relative.txt"),
         name: "fixture.txt".into(),

@@ -97,14 +97,34 @@ fn build_relay_status_principal(engine: &CoreEngine, from_machine: &str) -> Prin
 fn build_relay_directory_principal(engine: &CoreEngine, from_machine: &str) -> PrincipalConfig {
     let policy = engine.get_relay_peer_policy(from_machine).unwrap_or_default();
     let mut p = base_relay_principal(from_machine, "directory");
-    p.allowed_host_lists = policy.directory_scopes;
+    // Respect explicit directory_scopes narrowing (including explicit `[]` = deny all);
+    // only fall back to inbound_scopes when the field was omitted (`None`).
+    p.allowed_host_lists = match policy.directory_scopes {
+        Some(scopes) => scopes,
+        None => policy.inbound_scopes,
+    };
     p
 }
 
 fn build_relay_snapshot_principal(engine: &CoreEngine, from_machine: &str) -> PrincipalConfig {
     let policy = engine.get_relay_peer_policy(from_machine).unwrap_or_default();
     let mut p = base_relay_principal(from_machine, "snapshot");
-    p.allowed_host_snapshots = policy.snapshot_scopes;
+    // Respect explicit snapshot_scopes narrowing (including explicit `[]` = deny all);
+    // only fall back to inbound_scopes when the field was omitted (`None`).
+    p.allowed_host_snapshots = match policy.snapshot_scopes {
+        Some(scopes) => scopes,
+        None => policy
+            .inbound_scopes
+            .into_iter()
+            .map(|s| crate::serve::config::HostSnapshotScopeConfig {
+                machine_id: s.machine_id,
+                host: s.host,
+                surface: s.surface,
+                conversation_id: Some("*".to_string()),
+                caller: None,
+            })
+            .collect(),
+    };
     p
 }
 
@@ -2259,6 +2279,7 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
             "reply_required": reply_required,
             "expires_at": (Utc::now() + chrono::Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true),
             "in_reply_to": mapped_in_reply_to,
+            "reference_message_id": meta.get("reference_message_id").and_then(Value::as_str),
             "origin_receipt_binding": Value::Null,
         });
         if let Some(vis) = member_visibility {

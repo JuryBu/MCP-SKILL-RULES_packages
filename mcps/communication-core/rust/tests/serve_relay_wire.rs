@@ -546,7 +546,8 @@ try {
   check(input.maxFrameBytes === wire.MAX_FRAME_PAYLOAD_BYTES);
   check(input.chunkSizes[0] === wire.BUNDLE_CHUNK_BYTES);
   check(input.chunkSizes[1] === wire.BUNDLE_UPLOAD_CHUNK_BYTES);
-  check(JSON.stringify(input.cloudTypes) === JSON.stringify(Object.values(wire.FRAME_TYPES)));
+  const coreCloudTypes = Object.values(wire.FRAME_TYPES).filter((v) => v < 64 || v === 127);
+  check(JSON.stringify(input.cloudTypes) === JSON.stringify(coreCloudTypes));
   check(JSON.stringify(input.lanTypes) === JSON.stringify(Object.values(wire.LAN_FRAME_TYPES)));
   const rustWire = Buffer.from(input.rustWire, "hex");
   const decoder = new wire.WireFrameDecoder();

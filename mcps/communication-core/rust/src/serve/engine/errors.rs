@@ -11,9 +11,11 @@ use crate::serve::store::StoreError;
 pub struct EngineError {
     pub code: String,
     pub message: String,
+    pub reason_code: Option<String>,
     pub next_step: Option<String>,
     pub details: Option<Value>,
     pub known_unsent: bool,
+    pub expose_message: bool,
 }
 
 impl EngineError {
@@ -21,10 +23,22 @@ impl EngineError {
         Self {
             code: code.into(),
             message: message.into(),
+            reason_code: None,
             next_step: None,
             details: None,
             known_unsent: false,
+            expose_message: true,
         }
+    }
+
+    pub fn with_reason_code(mut self, reason_code: impl Into<String>) -> Self {
+        self.reason_code = Some(reason_code.into());
+        self
+    }
+
+    pub fn with_expose_message(mut self, expose: bool) -> Self {
+        self.expose_message = expose;
+        self
     }
 
     pub fn with_known_unsent(mut self, known_unsent: bool) -> Self {
@@ -56,9 +70,18 @@ impl EngineError {
 
     pub fn from_store(err: StoreError) -> Self {
         match err {
-            StoreError::Invalid(code) => Self::new(map_store_code(code), default_message(map_store_code(code))),
-            StoreError::Conflict(code) => Self::new(map_store_code(code), default_message(map_store_code(code))),
-            StoreError::Schema(msg) => Self::new("internal_error", format!("存储结构校验失败：{msg}")),
+            StoreError::Invalid(raw) => {
+                let code = map_store_code(raw);
+                let msg = store_detail_message(raw).unwrap_or_else(|| default_message(code).to_string());
+                Self::new(code, msg)
+            }
+            StoreError::Conflict(raw) => {
+                let code = map_store_code(raw);
+                let msg = store_detail_message(raw).unwrap_or_else(|| default_message(code).to_string());
+                Self::new(code, msg)
+            }
+            StoreError::Schema(msg) => Self::new("internal_error", format!("存储结构校验失败：{msg}"))
+                .with_expose_message(false),
             StoreError::Json(_) => Self::new("invalid_input", "参数或存储 JSON 格式无效"),
             StoreError::Sqlite(_) => Self::new("internal_error", "持久化存储暂时不可用，请核对原消息状态"),
         }
@@ -73,6 +96,15 @@ impl EngineError {
         let mut err_obj = serde_json::Map::new();
         err_obj.insert("code".to_string(), json!(self.code));
         err_obj.insert("message".to_string(), json!(self.message));
+        if self.expose_message {
+            err_obj.insert("expose_message".to_string(), json!(true));
+        }
+        if let Some(ref rc) = self.reason_code {
+            err_obj.insert("reason_code".to_string(), json!(rc));
+        }
+        if let Some(ref ns) = self.next_step {
+            err_obj.insert("next_step".to_string(), json!(ns));
+        }
         if let Some(ref d) = self.details {
             err_obj.insert("details".to_string(), d.clone());
         }
@@ -80,9 +112,13 @@ impl EngineError {
             "ok": false,
             "error": Value::Object(err_obj),
         });
+        let label = match self.reason_code.as_deref() {
+            Some(rc) if !rc.is_empty() => format!("{}:{rc}", self.code),
+            _ => self.code.clone(),
+        };
         let text = format!(
             "**操作未完成**\n\n{}\n\n- 错误码：`{}`\n- 下一步：{}",
-            self.message, self.code, next_step
+            self.message, label, next_step
         );
         ToolCallOutput {
             // Upstream HTTP MCP server returns `isError: true` (matching `src/mcp-server.mjs`),
@@ -131,15 +167,63 @@ fn map_store_code(raw: &str) -> &str {
         "board_not_found" => "board_not_found",
         "board_archived" | "board_already_archived" | "board_not_archived" => "board_archived",
         "board_post_conflict" => "board_post_conflict",
+        "board_quota_exceeded" => "board_quota_exceeded",
+        "board_file_too_large" => "board_file_too_large",
         "board_deleted_tombstone" => "board_not_found",
         "event_subscription_not_found" => "event_subscription_not_found",
+        "event_subscription_completed" => "event_subscription_completed",
         "event_subscription_limit" => "event_subscription_limit",
         "event_alias_conflict" => "event_alias_conflict",
+        "event_backpressure" => "event_backpressure",
         "subscription_unsubscribed" => "subscription_unsubscribed",
         "relay_outbox_full" => "relay_outbox_full",
+        "contact_group_not_direct_target" => "contact_group_not_direct_target",
         "forbidden" | "invalid_input" | "unsupported_op" | "target_not_found" => raw,
         _ => "invalid_input",
     }
+}
+
+fn store_detail_message(raw: &str) -> Option<String> {
+    let msg = match raw {
+        "board_body_too_large" => "交流板正文超出允许大小上限",
+        "board_too_many_files" => "交流板单帖附件数量超出上限",
+        "board_post_empty" => "交流板发帖正文与附件不能同时为空",
+        "board_member_not_active" => "当前对话在交流板中未处于活跃订阅状态",
+        "board_member_limit" => "交流板成员数量已达上限",
+        "board_member_not_found" => "交流板中未找到指定成员",
+        "board_already_exists" => "交流板标识已存在",
+        "board_outbox_full" => "跨机交流板同步队列已满，请稍后重试",
+        "board_version_mismatch" => "交流板状态版本已变化，请先读取最新状态后再试",
+        "board_seq_gap" => "交流板帖子序号不连续，等待补齐同步",
+        "board_host_mismatch" => "交流板宿主机器信息与本地记录不一致",
+        "event_backpressure" => "事件投递队列积压已达上限，请先消费或清理积压投递",
+        "event_subscription_completed" => "该一次性事件订阅已完成触发配额并自动收尾，如需再次监听请新建订阅",
+        "event_subscription_stale" => "事件订阅已被并发修改，请重新读取后再操作",
+        "event_target_count" => "事件订阅目标数量须在 1 至 16 之间",
+        "cancel_pending_on_unsubscribe_self_only" => {
+            "cancel_pending_on_unsubscribe 仅限目标为当前对话本人的自提醒订阅"
+        }
+        "invalid_contact_note" => "联系人备注格式无效或超出长度上限",
+        "invalid_contact_address" => "联系人目标地址格式无效",
+        "channel_binding_conflict" | "binding_conflict" => "窗口或对话绑定代次已变更，请先 get 核对最新 generation",
+        "note" => "备注 note 文本为空或超出字节上限",
+        "processing" => "processing 状态值无效（仅支持 processing/done/failed）",
+        "batch_record_size" => "单批事件记录条数超出上限",
+        "max_triggers" => "max_triggers 须为大于等于 1 的整数",
+        _ => {
+            // Preserve concrete field/reason identifier when store rejects a specific parameter name.
+            if !raw.is_empty()
+                && raw.len() <= 64
+                && raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+                && map_store_code(raw) == "invalid_input"
+                && raw != "invalid_input"
+            {
+                return Some(format!("参数或字段 `{raw}` 未通过校验，请核对取值与大小限制"));
+            }
+            return None;
+        }
+    };
+    Some(msg.to_string())
 }
 
 pub fn default_message(code: &str) -> &'static str {
@@ -162,6 +246,7 @@ pub fn default_message(code: &str) -> &'static str {
         "board_quota_exceeded" => "交流板已达到文件容量上限，请核对现有用量",
         "events_unavailable" => "本机事件订阅尚未启用",
         "event_subscription_not_found" => "未找到本对话的事件订阅",
+        "event_subscription_completed" => "该一次性事件订阅已完成触发配额并自动收尾，如需再次监听请新建订阅",
         "event_subscription_paused" => "该事件订阅已暂停，请先恢复后再拉取",
         "event_subscription_limit" => "本对话事件订阅数已达上限，请先退订不用的订阅",
         "event_alias_conflict" => "此事件订阅别名已被本对话其它订阅占用",

@@ -27,10 +27,17 @@ const CANCEL_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_RESPONSE_BYTES: usize = 32 * 1_024 * 1_024;
 const MAX_NOTIFICATION_BYTES: usize = 64 * 1_024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CallError {
     Cancelled,
     Failed,
+    /// Upstream HTTP server explicitly rejected the request before execution (e.g. 400/401/403/413/415/503).
+    Rejected {
+        status: u16,
+        code: String,
+        message: String,
+        retire_session: bool,
+    },
 }
 
 type HttpClient = Client<HttpConnector, Full<Bytes>>;
@@ -151,11 +158,61 @@ impl Session {
             .request(request)
             .await
             .map_err(|_| CallError::Failed)?;
-        response
-            .status()
-            .is_success()
-            .then_some(response)
-            .ok_or(CallError::Failed)
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let code_u16 = status.as_u16();
+        // Distinguish explicit pre-execution HTTP rejections (400/413/415/503) from
+        // ambiguous/unknown/auth outcomes (401/403/504/500/connection drop) so local credential
+        // or host mismatches stay protocol-level `isError: true` and unknown outcomes stay Fail-Closed.
+        if matches!(code_u16, 400 | 413 | 415 | 503) {
+            let body_bytes = http_body_util::Limited::new(response.into_body(), 8 * 1024)
+                .collect()
+                .await
+                .ok()
+                .map(|c| c.to_bytes());
+            let parsed_err = body_bytes
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok());
+            let upstream_code = parsed_err
+                .as_ref()
+                .and_then(|v| {
+                    v.pointer("/error/data/code")
+                        .or_else(|| v.pointer("/error/code"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("");
+            let (code, message, retire_session) = match code_u16 {
+                413 => (
+                    "payload_too_large".to_string(),
+                    "请求体超过核心单次 HTTP 上限，本次调用尚未执行（请精简正文或改为附件传路径）".to_string(),
+                    false,
+                ),
+                503 => (
+                    "core_busy".to_string(),
+                    if upstream_code == "server_closed" {
+                        "交流核心正在热切或关闭，本次请求未执行，请稍后再试".to_string()
+                    } else {
+                        "交流核心当前并发繁忙（HTTP 503），本次请求未执行，请稍后再试".to_string()
+                    },
+                    true,
+                ),
+                400 | 415 => (
+                    "invalid_input".to_string(),
+                    format!("核心拒绝了本次请求格式（HTTP {code_u16}），本次调用尚未执行"),
+                    false,
+                ),
+                _ => unreachable!(),
+            };
+            return Err(CallError::Rejected {
+                status: code_u16,
+                code,
+                message,
+                retire_session,
+            });
+        }
+        Err(CallError::Failed)
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), CallError> {

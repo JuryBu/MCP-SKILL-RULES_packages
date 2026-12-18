@@ -286,7 +286,7 @@ impl ResolvedOptions {
             },
         };
         Ok(Self {
-            note: optional_text(note, 512, "note")?.into(),
+            note: optional_text(note, 1200, "note")?.into(),
             match_json: encode(match_filter.unwrap_or(&json!({})), MAX_JSON_BYTES, "match")?,
             notify_mode: options
                 .notify_mode
@@ -403,7 +403,7 @@ impl CoreStore {
             if count >= cap {
                 return Err(StoreError::Conflict("event_subscription_limit"));
             }
-            let alias = short_text(&input.alias, 128, "alias")?;
+            let alias = short_text(&input.alias, 256, "alias")?;
             let key = available_event_alias(conn, &owner_key, alias, None)?;
             let subscription_id = event_id("sub-");
             let source_key = short_text(&input.source_key, 4096, "source_key")?;
@@ -530,11 +530,29 @@ impl CoreStore {
             let alias = match patch.alias.as_deref() {
                 None => current.alias.as_str(),
                 Some(alias) => {
-                    let alias = short_text(alias, 128, "alias")?;
+                    let alias = short_text(alias, 256, "alias")?;
                     key = available_event_alias(conn, owner_key, alias, Some(&current.subscription_id))?;
                     alias
                 }
             };
+            let is_intake_exhausted = subscription_intake_exhausted(&current);
+            let is_auto_completed = current
+                .match_state
+                .get("auto_completed")
+                .and_then(Value::as_bool)
+                == Some(true);
+            if current.status == EventSubscriptionStatus::Paused
+                && configuration.status == EventSubscriptionStatus::Active
+            {
+                let remaining_pending = if is_intake_exhausted {
+                    pending_count(conn, &current.subscription_id)?
+                } else {
+                    1
+                };
+                if is_auto_completed || (is_intake_exhausted && remaining_pending == 0) {
+                    return Err(StoreError::Conflict("event_subscription_completed"));
+                }
+            }
             if source_cancels_pending_on_unsubscribe(current.provider, &current.source) {
                 if let Some(new_targets) = patch.targets.as_deref() {
                     if !targets_are_strict_self(new_targets, owner_key)? {
@@ -543,17 +561,26 @@ impl CoreStore {
                 }
             }
             let targets = patch.targets.as_deref().map(event_targets_json).transpose()?;
-            let next_poll_at = if current.status == EventSubscriptionStatus::Paused
-                && configuration.status == EventSubscriptionStatus::Active {
+            // Preserve sealed polling (`INTAKE_EXHAUSTED_NEXT_POLL_MS`) when resuming a subscription
+            // whose intake is already exhausted so only remaining queued deliveries drain without
+            // restarting new event ingestion.
+            let next_poll_at = if is_intake_exhausted {
+                INTAKE_EXHAUSTED_NEXT_POLL_MS
+            } else if current.status == EventSubscriptionStatus::Paused
+                && configuration.status == EventSubscriptionStatus::Active
+            {
                 in_range(now_ms, 0, MAX_SAFE_INTEGER, "next_poll_at")?
-            } else { current.next_poll_at };
+            } else {
+                current.next_poll_at
+            };
+            let reset_match_state = patch.options.match_filter.is_some() && !is_intake_exhausted;
             let changed = conn.execute(
                 "UPDATE event_subscriptions SET owner_principal_id=?,alias=?,alias_key=?,note=?,match_json=?,
                    match_state_json=CASE WHEN ? THEN '{}' ELSE match_state_json END,
                    targets_json=coalesce(?,targets_json),notify_mode=?,delivery_policy=?,coalesce_ms=?,digest_interval_ms=?,
                    misfire_policy=?,ttl_ms=?,poll_interval_ms=?,status=?,next_poll_at=?,revision=revision+1,updated_at=?
                  WHERE subscription_id=? AND owner_key=? AND revision=?",
-                params![principal, alias, key, configuration.note, configuration.match_json, patch.options.match_filter.is_some(),
+                params![principal, alias, key, configuration.note, configuration.match_json, reset_match_state,
                     targets, configuration.notify_mode, configuration.delivery_policy, configuration.coalesce_ms,
                     configuration.digest_interval_ms, configuration.misfire_policy, configuration.ttl_ms,
                     configuration.poll_interval_ms, configuration.status, next_poll_at, iso_time(now_ms)?,
@@ -1032,6 +1059,9 @@ fn safe_event_error<'code>(error: Option<&'code str>, fallback: &'code str) -> &
             | "request_timeout"
             | "rate_limited"
             | "relay_rate_limited"
+            | "file_locked"
+            | "file_read_failed"
+            | "file_changed"
             | "expired"),
         ) => code,
         _ => fallback,
@@ -1152,9 +1182,9 @@ impl<'input> NormalizedEvent<'input> {
         };
         Ok(Self {
             id,
-            topic: short_text(&event.topic, 256, "event topic")?,
-            title: short_text(&event.title, 1024, "event title")?,
-            summary: optional_text(&event.summary, 4096, "event summary")?,
+            topic: short_text(&event.topic, 512, "event topic")?,
+            title: short_text(&event.title, 1600, "event title")?,
+            summary: optional_text(&event.summary, 8000, "event summary")?,
             payload_json,
             trace_id: event
                 .trace_id
@@ -1181,6 +1211,42 @@ impl PreparedTarget {
     }
 }
 
+/// Read optional `max_triggers` positive integer from `source.max_triggers`.
+pub fn subscription_max_triggers(source: &Value) -> Option<i64> {
+    source
+        .get("max_triggers")
+        .and_then(Value::as_i64)
+        .filter(|&v| v >= 1)
+}
+
+/// Returns true once a `max_triggers`-capped subscription has stopped accepting new events
+/// (while remaining `active` until all queued deliveries settle to terminal states).
+pub fn subscription_intake_exhausted(sub: &EventSubscription) -> bool {
+    if sub
+        .match_state
+        .get("intake_exhausted")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    subscription_max_triggers(&sub.source).is_some_and(|cap| sub.trigger_count >= cap)
+}
+
+const INTAKE_EXHAUSTED_NEXT_POLL_MS: i64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+
+fn with_match_state_flag(base: Option<&Value>, prior: &Value, entries: &[(&str, Value)]) -> Value {
+    let mut obj = base
+        .and_then(Value::as_object)
+        .cloned()
+        .or_else(|| prior.as_object().cloned())
+        .unwrap_or_default();
+    for (k, v) in entries {
+        obj.insert((*k).to_string(), v.clone());
+    }
+    Value::Object(obj)
+}
+
 impl CoreStore {
     /// Commit provider results for the active revision without retaining a database handle across a poll.
     pub fn record_matched_events_and_advance_cursor(
@@ -1202,11 +1268,7 @@ impl CoreStore {
             .as_ref()
             .map(|value| encode(value, MAX_CURSOR_BYTES, "cursor"))
             .transpose()?;
-        let match_json = input
-            .next_match_state
-            .as_ref()
-            .map(|value| encode(value, MAX_JSON_BYTES, "match_state"))
-            .transpose()?;
+        let input_match_state = input.next_match_state.clone();
         self.transaction(|store| {
             let conn = &store.conn;
             let id = &input.subscription_id;
@@ -1216,11 +1278,28 @@ impl CoreStore {
             let Some(subscription) = subscription else {
                 return Ok(EventRecordBatchResult { stale: true, ..Default::default() });
             };
+            let max_triggers = subscription_max_triggers(&subscription.source);
+            let already_exhausted = subscription_intake_exhausted(&subscription);
             let mut fresh = Vec::new();
             let mut seen = HashSet::new();
-            for event in normalized {
-                if seen.insert(event.id) && !event_exists(conn, id, event.id)? {
-                    fresh.push(event);
+            if !already_exhausted {
+                for event in normalized {
+                    if seen.insert(event.id) && !event_exists(conn, id, event.id)? {
+                        fresh.push(event);
+                    }
+                }
+            }
+            // Enforce `max_triggers` cap by deduplicated matched events (e.g. two matching lines in one
+            // batch with max_triggers=1 records ONLY the first and immediately seals further intake,
+            // while keeping status='active' so queued deliveries & unknown reconciliation finish!).
+            let mut newly_exhausted = already_exhausted;
+            if let Some(cap) = max_triggers {
+                let remaining = cap.saturating_sub(subscription.trigger_count).max(0) as usize;
+                if fresh.len() > remaining {
+                    fresh.truncate(remaining);
+                }
+                if subscription.trigger_count.saturating_add(fresh.len() as i64) >= cap {
+                    newly_exhausted = true;
                 }
             }
 
@@ -1283,13 +1362,51 @@ impl CoreStore {
                     payload_json: json!({"count": overflow}).to_string(), trace_id: None, hop_count: 0, occurred_at: timestamp.clone(),
                 }, &timestamp, now_ms, &targets)?;
             }
-            let next_poll = input.next_poll_at.map(|value| in_range(value, 0, MAX_SAFE_INTEGER, "next_poll_at")).transpose()?;
+            let deliveries = (regular_count + usize::from(overflow != 0)) * targets.len();
+            // Compute final match_state, next_poll_at, and optional silent auto-completion.
+            let pending_after = if newly_exhausted {
+                pending_count(conn, id)?
+            } else {
+                1
+            };
+            let auto_complete_now = newly_exhausted && pending_after == 0;
+            let next_status = if auto_complete_now {
+                EventSubscriptionStatus::Paused
+            } else {
+                EventSubscriptionStatus::Active
+            };
+            let match_json = if newly_exhausted {
+                let mut flags: Vec<(&str, Value)> = vec![("intake_exhausted", json!(true))];
+                if auto_complete_now {
+                    flags.push(("auto_completed", json!(true)));
+                    flags.push(("auto_completed_at", json!(timestamp)));
+                }
+                let merged = with_match_state_flag(
+                    input_match_state.as_ref(),
+                    &subscription.match_state,
+                    &flags,
+                );
+                Some(encode(&merged, MAX_JSON_BYTES, "match_state")?)
+            } else {
+                input_match_state
+                    .as_ref()
+                    .map(|value| encode(value, MAX_JSON_BYTES, "match_state"))
+                    .transpose()?
+            };
+            let next_poll = if newly_exhausted {
+                Some(INTAKE_EXHAUSTED_NEXT_POLL_MS)
+            } else {
+                input
+                    .next_poll_at
+                    .map(|value| in_range(value, 0, MAX_SAFE_INTEGER, "next_poll_at"))
+                    .transpose()?
+            };
             let changed = conn.execute(
-                "UPDATE event_subscriptions SET cursor_json=coalesce(?,cursor_json),match_state_json=coalesce(?,match_state_json),
+                "UPDATE event_subscriptions SET status=?,cursor_json=coalesce(?,cursor_json),match_state_json=coalesce(?,match_state_json),
                  next_poll_at=coalesce(?,next_poll_at),last_poll_at=coalesce(?,last_poll_at),last_event_at=coalesce(?,last_event_at),
                  consecutive_errors=0,last_error=NULL,trigger_count=trigger_count+?,updated_at=?
                  WHERE subscription_id=? AND status='active' AND revision=?",
-                params![cursor_json, match_json, next_poll, next_poll.map(|_| now_ms), (!fresh.is_empty()).then_some(now_ms),
+                params![next_status, cursor_json, match_json, next_poll, input.next_poll_at.map(|_| now_ms), (!fresh.is_empty()).then_some(now_ms),
                     fresh.len() as i64, timestamp, id, input.expected_revision],
             )?;
             require_one(changed, "event_subscription_stale")?;
@@ -1299,7 +1416,6 @@ impl CoreStore {
             if !event_uids.is_empty() {
                 prune_events(conn, id)?;
             }
-            let deliveries = (regular_count + usize::from(overflow != 0)) * targets.len();
             Ok(EventRecordBatchResult {
                 stale: false, recorded: fresh.len(), deliveries, overflow,
                 coalesced_pending: recurring_timer.then(|| {
@@ -1495,12 +1611,43 @@ fn expire_unbatched(
     now_ms: i64,
     timestamp: &str,
 ) -> StoreResult<()> {
-    conn.execute(
+    let expired = conn.execute(
         "UPDATE event_deliveries SET status='expired',last_error='expired',updated_at=?
          WHERE status IN ('pending','coalescing') AND expires_at IS NOT NULL AND expires_at<=? AND batch_key IS NULL
           AND (? IS NULL OR subscription_id=?)",
         params![timestamp, now_ms, subscription_id, subscription_id],
     )?;
+    if expired > 0 {
+        let mut stmt = conn.prepare_cached(
+            "SELECT * FROM event_subscriptions WHERE status='active' AND (? IS NULL OR subscription_id=?)",
+        )?;
+        let active_subs = rows(&mut stmt, params![subscription_id, subscription_id], subscription_row)?;
+        for sub in active_subs {
+            if subscription_intake_exhausted(&sub) && pending_count(conn, &sub.subscription_id)? == 0 {
+                let merged = with_match_state_flag(
+                    None,
+                    &sub.match_state,
+                    &[
+                        ("intake_exhausted", json!(true)),
+                        ("auto_completed", json!(true)),
+                        ("auto_completed_at", json!(timestamp)),
+                    ],
+                );
+                let match_json = encode(&merged, MAX_JSON_BYTES, "match_state")?;
+                let _ = conn.execute(
+                    "UPDATE event_subscriptions SET status='paused',match_state_json=?,next_poll_at=?,updated_at=?
+                     WHERE subscription_id=? AND status='active' AND revision=?",
+                    params![
+                        match_json,
+                        INTAKE_EXHAUSTED_NEXT_POLL_MS,
+                        timestamp,
+                        sub.subscription_id,
+                        sub.revision
+                    ],
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1697,6 +1844,7 @@ impl CoreStore {
                  WHERE delivery_uid=? AND batch_key=? AND attempt_count=? AND status='delivering'",
             )?;
             let mut updated = Vec::new();
+            let mut touched_subs: HashSet<String> = HashSet::new();
             for lease in result.leases {
                 let Some(row) = select.query_row(params![lease.delivery_uid, lease.batch_key, lease.attempt_count], delivery_row).optional()? else { continue };
                 let data = row.details;
@@ -1726,10 +1874,39 @@ impl CoreStore {
                 };
                 require_one(update.execute(params![status, message_id, next, reason, timestamp,
                     lease.delivery_uid, lease.batch_key, lease.attempt_count])?, "event_delivery_claim_stale")?;
+                if matches!(status, EventDeliveryStatus::Accepted | EventDeliveryStatus::Failed | EventDeliveryStatus::Expired) {
+                    touched_subs.insert(data.subscription_id.clone());
+                }
                 updated.push(EventDeliveryResult {
                     delivery_uid: row.delivery_uid, status, next_retry_at: next,
                     core_message_id: message_id.map(str::to_owned).or(data.core_message_id),
                 });
+            }
+            // Auto-finalize one-shot / `max_triggers`-capped subscriptions ONLY after ALL queued
+            // deliveries (across all targets, including busy/unknown retries) reach terminal states.
+            for sub_id in touched_subs {
+                if let Some(sub) = select_event_subscription(conn, &sub_id)? {
+                    if sub.status == EventSubscriptionStatus::Active
+                        && subscription_intake_exhausted(&sub)
+                        && pending_count(conn, &sub_id)? == 0
+                    {
+                        let merged = with_match_state_flag(
+                            None,
+                            &sub.match_state,
+                            &[
+                                ("intake_exhausted", json!(true)),
+                                ("auto_completed", json!(true)),
+                                ("auto_completed_at", json!(timestamp)),
+                            ],
+                        );
+                        let ms_json = encode(&merged, MAX_JSON_BYTES, "match_state")?;
+                        let _ = conn.execute(
+                            "UPDATE event_subscriptions SET status='paused',match_state_json=?,next_poll_at=?,updated_at=?,revision=revision+1
+                             WHERE subscription_id=? AND status='active'",
+                            params![ms_json, INTAKE_EXHAUSTED_NEXT_POLL_MS, timestamp, sub_id],
+                        )?;
+                    }
+                }
             }
             Ok(updated)
         })

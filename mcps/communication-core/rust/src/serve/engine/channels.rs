@@ -182,19 +182,28 @@ pub async fn handle_download_attachment(
         .ok_or_else(|| EngineError::invalid_input("缺少 attachment_ref"))?;
 
     let dest_dir = if let Some(raw_dir) = args.get("destination_dir").and_then(Value::as_str) {
-        if raw_dir.starts_with(r"\\") || raw_dir.starts_with("//") || crate::serve::engine::auth::has_control_chars(raw_dir) {
+        if crate::serve::engine::auth::has_control_chars(raw_dir) {
             return Err(EngineError::invalid_input("destination_dir 路径格式无效"));
         }
-        let p = std::path::Path::new(raw_dir);
+        let expanded = crate::serve::engine::auth::expand_local_path_shortcuts(raw_dir);
+        if expanded.starts_with(r"\\") || expanded.starts_with("//") {
+            return Err(EngineError::forbidden("不允许下载到网络共享目录").with_reason_code("unc_or_device_path_blocked"));
+        }
+        let p = std::path::Path::new(&expanded);
         if !p.is_absolute() {
-            return Err(EngineError::invalid_input("destination_dir 必须是本地绝对目录"));
+            return Err(EngineError::invalid_input("destination_dir 必须是本地绝对目录（支持 ~/ 或 %TEMP% 前缀）"));
+        }
+        if crate::serve::engine::auth::is_remote_or_network_drive(p) {
+            return Err(EngineError::forbidden("不允许下载到网络映射盘或共享目录").with_reason_code("unc_or_device_path_blocked"));
         }
         std::fs::create_dir_all(p)
             .map_err(|_| EngineError::invalid_input("无法创建 destination_dir"))?;
         let canon = std::fs::canonicalize(p)
             .map_err(|_| EngineError::invalid_input("destination_dir 无法解析真实路径"))?;
-        if canon.to_string_lossy().to_ascii_lowercase().starts_with(r"\\?\unc\") {
-            return Err(EngineError::forbidden("不允许下载到网络共享目录"));
+        if canon.to_string_lossy().to_ascii_lowercase().starts_with(r"\\?\unc\")
+            || crate::serve::engine::auth::is_remote_or_network_drive(&canon)
+        {
+            return Err(EngineError::forbidden("不允许下载到网络共享目录").with_reason_code("unc_or_device_path_blocked"));
         }
         canon.to_string_lossy().trim_start_matches(r"\\?\").to_string()
     } else {
@@ -235,7 +244,10 @@ pub async fn handle_download_attachment(
                 name,
             )
             .await
-            .map_err(|e| EngineError::new("invalid_attachment_ref", e.to_string()))?;
+            .map_err(|_| {
+                EngineError::new("invalid_attachment_ref", "经本机 QQ 网关下载附件失败，请先重新读取窗口消息获取新引用")
+                    .with_expose_message(false)
+            })?;
         return Ok(json!({
             "binding_id": binding_id,
             "attachment_ref": attachment_ref,
@@ -255,7 +267,10 @@ pub async fn handle_download_attachment(
     let data = client
         .call_action("get_file", json!({ "file_id": attachment_ref }))
         .await
-        .map_err(|e| EngineError::new("invalid_attachment_ref", e.to_string()))?;
+        .map_err(|_| {
+            EngineError::new("invalid_attachment_ref", "经本机 OneBot 下载附件失败，请核对附件引用")
+                .with_expose_message(false)
+        })?;
 
     Ok(json!({
         "binding_id": binding_id,

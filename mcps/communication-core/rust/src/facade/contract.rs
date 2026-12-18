@@ -96,10 +96,12 @@ impl Catalog {
             .iter()
             .find(|entry| entry.definition["name"] == name)
             .ok_or_else(|| failure("invalid_input"))?;
-        let invalid = || project(failure("invalid_input"), None);
+        let invalid_with = |reason: &str| {
+            project(failure_with_detail("invalid_input", reason, None), None)
+        };
         let input = arguments
             .filter(|value| value.is_object())
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid_with("工具参数必须是 JSON 对象"))?;
         let mut args = Cow::Borrowed(input);
         if input.get("__proto__").is_some() {
             strip_record_prototype(args.to_mut());
@@ -109,10 +111,10 @@ impl Catalog {
                 let raw = note
                     .as_str()
                     .filter(|note| note.len() <= 1200)
-                    .ok_or_else(invalid)?;
+                    .ok_or_else(|| invalid_with("字段 `note` 必须是长度不超过 1200 字节的字符串"))?;
                 let trimmed = trim_js(raw);
                 if trimmed.is_empty() || trimmed.chars().count() > 280 {
-                    return Err(invalid());
+                    return Err(invalid_with("字段 `note` 去除空白后须为 1～280 个字符"));
                 }
                 if raw != trimmed {
                     args.to_mut()["note"] = Value::String(trimmed.to_owned());
@@ -123,9 +125,14 @@ impl Catalog {
             SchemaRule::Standard
         };
         let schema = &entry.definition["inputSchema"];
-        let caller = args.get("caller").ok_or_else(invalid)?;
-        if caller["conversation_id"].as_str() == Some("*") || !matches_schema(schema, &args, rule) {
-            return Err(invalid());
+        let caller = args
+            .get("caller")
+            .ok_or_else(|| invalid_with("缺少必填字段 `caller`（须包含 host 与 conversation_id）"))?;
+        if caller["conversation_id"].as_str() == Some("*") {
+            return Err(invalid_with("字段 `caller.conversation_id` 必须填写真实对话 ID，不能传 `*`"));
+        }
+        if let Err(reason) = validate_schema(schema, &args, rule, "") {
+            return Err(invalid_with(&reason));
         }
         let submitted_caller = entry.echo_caller.then(|| caller.clone());
         for (name, field) in schema["properties"].as_object().into_iter().flatten() {
@@ -182,101 +189,174 @@ enum SchemaRule {
     AckNote,
 }
 
-fn matches_schema(schema: &Value, value: &Value, rule: SchemaRule) -> bool {
+fn join_field_path(base: &str, seg: &str) -> String {
+    if base.is_empty() {
+        seg.to_owned()
+    } else {
+        format!("{base}.{seg}")
+    }
+}
+
+fn validate_schema(schema: &Value, value: &Value, rule: SchemaRule, path: &str) -> Result<(), String> {
     let Some(keywords) = schema.as_object() else {
-        return false;
+        return Err("工具 Schema 配置无效".to_owned());
     };
-    keywords
-        .iter()
-        .all(|(keyword, constraint)| match keyword.as_str() {
-            "type" => match constraint.as_str() {
-                Some("object") => value.is_object(),
-                Some("array") => value.is_array(),
-                Some("string") => value.is_string(),
-                Some("integer") => safe_integer(value),
-                Some("boolean") => value.is_boolean(),
-                Some("null") => value.is_null(),
-                _ => false,
-            },
-            "enum" => constraint.as_array().unwrap().contains(value),
-            "properties" => optional(value.as_object(), |object| {
-                constraint.as_object().unwrap().iter().all(|(name, field)| {
-                    let child = match (rule, name.as_str()) {
-                        (SchemaRule::AckArguments, "note") => SchemaRule::AckNote,
-                        _ => SchemaRule::Standard,
-                    };
-                    optional(object.get(name), |provided| {
-                        matches_schema(field, provided, child)
-                    })
-                })
-            }),
-            "required" => optional(value.as_object(), |object| {
-                constraint
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|name| object.contains_key(name.as_str().unwrap()))
-            }),
-            "additionalProperties" => {
-                constraint.as_bool() == Some(true)
-                    || optional(value.as_object(), |object| {
-                        object
-                            .keys()
-                            .all(|name| schema["properties"].get(name).is_some())
-                    })
-            }
-            "items" => optional(value.as_array(), |items| {
-                items
-                    .iter()
-                    .all(|item| matches_schema(constraint, item, SchemaRule::Standard))
-            }),
-            "minItems" => optional(value.as_array(), |items| {
-                items.len() as u64 >= constraint.as_u64().unwrap()
-            }),
-            "maxItems" => optional(value.as_array(), |items| {
-                items.len() as u64 <= constraint.as_u64().unwrap()
-            }),
-            "minLength" => optional(value.as_str(), |text| {
-                let minimum = constraint.as_u64().unwrap();
-                if minimum == 1 && schema.get("maxLength").is_some() {
-                    !trim_js(text).is_empty()
-                } else {
-                    text.chars().count() as u64 >= minimum
-                }
-            }),
-            "maxLength" => optional(value.as_str(), |text| {
-                let length = if matches!(rule, SchemaRule::Standard)
-                    && schema["minLength"].as_u64() == Some(1)
-                {
-                    text.len()
-                } else {
-                    text.chars().count()
+    let field_label = if path.is_empty() { "参数" } else { path };
+    for (keyword, constraint) in keywords {
+        match keyword.as_str() {
+            "type" => {
+                let ok = match constraint.as_str() {
+                    Some("object") => value.is_object(),
+                    Some("array") => value.is_array(),
+                    Some("string") => value.is_string(),
+                    Some("integer") => safe_integer(value),
+                    Some("boolean") => value.is_boolean(),
+                    Some("null") => value.is_null(),
+                    _ => false,
                 };
-                length as u64 <= constraint.as_u64().unwrap()
-            }),
-            "minimum" => optional(value.as_f64(), |number| {
-                number >= constraint.as_f64().unwrap()
-            }),
-            "maximum" => optional(value.as_f64(), |number| {
-                number <= constraint.as_f64().unwrap()
-            }),
-            "anyOf" => constraint
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|branch| matches_schema(branch, value, rule)),
-            "oneOf" => {
-                constraint
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|branch| matches_schema(branch, value, rule))
-                    .count()
-                    == 1
+                if !ok {
+                    let expected = constraint.as_str().unwrap_or("valid");
+                    return Err(format!("字段 `{field_label}` 类型不符，期望 `{expected}`"));
+                }
             }
-            "description" | "default" => true,
-            _ => false,
-        })
+            "enum" => {
+                let arr = constraint.as_array().unwrap();
+                if !arr.contains(value) {
+                    let choices: Vec<String> = arr
+                        .iter()
+                        .take(10)
+                        .filter_map(|v| v.as_str().map(|s| format!("`{s}`")))
+                        .collect();
+                    return Err(if choices.is_empty() {
+                        format!("字段 `{field_label}` 取值不在允许枚举内")
+                    } else {
+                        format!("字段 `{field_label}` 取值无效，仅支持：{}", choices.join(" / "))
+                    });
+                }
+            }
+            "required" => {
+                if let Some(object) = value.as_object() {
+                    for name in constraint.as_array().unwrap() {
+                        let req = name.as_str().unwrap();
+                        if !object.contains_key(req) {
+                            let full = join_field_path(path, req);
+                            return Err(format!("缺少必填字段 `{full}`"));
+                        }
+                    }
+                }
+            }
+            "additionalProperties" => {
+                if constraint.as_bool() != Some(true) {
+                    if let Some(object) = value.as_object() {
+                        for name in object.keys() {
+                            if schema["properties"].get(name).is_none() {
+                                let full = join_field_path(path, name);
+                                return Err(format!("包含未定义的多余字段 `{full}`"));
+                            }
+                        }
+                    }
+                }
+            }
+            "properties" => {
+                if let Some(object) = value.as_object() {
+                    for (name, field) in constraint.as_object().unwrap() {
+                        if let Some(provided) = object.get(name) {
+                            let child = match (rule, name.as_str()) {
+                                (SchemaRule::AckArguments, "note") => SchemaRule::AckNote,
+                                _ => SchemaRule::Standard,
+                            };
+                            let full = join_field_path(path, name);
+                            validate_schema(field, provided, child, &full)?;
+                        }
+                    }
+                }
+            }
+            "items" => {
+                if let Some(items) = value.as_array() {
+                    for (idx, item) in items.iter().enumerate() {
+                        let full = format!("{field_label}[{idx}]");
+                        validate_schema(constraint, item, SchemaRule::Standard, &full)?;
+                    }
+                }
+            }
+            "minItems" => {
+                if let Some(items) = value.as_array() {
+                    let min = constraint.as_u64().unwrap();
+                    if (items.len() as u64) < min {
+                        return Err(format!("数组 `{field_label}` 至少需要 {min} 项"));
+                    }
+                }
+            }
+            "maxItems" => {
+                if let Some(items) = value.as_array() {
+                    let max = constraint.as_u64().unwrap();
+                    if (items.len() as u64) > max {
+                        return Err(format!("数组 `{field_label}` 最多允许 {max} 项"));
+                    }
+                }
+            }
+            "minLength" => {
+                if let Some(text) = value.as_str() {
+                    let minimum = constraint.as_u64().unwrap();
+                    let ok = if minimum == 1 && schema.get("maxLength").is_some() {
+                        !trim_js(text).is_empty()
+                    } else {
+                        text.chars().count() as u64 >= minimum
+                    };
+                    if !ok {
+                        return Err(format!("字段 `{field_label}` 不能为空（最少 {minimum} 个字符）"));
+                    }
+                }
+            }
+            "maxLength" => {
+                if let Some(text) = value.as_str() {
+                    let max = constraint.as_u64().unwrap();
+                    let length = text.chars().count();
+                    if (length as u64) > max {
+                        return Err(format!("字段 `{field_label}` 字符数超出上限（最大 {max} 字）"));
+                    }
+                }
+            }
+            "minimum" => {
+                if let Some(number) = value.as_f64() {
+                    let min = constraint.as_f64().unwrap();
+                    if number < min {
+                        return Err(format!("字段 `{field_label}` 数值不能小于 {min}"));
+                    }
+                }
+            }
+            "maximum" => {
+                if let Some(number) = value.as_f64() {
+                    let max = constraint.as_f64().unwrap();
+                    if number > max {
+                        return Err(format!("字段 `{field_label}` 数值不能大于 {max}"));
+                    }
+                }
+            }
+            "anyOf" => {
+                let variants = constraint.as_array().unwrap();
+                if !variants
+                    .iter()
+                    .any(|branch| validate_schema(branch, value, rule, path).is_ok())
+                {
+                    return Err(format!("字段 `{field_label}` 不符合任一允许的格式定义"));
+                }
+            }
+            "oneOf" => {
+                let variants = constraint.as_array().unwrap();
+                let hits = variants
+                    .iter()
+                    .filter(|branch| validate_schema(branch, value, rule, path).is_ok())
+                    .count();
+                if hits != 1 {
+                    return Err(format!("字段 `{field_label}` 格式不符合唯一匹配要求"));
+                }
+            }
+            "description" | "default" => {}
+            _ => return Err(format!("字段 `{field_label}` 校验规则不受支持")),
+        }
+    }
+    Ok(())
 }
 
 fn optional<T>(value: Option<T>, valid: impl FnOnce(T) -> bool) -> bool {
@@ -297,6 +377,21 @@ fn trim_js(text: &str) -> &str {
                 | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}'
                 | '\u{205f}' | '\u{3000}' | '\u{feff}'
         )
+    })
+}
+
+pub(super) fn failure_with_detail(code: &str, message: &str, next_step: Option<&str>) -> Value {
+    let mut err_obj = Map::new();
+    err_obj.insert("code".to_owned(), json!(code));
+    err_obj.insert("message".to_owned(), json!(message));
+    err_obj.insert("expose_message".to_owned(), json!(true));
+    if let Some(next) = next_step {
+        err_obj.insert("next_step".to_owned(), json!(next));
+    }
+    json!({
+        "isError": true,
+        "structuredContent": { "error": Value::Object(err_obj) },
+        "content": text_content(format!("{message}（{code}）")),
     })
 }
 
@@ -360,6 +455,10 @@ fn business_guide(code: &str) -> Option<(&'static str, &'static str)> {
         "contact_alias_conflict" => ("联系人别名与已有条目冲突。", CHECK_ORIGINAL),
         "shared_alias_reserved" => ("这个别名已用于本机共有联系人或分组。", CHECK_INPUT),
         "event_subscription_not_found" => ("未找到指定的事件订阅。", CHECK_ORIGINAL),
+        "event_subscription_completed" => (
+            "该一次性事件订阅已完成触发配额并自动收尾。",
+            "如需继续监听请新建事件订阅，无需恢复已完成的旧订阅。",
+        ),
         "event_subscription_paused" => ("指定的事件订阅已暂停。", CHECK_ORIGINAL),
         "event_subscription_limit" => (
             "当前对话的事件订阅数已达上限。",
@@ -372,6 +471,42 @@ fn business_guide(code: &str) -> Option<(&'static str, &'static str)> {
             CHECK_ORIGINAL,
         ),
         "invalid_state" => ("原对象的当前状态不允许这项操作。", CHECK_ORIGINAL),
+        "invalid_reply" => ("引用回复目标无效（仅可强回复发给当前对话的原入站消息；回复猫猫连线或软引用请改用 reference_message_id）。", CHECK_INPUT),
+        "reply_not_found" => ("未找到 in_reply_to 指定的原消息。", CHECK_INPUT),
+        "delivery_mismatch" => ("处理确认的 delivery_id 与原投递记录不一致。", CHECK_ORIGINAL),
+        "contact_limit" => ("个人通讯录已达到容量上限。", CHECK_ORIGINAL),
+        "contact_group_not_direct_target" => ("这是通讯录分组，请先展开选择具体对话。", CHECK_INPUT),
+        "board_file_too_large" => ("附件超过交流板单文件大小上限。", CHECK_INPUT),
+        "board_not_direct_target" => ("交流板不能作为私聊消息收件人，请改用 communication_board。", CHECK_INPUT),
+        "board_unavailable" => ("本机尚未启用交流板功能。", CHECK_ORIGINAL),
+        "contacts_unavailable" => ("本机尚未启用通讯录功能。", CHECK_ORIGINAL),
+        "events_unavailable" => ("本机尚未启用事件订阅功能。", CHECK_ORIGINAL),
+        "event_backpressure" => ("事件投递队列积压已达上限，请先消费或清理积压投递。", CHECK_ORIGINAL),
+        "event_emit_partial_failure" => (
+            "事件写入部分订阅时发生存储失败，已命中的其他订阅保留生效。",
+            "先检查返回的 event_id 与已入队统计，切勿更换 event_id 整组重发。",
+        ),
+        "event_loop_detected" => ("自定义事件因果链跳数超过上限，已拦截防循环。", CHECK_INPUT),
+        "provider_unavailable" => ("本机未启用或不支持该事件来源。", CHECK_INPUT),
+        "file_locked" => ("目标事件文件正被占用，本次未推进读取位置。", "稍等后重试或等待下次轮询自动重读。"),
+        "file_read_failed" => ("无法读取事件文件，请检查路径是否存在及文件权限。", CHECK_INPUT),
+        "file_changed" => ("读取事件文件时内容被改写，已保留原读取位置。", "稍等下次轮询自动重读。"),
+        "message_not_recipient" => ("当前对话不是该消息的接收方，无法提交处理确认。", CHECK_CALLER),
+        "channel_not_enabled" => ("本机尚未启用该外部消息渠道。", CHECK_ORIGINAL),
+        "channel_content_unavailable" => ("暂无法读取该渠道窗口内容，请检查网关状态。", CHECK_ORIGINAL),
+        "invalid_attachment_ref" => ("附件引用无效或已过期，请先重新读取窗口消息获取新引用。", CHECK_INPUT),
+        "channel_download_state_unavailable" => ("本机渠道附件下载入口尚未就绪。", CHECK_ORIGINAL),
+        "relay_transport_busy" => ("跨机中继通道暂时繁忙，本次请求尚未发出，请稍后重试。", "等待几秒后重试。"),
+        "relay_route_not_found" => ("未找到目标机器的跨机中继路由。", CHECK_INPUT),
+        "host_snapshot_unavailable" => ("暂无法读取目标对话近期快照，请检查宿主是否运行。", CHECK_ORIGINAL),
+        "remote_timeout" => ("跨机查询超时，未确认远端返回结果。", "稍后重新查询目标状态。"),
+        "relay_provider_error" => ("跨机中继服务返回错误，请核对通道状态。", CHECK_ORIGINAL),
+        "unsupported_op" => ("当前目标或事件来源不支持此操作。", CHECK_INPUT),
+        "mixed_channel_recipients_not_allowed" => ("单次群发不能同时混排人类聊天窗口与模型对话。", CHECK_INPUT),
+        "subscription_unsubscribed" => ("原事件订阅已退订，对应待发提醒已自动取消。", CHECK_ORIGINAL),
+        "relay_outbox_full" => ("跨机发件队列已满，请等待积压投递消化后再试。", CHECK_ORIGINAL),
+        "payload_too_large" => ("请求体超过单次传输上限，本次调用尚未执行。", CHECK_INPUT),
+        "core_busy" => ("交流核心当前繁忙或正在热切，本次请求尚未执行，可稍后重试。", "等待几秒后重试，或确认本机交流核心状态。"),
         _ => return None,
     })
 }
@@ -384,8 +519,53 @@ fn denial_description(reason: &str) -> Option<&'static str> {
         "board_remote_contact_alias_unsupported" => "跨机交流板调用不接受本机通讯录别名。",
         "relay_route_forbidden" => "这条跨机路线或目标对话未获授权。",
         "relay_route_not_authorized" => "当前连接未获目标机器或中继路线的授权。",
+        "sensitive_path_blocked" => "目标路径命中敏感凭据、密钥或数据库保护规则，已禁止外发或监听。",
+        "path_not_in_allowed_roots" => "目标路径不在当前显式收窄的允许目录范围内。",
+        "unc_or_device_path_blocked" => "不允许访问网络共享、映射网络盘或设备路径。",
+        "symlink_not_allowed" => "不允许读取或监听符号链接或重解析点路径。",
+        "private_storage_blocked" => "不允许直接读取交流板内部私有存储目录内的文件。",
+        "host_list_not_authorized" => "当前连接未获读取该宿主对话列表的授权。",
+        "host_snapshot_not_authorized" => "当前连接未获读取该对话近期快照的授权。",
+        "events_not_authorized" => "当前连接未获事件订阅使用授权。",
+        "boards_not_authorized" => "当前连接未获交流板使用授权。",
+        "channel_not_authorized" => "当前连接无权读取或下载该渠道内容。",
         _ => return None,
     })
+}
+
+fn is_safe_display_text(msg: &str, max_chars: usize) -> bool {
+    if msg.is_empty() || msg.chars().count() > max_chars {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    const FORBIDDEN_MARKERS: [&str; 17] = [
+        "bearer ",
+        "authorization:",
+        "stack backtrace",
+        "panicked at",
+        "sqlite",
+        "rusqlite",
+        "constraint failed",
+        "token=",
+        "secret=",
+        "\\\\?\\",
+        "c:\\",
+        "d:\\",
+        "c:/",
+        "d:/",
+        "/users/",
+        "/home/",
+        "os error ",
+    ];
+    !FORBIDDEN_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn safe_exposed_message(error: &Value) -> Option<&str> {
+    if error.get("expose_message").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let msg = error.get("message").and_then(Value::as_str)?.trim();
+    is_safe_display_text(msg, 600).then_some(msg)
 }
 
 const CALLER_ORDER: [&str; 4] = ["machine_id", "host", "surface", "conversation_id"];
@@ -486,11 +666,17 @@ fn with_submitted_caller(result: &mut Map<String, Value>, caller: &Value) {
     result.insert("content".to_owned(), content);
 }
 
-fn business_failure_text(result: &Map<String, Value>) -> Option<String> {
+fn business_failure_text(result: &Map<String, Value>) -> Option<(String, String)> {
     let state = result.get("structuredContent")?;
     let error = state.get("error")?;
     let code = error["code"].as_str()?;
-    let (mut description, next) = business_guide(code)?;
+    let (mut description, default_next) = business_guide(code)?;
+    let next = error
+        .get("next_step")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_safe_display_text(s, 300))
+        .unwrap_or(default_next);
     if result.get("isError").and_then(Value::as_bool) != Some(true)
         || state["ok"].as_bool() == Some(true)
     {
@@ -508,14 +694,29 @@ fn business_failure_text(result: &Map<String, Value>) -> Option<String> {
     {
         return None;
     }
+    let exposed = safe_exposed_message(error);
     let label = match error.get("reason_code") {
-        None => code.to_owned(),
+        None => {
+            if let Some(msg) = exposed {
+                description = msg;
+            }
+            code.to_owned()
+        }
         Some(reason) if code == "forbidden" => {
             let reason = reason.as_str()?;
-            description = denial_description(reason)?;
+            let fallback_desc = denial_description(reason)?;
+            description = exposed.unwrap_or(fallback_desc);
             format!("{code}:{reason}")
         }
-        _ => return None,
+        Some(reason) => {
+            let reason = reason.as_str().filter(|r| !r.trim().is_empty())?;
+            if let Some(msg) = exposed {
+                description = msg;
+            } else {
+                return None;
+            }
+            format!("{code}:{reason}")
+        }
     };
     let mut text =
         format!("**操作未完成**\n\n{description}\n\n- 错误码：`{label}`\n- 下一步：{next}");
@@ -525,7 +726,7 @@ fn business_failure_text(result: &Map<String, Value>) -> Option<String> {
             caller_json(caller)
         ));
     }
-    Some(text)
+    Some((text, description.to_owned()))
 }
 
 pub(super) fn project(mut result: Value, submitted_caller: Option<&Value>) -> Value {
@@ -551,8 +752,21 @@ pub(super) fn project(mut result: Value, submitted_caller: Option<&Value>) -> Va
     if let Some(caller) = submitted_caller.filter(|caller| js_truthy(caller)) {
         with_submitted_caller(fields, caller);
     }
-    if let Some(text) = business_failure_text(fields) {
-        fields.get_mut("structuredContent").unwrap()["ok"] = Value::Bool(false);
+    if let Some((text, safe_desc)) = business_failure_text(fields) {
+        let sc = fields.get_mut("structuredContent").unwrap();
+        sc["ok"] = Value::Bool(false);
+        if let Some(err_obj) = sc.get_mut("error").and_then(Value::as_object_mut) {
+            // Ensure unsafe raw backend error strings never remain in structuredContent.error.message.
+            let raw_msg = err_obj.get("message").and_then(Value::as_str).unwrap_or("");
+            if !is_safe_display_text(raw_msg, 600) {
+                err_obj.insert("message".to_owned(), Value::String(safe_desc));
+            }
+            if let Some(ns) = err_obj.get("next_step").and_then(Value::as_str) {
+                if !is_safe_display_text(ns, 300) {
+                    err_obj.remove("next_step");
+                }
+            }
+        }
         fields.insert("isError".to_owned(), Value::Bool(false));
         fields.insert("content".to_owned(), text_content(text));
     }
@@ -858,25 +1072,43 @@ mod tests {
                 Some(failure("invalid_input"))
             );
         }
-        let expected = project(failure("invalid_input"), None);
-        for bad in [
-            None,
-            Some(json!([])),
-            Some(arguments),
-            Some(json!({"caller":{"host":"codex","conversation_id":"*"}})),
+        for (bad, expected_hint) in [
+            (None, "JSON 对象"),
+            (Some(json!([])), "JSON 对象"),
+            (Some(arguments), "action"),
+            (
+                Some(json!({"caller":{"host":"codex","conversation_id":"*"}})),
+                "caller.conversation_id",
+            ),
         ] {
-            assert_eq!(
-                base.prepare("communication_get_status", bad.as_ref()).err(),
-                Some(expected.clone())
+            let err = base
+                .prepare("communication_get_status", bad.as_ref())
+                .unwrap_err();
+            assert_eq!(err["isError"], false);
+            assert_eq!(err["structuredContent"]["ok"], false);
+            assert_eq!(err["structuredContent"]["error"]["code"], "invalid_input");
+            assert!(err["structuredContent"].get("caller").is_none());
+            assert!(
+                err["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(expected_hint),
+                "expected field hint `{expected_hint}` in {}",
+                err["content"][0]["text"]
             );
         }
         let wildcard = json!({"action":"list","caller":{"host":"codex","conversation_id":"*"}});
-        assert_eq!(
-            catalog()
-                .prepare("communication_contacts", Some(&wildcard))
-                .err(),
-            Some(expected)
-        );
+        let wc_err = catalog()
+            .prepare("communication_contacts", Some(&wildcard))
+            .unwrap_err();
+        assert_eq!(wc_err["isError"], false);
+        assert_eq!(wc_err["structuredContent"]["ok"], false);
+        assert_eq!(wc_err["structuredContent"]["error"]["code"], "invalid_input");
+        assert!(wc_err["structuredContent"].get("caller").is_none());
+        assert!(wc_err["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("caller.conversation_id"));
     }
 
     #[test]
@@ -958,11 +1190,11 @@ mod tests {
             args["note"] = json!(note);
             assert!(catalog.prepare(ack, Some(&args)).is_err());
         }
-        let mut args = json!({"caller":{"host":"界".repeat(21),"conversation_id":"id"}});
+        let mut args = json!({"caller":{"host":"界".repeat(64),"conversation_id":"id"}});
         assert!(catalog
             .prepare("communication_get_status", Some(&args))
             .is_ok());
-        for host in ["界".repeat(22), "\u{feff}".to_owned()] {
+        for host in ["界".repeat(65), "\u{feff}".to_owned()] {
             args["caller"]["host"] = json!(host);
             assert!(catalog
                 .prepare("communication_get_status", Some(&args))
@@ -1131,5 +1363,114 @@ mod tests {
         ] {
             assert!(!valid_call_result(&bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn exposed_backend_messages_and_schema_field_errors_are_transparent() {
+        let catalog = catalog();
+        // 1) Schema failure must point to the exact offending field rather than a blind generic message
+        let bad_enum = catalog
+            .prepare(
+                "communication_events",
+                Some(&json!({
+                    "caller": caller(),
+                    "action": "subscribe",
+                    "provider": "bad_provider"
+                })),
+            )
+            .unwrap_err();
+        let text = bad_enum["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("provider"), "expected offending field name in: {text}");
+        assert_eq!(bad_enum["isError"], false);
+        assert_eq!(bad_enum["structuredContent"]["ok"], false);
+
+        let extra_field = catalog
+            .prepare(
+                "communication_events",
+                Some(&json!({
+                    "caller": caller(),
+                    "action": "list",
+                    "mystery_param": 1
+                })),
+            )
+            .unwrap_err();
+        let extra_text = extra_field["content"][0]["text"].as_str().unwrap();
+        assert!(extra_text.contains("mystery_param"), "expected extra field name in: {extra_text}");
+
+        // 2) New Plan 16 schema fields pass facade preparation
+        assert!(catalog
+            .prepare(
+                "communication_events",
+                Some(&json!({
+                    "caller": caller(),
+                    "action": "subscribe",
+                    "alias": "中文任务完成钩子",
+                    "provider": "webhook",
+                    "note": "",
+                    "summary": "",
+                    "max_triggers": 1,
+                    "source": { "topic_pattern": "devin.blind.**" }
+                }))
+            )
+            .is_ok());
+        assert!(catalog
+            .prepare(
+                "communication_events",
+                Some(&json!({
+                    "caller": caller(),
+                    "action": "test_match",
+                    "topic": "sandbox.run.succeeded",
+                    "payload": { "state": "succeeded" },
+                    "match": { "conditions": [{ "field": "state", "op": "eq", "value": "succeeded" }] }
+                }))
+            )
+            .is_ok());
+        assert!(catalog
+            .prepare(
+                "communication_send_message",
+                Some(&json!({
+                    "caller": caller(),
+                    "target": { "contact": "主人私聊" },
+                    "text": "hello",
+                    "delivery_policy": "when_idle",
+                    "expires_at": null,
+                    "reference_message_id": "msg-soft-ref-1"
+                }))
+            )
+            .is_ok());
+        assert!(catalog
+            .prepare(
+                "communication_list_conversations",
+                Some(&json!({ "caller": caller(), "query": "巡查" }))
+            )
+            .is_ok());
+        assert!(catalog
+            .prepare(
+                "communication_board",
+                Some(&json!({ "caller": caller(), "action": "list", "status": "active", "offset": 0 }))
+            )
+            .is_ok());
+
+        // 3) Upstream exposed error message surfaces cleanly instead of getting wiped into generic text
+        let exposed_err = json!({
+            "isError": true,
+            "structuredContent": {
+                "error": {
+                    "code": "forbidden",
+                    "reason_code": "sensitive_path_blocked",
+                    "message": "文件命中敏感凭据保护规则，请改用普通事件文件",
+                    "expose_message": true,
+                    "next_step": "请改选非敏感路径后再订阅。"
+                }
+            },
+            "content": []
+        });
+        let projected = project(exposed_err, Some(&caller()));
+        assert_eq!(projected["isError"], false);
+        assert_eq!(projected["structuredContent"]["ok"], false);
+        let projected_text = projected["content"][0]["text"].as_str().unwrap();
+        assert!(projected_text.contains("文件命中敏感凭据保护规则"));
+        assert!(projected_text.contains("forbidden:sensitive_path_blocked"));
+        assert!(projected_text.contains("请改选非敏感路径后再订阅"));
     }
 }

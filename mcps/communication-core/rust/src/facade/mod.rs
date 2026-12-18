@@ -236,6 +236,17 @@ impl Facade {
         match client.call(name, args, stop).await {
             Ok(result) if contract::valid_call_result(&result) => project(result, submitted),
             Err(CallError::Cancelled) => fail("request_cancelled"),
+            Err(CallError::Rejected {
+                code,
+                message,
+                retire_session,
+                ..
+            }) => {
+                if retire_session {
+                    self.retire(&key, &entry);
+                }
+                project(contract::failure_with_detail(&code, &message, None), submitted)
+            }
             _ => {
                 self.retire(&key, &entry);
                 fail("core_call_failed")

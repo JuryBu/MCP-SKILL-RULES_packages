@@ -21,6 +21,8 @@ enum Commands {
     DiscoverAg(comm_core::win32_discover::DiscoverAgArgs),
     /// Run the consolidated native Rust communication-core HTTP/MCP server (Phase 2).
     Serve(comm_core::serve::ServeArgs),
+    /// Push a local event directly into the running communication-core service (zero Node dependency).
+    Emit(comm_core::emit_cli::EmitArgs),
 }
 
 fn main() {
@@ -37,6 +39,7 @@ fn main() {
             Commands::Launch(args) => comm_core::launch::run(args).await,
             Commands::DiscoverAg(args) => comm_core::win32_discover::run(args).await,
             Commands::Serve(args) => comm_core::serve::run(args).await,
+            Commands::Emit(args) => comm_core::emit_cli::run(args).await,
         }
     });
 

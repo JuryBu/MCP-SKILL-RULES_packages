@@ -44,6 +44,7 @@ pub struct FallbackPolicy {
     pub fallback_max_attachment_bytes: u64,
     pub fallback_max_total_bytes: u64,
     pub allowed_attachment_roots: Vec<PathBuf>,
+    pub attachments_denied: bool,
 }
 
 impl Default for FallbackPolicy {
@@ -65,6 +66,7 @@ impl Default for FallbackPolicy {
             fallback_max_attachment_bytes: MAX_QQ_SINGLE,
             fallback_max_total_bytes: MAX_QQ_TOTAL,
             allowed_attachment_roots: Vec::new(),
+            attachments_denied: false,
         }
     }
 }
@@ -492,6 +494,13 @@ impl FallbackRelayTransport {
     }
 
     async fn attachment_sizes(&self, request: &RelaySendRequest) -> RelayResult<(u64, u64)> {
+        if !request.attachments.is_empty() && self.policy.attachments_denied {
+            return Err(RelayError::new(
+                "relay_attachment_path_not_allowed",
+                "configured allowed attachment roots are unavailable; relay attachments are denied while text remains enabled",
+            )
+            .before_send());
+        }
         let mut largest = 0;
         let mut total = 0_u64;
         for attached in &request.attachments {
@@ -513,19 +522,55 @@ impl FallbackRelayTransport {
             }
             let metadata = tokio::fs::symlink_metadata(path)
                 .await
-                .map_err(|_| invalid_attachment())?;
+                .map_err(|_| {
+                    RelayError::new(
+                        "INVALID_ATTACHMENT",
+                        "relay attachment file does not exist or cannot be read",
+                    )
+                    .before_send()
+                })?;
             let real = tokio::fs::canonicalize(path)
                 .await
-                .map_err(|_| invalid_attachment())?;
-            if link_or_reparse(&metadata)
-                || !metadata.is_file()
-                || !self
+                .map_err(|_| {
+                    RelayError::new(
+                        "INVALID_ATTACHMENT",
+                        "relay attachment path cannot be canonicalized",
+                    )
+                    .before_send()
+                })?;
+            if link_or_reparse(&metadata) || !metadata.is_file() {
+                return Err(RelayError::new(
+                    "INVALID_ATTACHMENT",
+                    "relay attachment must be a regular non-symlink file",
+                )
+                .before_send());
+            }
+            if crate::serve::engine::auth::is_remote_or_network_drive(&real) {
+                return Err(RelayError::new(
+                    "INVALID_ATTACHMENT",
+                    "relay attachment cannot be on a network or UNC drive",
+                )
+                .before_send());
+            }
+            if crate::serve::engine::auth::is_sensitive_path(&real) {
+                return Err(RelayError::new(
+                    "INVALID_ATTACHMENT",
+                    "relay attachment matches sensitive credential protection rules",
+                )
+                .before_send());
+            }
+            if !self.policy.allowed_attachment_roots.is_empty()
+                && !self
                     .policy
                     .allowed_attachment_roots
                     .iter()
                     .any(|root| beneath(&real, root))
             {
-                return Err(invalid_attachment());
+                return Err(RelayError::new(
+                    "INVALID_ATTACHMENT",
+                    "relay attachment is outside configured allowed roots",
+                )
+                .before_send());
             }
             largest = largest.max(metadata.len());
             total = total

@@ -852,6 +852,8 @@ async fn cross_machine_invalid_attachment_fails_before_send_instead_of_unknown()
         conversation_id: "11111111-1111-4111-8111-111111111111".to_string(),
     };
 
+    let sample_file = root.join("sample.bin");
+    fs::write(&sample_file, b"sample-attachment-bytes").unwrap();
     let res = handle_send_message(
         &engine,
         &principal,
@@ -865,7 +867,7 @@ async fn cross_machine_invalid_attachment_fails_before_send_instead_of_unknown()
             },
             "dedupe_key": "invalid-att-pre-send-test",
             "text": "attachment pre-send rejection test",
-            "attachment_refs": ["C:\\unauthorized\\sample.bin"],
+            "attachment_refs": [sample_file.to_string_lossy()],
             "reply_required": false
         }),
     )
@@ -1307,6 +1309,8 @@ async fn slow_attachment_has_no_outer_truncation_and_queue_overflow_stays_prepar
     // Stage 3 concurrent cross-machine attachment deliveries to 3 distinct targets (2 inner slots!)
     let mut dids = Vec::new();
     for idx in 1..=3 {
+        let att_file = root.join(format!("large-{idx}.bin"));
+        fs::write(&att_file, format!("large-payload-{idx}")).unwrap();
         let r = handle_send_message(
             &engine,
             &principal,
@@ -1320,7 +1324,7 @@ async fn slow_attachment_has_no_outer_truncation_and_queue_overflow_stays_prepar
                 },
                 "dedupe_key": format!("slow-att-{idx}"),
                 "text": format!("attachment transfer #{idx}"),
-                "attachment_refs": [format!("C:\\allowed\\large-{idx}.bin")],
+                "attachment_refs": [att_file.to_string_lossy()],
                 "reply_required": false
             }),
         )

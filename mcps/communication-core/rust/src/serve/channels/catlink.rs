@@ -259,6 +259,9 @@ impl CatLinkClient {
         if matches!(status, 400 | 401 | 422) {
             return Err(CatLinkError::BridgeRejected(status));
         }
+        if status != 200 {
+            return Err(CatLinkError::Unconfirmed(format!("http={status}")));
+        }
         let parsed = body.ok_or_else(|| CatLinkError::Unconfirmed("empty body".to_string()))?;
         safe_catlink_receipt(&parsed, &self.route_key, message_id, delivery_id)
             .ok_or_else(|| CatLinkError::Unconfirmed("catlink_receipt_unconfirmed".to_string()))

@@ -242,7 +242,7 @@ fn pack_inner(
         format::check_unique(&spec.name, &mut names)?;
     }
 
-    let roots = AuthorizedRoots::open(allowed_roots)?;
+    let roots = AuthorizedRoots::open_for_pack(allowed_roots)?;
     let work = HeldDir::open(work_dir, true)?;
     let directory = work.canonical.join(format!("pack-{}", Uuid::new_v4()));
     let mut stage = Stage::new(&work)?;

@@ -1170,8 +1170,8 @@ async fn cross_machine_in_reply_to_bidirectional_wire_parity() {
             inbound_targets: Vec::new(),
             status_targets: Vec::new(),
             status_hosts: Vec::new(),
-            directory_scopes: Vec::new(),
-            snapshot_scopes: Vec::new(),
+            directory_scopes: None,
+            snapshot_scopes: None,
         },
     );
     engine.set_relay_peer_policies(policies);

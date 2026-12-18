@@ -10,8 +10,10 @@ pub mod channels;
 pub mod codex_delivery;
 pub mod contacts;
 pub mod errors;
+pub mod event_matcher;
 pub mod events;
 pub mod inbound_relay;
+pub mod local_file_provider;
 pub mod messaging;
 pub mod relay_bridge;
 pub mod reply_forwarder;
@@ -94,8 +96,10 @@ pub struct RelayPeerInboundPolicy {
     pub inbound_targets: Vec<String>,
     pub status_targets: Vec<String>,
     pub status_hosts: Vec<ScopeConfig>,
-    pub directory_scopes: Vec<ScopeConfig>,
-    pub snapshot_scopes: Vec<crate::serve::config::HostSnapshotScopeConfig>,
+    /// `None` = not configured (falls back to `inbound_scopes`); `Some(vec)` = explicit narrowing (empty = deny all).
+    pub directory_scopes: Option<Vec<ScopeConfig>>,
+    /// `None` = not configured (falls back to `inbound_scopes`); `Some(vec)` = explicit narrowing (empty = deny all).
+    pub snapshot_scopes: Option<Vec<crate::serve::config::HostSnapshotScopeConfig>>,
     pub allow_status: bool,
     pub allow_directory: bool,
 }
@@ -157,6 +161,7 @@ pub struct CoreEngine {
     codex_query_skip_expired: Mutex<HashSet<String>>,
     recovery_cooldown: Mutex<HashMap<String, Instant>>,
     qq_offline_tracker: Mutex<QqOfflineTracker>,
+    pub(crate) local_file_poll_mutex: Mutex<()>,
     event_tx: broadcast::Sender<String>,
     dispatch_notify: Arc<Notify>,
     pub shutdown: CancellationToken,
@@ -423,6 +428,7 @@ impl CoreEngine {
             codex_query_skip_expired: Mutex::new(HashSet::new()),
             recovery_cooldown: Mutex::new(HashMap::new()),
             qq_offline_tracker: Mutex::new(QqOfflineTracker::default()),
+            local_file_poll_mutex: Mutex::new(()),
             event_tx,
             dispatch_notify: Arc::new(Notify::new()),
             shutdown: CancellationToken::new(),
@@ -1296,11 +1302,28 @@ async fn dispatch_tool(
         "communication_events" => {
             let eng = Arc::clone(engine);
             let caller_out = caller.clone();
-            let mut res = engine
-                .run_blocking_serialized(move || {
+            let action_name = arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_local_file_io = action_name == "pull_now"
+                || (action_name == "subscribe"
+                    && arguments.get("provider").and_then(Value::as_str) == Some("local_file"));
+            let mut res = if is_local_file_io {
+                // Run local_file seeding/polling off the global `store_async_mutex` so disk I/O
+                // never stalls unrelated SQLite requests; `local_file_poll_mutex` serializes polls.
+                tokio::task::spawn_blocking(move || {
                     events::handle_events_tool(&eng, &principal, &caller, &arguments)
                 })
-                .await?;
+                .await
+                .map_err(|_| EngineError::new("internal_error", "事件处理任务意外中断"))??
+            } else {
+                engine
+                    .run_blocking_serialized(move || {
+                        events::handle_events_tool(&eng, &principal, &caller, &arguments)
+                    })
+                    .await?
+            };
             if let Some(obj) = res.as_object_mut() {
                 obj.entry("caller".to_string())
                     .or_insert_with(|| json!(caller_out));

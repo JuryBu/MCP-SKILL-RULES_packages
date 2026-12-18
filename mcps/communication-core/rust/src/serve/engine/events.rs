@@ -3,8 +3,6 @@
 //! `when_idle` persistent queue (`ttl_ms = None`), and `[EXTERNAL_EVENT]` prompt-injection fencing.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,21 +14,183 @@ use uuid::Uuid;
 use crate::serve::config::PrincipalConfig;
 use crate::serve::engine::auth::{
     default_surface_for_host, find_static_target_by_identity, has_control_chars,
-    is_local_shared_host_principal, is_sensitive_path, principal_allows_target, safe_utf8_prefix,
-    sha256_hex, validate_conversation_id_for_host,
+    is_local_shared_host_principal, principal_allows_target, safe_utf8_prefix, sha256_hex,
+    validate_conversation_id_for_host,
 };
 use crate::serve::engine::contacts::resolve_contact_alias;
 use crate::serve::engine::errors::EngineError;
+pub use crate::serve::engine::event_matcher::match_topic_pattern;
+use crate::serve::engine::event_matcher::{
+    diagnose_topic_near_miss, evaluate_match, matches_allowed_emitters, validate_match_rule,
+    EventMatchInput,
+};
+use crate::serve::engine::local_file_provider::{
+    poll_local_file_with_options, seed_local_file_with_blocked,
+};
 use crate::serve::engine::messaging::handle_send_message_with_guard;
 use crate::serve::engine::CoreEngine;
 use crate::serve::store::{
-    identity_key, source_cancels_pending_on_unsubscribe, ContactTarget, EventBoardTarget,
-    EventDeliveryClaim, EventDeliveryOutcome, EventDeliveryPolicy, EventDeliverySettlement,
-    EventIdentity, EventInput, EventMisfirePolicy, EventNotifyMode, EventProvider,
-    EventRecordBatch, EventSubscription, EventSubscriptionCreate, EventSubscriptionGuard,
-    EventSubscriptionOptions, EventSubscriptionPatch, EventSubscriptionStatus, EventTarget,
-    EventTime, StoreIdentity,
+    identity_key, source_cancels_pending_on_unsubscribe, subscription_intake_exhausted,
+    subscription_max_triggers, ContactTarget, EventBoardTarget, EventDeliveryClaim,
+    EventDeliveryOutcome, EventDeliveryPolicy, EventDeliverySettlement, EventIdentity, EventInput,
+    EventMisfirePolicy, EventNotifyMode, EventProvider, EventRecordBatch, EventSubscription,
+    EventSubscriptionCreate, EventSubscriptionGuard, EventSubscriptionOptions,
+    EventSubscriptionPatch, EventSubscriptionStatus, EventTarget, EventTime, StoreIdentity,
 };
+
+enum SourceTopicFilter<'a> {
+    Any,
+    Pattern(&'a str),
+    Invalid,
+}
+
+const LOCAL_EVENT_SOURCE_KEYS: &[&str] = &[
+    "topic_pattern",
+    "topic",
+    "allowed_emitters",
+    "max_triggers",
+];
+
+const INLINE_TEST_MATCH_SOURCE_KEYS: &[&str] = &[
+    "topic_pattern",
+    "topic",
+    "allowed_emitters",
+    "max_triggers",
+    "path",
+    "format",
+    "encoding",
+];
+
+fn validate_source_topic_filter(source: &Value) -> Result<Option<String>, EngineError> {
+    let mut resolved: Option<String> = None;
+    for key in ["topic_pattern", "topic"] {
+        if let Some(raw) = source.get(key) {
+            let Some(s) = raw.as_str() else {
+                return Err(EngineError::invalid_input(format!(
+                    "source.{key} 须为非空字符串（不要传数组或其它类型）"
+                )));
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 256
+                || trimmed.len() > 512
+                || has_control_chars(trimmed)
+            {
+                return Err(EngineError::invalid_input(format!(
+                    "source.{key} 须为 1～256 字符（≤512 字节）的非空合法主题模式字符串"
+                )));
+            }
+            if let Some(ref prev) = resolved {
+                if prev != trimmed {
+                    return Err(EngineError::invalid_input(
+                        "source.topic_pattern 与 source.topic 不能同时填写不同的值，请只保留一个",
+                    ));
+                }
+            } else {
+                resolved = Some(trimmed.to_string());
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn validate_allowed_emitters_field(source: &Value) -> Result<(), EngineError> {
+    if let Some(emitters) = source.get("allowed_emitters") {
+        let valid = emitters.as_array().is_some_and(|arr| {
+            !arr.is_empty()
+                && arr.len() <= 64
+                && arr.iter().all(|v| {
+                    v.as_str().is_some_and(|raw| {
+                        let t = raw.trim();
+                        !t.is_empty() && raw.len() <= 256 && !has_control_chars(raw)
+                    })
+                })
+        });
+        if !valid {
+            return Err(EngineError::invalid_input(
+                "source.allowed_emitters 须为 1～64 项非空字符串数组（单项≤256 字节且不含控制字符；省略表示放行本机已授权发信方）",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_local_event_source(source: &Value) -> Result<String, EngineError> {
+    let obj = source
+        .as_object()
+        .ok_or_else(|| EngineError::invalid_input("local_event.source 必须是 JSON 对象"))?;
+    for key in obj.keys() {
+        if !LOCAL_EVENT_SOURCE_KEYS.contains(&key.as_str()) {
+            return Err(EngineError::invalid_input(format!(
+                "local_event.source 包含未识别的键 `{key}`；合法键仅为 topic_pattern（或 topic 别名）、allowed_emitters、max_triggers"
+            )));
+        }
+    }
+    validate_allowed_emitters_field(source)?;
+    let Some(pattern) = validate_source_topic_filter(source)? else {
+        return Err(EngineError::invalid_input(
+            "local_event.source 必须填写 topic_pattern（或 topic 别名）；如需监听全部主题请显式填写 \"**\"",
+        ));
+    };
+    Ok(pattern)
+}
+
+fn extract_runtime_source_topic_filter(source: &Value) -> SourceTopicFilter<'_> {
+    let mut resolved: Option<&str> = None;
+    for key in ["topic_pattern", "topic"] {
+        if let Some(raw) = source.get(key) {
+            let Some(s) = raw.as_str() else {
+                return SourceTopicFilter::Invalid;
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 256
+                || trimmed.len() > 512
+                || has_control_chars(trimmed)
+            {
+                return SourceTopicFilter::Invalid;
+            }
+            if let Some(prev) = resolved {
+                if prev != trimmed {
+                    return SourceTopicFilter::Invalid;
+                }
+            } else {
+                resolved = Some(trimmed);
+            }
+        }
+    }
+    match resolved {
+        Some(pat) => SourceTopicFilter::Pattern(pat),
+        None => SourceTopicFilter::Any,
+    }
+}
+
+fn extract_runtime_local_event_topic_filter(source: &Value) -> SourceTopicFilter<'_> {
+    let Some(obj) = source.as_object() else {
+        return SourceTopicFilter::Invalid;
+    };
+    if obj
+        .keys()
+        .any(|k| !LOCAL_EVENT_SOURCE_KEYS.contains(&k.as_str()))
+    {
+        return SourceTopicFilter::Invalid;
+    }
+    match extract_runtime_source_topic_filter(source) {
+        SourceTopicFilter::Pattern(pat) => SourceTopicFilter::Pattern(pat),
+        SourceTopicFilter::Any | SourceTopicFilter::Invalid => SourceTopicFilter::Invalid,
+    }
+}
+
+fn local_file_blocked_roots(state_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    vec![
+        state_dir.join("boards"),
+        state_dir.join("boards-archive"),
+        state_dir.join("relay-inbound-attachments"),
+        state_dir.join("channel-downloads"),
+        state_dir.join("relay-staging"),
+        state_dir.join("qq-staged-attachments"),
+    ]
+}
 
 fn to_event_identity(id: &StoreIdentity) -> EventIdentity {
     EventIdentity {
@@ -302,9 +462,14 @@ fn parse_options(args: &Value) -> Result<EventSubscriptionOptions, EngineError> 
                 .ok_or_else(|| EngineError::invalid_input("ttl_ms 须为整数或 null"))?,
         )),
     };
+    let match_filter = match args.get("match") {
+        None => None,
+        Some(Value::Null) => Some(json!({})),
+        Some(v) => Some(validate_match_rule(v)?),
+    };
     Ok(EventSubscriptionOptions {
         note: args.get("note").and_then(Value::as_str).map(str::to_string),
-        match_filter: args.get("match").cloned(),
+        match_filter,
         notify_mode,
         delivery_policy,
         coalesce_ms: args.get("coalesce_ms").and_then(Value::as_i64),
@@ -316,100 +481,42 @@ fn parse_options(args: &Value) -> Result<EventSubscriptionOptions, EngineError> 
     })
 }
 
-pub fn match_topic_pattern(pattern: &str, topic: &str) -> bool {
-    let p = pattern.trim();
-    let t = topic.trim();
-    if p.is_empty() || t.is_empty() {
-        return false;
-    }
-    if p == "**" || p == "*" {
-        return true;
-    }
-    let p_segs: Vec<&str> = p.split(['.', '/']).collect();
-    let t_segs: Vec<&str> = t.split(['.', '/']).collect();
-    let mut prev = vec![false; t_segs.len() + 1];
-    prev[0] = true;
-    for seg in &p_segs {
-        let mut curr = vec![false; t_segs.len() + 1];
-        if *seg == "**" {
-            curr[0] = prev[0];
-            for j in 1..=t_segs.len() {
-                curr[j] = prev[j] || curr[j - 1];
-            }
-        } else {
-            for j in 1..=t_segs.len() {
-                if prev[j - 1] && (*seg == "*" || *seg == t_segs[j - 1]) {
-                    curr[j] = true;
-                }
-            }
-        }
-        prev = curr;
-    }
-    prev[t_segs.len()]
-}
-
-fn event_matches_rule(rule: &Value, topic: &str, payload: &Value) -> bool {
-    let Some(obj) = rule.as_object() else {
-        return true;
+fn parse_max_triggers(args: &Value, source: &Value) -> Result<Option<i64>, EngineError> {
+    let raw = match args.get("max_triggers") {
+        Some(v) => Some(v),
+        None => source.get("max_triggers"),
     };
-    if let Some(topic_val) = obj.get("topic") {
-        let matched = match topic_val {
-            Value::String(pat) => match_topic_pattern(pat, topic),
-            Value::Array(arr) => arr
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|pat| match_topic_pattern(pat, topic)),
-            _ => true,
-        };
-        if !matched {
-            return false;
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .filter(|&n| (1..=1_000_000).contains(&n))
+                .ok_or_else(|| {
+                    EngineError::invalid_input("max_triggers 必须是 1 至 1000000 的整数（一次性钩子填 1）")
+                })?;
+            Ok(Some(n))
         }
     }
-    if let Some(conds) = obj.get("conditions").and_then(Value::as_array) {
-        for c in conds {
-            let Some(field) = c.get("field").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(op) = c.get("op").and_then(Value::as_str) else {
-                continue;
-            };
-            let expected = c.get("value").unwrap_or(&Value::Null);
-            let actual = get_nested_field(payload, field);
-            let ok = match op {
-                "exists" => actual.is_some() == expected.as_bool().unwrap_or(true),
-                "eq" => actual == Some(expected),
-                "ne" => actual != Some(expected),
-                "contains" => actual
-                    .and_then(Value::as_str)
-                    .zip(expected.as_str())
-                    .is_some_and(|(a, b)| a.contains(b)),
-                "starts_with" => actual
-                    .and_then(Value::as_str)
-                    .zip(expected.as_str())
-                    .is_some_and(|(a, b)| a.starts_with(b)),
-                "in" => expected
-                    .as_array()
-                    .is_some_and(|arr| actual.is_some_and(|a| arr.contains(a))),
-                "gt" => actual.and_then(Value::as_f64).zip(expected.as_f64()).is_some_and(|(a, b)| a > b),
-                "gte" => actual.and_then(Value::as_f64).zip(expected.as_f64()).is_some_and(|(a, b)| a >= b),
-                "lt" => actual.and_then(Value::as_f64).zip(expected.as_f64()).is_some_and(|(a, b)| a < b),
-                "lte" => actual.and_then(Value::as_f64).zip(expected.as_f64()).is_some_and(|(a, b)| a <= b),
-                _ => true,
-            };
-            if !ok {
-                return false;
-            }
-        }
-    }
-    true
 }
 
-fn get_nested_field<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
-    let mut cur = root;
-    for seg in path.split('.') {
-        cur = cur.get(seg)?;
-    }
-    Some(cur)
+fn derive_trusted_emitter(caller: &StoreIdentity) -> String {
+    format!("{}:{}", caller.host.trim(), caller.conversation_id.trim())
+}
+
+fn build_local_event_emit_hint(source: &Value) -> Option<String> {
+    let pat = source
+        .get("topic_pattern")
+        .or_else(|| source.get("topic"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let sample_topic = pat
+        .replace("**", "done")
+        .replace('*', "done");
+    Some(format!(
+        "comm-core emit --topic \"{sample_topic}\" --title \"任务完成\" --summary \"ok\" --payload '{{\"status\":\"completed\"}}'  （提示：topic_pattern 中 `*` 仅匹配单段、`**` 才跨多段）"
+    ))
 }
 
 const DEFAULT_TIMER_TZ_OFFSET_MIN: i32 = 480; // +08:00 Beijing
@@ -895,6 +1002,9 @@ pub fn handle_events_tool(
                         "ttl_ms": sub.ttl_ms,
                         "status": sub.status,
                         "trigger_count": sub.trigger_count,
+                        "max_triggers": subscription_max_triggers(&sub.source),
+                        "intake_exhausted": subscription_intake_exhausted(&sub),
+                        "auto_completed": sub.match_state.get("auto_completed").and_then(Value::as_bool).unwrap_or(false),
                         "next_poll_at": sub.next_poll_at,
                         "created_at": sub.created_at,
                         "updated_at": sub.updated_at,
@@ -921,7 +1031,7 @@ pub fn handle_events_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| EngineError::invalid_input("subscribe 需要 provider"))?;
             let provider = parse_event_provider(provider_str)?;
-            let source = match args.get("source") {
+            let mut source = match args.get("source") {
                 Some(v) if v.is_object() => v.clone(),
                 Some(_) => return Err(EngineError::invalid_input("subscribe 的 source 必须是 JSON 对象")),
                 None => {
@@ -931,6 +1041,11 @@ pub fn handle_events_tool(
                     json!({})
                 }
             };
+            if let Some(cap) = parse_max_triggers(args, &source)? {
+                if let Some(obj) = source.as_object_mut() {
+                    obj.insert("max_triggers".to_string(), json!(cap));
+                }
+            }
             let default_targets_val = json!([caller]);
             let raw_targets = args.get("targets").unwrap_or(&default_targets_val);
             let targets = parse_event_targets(engine, principal, caller, raw_targets)?;
@@ -977,21 +1092,43 @@ pub fn handle_events_tool(
                     });
                 }
             } else if provider == EventProvider::LocalEvent {
+                validate_local_event_source(&source)?;
                 next_poll_at = Some(0);
                 options.poll_interval_ms = Some(0);
             } else if provider == EventProvider::LocalFile {
-                let path_str = source
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| EngineError::invalid_input("local_file 订阅需要 source.path"))?;
-                let _ = validate_local_file_watch_path(path_str, &ev_cfg.allowed_file_roots)?;
-                next_poll_at = Some(now_ms + 5_000);
+                let seed_existing = match args.get("seed_existing") {
+                    None => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(EngineError::invalid_input(
+                            "seed_existing 必须是布尔值（true 或 false）",
+                        ));
+                    }
+                };
+                // Perform all path validation & initial baseline seeding BEFORE taking SQLite lock!
+                let blocked_roots = local_file_blocked_roots(&engine.state_dir);
+                initial_cursor = seed_local_file_with_blocked(
+                    &source,
+                    &ev_cfg.allowed_file_roots,
+                    &blocked_roots,
+                    seed_existing,
+                )?;
+                let interval = options.poll_interval_ms.unwrap_or(2_000).clamp(2_000, 86_400_000);
+                options.poll_interval_ms = Some(interval);
+                next_poll_at = Some(now_ms + interval.min(2_000));
+            } else {
+                validate_source_topic_filter(&source)?;
             }
 
             let source_key = format!(
                 "{provider_str}:{}",
                 &sha256_hex(serde_json::to_string(&source).unwrap_or_default().as_bytes())[..24]
             );
+            let emit_hint = if provider == EventProvider::LocalEvent {
+                build_local_event_emit_hint(&source)
+            } else {
+                None
+            };
             let create = EventSubscriptionCreate {
                 owner: to_event_identity(caller),
                 owner_principal_id: Some(principal.id.clone()),
@@ -1011,11 +1148,15 @@ pub fn handle_events_tool(
             let res = store
                 .create_event_subscription(create, now_ms)
                 .map_err(EngineError::from_store)?;
-            Ok(json!({
+            let mut resp = json!({
                 "caller": caller,
                 "subscription": res.subscription,
                 "duplicate": res.duplicate,
-            }))
+            });
+            if let Some(hint) = emit_hint {
+                resp["emit_hint"] = json!(hint);
+            }
+            Ok(resp)
         }
         "get" => {
             let selector = select_sub_id_or_alias(args)?;
@@ -1116,92 +1257,345 @@ pub fn handle_events_tool(
             let topic = args
                 .get("topic")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| EngineError::invalid_input("emit 需要 topic"))?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EngineError::invalid_input("emit 需要非空 topic"))?
                 .to_string();
+            if topic.chars().count() > 256 || topic.len() > 512 || has_control_chars(&topic) {
+                return Err(EngineError::invalid_input(
+                    "emit 的 topic 须为 1～256 字符（≤512 字节）且不含控制字符",
+                ));
+            }
             let title = args
                 .get("title")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| EngineError::invalid_input("emit 需要 title"))?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EngineError::invalid_input("emit 需要非空 title"))?
                 .to_string();
-            let summary = args
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            if title.chars().count() > 400 || title.len() > 1600 {
+                return Err(EngineError::invalid_input(
+                    "emit 的 title 须为 1～400 字符（≤1600 字节）",
+                ));
+            }
+            let summary = match args.get("summary") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.chars().count() > 2000 || trimmed.len() > 8000 {
+                        return Err(EngineError::invalid_input(
+                            "emit 的 summary 须不超过 2000 字符（≤8000 字节）",
+                        ));
+                    }
+                    if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                Some(_) => return Err(EngineError::invalid_input("emit 的 summary 必须是字符串")),
+            };
             let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
-            if serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0) > 16 * 1024 {
+            if serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(usize::MAX) > 16 * 1024 {
                 return Err(EngineError::invalid_input("payload 不能超过 16 KiB"));
             }
-            let hop_count = args.get("hop_count").and_then(Value::as_i64).unwrap_or(0);
+            let hop_count = match args.get("hop_count") {
+                None | Some(Value::Null) => 0,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| EngineError::invalid_input("hop_count 必须是整数"))?,
+            };
+            if hop_count < 0 {
+                return Err(EngineError::invalid_input("hop_count 不能为负数"));
+            }
             if hop_count >= 4 {
                 return Err(EngineError::new(
                     "event_loop_detected",
                     "自定义事件因果链跳数超过上限(4)，已拦截防循环",
                 ));
             }
-            let ext_id = args
-                .get("event_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("emit-{}", Uuid::new_v4()));
-            let trace_id = args.get("trace_id").and_then(Value::as_str).map(str::to_string);
+            let ext_id = match args.get("event_id") {
+                None | Some(Value::Null) => format!("emit-{}", Uuid::new_v4()),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() || trimmed.len() > 512 || has_control_chars(trimmed) {
+                        return Err(EngineError::invalid_input(
+                            "emit 的 event_id 须为 1～512 字节的非空合法标识",
+                        ));
+                    }
+                    if trimmed.starts_with("internal:") {
+                        return Err(EngineError::invalid_input(
+                            "emit 的 event_id 不能使用系统保留前缀 internal:",
+                        ));
+                    }
+                    trimmed.to_string()
+                }
+                Some(_) => return Err(EngineError::invalid_input("emit 的 event_id 必须是字符串")),
+            };
+            let trace_id = match args.get("trace_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() || trimmed.len() > 256 || has_control_chars(trimmed) {
+                        return Err(EngineError::invalid_input(
+                            "emit 的 trace_id 须为 1～256 字节的非空合法标识",
+                        ));
+                    }
+                    Some(trimmed.to_string())
+                }
+                Some(_) => return Err(EngineError::invalid_input("emit 的 trace_id 必须是字符串")),
+            };
+            let trusted_emitter = derive_trusted_emitter(caller);
 
             let mut store = engine.lock_store();
             let active = store
                 .list_active_event_subscriptions()
                 .map_err(EngineError::from_store)?;
+            let mut evaluated_subs = 0usize;
             let mut matched_subs = 0usize;
             let mut queued_deliveries = 0usize;
+            let mut skipped_backpressure = 0usize;
+            let mut failed_subscriptions = 0usize;
+            let mut failed_codes: Vec<String> = Vec::new();
+            let mut near_miss_hints: Vec<String> = Vec::new();
+            let mut match_input = EventMatchInput::new(&topic, &payload);
+            match_input.author = Some(&trusted_emitter);
+            match_input.emitter = Some(&trusted_emitter);
+            match_input.title = Some(&title);
+            match_input.summary = Some(&summary);
+            match_input.external_event_id = Some(&ext_id);
+
             for sub in active {
-                if sub.provider != EventProvider::LocalEvent {
+                if sub.provider != EventProvider::LocalEvent || subscription_intake_exhausted(&sub) {
                     continue;
                 }
-                if let Some(pat) = sub
-                    .source
-                    .get("topic_pattern")
-                    .or_else(|| sub.source.get("topic"))
-                    .and_then(Value::as_str)
-                {
-                    if !match_topic_pattern(pat, &topic) {
-                        continue;
+                evaluated_subs += 1;
+                if !matches_allowed_emitters(
+                    sub.source.get("allowed_emitters"),
+                    Some(caller),
+                    Some(&trusted_emitter),
+                ) {
+                    continue;
+                }
+                match extract_runtime_local_event_topic_filter(&sub.source) {
+                    SourceTopicFilter::Invalid => continue,
+                    SourceTopicFilter::Pattern(pat) => {
+                        if !match_topic_pattern(pat, &topic) {
+                            if let Some(hint) = diagnose_topic_near_miss(pat, &topic) {
+                                if !near_miss_hints.contains(&hint) && near_miss_hints.len() < 3 {
+                                    near_miss_hints.push(hint);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    SourceTopicFilter::Any => continue,
+                }
+                let Ok(match_res) = evaluate_match(&sub.match_filter, &match_input, &sub.match_state) else {
+                    continue;
+                };
+                if !match_res.matched {
+                    if match_res.next_state != sub.match_state {
+                        match store.record_matched_events_and_advance_cursor(
+                            EventRecordBatch {
+                                subscription_id: sub.subscription_id.clone(),
+                                expected_revision: sub.revision,
+                                next_match_state: Some(match_res.next_state),
+                                ..Default::default()
+                            },
+                            now_ms,
+                        ) {
+                            Ok(_)
+                            | Err(crate::serve::store::StoreError::Conflict(
+                                "event_subscription_stale",
+                            )) => {}
+                            Err(err) => {
+                                failed_subscriptions += 1;
+                                let code = EngineError::from_store(err).code;
+                                if failed_codes.len() < 5 && !failed_codes.contains(&code) {
+                                    failed_codes.push(code);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match store.record_matched_events_and_advance_cursor(
+                    EventRecordBatch {
+                        subscription_id: sub.subscription_id.clone(),
+                        expected_revision: sub.revision,
+                        events: vec![EventInput {
+                            external_event_id: ext_id.clone(),
+                            topic: topic.clone(),
+                            title: title.clone(),
+                            summary: summary.clone(),
+                            payload: payload.clone(),
+                            trace_id: trace_id.clone(),
+                            hop_count: hop_count + 1,
+                            occurred_at: Some(EventTime::UnixMillis(now_ms)),
+                        }],
+                        next_match_state: Some(match_res.next_state),
+                        ..Default::default()
+                    },
+                    now_ms,
+                ) {
+                    Ok(res) => {
+                        if res.recorded > 0 {
+                            matched_subs += 1;
+                            queued_deliveries += res.deliveries;
+                        }
+                    }
+                    Err(crate::serve::store::StoreError::Conflict("event_backpressure")) => {
+                        skipped_backpressure += 1;
+                    }
+                    Err(crate::serve::store::StoreError::Conflict("event_subscription_stale")) => {}
+                    Err(err) => {
+                        failed_subscriptions += 1;
+                        let code = EngineError::from_store(err).code;
+                        if failed_codes.len() < 5 && !failed_codes.contains(&code) {
+                            failed_codes.push(code);
+                        }
                     }
                 }
-                if !event_matches_rule(&sub.match_filter, &topic, &payload) {
-                    continue;
-                }
-                let res = store
-                    .record_matched_events_and_advance_cursor(
-                        EventRecordBatch {
-                            subscription_id: sub.subscription_id.clone(),
-                            expected_revision: sub.revision,
-                            events: vec![EventInput {
-                                external_event_id: ext_id.clone(),
-                                topic: topic.clone(),
-                                title: title.clone(),
-                                summary: summary.clone(),
-                                payload: payload.clone(),
-                                trace_id: trace_id.clone(),
-                                hop_count: hop_count + 1,
-                                occurred_at: Some(EventTime::UnixMillis(now_ms)),
-                            }],
-                            ..Default::default()
-                        },
-                        now_ms,
-                    )
-                    .map_err(EngineError::from_store)?;
-                if res.recorded > 0 {
-                    matched_subs += 1;
-                    queued_deliveries += res.deliveries;
-                }
             }
-            Ok(json!({
+            drop(store);
+            if queued_deliveries > 0 {
+                engine.wake_dispatcher();
+            }
+            if failed_subscriptions > 0 {
+                return Err(EngineError::new(
+                    "event_emit_partial_failure",
+                    format!(
+                        "事件写入 {failed_subscriptions} 个订阅时失败（已有 {matched_subs} 个订阅成功入队，请保留原 event_id 核查，切勿换键整组重发）"
+                    ),
+                )
+                .with_details(json!({
+                    "event_id": ext_id,
+                    "evaluated_subscriptions": evaluated_subs,
+                    "matched_subscriptions": matched_subs,
+                    "queued_deliveries": queued_deliveries,
+                    "skipped_backpressure": skipped_backpressure,
+                    "failed_subscriptions": failed_subscriptions,
+                    "failure_codes": failed_codes,
+                })));
+            }
+            let mut resp = json!({
                 "caller": caller,
                 "event_id": ext_id,
+                "evaluated_subscriptions": evaluated_subs,
                 "matched_subscriptions": matched_subs,
                 "queued_deliveries": queued_deliveries,
-            }))
+            });
+            if skipped_backpressure > 0 {
+                resp["skipped_backpressure"] = json!(skipped_backpressure);
+            }
+            if matched_subs == 0 && !near_miss_hints.is_empty() {
+                resp["near_miss_hint"] = json!(near_miss_hints.join("；"));
+            }
+            Ok(resp)
+        }
+        "test_match" => {
+            let topic = args
+                .get("topic")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EngineError::invalid_input("test_match 需要 topic"))?;
+            let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let title = args.get("title").and_then(Value::as_str);
+            let summary = args.get("summary").and_then(Value::as_str);
+            let trusted_emitter = derive_trusted_emitter(caller);
+
+            let (rule_raw, topic_pattern_state, runtime_state, allowed_emitters) =
+                if args.get("subscription_id").is_some() || args.get("alias").is_some() {
+                    let selector = select_sub_id_or_alias(args)?;
+                    let store = engine.lock_store();
+                    let sub = store
+                        .get_event_subscription(&owner_key, selector)
+                        .map_err(EngineError::from_store)?
+                        .ok_or_else(|| {
+                            EngineError::new("event_subscription_not_found", "未找到本对话的事件订阅")
+                        })?;
+                    let pat_state = if sub.provider == EventProvider::LocalEvent {
+                        match extract_runtime_local_event_topic_filter(&sub.source) {
+                            SourceTopicFilter::Pattern(pat) => Ok(Some(pat.to_string())),
+                            SourceTopicFilter::Any | SourceTopicFilter::Invalid => Err(()),
+                        }
+                    } else {
+                        match extract_runtime_source_topic_filter(&sub.source) {
+                            SourceTopicFilter::Any => Ok(None),
+                            SourceTopicFilter::Pattern(pat) => Ok(Some(pat.to_string())),
+                            SourceTopicFilter::Invalid => Err(()),
+                        }
+                    };
+                    let ae = sub.source.get("allowed_emitters").cloned();
+                    (sub.match_filter, pat_state, sub.match_state, ae)
+                } else {
+                    let rule = args.get("match").cloned().unwrap_or_else(|| json!({}));
+                    let pat = if let Some(src) = args.get("source") {
+                        let obj = src.as_object().ok_or_else(|| {
+                            EngineError::invalid_input("test_match 的 source 必须是 JSON 对象")
+                        })?;
+                        for key in obj.keys() {
+                            if !INLINE_TEST_MATCH_SOURCE_KEYS.contains(&key.as_str()) {
+                                return Err(EngineError::invalid_input(format!(
+                                    "test_match.source 包含未识别的键 `{key}`；请检查拼写（如 topic_pattern、allowed_emitters）"
+                                )));
+                            }
+                        }
+                        validate_allowed_emitters_field(src)?;
+                        validate_source_topic_filter(src)?
+                    } else {
+                        None
+                    };
+                    let ae = args
+                        .get("source")
+                        .and_then(|s| s.get("allowed_emitters"))
+                        .cloned();
+                    (rule, Ok(pat), json!({}), ae)
+                };
+
+            let normalized_rule = validate_match_rule(&rule_raw)?;
+            let emitter_allowed = matches_allowed_emitters(
+                allowed_emitters.as_ref(),
+                Some(caller),
+                Some(&trusted_emitter),
+            );
+            let (topic_matched, near_miss_hint) = match topic_pattern_state {
+                Err(()) => (false, None),
+                Ok(Some(ref pat)) if !pat.trim().is_empty() => {
+                    let ok = match_topic_pattern(pat, topic);
+                    let hint = if ok {
+                        None
+                    } else {
+                        diagnose_topic_near_miss(pat, topic)
+                    };
+                    (ok, hint)
+                }
+                Ok(_) => (true, None),
+            };
+            let mut input = EventMatchInput::new(topic, &payload);
+            input.author = Some(&trusted_emitter);
+            input.emitter = Some(&trusted_emitter);
+            input.title = title;
+            input.summary = summary;
+            let eval = evaluate_match(&normalized_rule, &input, &runtime_state)?;
+            let matched = emitter_allowed && topic_matched && eval.matched;
+            let mut resp = json!({
+                "caller": caller,
+                "dry_run": true,
+                "rule_valid": true,
+                "emitter_allowed": emitter_allowed,
+                "topic_matched": topic_matched,
+                "rule_matched": eval.matched,
+                "matched": matched,
+                "normalized_match": normalized_rule,
+                "next_match_state": eval.next_state,
+            });
+            if let Some(hint) = near_miss_hint {
+                resp["near_miss_hint"] = json!(hint);
+            }
+            Ok(resp)
         }
         "pull_now" => {
             let selector = select_sub_id_or_alias(args)?;
@@ -1223,7 +1617,7 @@ pub fn handle_events_tool(
                 }
                 EventProvider::LocalFile => {
                     let (recorded, deliveries) =
-                        poll_local_file_subscription(engine, &sub, now_ms)?;
+                        poll_local_file_subscription(engine, &sub.subscription_id, now_ms, false)?;
                     Ok(json!({
                         "caller": caller,
                         "subscription_id": sub.subscription_id,
@@ -1246,128 +1640,157 @@ pub fn handle_events_tool(
     }
 }
 
-fn validate_local_file_watch_path(
-    raw_path: &str,
-    allowed_roots: &[PathBuf],
-) -> Result<PathBuf, EngineError> {
-    if raw_path.trim().is_empty()
-        || raw_path.len() > 1024
-        || raw_path.trim() != raw_path
-        || has_control_chars(raw_path)
-    {
-        return Err(EngineError::invalid_input("监控路径格式无效"));
-    }
-    if raw_path.starts_with(r"\\")
-        || raw_path.starts_with("//")
-        || raw_path.starts_with(r"\/")
-        || raw_path.starts_with(r"/\")
-    {
-        return Err(EngineError::forbidden("不允许监控网络共享或设备路径"));
-    }
-    let candidate = Path::new(raw_path);
-    if !candidate.is_absolute() {
-        return Err(EngineError::invalid_input("监控路径必须是绝对路径"));
-    }
-    let link_meta = fs::symlink_metadata(candidate)
-        .map_err(|_| EngineError::invalid_input("监控路径不存在或无法读取"))?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (link_meta.file_attributes() & 0x0400) != 0 {
-            return Err(EngineError::forbidden("不允许监控符号链接或目录联接点"));
-        }
-    }
-    if link_meta.file_type().is_symlink() {
-        return Err(EngineError::forbidden("不允许监控符号链接路径"));
-    }
-    let canon = fs::canonicalize(candidate)
-        .map_err(|_| EngineError::invalid_input("监控路径不存在"))?;
-    let canon_lower = canon.to_string_lossy().to_ascii_lowercase();
-    if canon_lower.starts_with(r"\\?\unc\") {
-        return Err(EngineError::forbidden("不允许监控网络共享路径"));
-    }
-    let allowed = allowed_roots
-        .iter()
-        .any(|r| fs::canonicalize(r).is_ok_and(|cr| canon.starts_with(&cr)));
-    if !allowed {
-        return Err(EngineError::forbidden("监控路径不在本机事件允许的目录白名单内"));
-    }
-    if is_sensitive_path(&canon) {
-        return Err(EngineError::forbidden(
-            "监控路径命中敏感凭据或私有配置保护规则，已禁止订阅",
-        ));
-    }
-    Ok(canon)
-}
+const LOCAL_FILE_MAX_PENDING_DELIVERIES: usize = 256;
+const LOCAL_FILE_DEFAULT_EVENT_PAGE: usize = 64;
 
 fn poll_local_file_subscription(
     engine: &CoreEngine,
-    sub: &EventSubscription,
+    subscription_id: &str,
     now_ms: i64,
+    require_due: bool,
 ) -> Result<(usize, usize), EngineError> {
     let Some(ref ev_cfg) = engine.events_config else {
         return Err(EngineError::new("events_unavailable", "本机事件订阅尚未启用"));
     };
-    let p_str = sub
-        .source
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| EngineError::invalid_input("local_file 订阅缺少 source.path"))?;
-    let canon = validate_local_file_watch_path(p_str, &ev_cfg.allowed_file_roots)?;
-    let meta = fs::symlink_metadata(&canon)
-        .map_err(|_| EngineError::invalid_input("无法读取监控文件元数据"))?;
-    if meta.file_type().is_symlink() {
-        return Err(EngineError::forbidden("不允许监控符号链接路径"));
-    }
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let prev_mtime = sub
-        .cursor
-        .get("mtime_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let payload = json!({ "path": p_str, "bytes": meta.len(), "mtime_ms": mtime });
-    let events = if prev_mtime > 0
-        && mtime > prev_mtime
-        && event_matches_rule(&sub.match_filter, "local_file.modified", &payload)
-    {
-        vec![EventInput {
-            external_event_id: format!("file-{mtime}-{}", meta.len()),
-            topic: "local_file.modified".to_string(),
-            title: format!("文件已更新：{p_str}"),
-            summary: format!("大小 {} B", meta.len()),
-            payload,
-            trace_id: None,
-            hop_count: 0,
-            occurred_at: Some(EventTime::UnixMillis(now_ms)),
-        }]
-    } else {
-        Vec::new()
+    // Serialize `local_file` polls across background ticks & `pull_now` so a stale snapshot can
+    // never overwrite a newer cursor/threshold state written by a concurrent pull.
+    let _poll_guard = engine
+        .local_file_poll_mutex
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // 1) Briefly acquire SQLite store lock to re-fetch fresh row + pending delivery headroom.
+    let (sub, pending_deliveries) = {
+        let store = engine.lock_store();
+        let Some(fresh) = store
+            .get_event_subscription_by_id(subscription_id)
+            .map_err(EngineError::from_store)?
+        else {
+            return Ok((0, 0));
+        };
+        if fresh.status != EventSubscriptionStatus::Active || subscription_intake_exhausted(&fresh)
+        {
+            return Ok((0, 0));
+        }
+        if require_due && (fresh.next_poll_at <= 0 || fresh.next_poll_at > now_ms) {
+            return Ok((0, 0));
+        }
+        let pending = store
+            .event_delivery_health(&fresh.subscription_id)
+            .map(|h| h.pending_deliveries)
+            .unwrap_or(0);
+        (fresh, pending)
     };
-    let next_poll = now_ms + sub.poll_interval_ms.max(5_000);
+
+    // 2) Respect pending delivery capacity BEFORE advancing file cursor so `when_idle` backpressure
+    //    cannot bounce a full 16-event page when headroom exists (e.g. 240/256 pending with 2 targets
+    //    still fits 8 events), and 0 headroom leaves the file cursor untouched.
+    let event_limit = if sub.notify_mode == EventNotifyMode::Silent {
+        LOCAL_FILE_DEFAULT_EVENT_PAGE
+    } else {
+        let target_count = sub.targets.len().max(1);
+        let avail = LOCAL_FILE_MAX_PENDING_DELIVERIES.saturating_sub(pending_deliveries.max(0) as usize)
+            / target_count;
+        if avail == 0 {
+            if require_due {
+                let next_poll = now_ms + sub.poll_interval_ms.max(2_000);
+                let mut store = engine.lock_store();
+                let _ = store.record_matched_events_and_advance_cursor(
+                    EventRecordBatch {
+                        subscription_id: sub.subscription_id.clone(),
+                        expected_revision: sub.revision,
+                        next_poll_at: Some(next_poll),
+                        ..Default::default()
+                    },
+                    now_ms,
+                );
+            }
+            return Ok((0, 0));
+        }
+        avail.min(LOCAL_FILE_DEFAULT_EVENT_PAGE)
+    };
+
+    // 3) All file I/O runs strictly OUTSIDE the SQLite store lock (and blocks core private subdirs).
+    let blocked_roots = local_file_blocked_roots(&engine.state_dir);
+    let poll = poll_local_file_with_options(
+        &sub.source,
+        &sub.cursor,
+        &ev_cfg.allowed_file_roots,
+        &blocked_roots,
+        now_ms,
+        event_limit,
+    )?;
+    // 4) Pre-deduplicate against both persisted `event_records` and intra-page replays BEFORE
+    //    evaluating match rules / counting against `max_triggers`, so replayed IDs neither mutate
+    //    threshold state nor steal quota from subsequent distinct matching rows on the same page.
+    let known_ids: HashSet<String> = if poll.events.is_empty() {
+        HashSet::new()
+    } else {
+        let store = engine.lock_store();
+        let mut set = HashSet::new();
+        for ev in &poll.events {
+            if store
+                .has_event_record(&sub.subscription_id, &ev.external_event_id)
+                .map_err(EngineError::from_store)?
+            {
+                set.insert(ev.external_event_id.clone());
+            }
+        }
+        set
+    };
+    let remaining_cap: Option<usize> = subscription_max_triggers(&sub.source)
+        .map(|cap| cap.saturating_sub(sub.trigger_count).max(0) as usize);
+    let mut seen_page_ids: HashSet<String> = HashSet::new();
+    let mut running_state = sub.match_state.clone();
+    let mut matched_events = Vec::new();
+    for ev in poll.events {
+        if known_ids.contains(&ev.external_event_id)
+            || !seen_page_ids.insert(ev.external_event_id.clone())
+        {
+            continue;
+        }
+        if remaining_cap.is_some_and(|rem| matched_events.len() >= rem) {
+            break;
+        }
+        let mut input = EventMatchInput::new(&ev.topic, &ev.payload);
+        input.title = Some(&ev.title);
+        input.summary = Some(&ev.summary);
+        input.external_event_id = Some(&ev.external_event_id);
+        let eval = evaluate_match(&sub.match_filter, &input, &running_state)?;
+        running_state = eval.next_state;
+        if eval.matched {
+            matched_events.push(ev);
+        }
+    }
+    let next_poll = if poll.has_more {
+        now_ms + 200
+    } else {
+        now_ms + sub.poll_interval_ms.max(2_000)
+    };
     let mut store = engine.lock_store();
     let res = store
         .record_matched_events_and_advance_cursor(
             EventRecordBatch {
                 subscription_id: sub.subscription_id.clone(),
                 expected_revision: sub.revision,
-                events,
-                next_cursor: Some(json!({ "mtime_ms": mtime })),
+                events: matched_events,
+                next_cursor: Some(poll.next_cursor),
+                next_match_state: Some(running_state),
                 next_poll_at: Some(next_poll),
                 ..Default::default()
             },
             now_ms,
         )
         .map_err(EngineError::from_store)?;
+    drop(store);
+    if res.deliveries > 0 {
+        engine.wake_dispatcher();
+    }
     Ok((res.recorded, res.deliveries))
 }
 
 /// Directly ingest an external webhook / GitHub push event into all matching active
-/// `Webhook`, `Github`, and topic-matched `LocalEvent` subscriptions.
+/// `Webhook` and `Github` subscriptions.
 pub fn ingest_external_webhook_event(
     engine: &CoreEngine,
     topic: &str,
@@ -1418,18 +1841,19 @@ pub fn ingest_external_webhook_event(
     };
     let mut matched_subs = 0usize;
     for sub in active {
-        if !matches!(sub.provider, EventProvider::Webhook | EventProvider::Github) {
+        if !matches!(sub.provider, EventProvider::Webhook | EventProvider::Github)
+            || subscription_intake_exhausted(&sub)
+        {
             continue;
         }
-        if let Some(pat) = sub
-            .source
-            .get("topic_pattern")
-            .or_else(|| sub.source.get("topic"))
-            .and_then(Value::as_str)
-        {
-            if !match_topic_pattern(pat, topic) {
-                continue;
+        match extract_runtime_source_topic_filter(&sub.source) {
+            SourceTopicFilter::Invalid => continue,
+            SourceTopicFilter::Pattern(pat) => {
+                if !match_topic_pattern(pat, topic) {
+                    continue;
+                }
             }
+            SourceTopicFilter::Any => {}
         }
         if sub.provider == EventProvider::Webhook {
             if let Some(expected_tok) = sub
@@ -1460,7 +1884,25 @@ pub fn ingest_external_webhook_event(
                 }
             }
         }
-        if !event_matches_rule(&sub.match_filter, topic, &effective_payload) {
+        let mut input = EventMatchInput::new(topic, &effective_payload);
+        input.title = Some(title);
+        input.summary = Some(summary);
+        input.external_event_id = Some(event_id);
+        let Ok(match_res) = evaluate_match(&sub.match_filter, &input, &sub.match_state) else {
+            continue;
+        };
+        if !match_res.matched {
+            if match_res.next_state != sub.match_state {
+                let _ = store.record_matched_events_and_advance_cursor(
+                    EventRecordBatch {
+                        subscription_id: sub.subscription_id.clone(),
+                        expected_revision: sub.revision,
+                        next_match_state: Some(match_res.next_state),
+                        ..Default::default()
+                    },
+                    now_ms,
+                );
+            }
             continue;
         }
         if let Ok(res) = store.record_matched_events_and_advance_cursor(
@@ -1477,6 +1919,7 @@ pub fn ingest_external_webhook_event(
                     hop_count: 0,
                     occurred_at: Some(EventTime::UnixMillis(now_ms)),
                 }],
+                next_match_state: Some(match_res.next_state),
                 ..Default::default()
             },
             now_ms,
@@ -1632,7 +2075,9 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                 .list_active_event_subscriptions()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|s| s.next_poll_at > 0 && s.next_poll_at <= now_ms)
+                .filter(|s| {
+                    !subscription_intake_exhausted(s) && s.next_poll_at > 0 && s.next_poll_at <= now_ms
+                })
                 .collect()
         })
         .await;
@@ -1830,26 +2275,29 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
             }
             EventProvider::LocalFile => {
                 let eng_bg = Arc::clone(engine);
-                let sub_bg = sub.clone();
-                let poll_res = engine
-                    .run_blocking_serialized(move || {
-                        poll_local_file_subscription(&eng_bg, &sub_bg, now_ms)
-                    })
-                    .await;
+                let sub_id_bg = sub.subscription_id.clone();
+                // Run disk polling off `store_async_mutex` so slow/large directory scans never
+                // stall unrelated SQLite RPCs; `local_file_poll_mutex` serializes concurrent polls.
+                let poll_res = tokio::task::spawn_blocking(move || {
+                    poll_local_file_subscription(&eng_bg, &sub_id_bg, now_ms, true)
+                })
+                .await
+                .unwrap_or_else(|_| Err(EngineError::new("provider_poll_failed", "本地文件轮询任务异常中断")));
                 if let Err(err) = poll_res {
-                    let next_poll = now_ms + sub.poll_interval_ms.max(5_000);
+                    let next_poll = now_ms + sub.poll_interval_ms.max(2_000);
                     let sub_id = sub.subscription_id.clone();
-                    let sub_rev = sub.revision;
                     let err_code = err.code.clone();
                     engine
                         .with_store(move |store| {
-                            let _ = store.mark_event_poll_failure(
-                                &sub_id,
-                                sub_rev,
-                                Some(next_poll),
-                                Some(&err_code),
-                                now_ms,
-                            );
+                            if let Ok(Some(fresh)) = store.get_event_subscription_by_id(&sub_id) {
+                                let _ = store.mark_event_poll_failure(
+                                    &sub_id,
+                                    fresh.revision,
+                                    Some(next_poll),
+                                    Some(&err_code),
+                                    now_ms,
+                                );
+                            }
                         })
                         .await;
                 }
@@ -1884,19 +2332,32 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
 
         match &first.delivery.target {
             EventTarget::Conversation { identity } => {
-                // Fail-closed: verify owner principal still exists before constructing system:event-notifier
-                let owner_principal_exists = engine
-                    .config
-                    .principals
-                    .iter()
-                    .any(|p| {
-                        Some(p.id.as_str()) == first.subscription.owner_principal_id.as_deref()
-                            || p.caller_scope.as_ref().is_some_and(|s| {
-                                s.machine_id == first.subscription.owner.machine_id
-                                    && s.host == first.subscription.owner.host
-                                    && s.surface == first.subscription.owner.surface
-                            })
-                    });
+                // Fail-closed: verify owner principal still exists AND still authorizes cross-target delivery.
+                let owner_principal_opt = engine.config.principals.iter().find(|p| {
+                    Some(p.id.as_str()) == first.subscription.owner_principal_id.as_deref()
+                        || p.caller_scope.as_ref().is_some_and(|s| {
+                            s.machine_id == first.subscription.owner.machine_id
+                                && s.host == first.subscription.owner.host
+                                && s.surface == first.subscription.owner.surface
+                        })
+                });
+                let dest_identity = StoreIdentity {
+                    machine_id: identity.machine_id.clone(),
+                    host: identity.host.clone(),
+                    surface: identity.surface.clone(),
+                    conversation_id: identity.conversation_id.clone(),
+                };
+                let is_self_target = identity.key().ok().as_deref()
+                    == Some(first.subscription.owner_key.as_str());
+                let owner_principal_exists = owner_principal_opt.is_some_and(|op| {
+                    if is_self_target {
+                        true
+                    } else {
+                        let static_bid = find_static_target_by_identity(&engine.config, &dest_identity)
+                            .map(|t| t.binding_id.as_str());
+                        principal_allows_target(op, static_bid, &dest_identity)
+                    }
+                });
                 if owner_principal_exists {
                     // Match Node `src/core.mjs:1809-1925` verbatim:
                     // caller = { machine_id, host: "event", surface: "system", conversation_id: subscription_id }
@@ -2097,7 +2558,7 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                 let body_cl = rendered.clone();
                 let batch_k = first.lease.batch_key.clone();
                 let local_mid = engine.local_machine_id.clone();
-                let ok_appended = engine
+                let board_res: Result<(), &'static str> = engine
                     .with_store(move |store| {
                         let board_opt = store.get_board(&board_id).ok().flatten();
                         let res = store.append_board_post(crate::serve::store::BoardPostAppend {
@@ -2125,14 +2586,26 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                                         );
                                     }
                                 }
-                                true
+                                Ok(())
                             }
-                            Err(_) => false,
+                            Err(crate::serve::store::StoreError::Conflict(code)) => Err(code),
+                            Err(crate::serve::store::StoreError::Invalid(_)) => Err("invalid_input"),
+                            Err(_) => Err("board_unavailable"),
                         }
                     })
                     .await;
-                if !ok_appended {
-                    settled_outcome = EventDeliveryOutcome::Retry;
+                if let Err(code) = board_res {
+                    let is_perm = matches!(
+                        code,
+                        "board_not_found" | "board_archived" | "forbidden" | "invalid_input"
+                    );
+                    settled_outcome = if is_perm {
+                        EventDeliveryOutcome::Failed
+                    } else {
+                        EventDeliveryOutcome::Retry
+                    };
+                    permanent = is_perm;
+                    settle_error = Some(code.to_string());
                 }
             }
         }
@@ -2187,6 +2660,37 @@ fn render_external_event_batch(rows: &[EventDeliveryClaim]) -> String {
         lines.push(format!("│ {}", r.event.title));
         if !r.event.summary.is_empty() {
             lines.push(format!("│   {}", r.event.summary));
+        }
+        // Surface up to 4 safe short scalar correlation fields (e.g. job_id/runId/state/status)
+        // without ever dumping full stdout/stderr/paths into notification text.
+        if let Some(obj) = r.event.payload.as_object() {
+            let mut tags: Vec<String> = Vec::new();
+            for key in ["job_id", "runId", "run_id", "state", "status", "slot", "errorCode"] {
+                if tags.len() >= 4 {
+                    break;
+                }
+                if let Some(val) = obj.get(key) {
+                    let rendered_val = match val {
+                        Value::String(s)
+                            if !s.is_empty()
+                                && s.len() <= 64
+                                && !has_control_chars(s)
+                                && !s.contains(['\\', '/']) =>
+                        {
+                            Some(s.clone())
+                        }
+                        Value::Number(n) => Some(n.to_string()),
+                        Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    };
+                    if let Some(rv) = rendered_val {
+                        tags.push(format!("{key}={rv}"));
+                    }
+                }
+            }
+            if !tags.is_empty() {
+                lines.push(format!("│   [{}]", tags.join(" ")));
+            }
         }
     }
     lines.push(format!(

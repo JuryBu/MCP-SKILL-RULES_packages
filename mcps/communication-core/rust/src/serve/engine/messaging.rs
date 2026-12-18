@@ -18,8 +18,9 @@ use crate::serve::channels::onebot::OneBotError;
 use crate::serve::config::PrincipalConfig;
 use crate::serve::engine::ag_recovery;
 use crate::serve::engine::auth::{
-    find_static_target_by_binding, find_static_target_by_identity, principal_allows_origin_kind,
-    safe_utf8_prefix, sha256_hex, validate_allowed_attachment_path, ResolvedTarget,
+    find_static_target_by_binding, find_static_target_by_identity, open_allowed_attachment_file,
+    open_validated_regular_file, principal_allows_origin_kind, safe_utf8_prefix, sha256_hex,
+    ResolvedTarget,
 };
 use crate::serve::engine::codex_delivery;
 use crate::serve::engine::errors::{send_status_hint, EngineError};
@@ -69,6 +70,7 @@ fn format_host_delivery_text(
     caller: &StoreIdentity,
     origin: &Value,
     in_reply_to: Option<&str>,
+    reference_message_id: Option<&str>,
     text: &str,
     peer_notice: Option<&str>,
 ) -> String {
@@ -158,6 +160,11 @@ fn format_host_delivery_text(
             lines.push(format!("引用的原交流核心消息：{irt}"));
         }
     }
+    if let Some(ref_id) = reference_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if in_reply_to.map(str::trim) != Some(ref_id) {
+            lines.push(format!("关联参考消息：{ref_id}"));
+        }
+    }
     lines.push(format!(
         "[COMMUNICATION_CORE message_id={} delivery_id={}]",
         message_id, delivery_id
@@ -192,14 +199,66 @@ fn build_auto_dedupe_key(
     source_key: &str,
     target_key: &str,
     in_reply_to: Option<&str>,
+    reference_message_id: Option<&str>,
     text: &str,
 ) -> String {
     let minute_bucket = Utc::now().timestamp() / 60;
-    let raw = format!(
-        "{source_key}|{target_key}|{}|{text}|{minute_bucket}",
-        in_reply_to.unwrap_or("")
-    );
+    let raw = match reference_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ref_id) => format!(
+            "{source_key}|{target_key}|{}|ref:{ref_id}|{text}|{minute_bucket}",
+            in_reply_to.unwrap_or("")
+        ),
+        None => format!(
+            "{source_key}|{target_key}|{}|{text}|{minute_bucket}",
+            in_reply_to.unwrap_or("")
+        ),
+    };
     format!("auto-{}", &sha256_hex(raw.as_bytes())[..24])
+}
+
+async fn resolve_reply_and_reference(
+    engine: &CoreEngine,
+    source_key: &str,
+    target_key: &str,
+    in_reply_to: Option<&str>,
+    reference_message_id: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    // Self-reference follow-up softening: if `in_reply_to` points to a message that the SAME caller
+    // previously sent to the SAME target (common follow-up pattern), demote it to soft
+    // `reference_message_id` instead of rejecting with `invalid_reply`. Cross-host / wrong-party
+    // strong `in_reply_to` (including QQ target given a CatLink ID) still remains strictly validated.
+    let mut effective_in_reply_to: Option<String> = in_reply_to
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut effective_reference_id: Option<String> = reference_message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref reply_id) = effective_in_reply_to.clone() {
+        let rid_q = reply_id.clone();
+        let src_q = source_key.to_string();
+        let tgt_q = target_key.to_string();
+        let is_self_followup = engine
+            .with_store(move |store| {
+                Ok::<_, crate::serve::store::StoreError>(
+                    store.get_message(&rid_q)?.is_some_and(|orig| {
+                        orig.get("source_key").and_then(Value::as_str) == Some(src_q.as_str())
+                            && orig.get("target_key").and_then(Value::as_str)
+                                == Some(tgt_q.as_str())
+                    }),
+                )
+            })
+            .await
+            .unwrap_or(false);
+        if is_self_followup {
+            if effective_reference_id.is_none() {
+                effective_reference_id = Some(reply_id.clone());
+            }
+            effective_in_reply_to = None;
+        }
+    }
+    (effective_in_reply_to, effective_reference_id)
 }
 
 fn validate_origin(
@@ -294,6 +353,12 @@ pub(crate) async fn handle_send_message_with_guard(
         .get("in_reply_to")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let reference_message_id = args
+        .get("reference_message_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let origin_receipt_binding = args
         .get("origin_receipt_binding")
         .cloned()
@@ -371,6 +436,34 @@ pub(crate) async fn handle_send_message_with_guard(
             ));
         }
 
+        // Normalize strong `in_reply_to` -> soft `reference_message_id` per recipient BEFORE
+        // computing batch dedupe key & fingerprint so single-target batch calls using equivalent
+        // self-`in_reply_to` vs explicit `reference_message_id` hash & deduplicate identically.
+        let mut normalized_refs: Vec<(Option<String>, Option<String>)> =
+            Vec::with_capacity(resolved_list.len());
+        for resolved in &resolved_list {
+            normalized_refs.push(
+                resolve_reply_and_reference(
+                    engine,
+                    &source_key,
+                    &resolved.target_key,
+                    in_reply_to.as_deref(),
+                    reference_message_id.as_deref(),
+                )
+                .await,
+            );
+        }
+        let all_same_norm = normalized_refs
+            .first()
+            .is_some_and(|first| normalized_refs.iter().all(|pair| pair == first));
+        let (batch_eff_reply, batch_eff_ref) = if all_same_norm {
+            let first = normalized_refs.first().cloned().unwrap_or((None, None));
+            (first.0, first.1)
+        } else {
+            let mixed_sig = json!(normalized_refs).to_string();
+            (None, Some(mixed_sig))
+        };
+
         let batch_dedupe = args
             .get("dedupe_key")
             .and_then(Value::as_str)
@@ -381,23 +474,37 @@ pub(crate) async fn handle_send_message_with_guard(
                     .map(|r| r.target_key.as_str())
                     .collect::<Vec<_>>()
                     .join(",");
-                build_auto_dedupe_key(&source_key, &joined, in_reply_to.as_deref(), text)
+                build_auto_dedupe_key(
+                    &source_key,
+                    &joined,
+                    batch_eff_reply.as_deref(),
+                    batch_eff_ref.as_deref(),
+                    text,
+                )
             });
 
-        let batch_hash = sha256_hex(
-            json!({
-                "targets": resolved_list.iter().map(|r| &r.target_key).collect::<Vec<_>>(),
-                "text": text,
-                "attachments": &attachment_refs,
-            })
-            .to_string()
-            .as_bytes(),
-        );
+        let mut batch_fp = json!({
+            "targets": resolved_list.iter().map(|r| &r.target_key).collect::<Vec<_>>(),
+            "text": text,
+            "attachments": &attachment_refs,
+        });
+        if all_same_norm {
+            if let Some(ref ref_id) = batch_eff_ref {
+                batch_fp["reference_message_id"] = json!(ref_id);
+            }
+            if let Some(ref reply_id) = batch_eff_reply {
+                batch_fp["in_reply_to"] = json!(reply_id);
+            }
+        } else {
+            batch_fp["normalized_refs"] = json!(normalized_refs);
+        }
+        let batch_hash = sha256_hex(batch_fp.to_string().as_bytes());
         let batch_id = format!("batch-{}", Uuid::new_v4());
         let created_at = now_iso();
 
         let mut per_recipient = Vec::with_capacity(resolved_list.len());
         for (idx, resolved) in resolved_list.iter().enumerate() {
+            let (ref rec_reply, ref rec_ref) = normalized_refs[idx];
             let sub_dedupe = format!(
                 "{}:{}",
                 safe_utf8_prefix(&batch_dedupe, 96),
@@ -417,7 +524,8 @@ pub(crate) async fn handle_send_message_with_guard(
                 message_visibility,
                 reply_required,
                 &expires_at,
-                in_reply_to.as_deref(),
+                rec_reply.as_deref(),
+                rec_ref.as_deref(),
                 &origin_receipt_binding,
                 None,
             )
@@ -456,12 +564,26 @@ pub(crate) async fn handle_send_message_with_guard(
     // Single-recipient path (`target: {...}`)
     let raw_target = args.get("target").unwrap();
     let resolved = resolve_target_for_caller_async(engine, principal, caller, raw_target).await?;
+    let (eff_in_reply_to, eff_reference_id) = resolve_reply_and_reference(
+        engine,
+        &source_key,
+        &resolved.target_key,
+        in_reply_to.as_deref(),
+        reference_message_id.as_deref(),
+    )
+    .await;
     let dedupe_key = args
         .get("dedupe_key")
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| {
-            build_auto_dedupe_key(&source_key, &resolved.target_key, in_reply_to.as_deref(), text)
+            build_auto_dedupe_key(
+                &source_key,
+                &resolved.target_key,
+                eff_in_reply_to.as_deref(),
+                eff_reference_id.as_deref(),
+                text,
+            )
         });
 
     let staged = stage_single_message(
@@ -478,7 +600,8 @@ pub(crate) async fn handle_send_message_with_guard(
         message_visibility,
         reply_required,
         &expires_at,
-        in_reply_to.as_deref(),
+        eff_in_reply_to.as_deref(),
+        eff_reference_id.as_deref(),
         &origin_receipt_binding,
         subscription_guard,
     )
@@ -525,12 +648,22 @@ async fn stage_single_message(
     reply_required: bool,
     expires_at: &Value,
     in_reply_to: Option<&str>,
+    reference_message_id: Option<&str>,
     origin_receipt_binding: &Value,
     subscription_guard: Option<&EventSubscriptionGuard>,
 ) -> Result<crate::serve::store::StoredDelivery, EngineError> {
     let message_id = Uuid::new_v4().to_string();
     let delivery_id = Uuid::new_v4().to_string();
     let created_at = now_iso();
+
+    let (effective_in_reply_to, effective_reference_id) = resolve_reply_and_reference(
+        engine,
+        source_key,
+        &resolved.target_key,
+        in_reply_to,
+        reference_message_id,
+    )
+    .await;
 
     let envelope = json!({
         "caller": caller,
@@ -543,20 +676,21 @@ async fn stage_single_message(
         "message_visibility": message_visibility,
         "reply_required": reply_required,
         "expires_at": expires_at,
-        "in_reply_to": in_reply_to,
+        "in_reply_to": effective_in_reply_to,
+        "reference_message_id": effective_reference_id,
         "origin_receipt_binding": origin_receipt_binding,
     });
-    let payload_hash = sha256_hex(
-        json!({
-            "target_key": resolved.target_key,
-            "text": text,
-            "attachment_refs": attachment_refs,
-            "delivery_policy": delivery_policy,
-            "in_reply_to": in_reply_to,
-        })
-        .to_string()
-        .as_bytes(),
-    );
+    let mut payload_fp = json!({
+        "target_key": resolved.target_key,
+        "text": text,
+        "attachment_refs": attachment_refs,
+        "delivery_policy": delivery_policy,
+        "in_reply_to": effective_in_reply_to,
+    });
+    if let Some(ref ref_id) = effective_reference_id {
+        payload_fp["reference_message_id"] = json!(ref_id);
+    }
+    let payload_hash = sha256_hex(payload_fp.to_string().as_bytes());
 
     let mut message_rec = json!({
         "message_id": message_id,
@@ -582,17 +716,41 @@ async fn stage_single_message(
     // Align with Node `src/core.mjs:1245`:
     // `catlink_primary` overrides new owner-private sends (`in_reply_to == None`), while a reply
     // to an existing QQ message (`in_reply_to == Some(...)`) MUST preserve the original static QQ
-    // adapter so it returns via the original QQ window. `store.stage_message` validates the
-    // referenced message existence and strict sender/recipient match inside the transaction.
+    // adapter ONLY when the referenced original is genuinely a QQ inbound message (never routing
+    // non-QQ / CatLink messages onto offline QQ). `store.stage_message` still validates strong
+    // reply existence and sender/recipient symmetry inside the transaction.
     let mut outgoing_resolved = resolved.clone();
-    if in_reply_to.is_some_and(|s| !s.trim().is_empty())
-        && outgoing_resolved.adapter_id.starts_with("catlink-owner:")
-    {
-        if let Some(static_t) =
-            find_static_target_by_binding(&engine.config, &outgoing_resolved.binding_id)
-                .or_else(|| find_static_target_by_identity(&engine.config, &outgoing_resolved.identity))
-        {
-            outgoing_resolved.adapter_id = static_t.adapter_id.clone();
+    if let Some(reply_id) = effective_in_reply_to.as_deref() {
+        if outgoing_resolved.adapter_id.starts_with("catlink-owner:") {
+            let reply_id_owned = reply_id.to_string();
+            let orig_is_qq = engine
+                .with_store(move |store| {
+                    Ok::<_, crate::serve::store::StoreError>(
+                        store
+                            .get_message(&reply_id_owned)?
+                            .is_some_and(|orig| {
+                                orig.pointer("/envelope/origin/channel")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|c| c == "qq")
+                                    || orig
+                                        .get("source_key")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|sk| sk.contains(",\"qq\","))
+                            }),
+                    )
+                })
+                .await
+                .unwrap_or(false);
+            if orig_is_qq {
+                if let Some(static_t) =
+                    find_static_target_by_binding(&engine.config, &outgoing_resolved.binding_id)
+                        .or_else(|| {
+                            find_static_target_by_identity(&engine.config, &outgoing_resolved.identity)
+                        })
+                {
+                    outgoing_resolved.adapter_id = static_t.adapter_id.clone();
+                }
+            }
         }
     }
 
@@ -1817,63 +1975,34 @@ async fn execute_single_delivery(
             engine.state_dir.join("boards"),
             engine.state_dir.join("boards-archive"),
         ];
+        let explicit_upload_roots: Vec<std::path::PathBuf> = engine
+            .boards_config
+            .as_ref()
+            .map(|b| b.allowed_upload_roots.clone())
+            .unwrap_or_default();
         let mut attachments: Vec<RelayAttachmentRef> = Vec::with_capacity(raw_att_strs.len());
         for raw_p in &raw_att_strs {
-            let pb = std::path::PathBuf::from(raw_p);
-            let pb_norm_lower = raw_p.replace('/', "\\").to_ascii_lowercase();
-            // Defense-in-depth (P0-1): direct messages MUST NEVER read private board storage roots,
-            // even though the transport layer authorizes board storage roots for internal `board_delta` frames.
-            for priv_root in &board_private_roots {
-                let root_norm_lower = priv_root.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-                let root_prefix = format!("{}\\", root_norm_lower.trim_end_matches('\\'));
-                let lexical_hit = pb.starts_with(priv_root)
-                    || pb_norm_lower == root_norm_lower.trim_end_matches('\\')
-                    || pb_norm_lower.starts_with(&root_prefix);
-                let canon_hit = std::fs::canonicalize(&pb)
-                    .ok()
-                    .zip(std::fs::canonicalize(priv_root).ok())
-                    .is_some_and(|(c, r)| c.starts_with(&r));
-                if lexical_hit || canon_hit {
+            // Unified validation across all 4 attachment paths: empty explicit_upload_roots skips
+            // only directory narrowing, NEVER skipping private board storage isolation, UNC/device/
+            // network-drive blocking, symlink rejection, `is_sensitive_path`, or size limits.
+            let opened = match open_validated_regular_file(
+                raw_p,
+                &explicit_upload_roots,
+                &board_private_roots,
+                64 * 1024 * 1024,
+                false,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
                     return DeliveryExecOutcome::FailedBeforeSend(
                         "relay_attachment_path_not_allowed".to_string(),
-                        "私聊消息不允许直接引用交流板私有目录内的文件".to_string(),
+                        err.message,
                     );
                 }
-            }
-            let final_path = if let Some(ref bcfg) = engine.boards_config {
-                if !bcfg.allowed_upload_roots.is_empty() {
-                    let canon = match crate::serve::engine::boards::is_path_within_roots(
-                        &pb,
-                        &bcfg.allowed_upload_roots,
-                    ) {
-                        Ok(c) => c,
-                        Err(err) => {
-                            return DeliveryExecOutcome::FailedBeforeSend(
-                                "relay_attachment_path_not_allowed".to_string(),
-                                err.message,
-                            );
-                        }
-                    };
-                    if crate::serve::engine::auth::is_sensitive_path(&canon) {
-                        return DeliveryExecOutcome::FailedBeforeSend(
-                            "relay_attachment_path_not_allowed".to_string(),
-                            "私聊附件命中敏感凭据保护规则".to_string(),
-                        );
-                    }
-                    canon
-                } else {
-                    pb.clone()
-                }
-            } else {
-                pb.clone()
             };
-            let name = final_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "attachment.bin".to_string());
             attachments.push(RelayAttachmentRef {
-                file_path: final_path,
-                original_name: name,
+                file_path: opened.canonical_path,
+                original_name: opened.file_name,
             });
         }
 
@@ -1976,6 +2105,14 @@ async fn execute_single_delivery(
         }
         if let Some(ref orig_mid) = reply_origin_message_id {
             relay_meta["reply_origin_message_id"] = json!(orig_mid);
+        }
+        if let Some(ref_mid) = message
+            .pointer("/envelope/reference_message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            relay_meta["reference_message_id"] = json!(ref_mid);
         }
         if message.get("source_identity_verified").and_then(Value::as_bool) == Some(true) {
             relay_meta["source_identity_verified"] = json!(true);
@@ -2133,6 +2270,9 @@ async fn execute_single_delivery(
         let in_reply_to = message
             .pointer("/envelope/in_reply_to")
             .and_then(Value::as_str);
+        let reference_message_id = message
+            .pointer("/envelope/reference_message_id")
+            .and_then(Value::as_str);
         let formatted = format_host_delivery_text(
             message_id,
             delivery_id,
@@ -2140,6 +2280,7 @@ async fn execute_single_delivery(
             &caller,
             &message["envelope"]["origin"],
             in_reply_to,
+            reference_message_id,
             text,
             None,
         );
@@ -2301,28 +2442,54 @@ async fn execute_single_delivery(
                 "猫猫连线每次最多发送 4 个附件".to_string(),
             );
         }
+        let board_private_roots = [
+            engine.state_dir.join("boards"),
+            engine.state_dir.join("boards-archive"),
+        ];
         let mut attachments_json = Vec::with_capacity(raw_atts.len());
         for (idx, raw_ref) in raw_atts.iter().enumerate() {
-            match validate_allowed_attachment_path(raw_ref, &allowed_roots, 50 * 1024 * 1024) {
-                Ok((canon, name, bytes)) => match std::fs::read(&canon) {
-                    Ok(data) => {
-                        let sha = sha256_hex(&data);
-                        let clean_path = canon.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-                        attachments_json.push(json!({
-                            "ref": format!("attachment-{}", idx + 1),
-                            "name": name,
-                            "bytes": bytes,
-                            "sha256": sha,
-                            "staged_path": clean_path,
-                        }));
+            match open_allowed_attachment_file(
+                raw_ref,
+                &allowed_roots,
+                &board_private_roots,
+                50 * 1024 * 1024,
+            ) {
+                Ok(mut opened) => {
+                    use std::io::Read;
+                    let mut data = Vec::with_capacity((opened.bytes as usize).min(50 * 1024 * 1024 + 1));
+                    match (&mut opened.file)
+                        .take(50 * 1024 * 1024 + 1)
+                        .read_to_end(&mut data)
+                    {
+                        Ok(_) if data.len() as u64 <= 50 * 1024 * 1024 => {
+                            let sha = sha256_hex(&data);
+                            let clean_path = opened
+                                .canonical_path
+                                .to_string_lossy()
+                                .trim_start_matches(r"\\?\")
+                                .to_string();
+                            attachments_json.push(json!({
+                                "ref": format!("attachment-{}", idx + 1),
+                                "name": opened.file_name,
+                                "bytes": data.len() as u64,
+                                "sha256": sha,
+                                "staged_path": clean_path,
+                            }));
+                        }
+                        Ok(_) => {
+                            return DeliveryExecOutcome::FailedBeforeSend(
+                                "catlink_attachment_unavailable".to_string(),
+                                "猫猫连线单附件超过 50 MiB 上限".to_string(),
+                            );
+                        }
+                        Err(_) => {
+                            return DeliveryExecOutcome::FailedBeforeSend(
+                                "catlink_attachment_unavailable".to_string(),
+                                "读取猫猫连线附件失败".to_string(),
+                            );
+                        }
                     }
-                    Err(_) => {
-                        return DeliveryExecOutcome::FailedBeforeSend(
-                            "catlink_attachment_unavailable".to_string(),
-                            "读取猫猫连线附件失败".to_string(),
-                        );
-                    }
-                },
+                }
                 Err(err) => {
                     return DeliveryExecOutcome::FailedBeforeSend(
                         "catlink_attachment_unavailable".to_string(),
@@ -2333,7 +2500,7 @@ async fn execute_single_delivery(
         }
         let title = caller.host.clone();
         let formatted_summary: String = format!("{title}\n{text}").chars().take(4096).collect();
-        let payload = json!({
+        let mut payload = json!({
             "version": 1,
             "message_id": message_id,
             "delivery_id": delivery_id,
@@ -2353,6 +2520,14 @@ async fn execute_single_delivery(
             "expires_at": message.pointer("/envelope/expires_at").and_then(Value::as_str).unwrap_or(""),
             "attachments": attachments_json,
         });
+        if let Some(ref_mid) = message
+            .pointer("/envelope/reference_message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            payload["reference_message_id"] = json!(ref_mid);
+        }
         return match client.deliver_outbound(message_id, delivery_id, &payload).await {
             Ok(receipt) => DeliveryExecOutcome::Accepted(json!({
                 "outcome": "accepted",
@@ -2375,10 +2550,10 @@ async fn execute_single_delivery(
                     format!("猫猫连线网关暂不可达（建连未成，等待自动重投）: {detail}"),
                 )
             }
-            Err(crate::serve::channels::catlink::CatLinkError::BridgeRejected(_)) => {
+            Err(crate::serve::channels::catlink::CatLinkError::BridgeRejected(status)) => {
                 DeliveryExecOutcome::FailedBeforeSend(
                     "catlink_bridge_rejected".to_string(),
-                    "猫猫连线拒绝了本次提交".to_string(),
+                    format!("猫猫连线拒绝了本次提交（HTTP {status}）"),
                 )
             }
             Err(e) => DeliveryExecOutcome::Unknown("catlink_receipt_unconfirmed".to_string(), e.to_string()),
@@ -2404,16 +2579,93 @@ async fn execute_single_delivery(
                     "QQ 每次最多发送 4 个附件".to_string(),
                 );
             }
-            let mut validated_atts = Vec::with_capacity(raw_atts.len());
-            for raw_ref in &raw_atts {
-                match validate_allowed_attachment_path(
+            let board_private_roots = [
+                engine.state_dir.join("boards"),
+                engine.state_dir.join("boards-archive"),
+            ];
+            struct StagedQqAttachment {
+                staged_path: std::path::PathBuf,
+                file_name: String,
+            }
+            impl Drop for StagedQqAttachment {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.staged_path);
+                }
+            }
+            let staging_dir = engine.state_dir.join("qq-staged-attachments");
+            let mut validated_atts: Vec<StagedQqAttachment> = Vec::with_capacity(raw_atts.len());
+            if !raw_atts.is_empty() {
+                if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+                    return DeliveryExecOutcome::FailedBeforeSend(
+                        "attachment_staging_failed".to_string(),
+                        format!("准备 QQ 附件快照目录失败: {e}"),
+                    );
+                }
+            }
+            for (idx, raw_ref) in raw_atts.iter().enumerate() {
+                match open_allowed_attachment_file(
                     raw_ref,
                     &mcp_client.cfg.allowed_attachment_roots,
+                    &board_private_roots,
                     50 * 1024 * 1024,
                 ) {
-                    Ok((canon, name, _)) => {
-                        let clean = canon.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-                        validated_atts.push((clean, name));
+                    Ok(mut opened) => {
+                        let safe_fname: String = opened
+                            .file_name
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .take(80)
+                            .collect();
+                        let safe_fname = if safe_fname.is_empty() {
+                            "attachment.bin".to_string()
+                        } else {
+                            safe_fname
+                        };
+                        let staged_path = staging_dir.join(format!(
+                            "{}_{}_{}_{}",
+                            delivery_id,
+                            idx,
+                            Uuid::new_v4().simple(),
+                            safe_fname
+                        ));
+                        // Copy directly from the ALREADY-VALIDATED open file handle so concurrent
+                        // rewrites/swaps of the original path while sending text cannot swap bytes.
+                        let copy_res = (|| -> std::io::Result<u64> {
+                            let mut dst = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&staged_path)?;
+                            let mut limited = std::io::Read::take(&mut opened.file, 50 * 1024 * 1024 + 1);
+                            let n = std::io::copy(&mut limited, &mut dst)?;
+                            if n > 50 * 1024 * 1024 {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "file grew past 50 MiB limit",
+                                ));
+                            }
+                            Ok(n)
+                        })();
+                        match copy_res {
+                            Ok(_) => {
+                                validated_atts.push(StagedQqAttachment {
+                                    staged_path,
+                                    file_name: opened.file_name,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&staged_path);
+                                return DeliveryExecOutcome::FailedBeforeSend(
+                                    "attachment_staging_failed".to_string(),
+                                    format!("固化已校验 QQ 附件快照失败: {e}"),
+                                );
+                            }
+                        }
                     }
                     Err(err) => {
                         return DeliveryExecOutcome::FailedBeforeSend(err.code, err.message);
@@ -2511,12 +2763,18 @@ async fn execute_single_delivery(
                 }
             }
             let mut attachment_receipts = Vec::with_capacity(validated_atts.len());
-            for (idx, (file_path, name)) in validated_atts.iter().enumerate() {
+            for (idx, staged_att) in validated_atts.iter().enumerate() {
+                let file_path = staged_att
+                    .staged_path
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_string();
+                let name = &staged_att.file_name;
                 let file_dedupe = format!("communication-core:{delivery_id}:att:{idx}");
                 match mcp_client
                     .send_configured_chat_file(
                         conversation_id,
-                        file_path,
+                        &file_path,
                         &file_dedupe,
                         Some(name.as_str()),
                     )

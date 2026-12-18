@@ -571,33 +571,6 @@ fn parse_board_identity(val: &Value, default_machine: &str) -> Result<BoardIdent
     })
 }
 
-pub(crate) fn is_path_within_roots(candidate: &Path, roots: &[PathBuf]) -> Result<PathBuf, EngineError> {
-    let meta = fs::symlink_metadata(candidate)
-        .map_err(|_| EngineError::invalid_input("上传文件不存在或无法读取元数据"))?;
-    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-        return Err(EngineError::forbidden("上传文件必须是常规非符号链接文件"));
-    }
-    let canon_cand = fs::canonicalize(candidate)
-        .map_err(|_| EngineError::invalid_input("上传文件不存在或无法解析真实路径"))?;
-    let cand_str = canon_cand.to_string_lossy().to_lowercase();
-    if cand_str.starts_with(r"\\?\unc\") {
-        return Err(EngineError::forbidden("不允许上传网络共享路径文件"));
-    }
-    for root in roots {
-        if let Ok(root_meta) = fs::symlink_metadata(root) {
-            if is_symlink_or_reparse(&root_meta) || !root_meta.file_type().is_dir() {
-                continue;
-            }
-        }
-        if let Ok(canon_root) = fs::canonicalize(root) {
-            if canon_cand.starts_with(&canon_root) && canon_cand != canon_root {
-                return Ok(canon_cand);
-            }
-        }
-    }
-    Err(EngineError::forbidden("上传文件路径不在本机交流板允许的上传白名单目录内"))
-}
-
 pub fn handle_board_tool(
     engine: &CoreEngine,
     principal: &PrincipalConfig,
@@ -689,7 +662,16 @@ pub fn handle_board_tool(
                 _ => return Err(EngineError::invalid_input("status 无效")),
             };
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(30).clamp(1, 100);
-            let offset = args.get("offset").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let offset = args
+                .get("offset")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    args.get("cursor")
+                        .and_then(Value::as_str)
+                        .and_then(|c| c.trim().parse::<i64>().ok())
+                })
+                .unwrap_or(0)
+                .max(0);
             let store = engine.lock_store();
             if is_super_admin {
                 let page = store
@@ -743,7 +725,7 @@ pub fn handle_board_tool(
                 .get_board(&board_id)
                 .map_err(EngineError::from_store)?
                 .ok_or_else(|| EngineError::new("board_not_found", "未找到对应交流板"))?;
-            ensure_board_member(&store, &board, &actor_key, is_super_admin)?;
+            ensure_board_member_or_past(&store, &board, &actor_key, is_super_admin)?;
             let change = store
                 .upsert_board_member(BoardMemberUpsert {
                     board_id: &board_id,
@@ -879,11 +861,11 @@ pub fn handle_board_tool(
                 };
                 let boards_root = engine.state_dir.join("boards");
                 fs::create_dir_all(&dest_dir)
-                    .map_err(|e| EngineError::new("internal_error", format!("创建板文件目录失败: {e}")))?;
+                    .map_err(|_| EngineError::new("internal_error", "创建板文件存储目录失败").with_expose_message(false))?;
                 let boards_root_meta = fs::symlink_metadata(&boards_root)
-                    .map_err(|e| EngineError::new("internal_error", format!("读取板根目录元数据失败: {e}")))?;
+                    .map_err(|_| EngineError::new("internal_error", "读取板根目录状态失败").with_expose_message(false))?;
                 let dest_dir_meta = fs::symlink_metadata(&dest_dir)
-                    .map_err(|e| EngineError::new("internal_error", format!("读取板目标目录元数据失败: {e}")))?;
+                    .map_err(|_| EngineError::new("internal_error", "读取板目标目录状态失败").with_expose_message(false))?;
                 if is_symlink_or_reparse(&boards_root_meta)
                     || !boards_root_meta.file_type().is_dir()
                     || is_symlink_or_reparse(&dest_dir_meta)
@@ -892,12 +874,16 @@ pub fn handle_board_tool(
                     return Err(EngineError::forbidden("交流板存储目录不能是符号链接或重解析点"));
                 }
                 let canon_boards_root = fs::canonicalize(&boards_root)
-                    .map_err(|e| EngineError::new("internal_error", format!("规范化板根目录失败: {e}")))?;
+                    .map_err(|_| EngineError::new("internal_error", "解析板根目录路径失败").with_expose_message(false))?;
                 let canon_dest_dir = fs::canonicalize(&dest_dir)
-                    .map_err(|e| EngineError::new("internal_error", format!("规范化板目标目录失败: {e}")))?;
+                    .map_err(|_| EngineError::new("internal_error", "解析板目标目录路径失败").with_expose_message(false))?;
                 if !canon_dest_dir.starts_with(&canon_boards_root) || canon_dest_dir == canon_boards_root {
                     return Err(EngineError::forbidden("交流板目标目录越界"));
                 }
+                let board_private_roots = [
+                    engine.state_dir.join("boards"),
+                    engine.state_dir.join("boards-archive"),
+                ];
                 let mut total_staged_bytes: u64 = 0;
                 const MAX_CLIENT_OUTBOX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 - 256 * 1024;
                 let stage_result: Result<(), EngineError> = (|| {
@@ -906,29 +892,36 @@ pub fn handle_board_tool(
                             .get("path")
                             .and_then(Value::as_str)
                             .ok_or_else(|| EngineError::invalid_input("files[] 缺少 path"))?;
-                        let canon = is_path_within_roots(Path::new(src_str), &boards_cfg.allowed_upload_roots)?;
-                        if crate::serve::engine::auth::is_sensitive_path(&canon) {
-                            return Err(EngineError::forbidden("上传文件命中敏感凭据保护规则"));
-                        }
-                        // Check file size BEFORE reading full bytes into memory (prevents OOM DoS!)
-                        let src_meta = fs::symlink_metadata(&canon)
-                            .map_err(|e| EngineError::invalid_input(format!("读取上传文件元数据失败: {e}")))?;
-                        if is_symlink_or_reparse(&src_meta) || !src_meta.file_type().is_file() {
-                            return Err(EngineError::forbidden("上传文件必须是常规非符号链接文件"));
-                        }
-                        if src_meta.len() as usize > MAX_BOARD_FILE_BYTES {
-                            return Err(EngineError::new("board_file_too_large", "附件超过 15 MiB 限制"));
-                        }
+                        // Validate & open a single file handle (empty allowed_upload_roots allows any non-sensitive local file).
+                        let mut opened = crate::serve::engine::auth::open_validated_regular_file(
+                            src_str,
+                            &boards_cfg.allowed_upload_roots,
+                            &board_private_roots,
+                            MAX_BOARD_FILE_BYTES as u64,
+                            true,
+                        )
+                        .map_err(|err| {
+                            if err.code == "invalid_input" && err.message.contains("文件大小不合规") {
+                                EngineError::new("board_file_too_large", "附件超过 15 MiB 限制")
+                            } else {
+                                err
+                            }
+                        })?;
+                        let canon = opened.canonical_path.clone();
                         if !is_host_board
-                            && total_staged_bytes.saturating_add(src_meta.len()) > MAX_CLIENT_OUTBOX_TOTAL_BYTES
+                            && total_staged_bytes.saturating_add(opened.bytes) > MAX_CLIENT_OUTBOX_TOTAL_BYTES
                         {
                             return Err(EngineError::new(
                                 "relay_bundle_too_large",
                                 "客机单帖附件总大小超过 15.75 MiB 跨机传输上限",
                             ));
                         }
-                        let bytes_vec = fs::read(&canon)
-                            .map_err(|e| EngineError::invalid_input(format!("读取上传文件失败: {e}")))?;
+                        use std::io::Read;
+                        let mut bytes_vec = Vec::with_capacity((opened.bytes as usize).min(MAX_BOARD_FILE_BYTES + 1));
+                        (&mut opened.file)
+                            .take((MAX_BOARD_FILE_BYTES as u64) + 1)
+                            .read_to_end(&mut bytes_vec)
+                            .map_err(|_| EngineError::invalid_input("读取上传文件失败，请确认文件可读且未被独占锁定"))?;
                         if bytes_vec.len() > MAX_BOARD_FILE_BYTES {
                             return Err(EngineError::new("board_file_too_large", "附件超过 15 MiB 限制"));
                         }
@@ -963,7 +956,7 @@ pub fn handle_board_tool(
                                 return Err(EngineError::new("board_file_hash_conflict", "目标路径存在非正规文件"));
                             }
                             let ex_bytes = fs::read(&dest_path)
-                                .map_err(|e| EngineError::new("internal_error", format!("核对已存附件失败: {e}")))?;
+                                .map_err(|_| EngineError::new("internal_error", "核对已存附件失败").with_expose_message(false))?;
                             if ex_bytes.len() == bytes_vec.len() && sha256_hex(&ex_bytes) == hash {
                                 true
                             } else {
@@ -975,10 +968,10 @@ pub fn handle_board_tool(
                         if !existed_same {
                             let tmp_path = canon_dest_dir.join(format!(".tmp_{}_{}", file_id, Uuid::new_v4().simple()));
                             fs::write(&tmp_path, &bytes_vec)
-                                .map_err(|e| EngineError::new("internal_error", format!("写入临时板附件失败: {e}")))?;
-                            if let Err(e) = fs::rename(&tmp_path, &dest_path) {
+                                .map_err(|_| EngineError::new("internal_error", "写入临时板附件失败").with_expose_message(false))?;
+                            if fs::rename(&tmp_path, &dest_path).is_err() {
                                 let _ = fs::remove_file(&tmp_path);
-                                return Err(EngineError::new("internal_error", format!("原子落盘板附件失败: {e}")));
+                                return Err(EngineError::new("internal_error", "原子落盘板附件失败").with_expose_message(false));
                             }
                             newly_written_paths.push(dest_path.clone());
                         }
@@ -1371,7 +1364,32 @@ fn ensure_board_member(
     if members.iter().any(|m| m.member_key == actor_key) {
         return Ok(());
     }
-    Err(EngineError::forbidden("当前对话不是该交流板成员，无权访问或操作"))
+    Err(
+        EngineError::forbidden("当前对话不是该交流板活跃成员，无权访问或操作")
+            .with_reason_code("board_member_required"),
+    )
+}
+
+/// Allow previously-unsubscribed members to re-subscribe themselves without needing a fresh invite.
+fn ensure_board_member_or_past(
+    store: &crate::serve::store::CoreStore,
+    board: &crate::serve::store::Board,
+    actor_key: &str,
+    is_super_admin: bool,
+) -> Result<(), EngineError> {
+    if board.creator_key == actor_key || is_super_admin {
+        return Ok(());
+    }
+    let members = store
+        .list_board_members(&board.board_id, false)
+        .map_err(EngineError::from_store)?;
+    if members.iter().any(|m| m.member_key == actor_key) {
+        return Ok(());
+    }
+    Err(
+        EngineError::forbidden("当前对话不是该交流板成员，请先请板成员邀请加入")
+            .with_reason_code("board_member_required"),
+    )
 }
 
 fn resolve_board_member_identity(

@@ -36,6 +36,7 @@ pub struct CloudRelayTransportOptions {
     pub peers: Vec<RelayPeerConfig>,
     pub staging_root: PathBuf,
     pub allowed_attachment_roots: Vec<PathBuf>,
+    pub attachments_denied: bool,
     pub limits: BundleLimits,
 }
 
@@ -45,6 +46,7 @@ impl CloudRelayTransportOptions {
             peers,
             staging_root,
             allowed_attachment_roots: Vec::new(),
+            attachments_denied: false,
             limits: BundleLimits {
                 max_file_bytes: 64 * MIB,
                 max_extracted_bytes: 128 * MIB,
@@ -321,6 +323,13 @@ impl CloudRelayTransport {
                 }
             }
         }
+        if !request.attachments.is_empty() && self.options.attachments_denied {
+            return Err(RelayError::new(
+                "relay_attachment_path_not_allowed",
+                "configured allowed attachment roots are unavailable; relay attachments are denied while text remains enabled",
+            )
+            .before_send());
+        }
         let mut attachment_ref = Value::Null;
         let mut preferred_node = None;
         let mut transport_mode = "cloud";
@@ -329,13 +338,6 @@ impl CloudRelayTransport {
             .as_deref()
             .filter(|_| !request.attachments.is_empty())
         {
-            if self.options.allowed_attachment_roots.is_empty() {
-                return Err(RelayError::new(
-                    "INVALID_ATTACHMENT",
-                    "cloud relay attachment roots are not enabled",
-                )
-                .before_send());
-            }
             let _permit = tokio::select! {
                 _ = cancel.cancelled() => return Err(RelayError::new("ABORT_ERR", "cloud relay attachment cancelled").before_send()),
                 _ = self.shutdown.cancelled() => return Err(RelayError::new("transport_closed", "cloud relay is closed").before_send()),

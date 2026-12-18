@@ -166,39 +166,70 @@ impl HeldDir {
     }
 }
 
-pub(super) struct AuthorizedRoots(Vec<(PathBuf, HeldDir)>);
+pub(super) struct AuthorizedRoots {
+    roots: Vec<(PathBuf, HeldDir)>,
+    unrestricted_local: bool,
+}
 
 impl AuthorizedRoots {
     pub(super) fn open(roots: &[PathBuf]) -> RelayResult<Self> {
         if roots.is_empty() {
             return Err(not_authorized());
         }
-        roots
+        let opened = roots
             .iter()
             .map(|path| Ok((path.clone(), HeldDir::open(path, false)?)))
-            .collect::<RelayResult<_>>()
-            .map(Self)
+            .collect::<RelayResult<Vec<_>>>()?;
+        Ok(Self {
+            roots: opened,
+            unrestricted_local: false,
+        })
+    }
+
+    /// For outgoing attachment packing: empty `roots` skips only the optional directory allowlist
+    /// while STILL enforcing local absolute path, no UNC/reparse/symlink, `is_sensitive_path`,
+    /// same-handle TOCTOU verification, and size limits.
+    pub(super) fn open_for_pack(roots: &[PathBuf]) -> RelayResult<Self> {
+        if roots.is_empty() {
+            return Ok(Self {
+                roots: Vec::new(),
+                unrestricted_local: true,
+            });
+        }
+        Self::open(roots)
     }
 
     pub(super) fn open_file(&self, path: &Path) -> RelayResult<CheckedFile> {
         local_absolute(path)?;
+        if crate::serve::engine::auth::is_remote_or_network_drive(path) {
+            return Err(unsafe_path());
+        }
         let parent_path = path.parent().ok_or_else(not_authorized)?;
         let name = path.file_name().ok_or_else(not_authorized)?;
-        if !self.0.iter().any(|(declared, root)| {
-            lexically_within(parent_path, declared)
-                || lexically_within(parent_path, &root.canonical)
-        }) {
+        if !self.unrestricted_local
+            && !self.roots.iter().any(|(declared, root)| {
+                lexically_within(parent_path, declared)
+                    || lexically_within(parent_path, &root.canonical)
+            })
+        {
             return Err(not_authorized());
         }
         let parent = HeldDir::open(parent_path, false)?;
-        if !self
-            .0
-            .iter()
-            .any(|(_, root)| parent.canonical.starts_with(&root.canonical))
+        if !self.unrestricted_local
+            && !self
+                .roots
+                .iter()
+                .any(|(_, root)| parent.canonical.starts_with(&root.canonical))
         {
             return Err(not_authorized());
         }
         let path = parent.canonical.join(name);
+        if crate::serve::engine::auth::is_sensitive_path(&path) {
+            return Err(error(
+                "relay_attachment_path_not_allowed",
+                "bundle input matches sensitive credential protection rules",
+            ));
+        }
         let original = fs::symlink_metadata(&path)?;
         if is_link(&original) {
             return Err(unsafe_path());
@@ -221,6 +252,19 @@ impl AuthorizedRoots {
             return Err(changed());
         }
         require_single_link(&file, &snapshot)?;
+        // Verify OS-resolved final long path on the opened handle to block Windows 8.3 short-name
+        // aliases (e.g. CONFIG~1.TOM -> config.toml) and open-window TOCTOU swaps.
+        if let Ok(final_path) = crate::serve::engine::auth::final_path_from_handle(&file) {
+            if crate::serve::engine::auth::is_remote_or_network_drive(&final_path) {
+                return Err(unsafe_path());
+            }
+            if crate::serve::engine::auth::is_sensitive_path(&final_path) {
+                return Err(error(
+                    "relay_attachment_path_not_allowed",
+                    "bundle input matches sensitive credential protection rules",
+                ));
+            }
+        }
         Ok(CheckedFile {
             file,
             snapshot,

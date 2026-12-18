@@ -181,7 +181,8 @@
                 "minLength": 1,
                 "maxLength": 1024
               },
-              "maxItems": 32
+              "maxItems": 32,
+              "description": "可选本地附件绝对路径数组（支持 ~/ 或 %TEMP%；默认放行本机任意常规非敏感本地文件，自动拦截敏感凭据与网络共享盘）。"
             },
             "delivery_policy": {
               "type": "string",
@@ -204,10 +205,17 @@
               "type": "boolean"
             },
             "expires_at": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 64,
-              "description": "可选；省略时默认24小时后过期，显式传入须为有效ISO时间。"
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选；省略时默认24小时后过期，when_idle 或外部事件可传 null 表示永不过期。"
             },
             "in_reply_to": {
               "anyOf": [
@@ -290,6 +298,19 @@
             "verbose_receipt": {
               "type": "boolean",
               "description": "传true返回完整长envelope.text，默认超240字返回预览（text_preview/text_length）。"
+            },
+            "reference_message_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选软引用消息ID（用于自引用或跨渠道上下文展示关联；不改原信状态/超期提醒，也不切换QQ路由）。"
             }
           },
           "required": [
@@ -480,7 +501,8 @@
                 "minLength": 1,
                 "maxLength": 1024
               },
-              "maxItems": 32
+              "maxItems": 32,
+              "description": "可选本地附件绝对路径数组（支持 ~/ 或 %TEMP%；默认放行本机任意常规非敏感本地文件，自动拦截敏感凭据与网络共享盘）。"
             },
             "delivery_policy": {
               "type": "string",
@@ -503,10 +525,17 @@
               "type": "boolean"
             },
             "expires_at": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 64,
-              "description": "可选；省略时默认24小时后过期，显式传入须为有效ISO时间。"
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选；省略时默认24小时后过期，when_idle 或外部事件可传 null 表示永不过期。"
             },
             "in_reply_to": {
               "anyOf": [
@@ -685,6 +714,19 @@
                   }
                 ]
               }
+            },
+            "reference_message_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选软引用消息ID（用于自引用或跨渠道上下文展示关联；不改原信状态/超期提醒，也不切换QQ路由）。"
             }
           },
           "required": [
@@ -1107,6 +1149,12 @@
                 "host"
               ],
               "default": "bindings"
+            },
+            "query": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 256,
+              "description": "可选关键词过滤（按标题/路径/ID模糊匹配）。"
             }
           },
           "required": [
@@ -1127,7 +1175,7 @@
       "feature": null,
       "definition": {
         "name": "communication_read_recent_snapshot",
-        "description": "只读扫一眼获准的 Codex、反重力或 WSF 对话。跨机读取须两端单独授权到具体对话；按发言者、时间和实际来源整理近期 Markdown。完整历史与搜索使用 memory-store。",
+        "description": "只读扫一眼获准的 Codex、反重力或 WSF 对话（支持本机及已授权跨机宿主）；按发言者、时间和实际来源整理近期 Markdown。完整历史与搜索使用 memory-store。",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -1981,7 +2029,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 4096,
-                    "description": "本机已获准上传目录内的文件"
+                    "description": "本机常规非敏感文件的绝对路径（支持 ~/ 与 %TEMP% 前缀，自动拦截密钥/凭据/数据库与私有存储目录）"
                   },
                   "name": {
                     "type": "string",
@@ -2125,6 +2173,31 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 9007199254740991
+            },
+            "board_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "交流板ID（与 board.board_id 等价）。"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "active",
+                "archived",
+                "all"
+              ]
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "active_only": {
+              "type": "boolean"
+            },
+            "advance_read": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -2146,7 +2219,7 @@
       "feature": "events",
       "definition": {
         "name": "communication_events",
-        "description": "按本次传入的本机对话 caller 订阅、管理或发射通用钩子事件（回执原样回显传入对话）。支持 github、local_file、local_event、timer 四类源与万能条件/进度阈值匹配；默认即时唤醒并短窗合帧，可按需设 when_idle 持久等到空闲再触发；外部事件正文始终标记为不可信数据。",
+        "description": "按本次传入的本机对话 caller 订阅、试匹配、管理或发射通用钩子事件（回执原样回显传入对话）。跑本地后台 CLI / Agent CLI 长任务优先挂 local_file 或 local_event 钩子秒级唤醒。支持 github、local_file、local_event、timer、webhook 五类源；local_file 默认放行本机任意常规非敏感路径（自动展开 ~/ 与 %TEMP%，支持监听尚未创建的文件）；topic_pattern 中 `*` 仅匹配单段、`**` 才跨多段（如 devin.blind.**）；match 支持 12 种条件/进度阈值/忽略作者，并同时兼容 field 写裸字段或 payload.*；一次性任务钩子可设 max_triggers=1（命中首条终态后自动停采并待投递送达后收尾）；可用 action=\"test_match\" 不发信试匹配规则。外部事件正文始终标记为不可信数据。",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -2192,7 +2265,8 @@
                 "unsubscribe",
                 "pull_now",
                 "emit",
-                "read_events"
+                "read_events",
+                "test_match"
               ]
             },
             "subscription_id": {
@@ -2212,8 +2286,8 @@
             },
             "note": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 256
+              "minLength": 0,
+              "maxLength": 512
             },
             "provider": {
               "type": "string",
@@ -2221,18 +2295,19 @@
                 "github",
                 "local_file",
                 "local_event",
-                "timer"
+                "timer",
+                "webhook"
               ]
             },
             "source": {
               "type": "object",
               "additionalProperties": true,
-              "description": "事件源配置对象（按 provider 填写）：timer={kind:\"cron\",expr:\"*/12 * * * *\",timezone?,title?,summary?,payload?,cancel_pending_on_unsubscribe?} 或 {kind:\"once\",at:\"ISO8601\",timezone?,title?,summary?,payload?,cancel_pending_on_unsubscribe?}（本对话任务续接防断自提醒可显式设 cancel_pending_on_unsubscribe:true，退订后自动取消尚未发出的待投递）；github={repo:\"owner/name\",events?,state?,per_page?,auth_profile?}；local_file={path,format?:\"jsonl\"|\"json\"|\"text_lines\"|\"dir_new_files\",encoding?,topic?}；local_event={topic_pattern,allowed_emitters?}"
+              "description": "事件源配置对象（按 provider 填写）：timer={kind:\"cron\",expr:\"*/12 * * * *\",timezone?,title?,summary?,payload?,cancel_pending_on_unsubscribe?} 或 {kind:\"once\",at:\"ISO8601\"|delay_sec} 或 {kind:\"interval\",interval_sec}；local_file={path（支持 ~/ 与 %TEMP%，可尚不存在）,format?:\"jsonl\"|\"json\"|\"text_lines\"|\"dir_new_files\"|\"modified\",encoding?,topic?,max_triggers?}；local_event={topic_pattern（`*`匹配单段、`**`跨多段，如 devin.blind.**）,allowed_emitters?,max_triggers?}；github={repo:\"owner/name\",events?,state?,per_page?,auth_profile?}；webhook={topic_pattern?,hook_token?}"
             },
             "match": {
               "type": "object",
               "additionalProperties": true,
-              "description": "可选万能条件与进度阈值匹配规则"
+              "description": "可选万能条件与进度阈值匹配规则。最小示例：{\"conditions\":[{\"field\":\"status\",\"op\":\"in\",\"value\":[\"completed\",\"failed\"]}]}；支持 op：eq/ne/in/not_in/contains/starts_with/gt/gte/lt/lte/exists/regex；field 同时兼容裸字段（如 state）与显式 payload.*（如 payload.state）；另支持 threshold（first_crossing/every/step）、ignore_authors、ignore_authors_by_topic；订阅期严格校验拒绝错键或未知 op。"
             },
             "targets": {
               "type": "array",
@@ -2402,7 +2477,7 @@
             },
             "summary": {
               "type": "string",
-              "minLength": 1,
+              "minLength": 0,
               "maxLength": 2048
             },
             "payload": {
@@ -2429,6 +2504,19 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 64
+            },
+            "max_triggers": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000000
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选触发次数上限（一次性任务钩子填 1）：按去重后匹配事件数封口采集，已排通知送达后自动收尾。"
             }
           },
           "required": [

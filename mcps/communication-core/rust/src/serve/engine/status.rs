@@ -16,9 +16,9 @@ use serde_json::{json, Value};
 use crate::serve::config::{PrincipalConfig, ScopeConfig};
 use crate::serve::engine::auth::{
     default_surface_for_host, dynamic_binding_id, find_static_target_by_binding,
-    find_static_target_by_identity, is_local_shared_host_principal, parse_identity,
-    principal_allows_host_list, principal_allows_host_snapshot, principal_allows_target,
-    validate_conversation_id_for_host, ResolvedTarget,
+    find_static_target_by_identity, parse_identity, principal_allows_host_list,
+    principal_allows_host_snapshot, principal_allows_target, validate_conversation_id_for_host,
+    ResolvedTarget,
 };
 use crate::serve::engine::contacts::resolve_contact_alias;
 use crate::serve::engine::errors::EngineError;
@@ -1769,12 +1769,6 @@ pub async fn handle_read_recent_snapshot(
     let max_messages = last_rounds * 2;
 
     if resolved.is_remote {
-        if is_local_shared_host_principal(principal, &engine.local_machine_id)
-            || !principal.address_book_identity_bound
-            || principal.caller_scope.is_some()
-        {
-            return Err(EngineError::forbidden("跨机近期快照仅允许两端单独绑定到具体对话的专属连接读取"));
-        }
         if let Some(bridge) = engine.await_relay_bridge(Duration::from_secs(9)).await {
             return bridge
                 .query_remote_snapshot(&resolved.identity.machine_id, caller, &resolved.identity, last_rounds)

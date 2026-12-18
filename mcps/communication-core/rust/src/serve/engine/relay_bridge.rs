@@ -471,7 +471,7 @@ impl M4RelayBridge {
                             .pointer("/meta/error/message")
                             .and_then(Value::as_str)
                             .unwrap_or("远端查询失败");
-                        let _ = tx.send(Err(EngineError::new(code, msg)));
+                        let _ = tx.send(Err(EngineError::new(code, msg).with_expose_message(false)));
                     } else {
                         let parsed = event
                             .frame
@@ -491,7 +491,7 @@ impl M4RelayBridge {
                                 .pointer("/error/message")
                                 .and_then(Value::as_str)
                                 .unwrap_or("远端查询返回失败");
-                            let _ = tx.send(Err(EngineError::new(code, msg)));
+                            let _ = tx.send(Err(EngineError::new(code, msg).with_expose_message(false)));
                         } else if event.op == "status_reply" {
                             let unwrapped = parsed
                                 .get("status")
@@ -2230,8 +2230,10 @@ pub async fn bootstrap_cloud_relay(
                 .map_err(|e| format!("create staging_root failed: {e}"))?;
             let mut board_storage_roots: Vec<PathBuf> = Vec::new();
             let mut sanitized_attachment_roots: Vec<PathBuf> = Vec::new();
+            let mut attachments_denied = false;
             if let Some(ref b) = dep_owned.boards {
                 let mut raw_roots = b.allowed_upload_roots.clone();
+                let explicit_narrowing = !raw_roots.is_empty();
                 if b.enabled {
                     for br in [state_dir_bg.join("boards"), state_dir_bg.join("boards-archive")] {
                         let _ = fs::create_dir_all(&br);
@@ -2241,13 +2243,25 @@ pub async fn bootstrap_cloud_relay(
                                     if !board_storage_roots.contains(&canon) {
                                         board_storage_roots.push(canon.clone());
                                     }
-                                    raw_roots.push(canon);
+                                    if explicit_narrowing {
+                                        raw_roots.push(canon);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                sanitized_attachment_roots = sanitize_existing_attachment_roots(&raw_roots);
+                if explicit_narrowing {
+                    sanitized_attachment_roots = sanitize_existing_attachment_roots(&raw_roots);
+                    // Fail-closed WITHOUT tearing down the relay bridge: when an administrator
+                    // explicitly configured non-empty narrowing roots and none currently exist,
+                    // keep `allowed_attachment_roots` empty so transport startup succeeds (text
+                    // traffic remains unaffected) while setting `attachments_denied = true` so
+                    // any attachment send fails closed instead of widening to unrestricted mode.
+                    if sanitized_attachment_roots.is_empty() {
+                        attachments_denied = true;
+                    }
+                }
             }
             Ok(Some((
                 cloud_json,
@@ -2259,6 +2273,7 @@ pub async fn bootstrap_cloud_relay(
                 staging_root,
                 board_storage_roots,
                 sanitized_attachment_roots,
+                attachments_denied,
             )))
         }) => {
             res.map_err(|e| format!("relay bootstrap prep task failed: {e}"))??
@@ -2274,6 +2289,7 @@ pub async fn bootstrap_cloud_relay(
         staging_root,
         board_storage_roots,
         sanitized_attachment_roots,
+        attachments_denied,
     )) = prep
     else {
         return Ok(None);
@@ -2321,6 +2337,7 @@ pub async fn bootstrap_cloud_relay(
     }
     if deployment.boards.is_some() {
         opts.allowed_attachment_roots = sanitized_attachment_roots.clone();
+        opts.attachments_denied = attachments_denied;
     }
 
     // `pool_cfg.startup_cancel` drains & closes `CloudRelayPool` internally on shutdown
@@ -2371,6 +2388,7 @@ pub async fn bootstrap_cloud_relay(
     }
     if deployment.boards.is_some() {
         policy.allowed_attachment_roots = sanitized_attachment_roots;
+        policy.attachments_denied = attachments_denied;
     }
 
     let fallback_transport = match FallbackRelayTransport::with_policy(
@@ -2454,141 +2472,9 @@ fn load_peers_and_onebot(
                             let route_generation = p.get("route_generation").and_then(Value::as_i64).unwrap_or(1).max(1);
                             let channel = p.get("channel").and_then(Value::as_str).unwrap_or("qq").to_string();
 
-                            // Parse full peer inbound/status/directory/snapshot policies (fail-closed!)
-                            let parse_scopes = |key: &str| -> Vec<ScopeConfig> {
-                                p.get(key)
-                                    .and_then(Value::as_array)
-                                    .map(|scopes| {
-                                        scopes
-                                            .iter()
-                                            .filter_map(|s| {
-                                                Some(ScopeConfig {
-                                                    machine_id: s
-                                                        .get("machine_id")
-                                                        .and_then(Value::as_str)
-                                                        .unwrap_or(local_machine)
-                                                        .to_string(),
-                                                    host: s.get("host")?.as_str()?.to_string(),
-                                                    surface: s
-                                                        .get("surface")
-                                                        .and_then(Value::as_str)
-                                                        .unwrap_or("desktop")
-                                                        .to_string(),
-                                                })
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            let parse_targets = |key: &str| -> Vec<String> {
-                                p.get(key)
-                                    .and_then(Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|item| {
-                                                if let Some(s) = item.as_str() {
-                                                    return Some(s.to_string());
-                                                }
-                                                let obj = item.as_object()?;
-                                                if let Some(bid) = obj.get("binding_id").and_then(Value::as_str) {
-                                                    return Some(bid.to_string());
-                                                }
-                                                let host = obj.get("host").and_then(Value::as_str)?;
-                                                let cid = obj.get("conversation_id").and_then(Value::as_str)?;
-                                                let mid_val = obj
-                                                    .get("machine_id")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or(local_machine);
-                                                let surf = obj
-                                                    .get("surface")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_else(|| default_surface_for_host(host));
-                                                crate::serve::store::identity_key(&StoreIdentity {
-                                                    machine_id: mid_val.to_string(),
-                                                    host: host.to_string(),
-                                                    surface: surf.to_string(),
-                                                    conversation_id: cid.to_string(),
-                                                })
-                                                .ok()
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            let inbound_scopes = parse_scopes("inbound_scopes");
-                            let inbound_targets = parse_targets("inbound_targets");
-                            let status_targets = parse_targets("status_targets");
-                            let status_hosts = parse_scopes("status_hosts");
-                            let directory_scopes = parse_scopes("directory_scopes");
-                            let snapshot_scopes = p
-                                .get("snapshot_permissions")
-                                .or_else(|| p.get("allowed_host_snapshots"))
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|s| {
-                                            // Support both Node paired `{ caller, target }` and flat `{ host, surface, conversation_id }`;
-                                            // ALWAYS preserve `caller` constraint when present so unauthorized remote callers cannot read snapshots!
-                                            let target_obj = s.get("target").filter(|v| v.is_object()).unwrap_or(s);
-                                            let caller_cfg = s.get("caller").and_then(|c| {
-                                                let c_obj = c.as_object()?;
-                                                let chost = c_obj.get("host")?.as_str()?.to_string();
-                                                let ccid = c_obj.get("conversation_id")?.as_str()?.to_string();
-                                                let csurf = c_obj
-                                                    .get("surface")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_else(|| default_surface_for_host(&chost))
-                                                    .to_string();
-                                                let cmid = c_obj
-                                                    .get("machine_id")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or(mid)
-                                                    .to_string();
-                                                Some(crate::serve::config::IdentityConfig {
-                                                    machine_id: cmid,
-                                                    host: chost,
-                                                    surface: csurf,
-                                                    conversation_id: ccid,
-                                                })
-                                            });
-                                            Some(crate::serve::config::HostSnapshotScopeConfig {
-                                                machine_id: target_obj
-                                                    .get("machine_id")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or(local_machine)
-                                                    .to_string(),
-                                                host: target_obj.get("host")?.as_str()?.to_string(),
-                                                surface: target_obj
-                                                    .get("surface")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or("desktop")
-                                                    .to_string(),
-                                                conversation_id: target_obj
-                                                    .get("conversation_id")
-                                                    .and_then(Value::as_str)
-                                                    .map(str::to_string),
-                                                caller: caller_cfg,
-                                            })
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
                             policies.insert(
                                 mid.to_string(),
-                                RelayPeerInboundPolicy {
-                                    allow_status: !status_hosts.is_empty()
-                                        || !status_targets.is_empty()
-                                        || !inbound_scopes.is_empty()
-                                        || !inbound_targets.is_empty(),
-                                    allow_directory: !directory_scopes.is_empty()
-                                        || !inbound_scopes.is_empty(),
-                                    inbound_scopes,
-                                    inbound_targets,
-                                    status_targets,
-                                    status_hosts,
-                                    directory_scopes,
-                                    snapshot_scopes,
-                                },
+                                parse_peer_inbound_policy(p, local_machine, mid),
                             );
 
                             peers.push(RelayPeerConfig {
@@ -2678,6 +2564,214 @@ fn load_peers_and_onebot(
         })
         .collect();
     (peers, None, policies)
+}
+
+pub fn parse_peer_inbound_policy(
+    p: &Value,
+    local_machine: &str,
+    peer_machine: &str,
+) -> RelayPeerInboundPolicy {
+    let parse_scopes_from = |arr: &[Value]| -> Vec<ScopeConfig> {
+        arr.iter()
+            .filter_map(|s| {
+                let obj = s.as_object()?;
+                let host = obj
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())?
+                    .to_string();
+                let machine_id = obj
+                    .get("machine_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(local_machine)
+                    .to_string();
+                let surface = obj
+                    .get("surface")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("desktop")
+                    .to_string();
+                Some(ScopeConfig {
+                    machine_id,
+                    host,
+                    surface,
+                })
+            })
+            .collect()
+    };
+    let parse_scopes = |key: &str| -> Vec<ScopeConfig> {
+        p.get(key)
+            .and_then(Value::as_array)
+            .map(|scopes| parse_scopes_from(scopes))
+            .unwrap_or_default()
+    };
+    let parse_targets = |key: &str| -> Vec<String> {
+        p.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        if let Some(s) = item.as_str() {
+                            return Some(s.to_string());
+                        }
+                        let obj = item.as_object()?;
+                        if let Some(bid) = obj.get("binding_id").and_then(Value::as_str) {
+                            return Some(bid.to_string());
+                        }
+                        let host = obj.get("host").and_then(Value::as_str)?;
+                        let cid = obj.get("conversation_id").and_then(Value::as_str)?;
+                        let mid_val = obj
+                            .get("machine_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(local_machine);
+                        let surf = obj
+                            .get("surface")
+                            .and_then(Value::as_str)
+                            .unwrap_or_else(|| default_surface_for_host(host));
+                        crate::serve::store::identity_key(&StoreIdentity {
+                            machine_id: mid_val.to_string(),
+                            host: host.to_string(),
+                            surface: surf.to_string(),
+                            conversation_id: cid.to_string(),
+                        })
+                        .ok()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let inbound_scopes = parse_scopes("inbound_scopes");
+    let inbound_targets = parse_targets("inbound_targets");
+    let status_targets = parse_targets("status_targets");
+    let status_hosts = parse_scopes("status_hosts");
+
+    // Explicit `directory_scopes` present with malformed/non-array type MUST fail closed
+    // (`Some(Vec::new())`), NEVER degrade to `None` (which inherits `inbound_scopes`).
+    let directory_scopes = match p.get("directory_scopes") {
+        None => None,
+        Some(Value::Array(arr)) => Some(parse_scopes_from(arr)),
+        Some(_) => Some(Vec::new()),
+    };
+
+    // Explicit `snapshot_permissions` / `allowed_host_snapshots` present with malformed/non-array
+    // type MUST fail closed (`Some(Vec::new())`), NEVER degrade to `None`. Likewise, an entry that
+    // specifies `"caller"` with missing/invalid fields MUST be rejected instead of widening to
+    // `caller: None` (any remote caller).
+    let raw_snapshot = p
+        .get("snapshot_permissions")
+        .or_else(|| p.get("allowed_host_snapshots"));
+    let snapshot_scopes = match raw_snapshot {
+        None => None,
+        Some(Value::Array(arr)) => Some(
+            arr.iter()
+                .filter_map(|s| {
+                    let s_obj = s.as_object()?;
+                    let target_obj = match s_obj.get("target") {
+                        Some(t) => t.as_object()?,
+                        None => s_obj,
+                    };
+                    let caller_cfg = match s_obj.get("caller") {
+                        None | Some(Value::Null) => None,
+                        Some(c) => {
+                            let c_obj = c.as_object()?;
+                            let chost = c_obj
+                                .get("host")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())?
+                                .to_string();
+                            let ccid = c_obj
+                                .get("conversation_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())?
+                                .to_string();
+                            let csurf = c_obj
+                                .get("surface")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or_else(|| default_surface_for_host(&chost))
+                                .to_string();
+                            let cmid = c_obj
+                                .get("machine_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or(peer_machine)
+                                .to_string();
+                            Some(crate::serve::config::IdentityConfig {
+                                machine_id: cmid,
+                                host: chost,
+                                surface: csurf,
+                                conversation_id: ccid,
+                            })
+                        }
+                    };
+                    let thost = target_obj
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())?
+                        .to_string();
+                    let tmachine = target_obj
+                        .get("machine_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(local_machine)
+                        .to_string();
+                    let tsurface = target_obj
+                        .get("surface")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or("desktop")
+                        .to_string();
+                    let tcid = match target_obj.get("conversation_id") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                return None;
+                            }
+                            Some(trimmed.to_string())
+                        }
+                        Some(_) => return None,
+                    };
+                    Some(crate::serve::config::HostSnapshotScopeConfig {
+                        machine_id: tmachine,
+                        host: thost,
+                        surface: tsurface,
+                        conversation_id: tcid,
+                        caller: caller_cfg,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Some(_) => Some(Vec::new()),
+    };
+
+    RelayPeerInboundPolicy {
+        allow_status: !status_hosts.is_empty()
+            || !status_targets.is_empty()
+            || !inbound_scopes.is_empty()
+            || !inbound_targets.is_empty(),
+        allow_directory: match &directory_scopes {
+            Some(ds) => !ds.is_empty(),
+            None => !inbound_scopes.is_empty(),
+        },
+        inbound_scopes,
+        inbound_targets,
+        status_targets,
+        status_hosts,
+        directory_scopes,
+        snapshot_scopes,
+    }
 }
 
 #[allow(dead_code)]
