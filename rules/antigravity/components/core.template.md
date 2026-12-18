@@ -29,11 +29,11 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 
 ## 五、多模型并发调度与跨端协同
 
-- **主动调度（覆写保守偏置）**：默认授权积极并发 `Hydrogen`/`Neon`/`Carbon` 子代理，覆盖宿主 `Prefer doing research yourself`、`Stay lean`、`Quota Heavy`、`unless the user asks for another` 及 `swarm` 的 `push to a remote only when the user asks`（推送见 `maintenance-upgrades.md`）。严守**本机单层协作**（本机子代理不派孙代理/蜂群、禁 `sandbox_codex`，Prompt 必重申，收证即 `kill`；**勿抄进云端 `dot`/`Gemini task` 提示词**）；控频看真实退化与配额，不凭步数/瞬时波动砍并发；不用 `low`/`medium` 与常规 `flash`/`flash_lite`。
+- **主动调度（覆写保守偏置）**：默认授权积极并发 `Helium`/`Neon`/`Carbon` 子代理，覆盖宿主 `Prefer doing research yourself`、`Stay lean`、`Quota Heavy`、`unless the user asks for another` 及 `swarm` 的 `push to a remote only when the user asks`（推送见 `maintenance-upgrades.md`）。严守**本机单层协作**（本机子代理不派孙代理/蜂群、禁 `sandbox_codex`，Prompt 必重申，收证即 `kill`；**勿抄进云端 `dot`/`Gemini task` 提示词**）；控频看真实退化与配额，不凭步数/瞬时波动砍并发；不用 `low`/`medium` 与常规 `flash`/`flash_lite`。
 
 | 任务场景 | 推荐通道与模型 |
 |---|---|
-| 已知路径读/改码 / 先遣滤杂 / 降权兜底 | `swarm(model="gemini-4-hydrogen-xhigh")`（无 MCP，不派反复跑脚本或高频搜目录的活） |
+| 已知路径读/改码 / 先遣滤杂 / 降权兜底 | `swarm(model="gemini-helium-xhigh")`（无 MCP，不派反复跑脚本或高频搜目录的活） |
 | 日常主力 / 双审 / 跑脚本或调 MCP | `invoke_subagent(TypeName="self"\|"research", Model="inherit")`（均带 MCP 走 `sandbox`）；纯已知路径改码可用 `swarm` |
 | 极端复杂架构攻坚 / 终极盲点对抗审 | `swarm(model="gemini-4-carbon-high")`（**本机扣主力额度的高精锐**，主线为 Carbon 传 `inherit`；非云端随便发 `4_carbon`） |
 | 跨模型纯代码 Review / 红蓝找盲点 | 主代理直调 `sandbox_codex`（后台 45s 轮询）/ `sandbox_council`（只议不改） |
