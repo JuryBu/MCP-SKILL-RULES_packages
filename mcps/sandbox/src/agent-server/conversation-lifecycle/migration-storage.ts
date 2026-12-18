@@ -298,7 +298,7 @@ export class LifecycleMigrationTransactions {
                 if (Number(row?.revision) !== expected.revision) throw new AgentFault('REVISION_CONFLICT', '权威提交前的原控制记录已变化');
             }
             for (const cid of operation.conversationIds) {
-                queueLifecycleMigrationGarbage(this.database, cid, operation.operationId);
+                queueLifecycleMigrationGarbage(this.database, cid, operation.operationId, operation.conversationId);
                 this.database.prepare("DELETE FROM provider_tool_intents WHERE attempt_id IN (SELECT journal.attempt_id FROM provider_attempt_journal journal JOIN attempts USING(attempt_id) WHERE cid=? AND journal.state NOT IN ('dispatching','unknown'))").run(cid);
                 this.database.prepare("DELETE FROM provider_tool_batches WHERE attempt_id IN (SELECT journal.attempt_id FROM provider_attempt_journal journal JOIN attempts USING(attempt_id) WHERE cid=? AND journal.state NOT IN ('dispatching','unknown'))").run(cid);
                 this.database.prepare("DELETE FROM provider_attempt_journal WHERE attempt_id IN (SELECT attempt_id FROM attempts WHERE cid=?) AND state NOT IN ('dispatching','unknown')").run(cid);
@@ -336,7 +336,7 @@ export class LifecycleMigrationTransactions {
         const operation = this.operation(key, hash);
         if (!operation) throw new AgentFault('NOT_FOUND', '找不到原迁移操作');
         if (operation.status !== 'awaiting_memory') return { kind: 'committed', result: { replayed: true, receipt: operation.receipt } };
-        const garbage = collectLifecycleMigrationGarbage(this.database, this.dataDir, operation.operationId);
+        const garbage = collectLifecycleMigrationGarbage(this.database, this.dataDir, operation.operationId, operation.conversationIds);
         if (garbage.failures.length) throw new AgentFault('RETENTION_TRANSITION_BUSY', '原迁移的自有持久引用仍在清理', { operationId: operation.operationId, garbage });
         const saved = this.files.prepare(operation.receipt, 'receipt');
         this.atomic([saved], [], () => { this.writeReceipt(operation.receipt, saved); operation.status = 'complete'; operation.updatedAt = new Date().toISOString(); this.writeOperation(operation); });
@@ -367,16 +367,32 @@ export class LifecycleMigrationTransactions {
             afterConversationId = cid;
         }
         const operations: LifecycleMigrationOperation[] = [];
+        const retryCleanup: LifecycleMigrationOperation[] = [];
+        const pendingCleanup = new Set(this.database.prepare("SELECT DISTINCT json_extract(value_json,'$.operationId') AS operationId FROM server_state WHERE kind='policyTransitionGc'")
+            .all().map(row => String(row.operationId)));
         for (const row of this.database.prepare("SELECT value_json FROM server_state WHERE kind='policyTransition' ORDER BY id").all()) {
             const operation = JSON.parse(String(row.value_json)) as LifecycleMigrationOperation;
-            if (operation.schemaVersion !== 1 || operation.status !== 'awaiting_memory') continue;
-            collectLifecycleMigrationGarbage(this.database, this.dataDir, operation.operationId);
+            if (operation.schemaVersion !== 1) continue;
+            if (operation.status === 'temporary_lost' && pendingCleanup.has(operation.operationId)) {
+                retryCleanup.push(operation);
+            }
+            if (operation.status !== 'awaiting_memory') continue;
+            if (pendingCleanup.has(operation.operationId)) retryCleanup.push(operation);
             operation.status = 'temporary_lost'; operation.updatedAt = new Date().toISOString();
             operation.receipt = { ...operation.receipt, result: { ok: false, receiptId: operation.receipt.result.receiptId,
                 error: { code: 'TEMPORARY_CONTENT_LOST', message: '原转换的内存工厂随实例退出，临时内容已丢失；原费用尝试保持原ID查询', retryable: false, mayHaveStarted: true,
                     details: { operationId: operation.operationId, conversationId: operation.conversationId } } } };
             const saved = this.files.prepare(operation.receipt, 'receipt');
             this.atomic([saved], [], () => { this.writeReceipt(operation.receipt, saved); this.writeOperation(operation); }); operations.push(operation);
+        }
+        for (const operation of retryCleanup) {
+            try {
+                collectLifecycleMigrationGarbage(this.database, this.dataDir, operation.operationId, operation.conversationIds);
+            } catch (error) {
+                const fault = error as { code?: string; errcode?: number };
+                if (fault.code !== 'RETENTION_TRANSITION_BUSY' && fault.code !== 'STORAGE_BUSY'
+                    && fault.errcode !== 5 && fault.errcode !== 6) throw error;
+            }
         }
         return { kind: 'recovered', operations };
     }

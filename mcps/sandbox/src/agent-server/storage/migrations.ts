@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { AgentFault } from '../protocol.js';
 import type { SqlDatabase } from './internal.js';
+import { objectReferenceColumns } from './object-references.js';
 
 const migrationNames = ['001.sql', '002-runtime.sql', '003-accounting.sql', '004-config.sql', '005-tools-workspace.sql', '006-history.sql', '007-provider-journal.sql', '008-global-metadata.sql', '009-object-dependencies.sql', '010-temporary-finance.sql', '011-metered-budget.sql'];
 export const STORAGE_SCHEMA_VERSION = migrationNames.length;
@@ -62,5 +63,22 @@ export function migrateDatabase(database: SqlDatabase, migrations: StorageMigrat
     const version = database.prepare('PRAGMA user_version').get();
     if (Number(version?.user_version) !== migrations.length) {
         throw new AgentFault('STORAGE_SCHEMA_UNSUPPORTED', '存储版本标记与迁移记录不一致');
+    }
+    if (migrations.length === STORAGE_SCHEMA_VERSION) ensureForeignKeyIndexes(database);
+}
+
+function ensureForeignKeyIndexes(database: SqlDatabase): void {
+    database.exec('BEGIN IMMEDIATE');
+    try {
+        for (const [table, columns] of Object.entries(objectReferenceColumns)) {
+            for (const column of columns) {
+                database.exec(`CREATE INDEX IF NOT EXISTS gc_${table}_${column} ON ${table} (${column})`);
+            }
+        }
+        database.exec('CREATE INDEX IF NOT EXISTS gc_items_segment_id ON items (segment_id)');
+        database.exec('COMMIT');
+    } catch (error) {
+        database.exec('ROLLBACK');
+        throw error;
     }
 }

@@ -138,7 +138,30 @@ export function rollbackSegments(root: string, segments: PreparedSegment[]): voi
     }
 }
 
-export function verifyTail(root: string, segment: Pick<PreparedSegment, 'path' | 'committedOffset'>): void {
+function verifyCommittedFrames(descriptor: number, committedOffset: number, expectedFrames: number): void {
+    const header = Buffer.alloc(36);
+    let offset = HEADER.length;
+    let count = 0;
+    while (offset < committedOffset) {
+        if (offset + header.length > committedOffset || readSync(descriptor, header, 0, header.length, offset) !== header.length) {
+            throw new AgentFault('STORAGE_SEGMENT_CORRUPT', '历史段帧头不完整');
+        }
+        const length = header.readUInt32BE(0);
+        offset += header.length;
+        if (!length || length > MAX_FRAME_BYTES || offset + length > committedOffset) {
+            throw new AgentFault('STORAGE_SEGMENT_CORRUPT', '历史段帧长度不符');
+        }
+        const bytes = Buffer.alloc(length);
+        if (readSync(descriptor, bytes, 0, length, offset) !== length || sha256(bytes) !== header.subarray(4).toString('hex')) {
+            throw new AgentFault('STORAGE_SEGMENT_CORRUPT', '历史段帧内容校验失败');
+        }
+        offset += length;
+        count++;
+    }
+    if (count !== expectedFrames) throw new AgentFault('STORAGE_SEGMENT_CORRUPT', '历史段帧数不符');
+}
+
+export function verifyTail(root: string, segment: Pick<PreparedSegment, 'path' | 'committedOffset'>, expectedFrames?: number): void {
     const fullPath = storagePath(root, segment.path);
     try {
         const size = statSync(fullPath).size;
@@ -147,6 +170,7 @@ export function verifyTail(root: string, segment: Pick<PreparedSegment, 'path' |
         try {
             const header = Buffer.alloc(HEADER.length);
             if (readSync(descriptor, header, 0, header.length, 0) !== header.length || !header.equals(HEADER)) throw new Error('header');
+            if (expectedFrames !== undefined) verifyCommittedFrames(descriptor, segment.committedOffset, expectedFrames);
         } finally { closeSync(descriptor); }
         if (size !== segment.committedOffset) throw new AgentFault('STORAGE_RECOVERY_REQUIRED', '历史尾部存在未提交字节，需先完成恢复');
     } catch (error) {

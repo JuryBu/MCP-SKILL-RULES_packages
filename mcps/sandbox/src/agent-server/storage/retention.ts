@@ -3,6 +3,7 @@ import type { RetainPolicy } from '../protocol.js';
 import type { SqlDatabase } from './internal.js';
 import { unlinkSync } from 'node:fs';
 import { storagePath } from './objects.js';
+import { collectObjectReferences, collectReferencedSegmentIds, GC_MICRO_BATCH_SIZE, managedObjectPath, managedSegmentPath, rowsOf } from './object-references.js';
 import type { StoreRecord, RetentionSweepOptions, RetentionSweepConversation, RetentionSweepResult, RetentionGarbageResult } from './port.js';
 
 export function recordRetention(value: Record<string, unknown>): RetainPolicy {
@@ -273,64 +274,6 @@ export function purgeExpiredConversation(database: SqlDatabase, conversationId: 
     return { ...result, conversationIds: members, ...(complete ? {} : { state: 'deferred' as const, reason: 'family_page_pending' }) };
 }
 
-function rowsOf(database: SqlDatabase, sql: string): Iterable<Record<string, unknown>> {
-    const stmt = database.prepare(sql);
-    return typeof stmt.iterate === 'function' ? stmt.iterate() : stmt.all();
-}
-
-function collectDirectReferencedObjectHashes(database: SqlDatabase): Set<string> {
-    const referenced = new Set<string>();
-    const collect = (sql: string): void => {
-        for (const row of rowsOf(database, sql)) {
-            for (const value of Object.values(row)) {
-                if (typeof value === 'string') referenced.add(value);
-            }
-        }
-    };
-    collect("SELECT target_id FROM refs WHERE target_kind = 'object'");
-    collect('SELECT target_id FROM server_refs');
-    collect('SELECT object_hash FROM content_items');
-    collect('SELECT object_hash FROM items');
-    collect('SELECT object_hash FROM manifests');
-    collect('SELECT result_hash FROM receipts WHERE result_hash IS NOT NULL');
-    collect('SELECT payload_hash FROM events WHERE payload_hash IS NOT NULL');
-    collect('SELECT content_hash FROM workspace_changes WHERE content_hash IS NOT NULL');
-    collect('SELECT content_hash FROM restore_plans WHERE content_hash IS NOT NULL');
-    collect('SELECT attempt_object_hash,snapshot_object_hash,response_object_hash,raw_object_hash,failure_object_hash FROM provider_attempt_journal');
-    collect('SELECT object_hash FROM provider_tool_intents WHERE object_hash IS NOT NULL');
-    collect('SELECT object_hash FROM provider_tool_batches WHERE object_hash IS NOT NULL');
-    return referenced;
-}
-
-function collectObjectDependencies(database: SqlDatabase): {
-    sourcesByPayload: Map<string, Set<string>>;
-    payloadsBySource: Map<string, string[]>;
-} {
-    const sourcesByPayload = new Map<string, Set<string>>();
-    const payloadsBySource = new Map<string, string[]>();
-    for (const row of rowsOf(database, 'SELECT source_hash,payload_hash FROM object_dependencies')) {
-        if (typeof row.source_hash !== 'string' || typeof row.payload_hash !== 'string') continue;
-        let sources = sourcesByPayload.get(row.payload_hash);
-        if (!sources) { sources = new Set(); sourcesByPayload.set(row.payload_hash, sources); }
-        sources.add(row.source_hash);
-        let payloads = payloadsBySource.get(row.source_hash);
-        if (!payloads) { payloads = []; payloadsBySource.set(row.source_hash, payloads); }
-        payloads.push(row.payload_hash);
-    }
-    return { sourcesByPayload, payloadsBySource };
-}
-
-function collectReferencedSegmentIds(database: SqlDatabase): Set<string> {
-    const referenced = new Set<string>();
-    for (const row of rowsOf(database, 'SELECT DISTINCT segment_id FROM items WHERE segment_id IS NOT NULL')) {
-        if (typeof row.segment_id === 'string') referenced.add(row.segment_id);
-    }
-    for (const row of rowsOf(database, "SELECT target_id FROM refs WHERE target_kind = 'segment'")) {
-        if (typeof row.target_id === 'string') referenced.add(row.target_id);
-    }
-    return referenced;
-}
-
 function parseRetryAfter(valueJson: unknown): string {
     if (typeof valueJson !== 'string' || !valueJson.includes('retryAfter')) return '';
     try {
@@ -391,7 +334,6 @@ function releaseResolvedWebRecovery(database: SqlDatabase): void {
     }
 }
 
-const GC_MICRO_BATCH_SIZE = 16;
 const GC_RETRY_BACKOFF_MS = 60_000;
 
 export function collectRetentionGarbage(database: SqlDatabase, dataDir: string, maxFiles: number): RetentionGarbageResult {
@@ -409,28 +351,18 @@ export function collectRetentionGarbage(database: SqlDatabase, dataDir: string, 
 
     const orphanObjectIds: string[] = [];
     const activeGcObjectIds = new Set<string>();
-    const unreferencedObjectSet = new Set<string>();
     const unreferencedObjectQueue: string[] = [];
-    let directReferencedObjects = new Set<string>();
-    let depSourcesByPayload = new Map<string, Set<string>>();
-    let depPayloadsBySource = new Map<string, string[]>();
+    const references = gcObjectIds.length ? collectObjectReferences(database) : undefined;
 
     if (gcObjectIds.length > 0) {
         const existingObjects = new Set<string>();
         for (const row of rowsOf(database, 'SELECT hash FROM objects')) existingObjects.add(String(row.hash));
-        directReferencedObjects = collectDirectReferencedObjectHashes(database);
-        const deps = collectObjectDependencies(database);
-        depSourcesByPayload = deps.sourcesByPayload;
-        depPayloadsBySource = deps.payloadsBySource;
         for (const id of gcObjectIds) {
             if (!existingObjects.has(id)) {
                 orphanObjectIds.push(id);
             } else {
                 activeGcObjectIds.add(id);
-                if (!directReferencedObjects.has(id) && (depSourcesByPayload.get(id)?.size ?? 0) === 0) {
-                    unreferencedObjectSet.add(id);
-                    unreferencedObjectQueue.push(id);
-                }
+                if (!references!.has(id)) unreferencedObjectQueue.push(id);
             }
         }
     }
@@ -472,24 +404,6 @@ export function collectRetentionGarbage(database: SqlDatabase, dataDir: string, 
     const deleteState = database.prepare('DELETE FROM server_state WHERE kind = ? AND id = ?');
     const markRetry = database.prepare("UPDATE server_state SET value_json = json_set(value_json,'$.retryAfter',?) WHERE kind = ? AND id = ?");
 
-    const releaseCascadeDependencies = (removedObjectId: string): void => {
-        const payloads = depPayloadsBySource.get(removedObjectId);
-        if (!payloads) return;
-        depPayloadsBySource.delete(removedObjectId);
-        for (const payloadHash of payloads) {
-            const sources = depSourcesByPayload.get(payloadHash);
-            if (!sources) continue;
-            sources.delete(removedObjectId);
-            if (sources.size === 0) {
-                depSourcesByPayload.delete(payloadHash);
-                if (activeGcObjectIds.has(payloadHash) && !directReferencedObjects.has(payloadHash) && !unreferencedObjectSet.has(payloadHash)) {
-                    unreferencedObjectSet.add(payloadHash);
-                    unreferencedObjectQueue.push(payloadHash);
-                }
-            }
-        }
-    };
-
     while (remainingBudget > 0) {
         const nowIso = new Date().toISOString();
         const batchLimit = Math.min(GC_MICRO_BATCH_SIZE, remainingBudget);
@@ -501,11 +415,10 @@ export function collectRetentionGarbage(database: SqlDatabase, dataDir: string, 
             if (!stateRow || parseRetryAfter(stateRow.value_json) > nowIso) continue;
             const row = getObject.get(id);
             if (!row) continue;
-            const storedPath = String(row.path).replaceAll('\\', '/');
             batch.push({
                 kind: 'retentionGcObject', table: 'objects', key: 'hash',
                 id: String(row.id), path: String(row.path), bytes: Number(row.bytes),
-                valid: /^objects\/[a-f0-9]{2}\/[a-f0-9]{64}(?:\.media-json)?$/.test(storedPath),
+                valid: managedObjectPath(String(row.path)),
             });
         }
 
@@ -515,11 +428,10 @@ export function collectRetentionGarbage(database: SqlDatabase, dataDir: string, 
             if (!stateRow || parseRetryAfter(stateRow.value_json) > nowIso) continue;
             const row = getSegment.get(id);
             if (!row) continue;
-            const storedPath = String(row.path).replaceAll('\\', '/');
             batch.push({
                 kind: 'retentionGcSegment', table: 'segments', key: 'segment_id',
                 id: String(row.id), path: String(row.path), bytes: Number(row.bytes),
-                valid: /^segments\/[a-f0-9]{64}\/[a-f0-9-]+\.sah$/.test(storedPath),
+                valid: managedSegmentPath(String(row.path)),
             });
         }
 
@@ -588,7 +500,9 @@ export function collectRetentionGarbage(database: SqlDatabase, dataDir: string, 
             if (item.kind === 'retentionGcObject') {
                 result.objectsRemoved++;
                 activeGcObjectIds.delete(item.id);
-                releaseCascadeDependencies(item.id);
+                for (const payload of references!.releaseCommittedSource(item.id)) {
+                    if (activeGcObjectIds.has(payload)) unreferencedObjectQueue.push(payload);
+                }
             } else {
                 result.segmentsRemoved++;
             }

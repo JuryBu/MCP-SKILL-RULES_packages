@@ -7,6 +7,7 @@ import { AgentFault } from '../protocol.js';
 import type { SqlDatabase } from './internal.js';
 import { sha256, storagePath } from './objects.js';
 import { verifyTail } from './segments.js';
+import { collectReferencedSegmentIds, managedSegmentPath, rowsOf } from './object-references.js';
 
 interface StorageLockOwner {
     pid: number;
@@ -116,12 +117,27 @@ export function releaseOwnedStorageLock(root: string, token: string): void {
     } catch { return; }
 }
 
+function pendingSegmentPaths(database: SqlDatabase): Map<string, string | null> {
+    const live = collectReferencedSegmentIds(database);
+    const pending = new Map<string, string | null>();
+    for (const entry of rowsOf(database, `SELECT id AS segment_id,json_extract(value_json,'$.path') AS path FROM server_state WHERE kind='retentionGcSegment'
+        UNION ALL SELECT json_extract(value_json,'$.targetId'),json_extract(value_json,'$.path') FROM server_state
+        WHERE kind='policyTransitionGc' AND json_extract(value_json,'$.kind')='segment'`)) {
+        if (typeof entry.segment_id !== 'string' || live.has(entry.segment_id)) continue;
+        const previous = pending.get(entry.segment_id);
+        const valid = typeof entry.path === 'string' && managedSegmentPath(entry.path);
+        pending.set(entry.segment_id, valid && (previous === undefined || previous === entry.path) ? entry.path as string : null);
+    }
+    return pending;
+}
+
 export function recoverSegments(database: SqlDatabase, root: string): { repaired: number; corrupt: number } {
+    let pending: Map<string, string | null> | undefined;
     let cursor = '';
     let repaired = 0;
     let corrupt = 0;
     for (;;) {
-        const rows = database.prepare("SELECT segment_id,path,committed_offset FROM segments WHERE segment_id > ? AND codec = 'identity' ORDER BY segment_id LIMIT 50").all(cursor);
+        const rows = database.prepare("SELECT segment_id,path,state,committed_offset FROM segments WHERE segment_id > ? AND codec = 'identity' ORDER BY segment_id LIMIT 50").all(cursor);
         if (!rows.length) break;
         for (const row of rows) {
             cursor = String(row.segment_id);
@@ -135,7 +151,11 @@ export function recoverSegments(database: SqlDatabase, root: string): { repaired
                     repaired += 1;
                 }
                 verifyTail(root, { path: storedPath, committedOffset });
-            } catch {
+            } catch (error) {
+                if (row.state === 'gcPending' && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+                    pending ??= pendingSegmentPaths(database);
+                    if (pending.get(cursor) === row.path) continue;
+                }
                 database.prepare('UPDATE segments SET state = ? WHERE segment_id = ?').run('corrupt', cursor);
                 corrupt += 1;
             }
