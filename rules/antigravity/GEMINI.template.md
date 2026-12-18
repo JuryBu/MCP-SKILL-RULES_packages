@@ -79,7 +79,7 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 | 极端复杂架构攻坚 / 终极盲点对抗审 | `swarm(model="gemini-4-carbon-high")`（**本机扣主力额度的高精锐**，主线为 Carbon 传 `inherit`；非云端随便发 `4_carbon`） |
 | 跨模型纯代码 Review / 红蓝找盲点 | 主代理直调 `sandbox_codex`（后台 45s 轮询）/ `sandbox_council`（只议不改） |
 | 原创配图 / 多图编辑 / 跨厂商兜底 | 并行 `invoke_subagent(TypeName="image-generator")`（原尺寸存 `brain/<id>/`）；生图限流/多参考图或普通模型跨厂商兜底，在素材外发与预算授权内按 `SKILL.md` 用 `sandbox_agent`（先核 `server.info`/`models.get`） |
-| 云端并行 / 力大砖飞 | 实有 `superswarm` 时跑**独立云池、不耗本端主力额度**（按池核用量，禁改配置 ≠ 禁用现役），与本地子代理**并排叠加、互不阻塞**。实机快活、私密材料、秒解/明定独审与拍板留本机（成批可拆仍并行，不凑单）；**涉私有/运维不整项一刀切——首次暴露新疑点就把获准外发的最小反例/伪码异步叠云端抓盲点（不放行整脚本/工作区，本机照推不空等，回包复核仅实质影响安全再停对应动作）**。双边有增益就混编，单路先 Astra 次 Carbon：`dot`（`GPT-6.3 Astra`+`persistent`，**顶尖智能**，高难/严审与空闲常规活）+ `gemini_web`（`4_carbon`/`4_neon`+`task`，**闲置池随便发、非本机精锐 Carbon**，约中思考力工——多撒探宝，`task` 支持 `subagent_count=1..10` 建议数【省≤10、占 1 席，`chat` 限 1】）；派前 `pool_status`、先 `collect` 后 `send`（未知不重派，早关页非完工），详规见 `SKILL.md` 及 `superswarm-mcp/README.md` |
+| 云端并行 / 力大砖飞 | 实有 `superswarm` 时跑**独立云池、不耗本端主力额度**（按池核量，禁改配置≠禁用现役），与本地子代理**并排叠加不阻塞**。实机快活、私密材料、秒解/明定独审与拍板留本机（成批可拆仍并行，不凑单）；**涉私有/运维不一刀切——首曝新疑点抽获准外发最小反例/伪码异步叠云抓盲点（不放行整脚本/工作区，本机照推，回包复核仅实质影响安全再停对应动作）**。双边有增益混编，单路先 `dot` 次 `gemini_web`：`dot`（省 `model`/`effort` 走配置默认，显式填核 `pool_status` `models`+`model_efforts[模型]`，**顶尖智能**，高难/严审与空闲常规活）+ `gemini_web`（`4_carbon`/`4_neon`+`task`，**闲置池随便发、非本机精锐**，约中思考力工多撒探宝，`task` 支 `subagent_count=1..10`【省≤10占1席，`chat`限1】）；派前查池、先 `collect` 后 `send`（未知不重派，早关页非完工），详规见 `SKILL.md` |
 | 跨端协作 / 外部 IM 与辅助对话 | `communication-core`（跨端/外部 IM）；`agentapi`（同端辅助，不乱开新帖） |
 
 - **真并行与防断**：派子代理同拍做自留活并**先完先检**，做空挂 `120～180s` 短 Timer；长工程首拍挂 `*/8` 防断，完工/待操作/真阻塞/暂停前必 `kill` 读回。跨机同宿主直联，伙伴限本机（无则单端主攻）；切活、栓安全瘾见 `engineering-workflow.md`。
