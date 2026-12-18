@@ -128,9 +128,9 @@ early_close_verified = true   # 接入 runner-node 时设为 true：Gemini 认�
 model = "gpt-6.2-astra"       # 示例值，按当前平台实际可用型号调整
 effort = "ultra"              # 示例值，须与所选型号的 model_efforts 匹配
 
-# gemini_web 未配置时程序内置回退为 4_carbon + task
+# gemini_web 未配置时程序内置回退为 carbon + task（全链路双向兼容旧写法 4_carbon / 4_neon）
 [gemini_defaults]
-model = "4_carbon"
+model = "carbon"
 mode = "task"
 ```
 
@@ -480,14 +480,14 @@ npm run status
 {
   "name": "gemini-smoke",
   "provider": "gemini_web",
-  "model": "4_carbon",
+  "model": "carbon",
   "mode": "task",
   "subagent_count": 3,
-  "prompt": "请将「SuperSwarm Gemini V2.1 联调通过」写入 outbox/smoke.txt，并调用 complete_task 交卷。"
+  "prompt": "请将「SuperSwarm Gemini 联调通过」写入 outbox/smoke.txt，并调用 complete_task 交卷。"
 }
 ```
 
-预期现象：执行器自动拉起隔离 Chrome → 新开对话 → DOM 核验选定 `4 Carbon` + `任务` 模式 → 发单后待云端认领即自动关闭标签页（浏览器活跃页回到 0）→ 云端后台零弹窗完成并交卷回本地 `outbox/smoke.txt`。
+预期现象：执行器自动拉起隔离 Chrome → 新开对话 → DOM 核验选定 `Carbon` + `任务` 模式 → 发单后待云端认领即自动关闭标签页（浏览器活跃页回到 0）→ 云端后台零弹窗完成并交卷回本地 `outbox/smoke.txt`。
 
 ---
 
@@ -564,14 +564,14 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 
 控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可。本机控制面另提供仅限手动触发的零污染取样接口（`POST /api/sample/trigger`、`GET /api/samples`、`GET /api/calibration`，绝不开启自动定时采样，且与业务用量账本完全隔离；V2.2.1-C 起支持优先挑全空槽、无全空槽时按剩余并发名额新开独立线程带载测速，同时保持跨渠道全机单路测速互斥；有剩余名额时仍以业务优先：Gemini 有排队、占页、可用内存不足 4608 MiB，或同账号任务需要重开网页、临近到期时，仍会暂缓测速；带载样本按 `concurrent_tasks` 独立标注并发数且绝不覆盖空载基线，03 栏在仅含带载样本时诚实标示暂不缩放）；公网入口访问 `/ui/` 与 `/api/sample/*` 均永远返回 `404`。
 
-### 11.2 日常 6 工具核心要点速查（V2.2.3）
+### 11.2 日常 6 工具核心要点速查（V2.2.4）
 
-| 工具 | 核心用法与 V2.1 ～ V2.2.3 新特性 |
+| 工具 | 核心用法与 V2.1 ～ V2.2.4 新特性 |
 |---|---|
-| `pool_status` | 派前查软/硬空位、三态计数（采样占位与业务在途任务计数解耦）、按模型细分合法档位的 `providers.dot.model_efforts`、执行器内存与 `admit_reason`、Gemini 用量采样 |
-| `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)` 与 **`read_globs` / `write_globs` 读写权限分离**（兼容 `allowed_globs`）；按模型本地秒拒不兼容思考档位（如 `gpt-6.2-astra`/`gpt-6.2-sol` 拒 `persistent` 并提示可用档位）；大工程推荐在本地传 **`lease_ttl_sec = 7200`**（远端领单/续租省略 `lease_seconds` 直接继承），写盘活跃滑窗保底续租扩至 5 分钟窗 / 30 分钟额度且显式心跳可重置；空闲/同负载按持久化单调派单序自然轮转平摊多号；`dot` 滞留 `queued` 90 秒/240 秒自动有限补铃（最多 2 次），单槽连空 2 单自动 15 分钟可逆短冷却、收到无产物 `PLATFORM_TRANSIENT` 显式退单自动 240 秒微冷却导流至健康号；同账号同队列 Dot 活单仅在运行环境重置确失凭证时可重调 `claim_task` 安全换新证；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；新单撞执行器短时巡检（确认未发 `SLOT_NOT_AVAILABLE`）自动有限重排（5s/15s，最多 2 次），单笔 `unknown_needs_reconcile` 锁槽时允许同槽合法初始 `queued` 新单自动重排至健康槽（原待核单保持不动，未知态严禁重投）；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
+| `pool_status` | 派前查软/硬空位、三态计数（采样占位与业务在途任务计数解耦）、按模型细分合法档位的 `providers.dot.model_efforts`、按模式细分的 `providers.gemini_web.mode_efforts`（`chat: ["low","medium","high"]`, `task: []`；规范型号 `carbon`/`helium`/`neon`）、执行器内存与 `admit_reason`、Gemini 用量采样 |
+| `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)` 与 **`read_globs` / `write_globs` 读写权限分离**（兼容 `allowed_globs`）；按平台与模式本地秒拒不兼容思考档位（如 `gpt-6.2-astra`/`gpt-6.2-sol` 拒 `persistent`；`gemini_web` 主力 `task` 模式无思考等级拒传 `effort`，仅 `chat` 支持 `low/medium/high` 且省略沿用网页并如实读回、不补 `low`；`gemini_web` 双向兼容 `carbon↔4_carbon`/`neon↔4_neon`，`4_hydrogen` 明拒并引导改用 `helium`）；大工程推荐在本地传 **`lease_ttl_sec = 7200`**（远端领单/续租省略 `lease_seconds` 直接继承），写盘活跃滑窗保底续租扩至 5 分钟窗 / 30 分钟额度且显式心跳可重置；空闲/同负载按持久化单调派单序自然轮转平摊多号；`dot` 滞留 `queued` 90 秒/240 秒自动有限补铃（最多 2 次），单槽连空 2 单自动 15 分钟可逆短冷却、收到无产物 `PLATFORM_TRANSIENT` 显式退单自动 240 秒微冷却导流至健康号；同账号同队列 Dot 活单仅在运行环境重置确失凭证时可重调 `claim_task` 安全换新证；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；新单撞执行器短时巡检（确认未发 `SLOT_NOT_AVAILABLE`）自动有限重排（5s/15s，最多 2 次），单笔 `unknown_needs_reconcile` 锁槽时允许同槽合法初始 `queued` 新单自动重排至健康槽（原待核单保持不动，未知态严禁重投）；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
 | `swarm_collect` | 支持无参 `{}` 或 `status_filter="active"\|"recent"` 找回活跃单（彻底隐藏采样单）；默认 13 列清晰 `compact`（含真实 `task_id`、清晰进度、阻塞同槽提示与匿名槽位 `slot_alias`）；租约到期时如已有交卷成品，清晰区分带产物可取回与零产出失败；批量查多单支持局部容错（按项分列 `not_found_ids`/`not_found_indices`/`invalid_indices`/`duplicate_indices`）；派发失败时本地 `summary`/`tail`/`full` 保留旧码兼容并附白名单诊断（`stage`/`reason_code`/`send_state`，含 `SLOT_NOT_AVAILABLE`/`PLATFORM_TASK_LIMIT_REACHED`，仅许可前确证标 `not_sent`，许可后未决仍 `UNKNOWN_NEEDS_RECONCILE` + `send_state="unknown"` 禁重投，零透传原始详情）；远端 `release_task` 退单按安全白名单（`MODEL_NOT_SUPPORTED`/`MODEL_UNAVAILABLE`/`RUNTIME_MISMATCH`/`EFFORT_UNSUPPORTED`/`SUBAGENT_START_FAILED`/`AUTH_FAILED`/`LEASE_EXPIRED`/`PLATFORM_TRANSIENT`/`PARTIAL_DELIVERY`/`NEEDS_LOCAL_VERIFICATION`，后两者不自动重试不冷却；其余有已提交文件的普通退单提示文件可取回，空手仍提示原因不详，`WORKER_REFUSED` 透传原因码）输出固定中文提示，零自由文本回显；Gemini 早关页停笔忘交卷巡检命中 `finished_without_complete` 后核心按 `>=180s` 冷却最多自动下发 2 次轻量催交，遇未许可 `not_sent`（槽忙/拉单响应丢失预约到期/未建预约页重开）均自动 5 秒冷却待页空补催一次（共用总限 2 次），手动 `swarm_send` 走 `follow_up` 时刷新 `approval_state.manual_message_seq` 与 `nudge_status` 替换旧 `manual_review`；**校验分层（V2.2.3）**：`summary`/`tail`/`full` 省略 `verify_checksums` 时严校全部 `outbox`、可变 `workspace` 逐件标 `checksum_verified=false` + `checksum_status=changed\|missing\|unavailable` 且保留原 SHA 不阻断完好 `outbox` 读取，显式 `true` 两处全严校、`false` 不验、`compact` 默认不验 |
-| `swarm_send` | 原单追加指令或催交；Gemini 已领单支持 `delivery_mode="auto"`（活跃期走心跳 `pending_steers` 防打断，早关页且静默 `>300s` 自动重开页先做双闸门生成态检查）；V2.2.3 起所有网页 `follow_up` 自动键入 `@` 精准点选 `Superswarm Mcp` 插入结构化实体（双兼容新版 Lexical 与旧版 Angular `@Super` 截断过滤/Quill 芯片），有效恢复云端子代理唤醒后脱落的连接器，同时刷新停笔单的手动续催展示状态且不篡改真实活动时间 |
+| `swarm_send` | 原单追加指令或催交；Gemini 已领单支持 `delivery_mode="auto"`（活跃期走心跳 `pending_steers` 防打断，早关页且静默 `>300s` 自动重开页先做双闸门生成态检查）；V2.2.3 ～ V2.2.4 起所有网页 `follow_up` 及 `new_chat + mode==="chat"` 自动键入 `@` 精准点选 `Superswarm Mcp` 插入结构化实体（双兼容新版 Lexical 与旧版 Angular `@Super` 截断过滤/Quill 芯片，含换行正文走合成 `ClipboardEvent('paste')` 原子粘贴防 Island 截断），彻底打通 `chat` 模式 MCP 挂载与子代理唤醒脱落恢复，同时刷新停笔单的手动续催展示状态且不篡改真实活动时间 |
 | `swarm_release` | 取消运行单（显式 `cancel_running=true`）或核清后释放异常占坑（`force_reconcile=true`），主动取消默认静默不推打扰通知 |
 | `pool_manage` | 账号登记（含大小写判重）、启停/冷却（`set_account_state`）、单号/批量改限（`set_slot_caps` 支持 `principal_ids` 原子批改）、单号/同平台批量改模型白名单（`set_account_models`，原子拒绝跨平台混批与大小写重名）、签发 OAuth OTP、配对执行器、健康探测与用量导出 |
 
