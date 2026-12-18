@@ -1262,6 +1262,9 @@ async fn handle_range_sync(state: &Arc<ServerState>, session: &SessionContext, p
                     for tomb in &req.tombstones {
                         match tomb.kind.as_str() {
                             "entity" => {
+                                if session.role == "guest" {
+                                    continue;
+                                }
                                 let tok = session
                                     .access_tokens
                                     .get(&tomb.target_id)
@@ -1285,7 +1288,16 @@ async fn handle_range_sync(state: &Arc<ServerState>, session: &SessionContext, p
                                         let tok = session.access_tokens.get(&ent).map(|s| s.as_str());
                                         state.cluster.check_entity_pin(&ent, tok).await
                                     }
-                                    None => true,
+                                    // Deny blind message tombstones for restricted `guest` role or sessions
+                                    // with zero authorized entities; trusted cluster members with authorized
+                                    // entities retain offline-delete anti-resurrection sync across wiped nodes.
+                                    None => {
+                                        session.role != "guest"
+                                            && !req.entities.is_empty()
+                                            && !tomb.target_id.trim().is_empty()
+                                            && tomb.target_id.len() <= 128
+                                            && !tomb.target_id.chars().any(|c| c.is_control())
+                                    }
                                 };
                                 if allowed {
                                     authorized_tombstones.push(tomb.clone());

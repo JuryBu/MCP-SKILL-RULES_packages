@@ -511,7 +511,7 @@ test("v1.10.7 Backpressure destroy deadlock regression on BOTH RemoteTunnelClien
     let sent = 0;
     const pump = () => {
       let burst = 0;
-      while (flooding && !stopClientFlood && !sock.destroyed && sent < 240 && burst < 8) {
+      while (flooding && !stopClientFlood && !sock.destroyed && sent < 1024 && burst < 8) {
         sent += 1;
         burst += 1;
         if (!sock.write(floodChunk)) {
@@ -519,7 +519,7 @@ test("v1.10.7 Backpressure destroy deadlock regression on BOTH RemoteTunnelClien
           return;
         }
       }
-      if (flooding && !stopClientFlood && !sock.destroyed && sent < 240) {
+      if (flooding && !stopClientFlood && !sock.destroyed && sent < 1024) {
         setImmediate(pump);
       }
     };
@@ -643,7 +643,7 @@ test("v1.10.7 Backpressure destroy deadlock regression on BOTH RemoteTunnelClien
     let hostSent = 0;
     const pumpHost = () => {
       let burst = 0;
-      while (pumpingHost && !h1.destroyed && hostTunnel.pausedStreamCount === 0 && hostSent < 240 && burst < 8) {
+      while (pumpingHost && !h1.destroyed && hostTunnel.pausedStreamCount === 0 && hostSent < 1024 && burst < 8) {
         hostSent += 1;
         burst += 1;
         if (!h1.write(floodChunk)) {
@@ -651,7 +651,7 @@ test("v1.10.7 Backpressure destroy deadlock regression on BOTH RemoteTunnelClien
           return;
         }
       }
-      if (pumpingHost && !h1.destroyed && hostTunnel.pausedStreamCount === 0 && hostSent < 240) {
+      if (pumpingHost && !h1.destroyed && hostTunnel.pausedStreamCount === 0 && hostSent < 1024) {
         setImmediate(pumpHost);
       }
     };

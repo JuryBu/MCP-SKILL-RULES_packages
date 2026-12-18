@@ -1384,8 +1384,13 @@ impl ClusterManager {
         // 1. Sync draining manifest (epoch + 1) to new_node first.
         client.sync_manifest(draining_manifest).await?;
 
-        // 2. Snapshot unsettled envelopes, state tracks, and unreleased bundles.
-        let (envelopes, states, bundles) = self.storage.list_unsettled_for_drain(now_ms())?;
+        // 2. Snapshot unsettled envelopes, state tracks, and unreleased bundles off the Tokio worker.
+        let st_drain = Arc::clone(&self.storage);
+        let drain_now = now_ms();
+        let (envelopes, states, bundles) =
+            tokio::task::spawn_blocking(move || st_drain.list_unsettled_for_drain(drain_now))
+                .await
+                .map_err(|e| format!("drain snapshot join error: {e}"))??;
 
         let mut env_count = 0usize;
         for mut env in envelopes {
@@ -1429,7 +1434,10 @@ impl ClusterManager {
             let mut target_supports_v2 = true;
             let mut after_seq = 0u64;
             loop {
-                let ops = social_st.list_meta_ops_after(after_seq, 128)?;
+                let ss_ops = Arc::clone(social_st);
+                let ops = tokio::task::spawn_blocking(move || ss_ops.list_meta_ops_after(after_seq, 128))
+                    .await
+                    .map_err(|e| format!("social drain ops join error: {e}"))??;
                 if ops.is_empty() {
                     break;
                 }
@@ -1455,15 +1463,21 @@ impl ClusterManager {
                 }
             }
             if target_supports_v2 {
-                if let Ok(pending) =
-                    social_st.list_pending_replications_for_peer(&target_node.node_id, 256)
+                let ss_pend = Arc::clone(social_st);
+                let target_nid = target_node.node_id.clone();
+                if let Ok(Ok(pending)) = tokio::task::spawn_blocking(move || {
+                    ss_pend.list_pending_replications_for_peer(&target_nid, 256)
+                })
+                .await
                 {
                     for (full_key, op) in pending {
                         let ar = client
                             .call_admin("social_apply_meta_op", serde_json::json!({ "op": op }))
                             .await?;
                         if ar.ok {
-                            let _ = social_st.remove_pending_replication(&full_key);
+                            let ss_rm = Arc::clone(social_st);
+                            let fk = full_key;
+                            let _ = tokio::task::spawn_blocking(move || ss_rm.remove_pending_replication(&fk)).await;
                         }
                     }
                 }
@@ -1475,7 +1489,11 @@ impl ClusterManager {
             let mut after_seq = 0u64;
             let mut target_supports_v3 = true;
             loop {
-                match tenant_st.pull_domain_meta_ops(after_seq, 256 * 1024)? {
+                let ts_pull = Arc::clone(tenant_st);
+                let pull_res = tokio::task::spawn_blocking(move || ts_pull.pull_domain_meta_ops(after_seq, 256 * 1024))
+                    .await
+                    .map_err(|e| format!("domain drain pull join error: {e}"))??;
+                match pull_res {
                     crate::tenant_storage::PullDomainMetaOutcome::Ops { ops, has_more, .. } => {
                         if ops.is_empty() {
                             break;

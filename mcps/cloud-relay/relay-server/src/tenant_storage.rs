@@ -250,7 +250,7 @@ impl TenantStorage {
             db_path,
             bundles_root,
             node_id: node_id.to_string(),
-            retention_days: retention_days.max(1),
+            retention_days: retention_days.clamp(1, 3650),
             default_tenant_quota_bytes: AtomicU64::new(eff_default_quota),
             guest_pool_quota_bytes: AtomicU64::new(eff_pool_quota),
             last_compact_ms: AtomicI64::new(0),
@@ -2185,10 +2185,15 @@ impl TenantStorage {
                 }
 
                 let mut exp_bundles = Vec::new();
+                let max_bundle_ttl_sec = ((max_ttl_ms.max(0) / 1000) as u64).min(30 * 86_400).max(1);
                 for it in b_tbl.iter().map_err(redb_err)? {
                     let (_, vg) = it.map_err(redb_err)?;
                     if let Ok(bm) = serde_json::from_slice::<TenantBundleMeta>(vg.value()) {
-                        let ttl_ms = (bm.ttl_sec as i64).saturating_mul(1000);
+                        let ttl_ms = if bm.ttl_sec > 0 {
+                            (bm.ttl_sec.min(max_bundle_ttl_sec) as i64).saturating_mul(1000)
+                        } else {
+                            0
+                        };
                         let stale_part = !bm.completed && now.saturating_sub(bm.created_at_ms) > 3_600_000;
                         if stale_part || (ttl_ms > 0 && now.saturating_sub(bm.created_at_ms) > ttl_ms) {
                             exp_bundles.push(bm);
@@ -2370,6 +2375,20 @@ mod tests {
         st.init_tenant_bundle_upload(bad_bm, 64 * 1024 * 1024).unwrap();
         st.write_tenant_bundle_chunk("u_a", "bnd_bad", "u_a:d_1", 0, &bad_raw).unwrap();
         assert!(st.finalize_tenant_bundle_upload("u_a", "bnd_bad", "u_a:d_1").unwrap_err().contains("TENANT_BUNDLE_MUST_BE_CBIN_V2"));
+        assert_eq!(st.get_tenant_quota_usage("u_a").unwrap().bundle_count, 1);
+
+        // 3b. Completed tenant bundle with ttl_sec = u64::MAX must clamp to retention_days and expire in GC!
+        let old_bm = TenantBundleMeta {
+            tenant_uid: "u_a".into(), target_entity: "P_owner".into(), bundle_id: "bnd_max_ttl".into(),
+            bundle_sha256: sha256_hex(&good_cbin), total_bytes: good_cbin.len() as u64, written_bytes: 0,
+            uploader_peer: "u_a:d_1".into(), acked_devices: vec!["d_1".into()],
+            created_at_ms: now - 30 * 86_400_000, ttl_sec: u64::MAX, completed: false,
+        };
+        st.init_tenant_bundle_upload(old_bm, 64 * 1024 * 1024).unwrap();
+        st.write_tenant_bundle_chunk("u_a", "bnd_max_ttl", "u_a:d_1", 0, &good_cbin).unwrap();
+        assert!(st.finalize_tenant_bundle_upload("u_a", "bnd_max_ttl", "u_a:d_1").unwrap().completed);
+        let gc_rep = st.run_gc_blocking(now).unwrap();
+        assert_eq!(gc_rep.expired_bundles, 1, "u64::MAX tenant bundle must clamp and expire in GC");
         assert_eq!(st.get_tenant_quota_usage("u_a").unwrap().bundle_count, 1);
 
         // 4. Purge zeroes tenant & guest pool usage

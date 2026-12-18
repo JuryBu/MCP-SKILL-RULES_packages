@@ -1731,6 +1731,50 @@ async fn state_xor_mismatch_returns_states_and_pin_wildcard_tombstone_guest_hard
     .await
     .unwrap();
 
+    // 10a. Guest role must NEVER inject blind message tombstones or entity tombstones into storage/manifest
+    guest
+        .send_json(
+            FRAME_RANGE_SYNC_REQ,
+            &RangeSyncReq {
+                req_id: "rs_guest_blind_tomb".to_string(),
+                phase: "summary".to_string(),
+                entities: vec!["M_guest_viewer".to_string()],
+                tombstones: vec![
+                    TombstoneRecord {
+                        kind: "message".to_string(),
+                        target_id: "msg_blind_guest_future_id".to_string(),
+                        deleted_at_ms: now + 30,
+                    },
+                    TombstoneRecord {
+                        kind: "entity".to_string(),
+                        target_id: "M_guest_viewer".to_string(),
+                        deleted_at_ms: now + 30,
+                    },
+                ],
+                total_count: 0,
+                total_xor_hex: "0".repeat(64),
+                state_xor_hex: None,
+                buckets: vec![],
+                want_msg_ids: vec![],
+                want_states_for: vec![],
+                namespace: None,
+            },
+        )
+        .await;
+    let _: RangeSyncRes = guest.read_expected(FRAME_RANGE_SYNC_RES).await;
+    let manifest_after_guest = node.state.cluster.current_manifest().await;
+    assert!(!manifest_after_guest
+        .tombstones
+        .iter()
+        .any(|t| t.target_id == "msg_blind_guest_future_id" || t.target_id == "M_guest_viewer"));
+    assert!(!node
+        .state
+        .storage
+        .list_tombstones()
+        .unwrap()
+        .iter()
+        .any(|t| t.target_id == "msg_blind_guest_future_id" || t.target_id == "M_guest_viewer"));
+
     let g_status = guest
         .admin("g_inspect", "inspect_status", serde_json::json!({}))
         .await;

@@ -93,10 +93,15 @@ struct V2Session {
     tx: mpsc::Sender<Vec<u8>>,
     queued_bytes: Arc<AtomicUsize>,
     social: Arc<SocialService>,
+    range_sync_sem: Arc<tokio::sync::Semaphore>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl V2Session {
     async fn send_raw(&self, frame: Vec<u8>) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
         let len = frame.len();
         if !self.is_owner_dual {
             let mut reserved = self.social.try_reserve_social_outbound(&self.queued_bytes, len);
@@ -660,6 +665,8 @@ pub async fn handle_v2_session(
         tx,
         queued_bytes: Arc::clone(&queued_bytes),
         social: Arc::clone(&state.social),
+        range_sync_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -793,6 +800,7 @@ pub async fn handle_v2_session(
         }
     }
 
+    session.cancelled.store(true, Ordering::Release);
     state
         .domain
         .unregister_tenant_conn_and_broadcast_presence(session.social_conn_id)
@@ -1120,7 +1128,28 @@ async fn dispatch_v2_frame(
             }
             let route_tenant = session.is_tenant_v3 && (explicit_tenant_ns || any_non_social);
             if route_tenant {
-                handle_tenant_range_sync(state, session, req).await;
+                let conn_p = session.range_sync_sem.clone().try_acquire_owned();
+                let glob_p = state.domain.range_sync_sem.clone().try_acquire_owned();
+                match (conn_p, glob_p) {
+                    (Ok(cp), Ok(gp)) => {
+                        let st = Arc::clone(state);
+                        let sess = Arc::clone(session);
+                        tokio::spawn(async move {
+                            let _cp = cp;
+                            let _gp = gp;
+                            handle_tenant_range_sync(&st, &sess, req).await;
+                        });
+                    }
+                    _ => {
+                        session
+                            .send_error(
+                                Some(req.req_id),
+                                "RATE_LIMITED",
+                                "too many concurrent tenant RANGE_SYNC_REQ",
+                            )
+                            .await;
+                    }
+                }
                 return;
             }
             let route_social = if !session.is_owner_dual {
@@ -1136,7 +1165,17 @@ async fn dispatch_v2_frame(
                 any_social || explicit_social_ns
             };
             if route_social {
-                let _rs_permit = if session.is_owner_dual {
+                let Ok(cp) = session.range_sync_sem.clone().try_acquire_owned() else {
+                    session
+                        .send_error(
+                            Some(req.req_id),
+                            "RATE_LIMITED",
+                            "too many concurrent RANGE_SYNC_REQ on this connection",
+                        )
+                        .await;
+                    return;
+                };
+                let gp = if session.is_owner_dual {
                     None
                 } else {
                     match state.domain.range_sync_sem.clone().try_acquire_owned() {
@@ -1149,7 +1188,13 @@ async fn dispatch_v2_frame(
                         }
                     }
                 };
-                handle_social_range_sync(state, session, req).await;
+                let st = Arc::clone(state);
+                let sess = Arc::clone(session);
+                tokio::spawn(async move {
+                    let _cp = cp;
+                    let _gp = gp;
+                    handle_social_range_sync(&st, &sess, req).await;
+                });
             } else if let Some(ref octx) = session.owner_ctx {
                 dispatch_owner_frame_from_dual(state, octx, frame_type, payload).await;
             }
@@ -2488,12 +2533,6 @@ async fn handle_tenant_range_sync(
             .await;
         return;
     }
-    let Ok(_rs_permit) = state.domain.range_sync_sem.clone().try_acquire_owned() else {
-        session
-            .send_error(Some(req.req_id), "RATE_LIMITED", "global guest range_sync concurrency busy")
-            .await;
-        return;
-    };
 
     let mut dedup = BTreeSet::new();
     for e in &req.entities {

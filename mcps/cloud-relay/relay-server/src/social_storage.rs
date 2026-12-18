@@ -329,7 +329,7 @@ impl SocialStorage {
     }
 
     pub fn retention_ms(&self) -> i64 {
-        (self.retention_days as i64).saturating_mul(86_400_000)
+        (self.retention_days.min(3650) as i64).saturating_mul(86_400_000)
     }
 
     pub fn node_id(&self) -> &str {
@@ -1172,7 +1172,7 @@ impl SocialStorage {
         }
         let max_ttl_ms = self.retention_ms();
         let env_ttl_ms = if env.ttl_sec > 0 {
-            (env.ttl_sec as i64).saturating_mul(1000).min(max_ttl_ms)
+            clamp_ttl_sec_to_ms(env.ttl_sec, max_ttl_ms)
         } else {
             max_ttl_ms
         };
@@ -2483,7 +2483,11 @@ impl SocialStorage {
                 for item in b_tbl.iter().map_err(redb_err)? {
                     let (kg, vg) = item.map_err(redb_err)?;
                     if let Ok(meta) = serde_json::from_slice::<SocialBundleMeta>(vg.value()) {
-                        let ttl_ms = (meta.ttl_sec as i64).saturating_mul(1000);
+                        let ttl_ms = if meta.ttl_sec > 0 {
+                            clamp_ttl_sec_to_ms(meta.ttl_sec, max_ttl_ms)
+                        } else {
+                            0
+                        };
                         let stale_incomplete = !meta.completed
                             && now_ms.saturating_sub(meta.created_at_ms) > 3_600_000;
                         if stale_incomplete
@@ -2738,6 +2742,14 @@ impl SocialStorage {
     }
 }
 
+const MAX_SOCIAL_TTL_SEC: u64 = 30 * 86_400;
+
+fn clamp_ttl_sec_to_ms(ttl_sec: u64, max_ttl_ms: i64) -> i64 {
+    let max_sec = ((max_ttl_ms.max(0) / 1000) as u64).min(MAX_SOCIAL_TTL_SEC).max(1);
+    let capped_sec = ttl_sec.min(max_sec);
+    (capped_sec as i64).saturating_mul(1000)
+}
+
 fn dir_bytes_recursive(dir: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = fs::read_dir(dir) {
@@ -2769,5 +2781,80 @@ fn clean_orphan_parts(dir: &Path, max_age: Duration) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{random_hex, sha256_hex};
+    use crate::protocol::now_ms;
+
+    #[test]
+    fn u64_max_ttl_sec_clamps_safely_for_social_envelopes_and_bundles() {
+        let dir = std::env::temp_dir().join(format!("cat-social-ttl-clamp-{}", random_hex(6)));
+        let st = SocialStorage::open(&dir, "node-ttl", 7, 64 * 1024 * 1024, None).unwrap();
+        let now = now_ms();
+
+        // 1. Envelope with ttl_sec = u64::MAX must clamp to retention_ms (7d), NOT wrap negative and be rejected as Expired!
+        let env = RelayEnvelope {
+            req_id: "r1".into(),
+            msg_id: "m_max_ttl".into(),
+            dedupe_key: "dk_max_ttl".into(),
+            from_peer: "u_a:d_1".into(),
+            from_machine: "m1".into(),
+            target_entity: "dm:u_a:u_b".into(),
+            origin_kind: "social_dm".into(),
+            external_event_id: None,
+            created_at_ms: now - 5_000,
+            ttl_sec: u64::MAX,
+            compression: "none".into(),
+            nonce_hex: "0".repeat(24),
+            ciphertext_b64: "AAAA".into(),
+            plain_sha256: sha256_hex(b"hello"),
+            backfill: false,
+            drain_handoff: false,
+            node_id: None,
+            node_seq: 0,
+            access_token: None,
+            from_uid: Some("u_a".into()),
+            enc_scheme: None,
+            key_epoch: None,
+            key_id: None,
+            msg_salt_hex: None,
+            sender_device_cert: None,
+            sender_sig_hex: None,
+            eph_x25519_pk: None,
+        };
+        match st.store_envelope(env, "u_a", 16 * 1024 * 1024, now).unwrap() {
+            SocialStoreEnvelopeOutcome::Stored(_) => {}
+            other => panic!("expected Stored for u64::MAX ttl_sec, got {other:?}"),
+        }
+
+        // 2. Completed bundle with ttl_sec = u64::MAX must clamp to retention_ms and be GC'd once past 7d (never live forever!)
+        let payload = b"CATLINK-SOCIAL-TTL-CLAMP-BUNDLE";
+        let bm = SocialBundleMeta {
+            bundle_id: "bnd_max_ttl".into(),
+            bundle_sha256: sha256_hex(payload),
+            total_bytes: payload.len() as u64,
+            room_id: "dm:u_a:u_b".into(),
+            uploader_uid: "u_a".into(),
+            uploader_peer: "u_a:d_1".into(),
+            expected_uids: vec!["u_a".into(), "u_b".into()],
+            acked_by_uid: Default::default(),
+            created_at_ms: now - 8 * 86_400_000,
+            ttl_sec: u64::MAX,
+            completed: false,
+        };
+        st.init_bundle_upload(bm, 16 * 1024 * 1024).unwrap();
+        st.write_bundle_chunk("bnd_max_ttl", "u_a:d_1", 0, payload).unwrap();
+        st.finalize_bundle_upload("bnd_max_ttl", "u_a:d_1").unwrap();
+
+        let rep = st.run_gc_blocking(now).unwrap();
+        assert_eq!(rep.expired_bundles, 1, "u64::MAX bundle must clamp and expire in GC");
+        assert!(st.find_bundle_meta_by_id("bnd_max_ttl").unwrap().is_none());
+
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
