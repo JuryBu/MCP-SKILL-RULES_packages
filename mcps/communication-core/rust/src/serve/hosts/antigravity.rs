@@ -45,8 +45,19 @@ pub enum AntigravityLsError {
     ResponseTooLarge,
     #[error("ls_invalid_response: {0}")]
     InvalidResponse(String),
+    #[error("ls_post_send_uncertain: {0}")]
+    PostSendUncertain(String),
     #[error("ls_unsupported_method: {0}")]
     UnsupportedMethod(String),
+}
+
+impl AntigravityLsError {
+    /// Returns true when a non-idempotent RPC (e.g. `SendUserCascadeMessage`) may already
+    /// have been received or accepted by the Language Server (post-connect transport error,
+    /// request/body timeout, HTTP 5xx/non-200 response, or HTTP 200 followed by body/JSON error).
+    pub fn is_post_send_uncertain(&self) -> bool {
+        matches!(self, Self::PostSendUncertain(_) | Self::ResponseTooLarge)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -804,6 +815,21 @@ impl AntigravityLsClient {
         }
     }
 
+    #[cfg(test)]
+    fn seed_discovery_cache_for_test(&self, endpoints: Vec<ResolvedLsEndpoint>) {
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = Some(CachedDiscovery {
+                fetched_at: Instant::now(),
+                endpoints,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn has_discovery_cache_for_test(&self) -> bool {
+        self.cache.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
     pub async fn discover_async(
         self: &std::sync::Arc<Self>,
         force_refresh: bool,
@@ -1001,7 +1027,10 @@ impl AntigravityLsClient {
             .retry_canceled_requests(false)
             .build_http();
 
+        let is_idempotent_read = method != "SendUserCascadeMessage";
+
         let mut last_err = AntigravityLsError::Unavailable("no candidate ports".to_string());
+        let mut saw_http_200 = false;
         for port in candidate_ports {
             let uri = format!("http://127.0.0.1:{port}/{SERVICE}/{method}");
             let req = match Request::builder()
@@ -1023,10 +1052,24 @@ impl AntigravityLsClient {
             let resp = match timeout(self.timeout, client.request(req)).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
+                    if !is_idempotent_read && !e.is_connect() {
+                        // TCP connection succeeded before transport failed: write request may
+                        // already have reached LS. Fail closed without retrying another port
+                        // or evicting a healthy discovery cache.
+                        return Err(AntigravityLsError::PostSendUncertain(
+                            "post-connect transport error".to_string(),
+                        ));
+                    }
                     last_err = AntigravityLsError::Unavailable(e.to_string());
                     continue;
                 }
                 Err(_) => {
+                    if !is_idempotent_read {
+                        // Timeout may have occurred after the write request was transmitted.
+                        return Err(AntigravityLsError::PostSendUncertain(
+                            "rpc timeout".to_string(),
+                        ));
+                    }
                     last_err = AntigravityLsError::Unavailable("rpc timeout".to_string());
                     continue;
                 }
@@ -1042,9 +1085,19 @@ impl AntigravityLsClient {
                 return Err(AntigravityLsError::InvalidResponse(format!("http status {status}")));
             }
             if status != 200 {
+                if !is_idempotent_read {
+                    // Server already received the non-idempotent POST and returned a non-200
+                    // status (e.g. 5xx): fail closed without re-sending to another port or
+                    // invalidating the live discovery cache.
+                    return Err(AntigravityLsError::PostSendUncertain(format!(
+                        "http status {status}"
+                    )));
+                }
                 last_err = AntigravityLsError::Unavailable(format!("http status {status}"));
                 continue;
             }
+
+            saw_http_200 = true;
 
             let mut resp_body = resp.into_body();
             let mut raw = Vec::new();
@@ -1079,19 +1132,41 @@ impl AntigravityLsClient {
                 return Err(AntigravityLsError::ResponseTooLarge);
             }
             if body_timed_out {
+                if !is_idempotent_read {
+                    // HTTP 200 headers already confirmed the live LS received/accepted the write.
+                    return Err(AntigravityLsError::PostSendUncertain(
+                        "rpc body timeout".to_string(),
+                    ));
+                }
                 last_err = AntigravityLsError::Unavailable("rpc body timeout".to_string());
                 continue;
             }
             if stream_err {
+                if !is_idempotent_read {
+                    return Err(AntigravityLsError::PostSendUncertain(
+                        "stream error".to_string(),
+                    ));
+                }
                 last_err = AntigravityLsError::InvalidResponse("stream error".to_string());
                 continue;
             }
-            let parsed: Value = serde_json::from_slice(&raw)
-                .map_err(|e| AntigravityLsError::InvalidResponse(e.to_string()))?;
+            let parsed: Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    if !is_idempotent_read {
+                        return Err(AntigravityLsError::PostSendUncertain(
+                            "invalid json response".to_string(),
+                        ));
+                    }
+                    return Err(AntigravityLsError::InvalidResponse(e.to_string()));
+                }
+            };
             return Ok(parsed);
         }
 
-        self.invalidate_discovery_cache();
+        if !saw_http_200 {
+            self.invalidate_discovery_cache();
+        }
         Err(last_err)
     }
 }
@@ -1145,5 +1220,309 @@ mod tests {
         let cfg = extract_cascade_config_from_generator_metadata(&valid).unwrap();
         assert_eq!(cfg["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M535");
         assert_eq!(cfg["executorConfig"]["useCoreDirect"], true);
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockPortBehavior {
+        OkJson(&'static str),
+        BodyTimeoutAfter200,
+        StreamErrorAfter200,
+        HangBeforeHeaders,
+        StatusJson(&'static str, &'static str),
+        ResetAfterRequestRead,
+        InvalidJsonAfter200,
+    }
+
+    async fn spawn_mock_ls_port(
+        behavior: MockPortBehavior,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+                    match behavior {
+                        MockPortBehavior::OkJson(body) => {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                        }
+                        MockPortBehavior::BodyTimeoutAfter200 => {
+                            let partial = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{";
+                            let _ = sock.write_all(partial.as_bytes()).await;
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        MockPortBehavior::StreamErrorAfter200 => {
+                            let broken = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n{";
+                            let _ = sock.write_all(broken.as_bytes()).await;
+                            let _ = sock.flush().await;
+                            drop(sock);
+                        }
+                        MockPortBehavior::HangBeforeHeaders => {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        MockPortBehavior::StatusJson(status_line, body) => {
+                            let resp = format!(
+                                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                        }
+                        MockPortBehavior::ResetAfterRequestRead => {
+                            drop(sock);
+                        }
+                        MockPortBehavior::InvalidJsonAfter200 => {
+                            let body = "not-valid-json";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        (port, hits, handle)
+    }
+
+    fn make_multi_port_endpoint(ports: Vec<u16>) -> ResolvedLsEndpoint {
+        ResolvedLsEndpoint {
+            pid: 4242,
+            csrf: "test-csrf-token-123456".to_string(),
+            ports,
+            known_http_port: None,
+            known_https_port: None,
+            host_pid: None,
+            host_ports: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_user_cascade_message_fails_closed_on_post_send_and_http_200_errors() {
+        use std::sync::atomic::Ordering;
+
+        let cases: &[(&str, MockPortBehavior, &str)] = &[
+            (
+                "http_200_body_timeout",
+                MockPortBehavior::BodyTimeoutAfter200,
+                "rpc body timeout",
+            ),
+            (
+                "http_200_stream_error",
+                MockPortBehavior::StreamErrorAfter200,
+                "stream error",
+            ),
+            (
+                "rpc_headers_timeout",
+                MockPortBehavior::HangBeforeHeaders,
+                "rpc timeout",
+            ),
+            (
+                "http_500_after_post",
+                MockPortBehavior::StatusJson("500 Internal Server Error", "{}"),
+                "http status 500",
+            ),
+            (
+                "post_connect_reset",
+                MockPortBehavior::ResetAfterRequestRead,
+                "post-connect transport error",
+            ),
+            (
+                "http_200_invalid_json",
+                MockPortBehavior::InvalidJsonAfter200,
+                "invalid json response",
+            ),
+        ];
+
+        for &(label, behavior, expected_reason) in cases {
+            let (p1, hits1, h1) = spawn_mock_ls_port(behavior).await;
+            let (p2, hits2, h2) = spawn_mock_ls_port(MockPortBehavior::OkJson(r#"{"ok":true}"#)).await;
+            let ep = make_multi_port_endpoint(vec![p1, p2]);
+            let client = AntigravityLsClient::new(PathBuf::from("ls.exe"), None, 300);
+            client.seed_discovery_cache_for_test(vec![ep.clone()]);
+
+            let err = client
+                .call_rpc(
+                    &ep,
+                    "SendUserCascadeMessage",
+                    &json!({ "cascadeId": "conv-1", "items": [{ "text": "hi" }] }),
+                )
+                .await
+                .expect_err(label);
+
+            match &err {
+                AntigravityLsError::PostSendUncertain(msg) => {
+                    assert_eq!(msg, expected_reason, "case={label}");
+                }
+                other => panic!("case={label}: expected PostSendUncertain({expected_reason}), got {other:?}"),
+            }
+            assert!(err.is_post_send_uncertain(), "case={label}");
+            assert_eq!(hits1.load(Ordering::SeqCst), 1, "case={label}: p1 hit count");
+            assert_eq!(
+                hits2.load(Ordering::SeqCst),
+                0,
+                "case={label}: non-idempotent write MUST NOT retry second port"
+            );
+            assert!(
+                client.has_discovery_cache_for_test(),
+                "case={label}: healthy discovery cache MUST NOT be invalidated"
+            );
+
+            h1.abort();
+            h2.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn send_user_cascade_message_retries_only_on_pre_connect_refused_and_handles_auth_4xx() {
+        use std::sync::atomic::Ordering;
+        use tokio::net::TcpListener;
+
+        // Allocate an unbound loopback port so TCP connect fails before any byte is sent.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        // 1) Pre-connect ECONNREFUSED on first port -> safe to try second port once.
+        let (p_live, hits_live, h_live) =
+            spawn_mock_ls_port(MockPortBehavior::OkJson(r#"{"accepted":true}"#)).await;
+        let ep_failover = make_multi_port_endpoint(vec![closed_port, p_live]);
+        let client_failover = AntigravityLsClient::new(PathBuf::from("ls.exe"), None, 5_000);
+        client_failover.seed_discovery_cache_for_test(vec![ep_failover.clone()]);
+
+        let ok = client_failover
+            .call_rpc(
+                &ep_failover,
+                "SendUserCascadeMessage",
+                &json!({ "cascadeId": "conv-2", "items": [{ "text": "hello" }] }),
+            )
+            .await
+            .expect("connect refused before send should fail over safely");
+        assert_eq!(ok["accepted"], true);
+        assert_eq!(hits_live.load(Ordering::SeqCst), 1);
+        assert!(client_failover.has_discovery_cache_for_test());
+        h_live.abort();
+
+        // 2) All candidate ports refuse connect -> Unavailable + discovery cache invalidated.
+        let ep_all_closed = make_multi_port_endpoint(vec![closed_port]);
+        let client_closed = AntigravityLsClient::new(PathBuf::from("ls.exe"), None, 5_000);
+        client_closed.seed_discovery_cache_for_test(vec![ep_all_closed.clone()]);
+        let err_closed = client_closed
+            .call_rpc(&ep_all_closed, "SendUserCascadeMessage", &json!({}))
+            .await
+            .expect_err("all closed ports must fail");
+        assert!(matches!(err_closed, AntigravityLsError::Unavailable(_)));
+        assert!(!err_closed.is_post_send_uncertain());
+        assert!(!client_closed.has_discovery_cache_for_test());
+
+        // 3) HTTP 401 -> Unauthorized, no second port retry, discovery cache invalidated.
+        let (p401, hits401, h401) =
+            spawn_mock_ls_port(MockPortBehavior::StatusJson("401 Unauthorized", "{}")).await;
+        let (p2, hits2, h2) =
+            spawn_mock_ls_port(MockPortBehavior::OkJson(r#"{"ok":true}"#)).await;
+        let ep_401 = make_multi_port_endpoint(vec![p401, p2]);
+        let client_401 = AntigravityLsClient::new(PathBuf::from("ls.exe"), None, 500);
+        client_401.seed_discovery_cache_for_test(vec![ep_401.clone()]);
+        let err_401 = client_401
+            .call_rpc(&ep_401, "SendUserCascadeMessage", &json!({}))
+            .await
+            .expect_err("401 must fail");
+        assert!(matches!(err_401, AntigravityLsError::Unauthorized));
+        assert!(!err_401.is_post_send_uncertain());
+        assert_eq!(hits401.load(Ordering::SeqCst), 1);
+        assert_eq!(hits2.load(Ordering::SeqCst), 0);
+        assert!(!client_401.has_discovery_cache_for_test());
+        h401.abort();
+        h2.abort();
+
+        // 4) HTTP 400 -> InvalidResponse("http status 400"), not post-send uncertain, cache preserved.
+        let (p400, hits400, h400) =
+            spawn_mock_ls_port(MockPortBehavior::StatusJson("400 Bad Request", "{}")).await;
+        let (p3, hits3, h3) =
+            spawn_mock_ls_port(MockPortBehavior::OkJson(r#"{"ok":true}"#)).await;
+        let ep_400 = make_multi_port_endpoint(vec![p400, p3]);
+        let client_400 = AntigravityLsClient::new(PathBuf::from("ls.exe"), None, 500);
+        client_400.seed_discovery_cache_for_test(vec![ep_400.clone()]);
+        let err_400 = client_400
+            .call_rpc(&ep_400, "SendUserCascadeMessage", &json!({}))
+            .await
+            .expect_err("400 must fail");
+        assert!(matches!(
+            err_400,
+            AntigravityLsError::InvalidResponse(ref msg) if msg == "http status 400"
+        ));
+        assert!(!err_400.is_post_send_uncertain());
+        assert_eq!(hits400.load(Ordering::SeqCst), 1);
+        assert_eq!(hits3.load(Ordering::SeqCst), 0);
+        assert!(client_400.has_discovery_cache_for_test());
+        h400.abort();
+        h3.abort();
+    }
+
+    #[tokio::test]
+    async fn idempotent_read_rpc_falls_back_across_ports_and_preserves_cache_after_http_200() {
+        use std::sync::atomic::Ordering;
+
+        // 1) Read RPC with [body_timeout, ok] falls back to second port and succeeds.
+        let (p1, hits1, h1) = spawn_mock_ls_port(MockPortBehavior::BodyTimeoutAfter200).await;
+        let (p2, hits2, h2) =
+            spawn_mock_ls_port(MockPortBehavior::OkJson(r#"{"trajectorySummaries":{}}"#)).await;
+        let ep = make_multi_port_endpoint(vec![p1, p2]);
+        let client = AntigravityLsClient::new(PathBuf::from("ls.exe"), None, 300);
+        client.seed_discovery_cache_for_test(vec![ep.clone()]);
+
+        let res = client
+            .call_rpc(&ep, "GetAllCascadeTrajectories", &json!({}))
+            .await
+            .expect("idempotent read should fall back to healthy second port");
+        assert!(res.get("trajectorySummaries").is_some());
+        assert_eq!(hits1.load(Ordering::SeqCst), 1);
+        assert_eq!(hits2.load(Ordering::SeqCst), 1);
+        assert!(client.has_discovery_cache_for_test());
+        h1.abort();
+        h2.abort();
+
+        // 2) Single-port read RPC hitting HTTP 200 then body timeout MUST NOT invalidate cache.
+        let (p3, hits3, h3) = spawn_mock_ls_port(MockPortBehavior::BodyTimeoutAfter200).await;
+        let ep_single = make_multi_port_endpoint(vec![p3]);
+        let client_single = AntigravityLsClient::new(PathBuf::from("ls.exe"), None, 300);
+        client_single.seed_discovery_cache_for_test(vec![ep_single.clone()]);
+
+        let err = client_single
+            .call_rpc(&ep_single, "GetAllCascadeTrajectories", &json!({}))
+            .await
+            .expect_err("single port body timeout must fail");
+        assert!(matches!(
+            err,
+            AntigravityLsError::Unavailable(ref msg) if msg == "rpc body timeout"
+        ));
+        assert_eq!(hits3.load(Ordering::SeqCst), 1);
+        assert!(
+            client_single.has_discovery_cache_for_test(),
+            "HTTP 200 already proved the discovered LS port is alive"
+        );
+        h3.abort();
     }
 }

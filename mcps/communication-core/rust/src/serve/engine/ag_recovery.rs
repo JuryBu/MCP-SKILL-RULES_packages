@@ -601,6 +601,7 @@ fn is_send_accepted_or_unknown(
 ) -> bool {
     match res {
         Ok(Ok(_)) | Err(_) => true,
+        Ok(Err(err)) if err.is_post_send_uncertain() => true,
         Ok(Err(AntigravityLsError::Unavailable(msg))) => msg.contains("timeout"),
         Ok(Err(AntigravityLsError::InvalidResponse(msg))) => msg == "stream error",
         Ok(Err(_)) => false,
@@ -1469,5 +1470,58 @@ pub async fn tick_idle_antigravity_recovery_once(engine: &Arc<CoreEngine>) -> us
     {
         let _ = ag;
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn is_send_accepted_or_unknown_classifies_post_send_uncertain_vs_definite_reject() {
+        let elapsed = tokio::time::timeout(
+            Duration::from_millis(1),
+            tokio::time::sleep(Duration::from_millis(50)),
+        )
+        .await
+        .map(|_| Ok(json!({})));
+        assert!(is_send_accepted_or_unknown(&elapsed));
+
+        assert!(is_send_accepted_or_unknown(&Ok(Ok(json!({})))));
+        assert!(is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::PostSendUncertain("rpc body timeout".to_string())
+        ))));
+        assert!(is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::PostSendUncertain("stream error".to_string())
+        ))));
+        assert!(is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::PostSendUncertain("http status 500".to_string())
+        ))));
+        assert!(is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::PostSendUncertain("post-connect transport error".to_string())
+        ))));
+        assert!(is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::ResponseTooLarge
+        ))));
+        assert!(is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::Unavailable("rpc timeout".to_string())
+        ))));
+        assert!(is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::InvalidResponse("stream error".to_string())
+        ))));
+
+        // Definite pre-send or explicit application-level rejects must stay false
+        assert!(!is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::Unauthorized
+        ))));
+        assert!(!is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::InvalidResponse("http status 400".to_string())
+        ))));
+        assert!(!is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::InvalidResponse("http status 404".to_string())
+        ))));
+        assert!(!is_send_accepted_or_unknown(&Ok(Err(
+            AntigravityLsError::Unavailable("connection refused".to_string())
+        ))));
     }
 }
