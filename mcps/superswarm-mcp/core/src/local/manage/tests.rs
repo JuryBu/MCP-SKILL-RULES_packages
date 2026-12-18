@@ -81,6 +81,12 @@ async fn model_updates_use_stored_provider_and_are_atomic() -> Result<()> {
         assert!(call(&app, "pool_manage", &args).await.is_err());
     }
     let mut args = json!({"action":action,"slots":["web"],"models":["4-neon"]});
+    for models in [json!(["neon", "4_neon"]), json!(["4_hydrogen"])] {
+        let mut rejected = args.clone();
+        rejected["models"] = models;
+        assert!(call(&app, "pool_manage", &rejected).await.is_err());
+        assert_eq!(stored(&app, "web")?, web);
+    }
     for targets in [json!(["web", "first"]), json!(["first", "web"])] {
         let mixed = json!({"action":action,"slots":targets,"models":["4_neon"]});
         assert!(call(&app, "pool_manage", &mixed).await.is_err());
@@ -95,7 +101,7 @@ async fn model_updates_use_stored_provider_and_are_atomic() -> Result<()> {
     assert_eq!(stored(&app, "first")?, expected);
     args.as_object_mut().unwrap().remove("principal_id");
     call(&app, "pool_manage", &args).await?;
-    assert_eq!(stored(&app, "web")?["models"], json!(["4_neon"]));
+    assert_eq!(stored(&app, "web")?["models"], json!(["neon"]));
     let single = json!({"action":action,"principal_id":"first","models":["SOL"]});
     call(&app, "pool_manage", &single).await?;
     assert_eq!(stored(&app, "first")?["models"], json!(["SOL"]));

@@ -101,7 +101,7 @@ fn near(actual: &Value, expected: f64) {
 }
 
 #[test]
-fn all_three_scenarios_use_success_time_and_the_default_model() -> Result<()> {
+fn estimates_use_success_time_without_scaling_gemini_from_chat() -> Result<()> {
     let (_temp, app) = crate::test_app()?;
     save(&app, &calibration_profile())?;
     app.write(|tx| {
@@ -137,11 +137,25 @@ fn all_three_scenarios_use_success_time_and_the_default_model() -> Result<()> {
     );
     assert!(data["pool"]["fixed_work"].is_null());
     assert!(data["pool"]["proportional"].is_null());
+    assert!(data["providers"]["dot"].get("chat_samples").is_none());
     let gemini = &data["providers"]["gemini_web"];
-    near(&gemini["v_cloud"], 44.8);
+    assert_eq!(gemini["default_model"], "carbon");
+    assert!(gemini["sample"].is_null());
+    assert!(gemini["loaded_sample"].is_null());
+    assert!(gemini["v_cloud"].is_null());
+    assert!(gemini["speed_ratio"].is_null());
+    let chat = gemini["chat_samples"].as_array().unwrap();
+    assert_eq!(chat.len(), 2);
+    assert_eq!(chat[0]["model"], "carbon");
+    assert_eq!(chat[0]["mode"], "chat");
+    assert_eq!(chat[0]["effort"], "unknown");
+    near(&chat[0]["median_tps"], 44.8);
+    assert_eq!(chat[1]["model"], "neon");
     near(&gemini["unscaled"]["output_est"], 440.0);
-    near(&gemini["fixed_work"]["output_est"], 327.2027089834672);
-    near(&gemini["proportional"]["output_est"], 171.4086956521739);
+    for scenario in ["fixed_work", "proportional"] {
+        assert!(gemini[scenario].is_null());
+        assert_eq!(gemini["scenario_status"][scenario], "missing_cloud_sample");
+    }
     near(&gemini["holdout"]["output_wape"], 0.29);
     near(&data["pool"]["unscaled"]["total_est"], 21205.0);
     near(
@@ -170,29 +184,24 @@ fn missing_alpha_does_not_disable_proportional_and_incomplete_time_is_not_extrap
 -> Result<()> {
     let (_temp, app) = crate::test_app()?;
     let mut profile = calibration_profile();
-    profile["strata"]["agy"]["all_combined"]["effective_duty_alpha"] = Value::Null;
+    profile["strata"]["codex"]["all_combined"]["effective_duty_alpha"] = Value::Null;
+    profile["provider_defaults"]["dot"]["local_speed_baseline_tps"] = json!(162.0);
     save(&app, &profile)?;
-    app.write(|tx| add_usage(tx, "gemini-known", "gemini_web", "completed", Some(20.0)))?;
+    app.write(|tx| add_usage(tx, "dot-known", "dot", "completed", Some(20.0)))?;
     let data = app.read(|tx| view(&app, tx, &samples()))?;
     assert_eq!(
-        data["providers"]["gemini_web"]["scenario_status"]["fixed_work"],
+        data["providers"]["dot"]["scenario_status"]["fixed_work"],
         "missing_duty_alpha"
     );
     assert!(data["pool"]["fixed_work"].is_null());
-    near(
-        &data["pool"]["proportional"]["output_est"],
-        171.4086956521739,
-    );
-    app.write(|tx| add_usage(tx, "gemini-unknown", "gemini_web", "completed", None))?;
+    near(&data["pool"]["proportional"]["output_est"], 185.0);
+    app.write(|tx| add_usage(tx, "dot-unknown", "dot", "completed", None))?;
     let data = app.read(|tx| view(&app, tx, &samples()))?;
-    assert_eq!(data["providers"]["gemini_web"]["timed_tasks"], 1);
-    assert_eq!(data["providers"]["gemini_web"]["successful_tasks"], 2);
-    near(
-        &data["providers"]["gemini_web"]["active_agent_seconds"],
-        20.0,
-    );
+    assert_eq!(data["providers"]["dot"]["timed_tasks"], 1);
+    assert_eq!(data["providers"]["dot"]["successful_tasks"], 2);
+    near(&data["providers"]["dot"]["active_agent_seconds"], 20.0);
     assert_eq!(
-        data["providers"]["gemini_web"]["scenario_status"]["unscaled"],
+        data["providers"]["dot"]["scenario_status"]["unscaled"],
         "missing_timing"
     );
     assert!(data["pool"]["unscaled"].is_null());
@@ -207,7 +216,9 @@ fn missing_wrong_version_malformed_or_oversized_profiles_keep_metrics_available(
         assert_eq!(data["available"], false);
         assert!(data["generated_at"].is_null());
         assert!(data["pool"]["unscaled"].is_null());
-        near(&data["providers"]["gemini_web"]["v_cloud"], 44.8);
+        let gemini = &data["providers"]["gemini_web"];
+        assert!(gemini["v_cloud"].is_null());
+        near(&gemini["chat_samples"][0]["median_tps"], 44.8);
     };
     assert_unavailable(fresh()?);
     let mut profile = calibration_profile();
@@ -226,32 +237,79 @@ fn missing_wrong_version_malformed_or_oversized_profiles_keep_metrics_available(
 }
 
 #[test]
-fn rejects_sample_body_and_non_default_models_and_displays_rejected_attempt() -> Result<()> {
+fn chat_view_rejects_unusable_rates_and_does_not_copy_raw_sample_fields() -> Result<()> {
     let (_temp, app) = crate::test_app()?;
     save(&app, &calibration_profile())?;
     let mut rejected = row("gemini_web", "gemini_cdp_stream", "4_carbon", STAMP, None);
     rejected["median_tps"] = json!(900.0);
     rejected["latest_quality"] = json!("unsafe quality text");
+    let mut task = row(
+        "gemini_web",
+        GEMINI_STREAM,
+        "carbon",
+        STAMP + 2,
+        Some(800.0),
+    );
+    task["mode"] = json!("task");
+    let unknown = row(
+        "gemini_web",
+        GEMINI_STREAM,
+        "private-unknown-model",
+        STAMP + 3,
+        Some(700.0),
+    );
     let response = app.read(|tx| {
         view(
             &app,
             tx,
             &json!({"summary": [
-                rejected, row("gemini_web", "gemini_cdp_stream", "4_neon", STAMP + 1, Some(900.0))
+                rejected, row("gemini_web", "gemini_cdp_stream", "4_neon", STAMP + 1, Some(900.0)),
+                task, unknown,
             ]}),
         )
     })?;
-    let sample = &response["providers"]["gemini_web"]["sample"];
-    assert_eq!(sample["n"], 0);
-    assert_eq!(sample["rejected"], 1);
-    assert!(sample["latest_quality"].is_null());
-    assert!(response["providers"]["gemini_web"]["v_cloud"].is_null());
-    assert!(response["providers"]["gemini_web"]["fixed_work"].is_null());
+    let gemini = &response["providers"]["gemini_web"];
+    let chat = gemini["chat_samples"].as_array().unwrap();
+    assert_eq!(chat.len(), 2);
+    assert_eq!(chat[0]["model"], "carbon");
+    assert_eq!(chat[0]["n"], 0);
+    assert_eq!(chat[0]["rejected"], 1);
+    assert!(chat[0]["median_tps"].is_null());
+    near(&chat[1]["median_tps"], 900.0);
+    assert!(gemini["v_cloud"].is_null());
+    assert!(gemini["fixed_work"].is_null());
     assert_eq!(
-        response["providers"]["gemini_web"]["scenario_status"]["fixed_work"],
+        gemini["scenario_status"]["fixed_work"],
         "missing_cloud_sample"
     );
+    let serialized = response.to_string();
+    for private in [
+        "PRIVATE_OWNER_SENTINEL",
+        "unsafe quality text",
+        "private-unknown-model",
+    ] {
+        assert!(!serialized.contains(private));
+    }
     Ok(())
+}
+
+#[test]
+fn gemini_default_model_resolves_new_and_legacy_names_without_renaming_hydrogen() {
+    for (requested, expected) in [
+        ("4_carbon", Some("carbon")),
+        ("4_neon", Some("neon")),
+        ("Helium", Some("helium")),
+        ("A Shared Alias", Some("neon")),
+        ("4 Hydrogen", None),
+    ] {
+        let config = json!({
+            "gemini_defaults": {"model": requested},
+            "model_aliases": {"gemini_web": {"a_shared-alias": "4_neon", "4_hydrogen": "helium"}},
+        });
+        let selected = sample::select(&config, "gemini_web", &json!({}));
+        assert_eq!(selected.model, expected);
+        assert!(selected.group.is_none() && selected.loaded_group.is_none());
+    }
 }
 
 #[test]
@@ -290,33 +348,29 @@ fn dot_displays_the_current_quality_codes_and_does_not_use_a_crossing_interval()
 #[test]
 fn loaded_speed_is_visible_without_replacing_idle_calibration() -> Result<()> {
     let (_temp, app) = crate::test_app()?;
-    save(&app, &calibration_profile())?;
-    app.write(|tx| add_usage(tx, "gemini-work", "gemini_web", "completed", Some(20.0)))?;
+    let mut profile = calibration_profile();
+    profile["provider_defaults"]["dot"]["local_speed_baseline_tps"] = json!(115.0);
+    save(&app, &profile)?;
+    app.write(|tx| add_usage(tx, "dot-work", "dot", "completed", Some(20.0)))?;
     let mut loaded = row(
-        "gemini_web",
-        "gemini_cdp_stream",
-        "4_carbon",
+        "dot",
+        "dot_result_long",
+        "GPT-6.3 Astra",
         STAMP + 1,
         Some(46.0),
     );
     loaded["concurrent_tasks"] = json!(2);
-    let mut rejected_idle = row(
-        "gemini_web",
-        "gemini_cdp_stream",
-        "4_carbon",
-        STAMP + 2,
-        None,
-    );
+    let mut rejected_idle = row("dot", "dot_result_long", "GPT-6.3 Astra", STAMP + 2, None);
     rejected_idle["concurrent_tasks"] = json!(0);
     let with = |summary: Value| app.read(|tx| view(&app, tx, &json!({"summary":summary})));
     let loaded_only = with(json!([loaded, rejected_idle]))?;
-    let service = &loaded_only["providers"]["gemini_web"];
+    let service = &loaded_only["providers"]["dot"];
     near(&service["loaded_sample"]["median_tps"], 46.0);
     assert_eq!(service["loaded_sample"]["concurrent_tasks"], 2);
     assert_eq!(service["sample"]["latest_quality"], "bursty");
     assert!(service["v_cloud"].is_null());
     assert!(service["speed_ratio"].is_null());
-    near(&service["unscaled"]["output_est"], 440.0);
+    near(&service["unscaled"]["output_est"], 370.0);
     for scenario in ["fixed_work", "proportional"] {
         assert_eq!(service["scenario_status"][scenario], "loaded_only");
         assert!(service[scenario].is_null());
@@ -324,21 +378,21 @@ fn loaded_speed_is_visible_without_replacing_idle_calibration() -> Result<()> {
     }
 
     let idle = row(
-        "gemini_web",
-        "gemini_cdp_stream",
-        "4_carbon",
+        "dot",
+        "dot_result_long",
+        "GPT-6.3 Astra",
         STAMP,
         Some(115.0),
     );
     let both = with(json!([loaded, rejected_idle, idle]))?;
-    let service = &both["providers"]["gemini_web"];
+    let service = &both["providers"]["dot"];
     assert!(service["sample"].get("concurrent_tasks").is_none());
     near(&service["v_cloud"], 115.0);
     near(&service["speed_ratio"], 1.0);
     near(&service["loaded_sample"]["median_tps"], 46.0);
     for scenario in ["fixed_work", "proportional"] {
         assert_eq!(service["scenario_status"][scenario], "ok");
-        near(&service[scenario]["output_est"], 440.0);
+        near(&service[scenario]["output_est"], 370.0);
     }
     Ok(())
 }
@@ -388,7 +442,26 @@ fn full_board_includes_unfiltered_calibration_even_when_the_profile_is_missing()
                 "model_reported":true,"sample_quality":"ok","marginal_tps":65.0,
             }),
             STAMP,
-        )
+        )?;
+        for (id, model, load, observed, rate) in [
+            ("smp_chat_known", "carbon", Some(2), Some("high"), 65.0),
+            ("smp_chat_unknown", "4_carbon", Some(2), None, 25.0),
+            ("smp_chat_legacy", "4_hydrogen", None, None, 10.0),
+        ] {
+            let mut source = json!({"sample_id":id,"sample_kind":GEMINI_STREAM});
+            if let Some(load) = load {
+                source["concurrent_tasks"] = json!(load);
+            }
+            let mut record = json!({
+                "provider":"gemini_web","model":model,"outcome":"completed",
+                "sample_quality":"ok","steady_est_tps":rate,
+            });
+            if let Some(observed) = observed {
+                record["observed_effort"] = json!(observed);
+            }
+            crate::sampling::records::insert(tx, &source, record, STAMP)?;
+        }
+        Ok(())
     })?;
     let full = crate::local::dashboard::snapshot(&app, "day", 0, "gemini_web", false)?;
     assert_eq!(full["history"]["total"], 0);
@@ -400,6 +473,24 @@ fn full_board_includes_unfiltered_calibration_even_when_the_profile_is_missing()
     assert_eq!(dot["loaded_sample"]["concurrent_tasks"], 1);
     assert_eq!(dot["scenario_status"]["proportional"], "loaded_only");
     assert!(dot["v_cloud"].is_null());
+    let gemini = &full["calibration"]["providers"]["gemini_web"];
+    let chat = gemini["chat_samples"].as_array().unwrap();
+    assert_eq!(chat.len(), 3);
+    for (model, effort, load, speed) in [
+        ("carbon", "high", Some(2), 65.0),
+        ("carbon", "unknown", Some(2), 25.0),
+        ("4_hydrogen", "unknown", None, 10.0),
+    ] {
+        let row = chat
+            .iter()
+            .find(|row| row["model"] == model && row["effort"] == effort)
+            .unwrap();
+        assert_eq!(row["mode"], "chat");
+        assert_eq!(row["concurrent_tasks"].as_u64(), load);
+        near(&row["median_tps"], speed);
+    }
+    assert!(gemini["v_cloud"].is_null());
+    assert!(gemini["speed_ratio"].is_null());
     let live = crate::local::dashboard::snapshot(&app, "day", 0, "gemini_web", true)?;
     assert!(live.get("calibration").is_none());
     Ok(())

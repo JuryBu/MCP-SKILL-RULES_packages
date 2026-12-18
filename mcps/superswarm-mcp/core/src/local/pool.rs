@@ -1,13 +1,13 @@
 use super::{DEFAULT_BYTES, excerpt, size};
 use crate::runner::{MAX_ACTIVE_PER_SLOT, early_close_verified};
-use crate::{App, Tx, ident, now, phase, sha};
+use crate::{App, Tx, gemini, ident, now, phase, sha};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use url::{Host, Url};
 
 pub(super) const PROVIDERS: [&str; 2] = ["dot", "gemini_web"];
-pub(super) const GEMINI_MODELS: [&str; 3] = ["4_hydrogen", "4_neon", "4_carbon"];
+pub(super) const GEMINI_MODELS: [&str; 3] = gemini::MODELS;
 pub(super) const DOT_EFFORTS: [&str; 7] = [
     "low",
     "medium",
@@ -70,6 +70,11 @@ struct Runner {
 }
 
 impl Runner {
+    fn supports(&self, model: &str, effort: Option<&str>) -> bool {
+        gemini::wire_model(model, self.state["gemini_v2_models"] == true).is_some()
+            && (effort.is_none() || self.state["gemini_chat_effort"] == true)
+    }
+
     fn serves(&self, slot_id: &str) -> bool {
         self.online
             && self.device["slots"]
@@ -315,7 +320,9 @@ fn model_ids(config: &Value, provider: &str) -> BTreeSet<String> {
     if let Some(map) = catalog.as_object() {
         models.extend(map.keys().filter(|id| valid_model(id)).cloned());
     }
-    if let Some(map) = config["model_aliases"][provider].as_object() {
+    if provider != "gemini_web"
+        && let Some(map) = config["model_aliases"][provider].as_object()
+    {
         models.extend(
             map.values()
                 .filter_map(Value::as_str)
@@ -365,15 +372,33 @@ fn matches_alias(aliases: &Value, requested: &str) -> bool {
         .any(|alias| normalized(alias) == requested)
 }
 
+pub(crate) fn gemini_target(config: &Value, requested: &str) -> Result<Option<&'static str>> {
+    if gemini::retired(requested) {
+        bail!("MODEL_UNAVAILABLE {}", gemini::RETIRED_HINT);
+    }
+    if let Some(model) = gemini::resolve(requested) {
+        return Ok(Some(model));
+    }
+    let Some(target) = alias(config, "gemini_web", requested) else {
+        return Ok(None);
+    };
+    if gemini::retired(&target) {
+        bail!("MODEL_UNAVAILABLE {}", gemini::RETIRED_HINT);
+    }
+    gemini::resolve(&target)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))
+}
+
 fn model_allowed(account: &Value, model: &str) -> bool {
+    if account["provider"] == "gemini_web" {
+        return gemini::allowed(account, model);
+    }
     account["models"].as_array().is_none_or(|models| {
-        models.iter().filter_map(Value::as_str).any(|entry| {
-            if account["provider"] == "gemini_web" {
-                normalized(entry) == normalized(model)
-            } else {
-                entry.trim().eq_ignore_ascii_case(model)
-            }
-        })
+        models
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|entry| entry.trim().eq_ignore_ascii_case(model))
     })
 }
 
@@ -468,10 +493,14 @@ impl<'config> Pool<'config> {
         provider: &str,
         requested: &str,
         slot: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<(Value, String)> {
-        let model = self
-            .resolve(provider, requested)
-            .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?;
+        let model = if provider == "gemini_web" {
+            self.gemini_choice(requested)?.1
+        } else {
+            self.resolve(provider, requested)
+        }
+        .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?;
         if provider == "dot"
             && model != "GPT-6.3 Astra"
             && self.config["dot_defaults"]["model"] != model
@@ -502,14 +531,19 @@ impl<'config> Pool<'config> {
             }
             let count = held.map_or(0, |load| load.tasks);
             if gemini
-                && (!self.runners.iter().any(|runner| {
-                    runner.ready(id)
-                        && runner.active_pages() == 0
-                        && runner.state["admit_new_dispatch"] == true
-                        && runner.state["avail_ram_mb"].as_u64().unwrap_or_default()
-                            >= crate::runner::SAMPLE_RAM_MB
-                        && slot_state(&runner.state["slots"], id) == Some("ready")
-                }) || !crate::runner::sample_slot_available(tx, id, count, self.time)?)
+                && (!account["models"].is_array()
+                    || !self.runners.iter().any(|runner| {
+                        runner.ready(id)
+                            && runner.supports(&model, effort)
+                            && runner.active_pages() == 0
+                            && runner.state["admit_new_dispatch"] == true
+                            && runner.state["avail_ram_mb"].as_u64().unwrap_or_default()
+                                >= crate::runner::SAMPLE_RAM_MB
+                            && slot_state(&runner.state["slots"], id) == Some("ready")
+                    })
+                    || !crate::runner::sample_slot_available(
+                        tx, id, count, self.time, &model, effort,
+                    )?)
             {
                 continue;
             }
@@ -522,12 +556,12 @@ impl<'config> Pool<'config> {
         let candidates = [(provider, model.clone())];
         if !self.accounts.is_empty()
             && !loaded.is_empty()
-            && let Ok(account) = self.choose(&candidates, 1)
+            && let Ok(account) = self.choose(&candidates, 1, effort)
         {
             return Ok((account, model));
         }
         self.accounts.extend(loaded);
-        let account = self.choose(&candidates, 1)?;
+        let account = self.choose(&candidates, 1, effort)?;
         Ok((account, model))
     }
 
@@ -552,9 +586,8 @@ impl<'config> Pool<'config> {
                     (configured.is_empty()
                         || configured
                             .iter()
-                            .any(|known| normalized(known) == normalized(model)))
-                        && (present.is_empty()
-                            || present.iter().any(|account| model_allowed(account, model)))
+                            .any(|known| gemini::resolve(known) == Some(*model)))
+                        && present.iter().any(|account| model_allowed(account, model))
                 })
                 .map(str::to_owned)
                 .collect();
@@ -583,11 +616,21 @@ impl<'config> Pool<'config> {
         Ok(effort)
     }
 
+    pub(super) fn gemini_choice(&self, requested: &str) -> Result<(bool, Option<String>)> {
+        let Some(model) = gemini_target(self.config, requested)? else {
+            return Ok((false, None));
+        };
+        Ok((true, self.catalog("gemini_web").take(model)))
+    }
+
     pub(super) fn resolve(&self, provider: &str, requested: &str) -> Option<String> {
+        if provider == "gemini_web" {
+            return self.gemini_choice(requested).ok()?.1;
+        }
         let mapped = alias(self.config, provider, requested);
         let target = mapped.as_deref().unwrap_or(requested).trim();
-        let key = normalized(target);
         let mut catalog = self.catalog(provider);
+        let key = normalized(target);
         if provider == "dot" {
             catalog.extend(
                 self.accounts
@@ -605,11 +648,7 @@ impl<'config> Pool<'config> {
         {
             return Some(model.clone());
         }
-        let mut matching = catalog.iter().filter(|model| {
-            let canonical = normalized(model);
-            canonical == key
-                || (provider == "gemini_web" && canonical.strip_prefix('4') == Some(key.as_str()))
-        });
+        let mut matching = catalog.iter().filter(|model| normalized(model) == key);
         if let Some(model) = matching.next() {
             return matching.next().is_none().then(|| model.clone());
         }
@@ -635,7 +674,12 @@ impl<'config> Pool<'config> {
             && self.held.get(slot).is_some_and(|held| held.unknown > 0)
     }
 
-    pub(super) fn fitting_slots(&self, candidates: &[(&str, String)], units: u64) -> usize {
+    pub(super) fn fitting_slots(
+        &self,
+        candidates: &[(&str, String)],
+        units: u64,
+        effort: Option<&str>,
+    ) -> usize {
         self.accounts
             .iter()
             .filter(|account| {
@@ -651,33 +695,47 @@ impl<'config> Pool<'config> {
                     && !self.awaiting_reconciliation(account, slot)
                     && used.saturating_add(units) <= caps(account, self.config).1
                     && account["cooldown_until"].as_u64().unwrap_or_default() <= self.time
-                    && candidates
-                        .iter()
-                        .any(|(choice, model)| *choice == provider && model_allowed(account, model))
-                    && (provider != "gemini_web"
-                        || self.runners.iter().any(|runner| runner.ready(slot)))
+                    && candidates.iter().any(|(choice, model)| {
+                        *choice == provider
+                            && model_allowed(account, model)
+                            && (provider != "gemini_web"
+                                || self.runners.iter().any(|runner| {
+                                    runner.ready(slot) && runner.supports(model, effort)
+                                }))
+                    })
             })
             .count()
     }
 
-    pub(super) fn retain_ready_destinations(&mut self, tx: &Tx<'_>) {
-        self.accounts.retain(|account| {
-            account["provider"] == "gemini_web"
-                && account["principal_id"].as_str().is_some_and(|slot| {
-                    self.runners.iter().any(|runner| {
-                        runner.ready(slot)
-                            && runner.state["admit_new_dispatch"] == true
-                            && slot_state(&runner.state["slots"], slot) == Some("ready")
-                            && runner.state["max_browser_pages"]
-                                .as_u64()
-                                .is_some_and(|limit| runner.active_pages() < limit)
-                            && crate::runner::can_accept_queue_move(tx, slot, &runner.id)
-                    })
-                })
-        });
+    pub(super) fn restrict_routes(&mut self, tx: &Tx<'_>, immediate: bool) {
+        for runner in &mut self.runners {
+            if !runner.online {
+                continue;
+            }
+            let active_pages = runner.active_pages();
+            if let Some(slots) = runner.device["slots"].as_array_mut() {
+                slots.retain(|entry| {
+                    let Some(slot) = entry.as_str() else {
+                        return false;
+                    };
+                    crate::runner::can_queue(tx, slot, &runner.id, immediate, self.time)
+                        && (!immediate
+                            || (runner.state["admit_new_dispatch"] == true
+                                && slot_state(&runner.state["slots"], slot) == Some("ready")
+                                && runner.state["max_browser_pages"]
+                                    .as_u64()
+                                    .is_some_and(|limit| active_pages < limit)))
+                });
+            }
+        }
     }
 
-    pub(super) fn choose(&self, candidates: &[(&str, String)], units: u64) -> Result<Value> {
+    pub(super) fn choose(
+        &self,
+        candidates: &[(&str, String)],
+        units: u64,
+        effort: Option<&str>,
+    ) -> Result<Value> {
         let mut choices = Vec::new();
         let mut cooldown = None::<u64>;
         let mut hot = false;
@@ -722,7 +780,11 @@ impl<'config> Pool<'config> {
                     offline = true;
                     continue;
                 }
-                if !self.runners.iter().any(|runner| runner.ready(slot)) {
+                if !self
+                    .runners
+                    .iter()
+                    .any(|runner| runner.ready(slot) && runner.supports(model, effort))
+                {
                     hot = true;
                     continue;
                 }
@@ -912,6 +974,9 @@ pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Res
             stats["model_count"] = json!(models.len());
             stats["modes"] = json!(if provider == "gemini_web" { &GEMINI_MODES[..] } else { &[] });
             stats["efforts"] = json!(if provider == "dot" { &DOT_LEGACY_EFFORTS[..] } else { &[] });
+            if provider == "gemini_web" {
+                stats["mode_efforts"] = json!({"chat": gemini::EFFORTS, "task": []});
+            }
             if provider == "dot" {
                 stats["model_efforts"] = json!({
                     "gpt-6.2-astra": DOT_62_EFFORTS,

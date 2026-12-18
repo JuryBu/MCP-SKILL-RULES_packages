@@ -124,6 +124,8 @@ fn verified_runtime(record: &Value) -> Value {
 fn runtime_comparison(task: &Value, verified: &Value) -> (Option<bool>, Map<String, Value>) {
     let comparison = json!({
         "requested_runtime": task["requested_runtime"], "verified_runtime": verified,
+        "verification_source": task["verification_source"],
+        "verification_field_sources": task["verification_field_sources"],
         "model": task["model"], "mode": task["mode"], "effort": task["effort"],
         "subagent_count": task["subagent_count"], "provider": task["provider"],
         "gemini_parallelism": task["gemini_parallelism"],
@@ -170,6 +172,12 @@ pub(super) fn task_error(task: &Value) -> Value {
                 ("ACCOUNT_COOLDOWN", "任务因账号限额结束。")
             }
             ("failed", Some("ARTIFACT_CONFLICT")) => ("ARTIFACT_CONFLICT", "产物核对失败。"),
+            ("failed", Some("MODEL_UNAVAILABLE"))
+                if task["provider"] == "gemini_web"
+                    && task["model"].as_str().is_some_and(crate::gemini::retired) =>
+            {
+                ("MODEL_UNAVAILABLE", crate::gemini::RETIRED_HINT)
+            }
             ("failed", _) => ("TASK_FAILED", "执行失败。"),
             _ => return Value::Null,
         }

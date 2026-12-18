@@ -10,12 +10,12 @@ fn dom_usage_keeps_observed_fields_separate_from_requested_fields() -> Result<()
     });
     assert!(record_observed(
         &mut task,
-        &json!({"model": "4_neon", "mode": "task", "subagent_count": 5, "effort": "max"})
+        &json!({"model": "4_neon", "mode": "task", "subagent_count": 5, "effort": "high"})
     ));
     let usage = app.write(|tx| record(tx, &task, "dom_usage", 1, "dom_usage_event", 0, None))?;
     assert_eq!(
         usage["verified_runtime"],
-        json!({"model": "4_neon", "mode": "task"})
+        json!({"model": "neon", "mode": "task"})
     );
     assert_eq!(usage["requested_runtime"]["subagent_count"], 1);
     assert_eq!(usage["verification_source"], "runner_dom_verified");

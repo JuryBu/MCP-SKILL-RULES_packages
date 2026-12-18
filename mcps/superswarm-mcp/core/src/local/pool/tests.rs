@@ -145,6 +145,151 @@ async fn window_runner_post(
 }
 
 #[tokio::test]
+async fn a_gemini_alias_does_not_fall_through_to_a_wildcard_dot_slot() -> Result<()> {
+    let (_directory, mut app) = test_app()?;
+    Arc::make_mut(&mut app.config)["model_aliases"] = json!({"gemini_web":{"quick":"4_carbon"}});
+    add_account(&app, GEMINI_SLOT, Some(1)).await?;
+    runner_state(&app, WINDOW_RUNNER, "training", &[GEMINI_SLOT], 5000, 0)?;
+    app.write(|tx| {
+        let key = format!("runner:{WINDOW_RUNNER}");
+        let mut state = tx.require(&key)?;
+        state["gemini_chat_effort"] = json!(true);
+        tx.put(&key, &state)?;
+        let slot_key = format!("acct:{GEMINI_SLOT}");
+        let mut account = tx.require(&slot_key)?;
+        account["models"] = json!(["4_carbon", "neon", "helium"]);
+        tx.put(&slot_key, &account)?;
+        tx.put(
+            "acct:wildcard",
+            &json!({
+                "provider":"dot","principal_id":"wildcard","queue":"wildcard",
+                "enabled":true,"scopes":["work"],"soft_cap":1,"hard_cap":1
+            }),
+        )
+    })?;
+    let state = call(&app, "pool_status", &json!({})).await?;
+    assert_eq!(
+        state["providers"]["gemini_web"]["models"],
+        json!(["carbon", "helium", "neon"])
+    );
+    let mut args = json!({"provider":"auto","model":"quick","effort":"high","prompt":"检查"});
+    error_code(
+        call(&app, "swarm_spawn", &args).await,
+        "EFFORT_UNSUPPORTED_FOR_PROVIDER",
+    );
+    assert!(app.read(|tx| tx.scan("task:"))?.is_empty());
+    Arc::make_mut(&mut app.config)["gemini_defaults"] = json!({"mode":"chat"});
+    args["workers"] = json!([{}]);
+    let result = call(&app, "swarm_spawn", &args).await?;
+    assert_eq!(result["tasks"][0]["provider"], "gemini_web");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_admission_requires_allowlist_and_registered_capabilities() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_account(&app, GEMINI_SLOT, Some(1)).await?;
+    runner_state(&app, WINDOW_RUNNER, "training", &[GEMINI_SLOT], 4096, 0)?;
+    let account_key = format!("acct:{GEMINI_SLOT}");
+    let runner_key = format!("runner:{WINDOW_RUNNER}");
+    let set_capabilities = |models: bool, effort: bool| {
+        app.write(|tx| {
+            let mut runner = tx.require(&runner_key)?;
+            runner["gemini_v2_models"] = json!(models);
+            runner["gemini_chat_effort"] = json!(effort);
+            tx.put(&runner_key, &runner)
+        })
+    };
+    let helium = json!({"provider": "gemini_web", "model": "helium", "mode": "task",
+        "prompt": "返回测试结果"});
+    let explicit_chat = json!({"provider": "gemini_web", "model": "carbon", "mode": "chat",
+        "effort": "medium", "prompt": "返回测试结果"});
+    let helium_candidate = [("gemini_web", "helium".to_owned())];
+    let carbon_candidate = [("gemini_web", "carbon".to_owned())];
+
+    set_capabilities(true, true)?;
+    let legacy_models = json!(["4_hydrogen", "4_neon", "4_carbon"]);
+    for models in [Some(&legacy_models), None] {
+        app.write(|tx| {
+            let mut account = tx.require(&account_key)?;
+            if let Some(models) = models {
+                account["models"] = models.clone();
+            } else {
+                account.as_object_mut().unwrap().remove("models");
+            }
+            tx.put(&account_key, &account)
+        })?;
+        let status = call(&app, "pool_status", &json!({})).await?;
+        assert_eq!(
+            status["providers"]["gemini_web"]["models"],
+            json!(["carbon", "neon"])
+        );
+        error_code(
+            call(&app, "swarm_spawn", &helium).await,
+            "MODEL_UNAVAILABLE",
+        );
+        let saved = app.read(|tx| tx.require(&account_key))?;
+        assert_eq!(saved.get("models"), models);
+    }
+
+    call(
+        &app,
+        "pool_manage",
+        &json!({"action": "set_account_models", "principal_id": GEMINI_SLOT,
+            "models": ["helium", "neon", "carbon"]}),
+    )
+    .await?;
+    set_capabilities(false, false)?;
+    app.read(|tx| {
+        let pool = Pool::load(&app, tx)?;
+        assert_eq!(pool.fitting_slots(&helium_candidate, 1, None), 0);
+        assert_eq!(pool.fitting_slots(&carbon_candidate, 1, Some("medium")), 0);
+        assert_eq!(pool.fitting_slots(&carbon_candidate, 1, None), 1);
+        Ok(())
+    })?;
+    error_code(call(&app, "swarm_spawn", &helium).await, "NO_FREE_SLOTS");
+    error_code(
+        call(&app, "swarm_spawn", &explicit_chat).await,
+        "NO_FREE_SLOTS",
+    );
+    assert!(app.read(|tx| tx.scan("task:"))?.is_empty());
+
+    set_capabilities(true, true)?;
+    app.read(|tx| {
+        let pool = Pool::load(&app, tx)?;
+        assert_eq!(pool.fitting_slots(&helium_candidate, 1, None), 1);
+        assert_eq!(pool.fitting_slots(&carbon_candidate, 1, Some("medium")), 1);
+        Ok(())
+    })?;
+    let mut invalid_helium = helium.clone();
+    invalid_helium["model"] = json!("4_helium");
+    error_code(
+        call(&app, "swarm_spawn", &invalid_helium).await,
+        "MODEL_UNAVAILABLE",
+    );
+    let receipt = call(&app, "swarm_spawn", &helium).await?;
+    let id = text(&receipt, "task_id")?;
+    let saved = app.read(|tx| tx.require(&format!("task:{id}")))?;
+    assert_eq!(saved["slot_id"], GEMINI_SLOT);
+    assert_eq!(saved["model"], "helium");
+    assert_eq!(saved["requested_runtime"]["model"], "helium");
+    assert_eq!(saved["assigned_seq"], 1);
+    let status = call(&app, "pool_status", &json!({})).await?;
+    let provider = &status["providers"]["gemini_web"];
+    assert_eq!(provider["models"], json!(["carbon", "helium", "neon"]));
+    assert_eq!(provider["efforts"], json!([]));
+    assert_eq!(
+        provider["mode_efforts"],
+        json!({"chat": ["low", "medium", "high"], "task": []})
+    );
+    let account = app.read(|tx| tx.require(&account_key))?;
+    assert_eq!(account["scopes"], json!(["work"]));
+    assert_eq!(account["soft_cap"], 1);
+    assert_eq!(account["hard_cap"], 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn gemini_full_window_queues_batches_without_relaxing_pull_limit() -> Result<()> {
     let (_directory, mut app) = test_app()?;
     Arc::make_mut(&mut app.config)["early_close_verified"] = json!(true);
@@ -235,6 +380,9 @@ async fn gemini_full_window_queues_batches_without_relaxing_pull_limit() -> Resu
     let task_id = text(&response["lease"], "task_id")?;
     let leased = app.read(|tx| tx.require(&format!("task:{task_id}")))?;
     assert_eq!(leased["internal_phase"], "lease_reserved");
+    assert_eq!(leased["model"], "carbon");
+    assert_eq!(response["lease"]["model"], "4_carbon");
+    assert!(response["lease"].get("effort").is_none());
     Ok(())
 }
 
@@ -280,9 +428,9 @@ async fn gemini_send_pending_blocks_only_its_slot_until_reconciled() -> Result<(
     assert_eq!(queued["slot_id"], GEMINI_SLOT);
     assert_eq!(queued["internal_phase"], "queued");
 
-    let candidates = [("gemini_web", "4_carbon".to_owned())];
+    let candidates = [("gemini_web", "carbon".to_owned())];
     app.read(|tx| {
-        assert_eq!(Pool::load(&app, tx)?.fitting_slots(&candidates, 1), 1);
+        assert_eq!(Pool::load(&app, tx)?.fitting_slots(&candidates, 1, None), 1);
         Ok(())
     })?;
     let status = call(&app, "pool_status", &json!({"include_slots": true})).await?;
@@ -313,7 +461,7 @@ async fn gemini_send_pending_blocks_only_its_slot_until_reconciled() -> Result<(
     );
     assert_eq!(app.read(|tx| tx.active_tasks())?, before_rejected);
     app.read(|tx| {
-        assert_eq!(Pool::load(&app, tx)?.fitting_slots(&candidates, 1), 0);
+        assert_eq!(Pool::load(&app, tx)?.fitting_slots(&candidates, 1, None), 0);
         Ok(())
     })?;
     let full = call(&app, "pool_status", &json!({})).await?;
@@ -368,7 +516,7 @@ async fn dot_send_pending_keeps_unit_accounting_without_blocking_the_slot() -> R
     assert_eq!(status["providers"]["dot"]["hard_free"], 1);
     let candidates = [("dot", "fixture-dot".to_owned())];
     app.read(|tx| {
-        assert_eq!(Pool::load(&app, tx)?.fitting_slots(&candidates, 1), 1);
+        assert_eq!(Pool::load(&app, tx)?.fitting_slots(&candidates, 1, None), 1);
         Ok(())
     })?;
     error_code(call(&app, "swarm_spawn", &request).await, "NO_FREE_SLOTS");
@@ -622,10 +770,11 @@ async fn gemini_without_verified_early_close_keeps_single_seat_and_safe_runner_f
     let fallback = app.read(|tx| {
         Pool::load(&app, tx)?.choose(
             &[
-                ("gemini_web", "4_carbon".to_owned()),
+                ("gemini_web", "carbon".to_owned()),
                 ("dot", "fixture-dot".to_owned()),
             ],
             1,
+            None,
         )
     })?;
     assert_eq!(fallback["principal_id"], "dot-fallback");

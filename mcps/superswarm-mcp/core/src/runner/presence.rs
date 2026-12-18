@@ -127,17 +127,26 @@ impl Slot {
         limit: usize,
         at: u64,
     ) -> Result<bool> {
+        Ok(self.can_queue(tx, slot_id, &runner.runner_id, at)?
+            && self.holds.len() < limit
+            && !self.page_busy())
+    }
+
+    pub fn can_queue(
+        &mut self,
+        tx: &Tx<'_>,
+        slot_id: &str,
+        runner_id: &str,
+        at: u64,
+    ) -> Result<bool> {
         self.reap_disconnected(tx, slot_id, at)?;
-        if self.holds.len() >= limit
-            || self.page_busy()
-            || (!self.holds.is_empty() && !self.owned_by(&runner.runner_id))
-        {
+        if !self.holds.is_empty() && !self.owned_by(runner_id) {
             return Ok(false);
         }
         let Some(previous_id) = self.active_owner_runner_id.as_deref() else {
             return Ok(true);
         };
-        if previous_id == runner.runner_id {
+        if previous_id == runner_id {
             return Ok(true);
         }
         let Some(previous) = Runner::load(tx, previous_id)? else {
@@ -339,6 +348,8 @@ pub(super) fn register(
     let runner = Runner {
         runner_id: request.runner_id,
         machine_role: request.machine_role,
+        gemini_v2_models: request.capabilities["gemini_v2_models"] == true,
+        gemini_chat_effort: request.capabilities["gemini_chat_effort"] == true,
         session_gen,
         boot_first_session_gen,
         boot_instance_id: request.boot_instance_id,

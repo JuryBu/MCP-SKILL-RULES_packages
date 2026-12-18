@@ -1,10 +1,51 @@
-use crate::{Tx, ident, notice, text};
+use crate::{Tx, gemini, ident, notice, text};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const HISTORY: &str = "speed:history:";
 const WINDOW: usize = 128;
+pub(super) const GEMINI_STREAM: &str = "gemini_cdp_stream";
+
+pub(super) fn gemini_sample_mode(row: &Value) -> &'static str {
+    match row["mode"].as_str() {
+        Some("chat") => "chat",
+        Some("task") => "task",
+        _ if row["mode"].is_null() && row["sample_kind"] == GEMINI_STREAM => "chat",
+        _ => "unknown",
+    }
+}
+
+pub(super) fn gemini_effort_bucket(value: &Value) -> &'static str {
+    value
+        .as_str()
+        .and_then(|observed| {
+            gemini::EFFORTS
+                .into_iter()
+                .find(|effort| *effort == observed)
+        })
+        .unwrap_or("unknown")
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct GeminiGroup {
+    mode: &'static str,
+    effort: &'static str,
+}
+
+impl GeminiGroup {
+    fn read(record: &Value) -> Self {
+        let mode = gemini_sample_mode(record);
+        Self {
+            mode,
+            effort: if mode == "chat" {
+                gemini_effort_bucket(&record["observed_effort"])
+            } else {
+                "unknown"
+            },
+        }
+    }
+}
 
 pub(super) fn insert(tx: &mut Tx<'_>, source: &Value, mut record: Value, at: u64) -> Result<()> {
     let id = text(source, "sample_id")?;
@@ -174,7 +215,7 @@ impl Group {
 }
 
 pub(crate) fn samples(tx: &Tx<'_>, limit: usize) -> Result<Value> {
-    let mut groups = BTreeMap::<(String, String, String, Load), Group>::new();
+    let mut groups = BTreeMap::<(String, String, String, Option<GeminiGroup>, Load), Group>::new();
     let mut records = Vec::new();
     for (_, id) in tx.page(HISTORY, HISTORY, WINDOW)? {
         let Some(id) = id.as_str().filter(|id| ident(id)) else {
@@ -186,10 +227,21 @@ pub(crate) fn samples(tx: &Tx<'_>, limit: usize) -> Result<Value> {
         if record["pair_pending"] != true
             && let Some(load) = Load::read(&record)
         {
+            let provider = text(&record, "provider")?;
+            let raw_model = text(&record, "model")?;
+            let (model, runtime) = if provider == "gemini_web" {
+                (
+                    gemini::historical(raw_model).map_or(raw_model, |known| known),
+                    Some(GeminiGroup::read(&record)),
+                )
+            } else {
+                (raw_model, None)
+            };
             let key = (
-                text(&record, "provider")?.to_owned(),
-                text(&record, "model")?.to_owned(),
+                provider.to_owned(),
+                model.to_owned(),
                 text(&record, "sample_kind")?.to_owned(),
+                runtime,
                 load,
             );
             groups.entry(key).or_default().record(&record, load);
@@ -200,7 +252,14 @@ pub(crate) fn samples(tx: &Tx<'_>, limit: usize) -> Result<Value> {
     }
     let summary = groups
         .into_iter()
-        .map(|((provider, model, kind, load), group)| group.summary(&provider, &model, &kind, load))
+        .map(|((provider, model, kind, runtime, load), group)| {
+            let mut summary = group.summary(&provider, &model, &kind, load);
+            if let Some(runtime) = runtime {
+                summary["mode"] = json!(runtime.mode);
+                summary["effort"] = json!(runtime.effort);
+            }
+            summary
+        })
         .collect::<Vec<_>>();
     Ok(json!({"ok":true,"records":records,"summary":summary,"summary_window":WINDOW}))
 }
@@ -274,6 +333,11 @@ mod tests {
         assert!(records[4].get("concurrent_tasks").is_none());
         let groups = data["summary"].as_array().unwrap();
         assert_eq!(groups.len(), 4);
+        assert!(
+            groups
+                .iter()
+                .all(|group| group.get("mode").is_none() && group.get("effort").is_none())
+        );
         assert!(groups[0].get("concurrent_tasks").is_none());
         assert_eq!(groups[0]["median_tps"], 80.0);
         assert_eq!(groups[1]["quality_flag"], "load_changed");
@@ -283,6 +347,125 @@ mod tests {
         assert_eq!(groups[2]["median_tps"], 50.0);
         assert_eq!(groups[3]["concurrent_tasks"], 2);
         assert_eq!(groups[3]["median_tps"], 20.0);
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_groups_by_observed_effort_and_keeps_raw_history() -> Result<()> {
+        let (_temp, app) = crate::test_app()?;
+        app.write(|tx| {
+            for (index, (id, model, mode, requested, observed, rate)) in [
+                ("smp_legacy", "4_carbon", None, None, None, 10.0),
+                (
+                    "smp_requested",
+                    "carbon",
+                    Some("chat"),
+                    Some("low"),
+                    None,
+                    30.0,
+                ),
+                (
+                    "smp_invalid",
+                    "carbon",
+                    Some("chat"),
+                    None,
+                    Some("HIGH"),
+                    50.0,
+                ),
+                ("smp_low", "carbon", Some("chat"), None, Some("low"), 60.0),
+                (
+                    "smp_medium",
+                    "carbon",
+                    Some("chat"),
+                    Some("low"),
+                    Some("medium"),
+                    70.0,
+                ),
+                (
+                    "smp_high_old",
+                    "4_carbon",
+                    Some("chat"),
+                    Some("high"),
+                    Some("high"),
+                    80.0,
+                ),
+                (
+                    "smp_high_new",
+                    "carbon",
+                    Some("chat"),
+                    None,
+                    Some("high"),
+                    100.0,
+                ),
+                ("smp_neon_old", "4_neon", None, None, None, 30.0),
+                ("smp_neon_new", "neon", Some("chat"), None, None, 50.0),
+                ("smp_hydrogen", "4_hydrogen", None, None, None, 7.0),
+                ("smp_helium", "helium", Some("chat"), None, None, 17.0),
+                (
+                    "smp_task",
+                    "carbon",
+                    Some("task"),
+                    None,
+                    Some("high"),
+                    200.0,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut record = json!({
+                    "provider":"gemini_web", "model":model, "outcome":"completed",
+                    "sample_quality":"ok", "steady_est_tps":rate,
+                });
+                for (field, value) in [
+                    ("mode", mode),
+                    ("requested_effort", requested),
+                    ("observed_effort", observed),
+                ] {
+                    if let Some(value) = value {
+                        record[field] = json!(value);
+                    }
+                }
+                insert(
+                    tx,
+                    &json!({"sample_id":id,"sample_kind":GEMINI_STREAM}),
+                    record,
+                    index as u64 + 1,
+                )?;
+            }
+            Ok(())
+        })?;
+        let data = app.read(|tx| samples(tx, 100))?;
+        let records = data["records"].as_array().unwrap();
+        let raw = |id: &str| records.iter().find(|row| row["sample_id"] == id).unwrap();
+        assert_eq!(raw("smp_legacy")["model"], "4_carbon");
+        assert!(raw("smp_legacy").get("mode").is_none());
+        assert!(raw("smp_legacy").get("observed_effort").is_none());
+        assert_eq!(raw("smp_neon_old")["model"], "4_neon");
+        assert_eq!(raw("smp_hydrogen")["model"], "4_hydrogen");
+        assert_eq!(raw("smp_medium")["requested_effort"], "low");
+        assert_eq!(raw("smp_medium")["observed_effort"], "medium");
+        assert_eq!(raw("smp_invalid")["observed_effort"], "HIGH");
+
+        let groups = data["summary"].as_array().unwrap();
+        assert_eq!(groups.len(), 8);
+        for (model, mode, effort, count, median) in [
+            ("carbon", "chat", "unknown", 3, 30.0),
+            ("carbon", "chat", "low", 1, 60.0),
+            ("carbon", "chat", "medium", 1, 70.0),
+            ("carbon", "chat", "high", 2, 90.0),
+            ("carbon", "task", "unknown", 1, 200.0),
+            ("neon", "chat", "unknown", 2, 40.0),
+            ("4_hydrogen", "chat", "unknown", 1, 7.0),
+            ("helium", "chat", "unknown", 1, 17.0),
+        ] {
+            let group = groups
+                .iter()
+                .find(|row| row["model"] == model && row["mode"] == mode && row["effort"] == effort)
+                .unwrap();
+            assert_eq!(group["n"], count);
+            assert_eq!(group["median_tps"], median);
+        }
         Ok(())
     }
 }

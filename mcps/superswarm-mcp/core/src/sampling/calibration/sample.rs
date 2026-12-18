@@ -15,7 +15,6 @@ const DOT_MODELS: &[&str] = &[
     "gpt-6.2-sol",
     "gpt-6.2-astra",
 ];
-const GEMINI_MODELS: &[&str] = &["4_carbon", "4_neon", "4_hydrogen"];
 const QUALITY: &[&str] = &[
     "ok",
     "bursty",
@@ -131,7 +130,6 @@ fn read_group(provider: &str, row: &Value) -> Option<Group> {
     let sample_kind = match (provider, row["sample_kind"].as_str()) {
         ("dot", Some("dot_progress_diff")) => "dot_progress_diff",
         ("dot", Some("dot_result_long")) => "dot_result_long",
-        ("gemini_web", Some("gemini_cdp_stream")) => "gemini_cdp_stream",
         _ => return None,
     };
     let n = row["n"].as_u64()?;
@@ -174,7 +172,19 @@ fn read_group(provider: &str, row: &Value) -> Option<Group> {
 pub(super) fn select(config: &Value, provider: &str, samples: &Value) -> Selection {
     let (defaults, fallback, models) = match provider {
         "dot" => ("dot_defaults", "GPT-6.3 Astra", DOT_MODELS),
-        "gemini_web" => ("gemini_defaults", "4_carbon", GEMINI_MODELS),
+        "gemini_web" => {
+            let requested = config["gemini_defaults"]["model"]
+                .as_str()
+                .unwrap_or("carbon");
+            return Selection {
+                model: crate::local::pool::gemini_target(config, requested)
+                    .ok()
+                    .flatten(),
+                group: None,
+                loaded_group: None,
+                load_changed: false,
+            };
+        }
         _ => {
             return Selection {
                 model: None,

@@ -7,7 +7,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{App, Tx, ident, lifecycle, now, phase, sampling};
+use crate::{App, Tx, gemini, ident, lifecycle, now, phase, sampling};
 
 use super::{
     Credentials, Device, Http, LeaseReport, Policy, Runner, deadline, lease, presence, reply,
@@ -17,7 +17,7 @@ use super::{
 mod tests;
 mod wire;
 
-use wire::{GeminiModel, Mode, PromptProfile, Report};
+use wire::{Mode, PromptProfile, Report};
 
 const PENDING: &str = "speed:pending";
 pub(crate) const SAMPLE_RAM_MB: u64 = 4608;
@@ -28,7 +28,9 @@ const RATE_LIMIT_SECONDS: u64 = 300;
 pub(super) struct Probe {
     probe_id: String,
     slot_id: String,
-    requested_model: GeminiModel,
+    requested_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_effort: Option<String>,
     mode: Mode,
     prompt_profile: PromptProfile,
     target_tokens: u64,
@@ -82,6 +84,8 @@ impl Probe {
             && pending["sample_id"] == probe.probe_id.as_str()
             && probe_id_valid(&probe.probe_id)
             && ident(&probe.slot_id)
+            && gemini::historical(&probe.requested_model).is_some()
+            && probe.requested_effort.as_deref().is_none_or(gemini::effort)
             && probe.target_tokens > 0
             && probe.max_duration_sec > 0
             && pending["timed_out"] != true
@@ -196,6 +200,8 @@ pub(crate) fn sample_slot_available(
     slot_id: &str,
     count: u64,
     at: u64,
+    model: &str,
+    effort: Option<&str>,
 ) -> Result<bool> {
     let slot = presence::Slot::load(tx, slot_id)?;
     if slot.holds.len() as u64 != count {
@@ -212,6 +218,8 @@ pub(crate) fn sample_slot_available(
     }
     if !runner.admitted(at)
         || runner.drain
+        || gemini::wire_model(model, runner.gemini_v2_models).is_none()
+        || (effort.is_some() && !runner.gemini_chat_effort)
         || !runner
             .slots
             .iter()
@@ -246,9 +254,16 @@ pub(super) fn dispatch(
     {
         return Ok(None);
     }
-    let Some(probe) = Probe::from_pending(&pending, at) else {
+    let Some(mut probe) = Probe::from_pending(&pending, at) else {
         return Ok(None);
     };
+    let Some(wire_model) = gemini::wire_model(&probe.requested_model, runner.gemini_v2_models)
+    else {
+        return Ok(None);
+    };
+    if probe.requested_effort.is_some() && !runner.gemini_chat_effort {
+        return Ok(None);
+    }
     if probe.expires_at.saturating_sub(at)
         < probe
             .max_duration_sec
@@ -268,11 +283,7 @@ pub(super) fn dispatch(
     let Some(account) = presence::account_ready(tx, slot_id, at)? else {
         return Ok(None);
     };
-    if !account["models"].as_array().is_some_and(|models| {
-        models
-            .iter()
-            .any(|model| model == probe.requested_model.as_str())
-    }) {
+    if !account["models"].is_array() || !gemini::allowed(&account, &probe.requested_model) {
         return Ok(None);
     }
     let mut target = presence::Slot::load(tx, slot_id)?;
@@ -334,6 +345,7 @@ pub(super) fn dispatch(
     pending["session_gen"] = json!(runner.session_gen);
     pending["dispatched_at"] = json!(at);
     tx.put(PENDING, &pending)?;
+    probe.requested_model = wire_model.to_owned();
     Ok(Some(probe))
 }
 
@@ -431,6 +443,7 @@ fn apply(tx: &mut Tx<'_>, credentials: &Credentials, request: &Report, at: u64) 
             return Ok(false);
         }
     }
-    sampling::finish_gemini(tx, &pending, &request.metrics(probe.target_tokens), at)?;
+    let metrics = request.metrics(probe.target_tokens, probe.requested_effort.as_deref());
+    sampling::finish_gemini(tx, &pending, &metrics, at)?;
     Ok(true)
 }

@@ -1,13 +1,11 @@
-use super::pool::{
-    DOT_EFFORTS, GEMINI_MODELS, GEMINI_MODES, Pool, valid_model_query, validate_dot_effort,
-};
+use super::pool::{GEMINI_MODES, Pool, valid_model_query, validate_dot_effort};
 use super::{
     MAX_BATCH, excerpt, flag, idempotency, optional_id, optional_text, remember, replay,
     required_id, revise, size, task, task_ids, uint,
 };
 use crate::ledger::ASSIGNMENT_COUNTER;
 use crate::lifecycle::{GEMINI_MAX_SUBAGENTS, GeminiParallelism};
-use crate::{App, Tx, active, ident, now, phase, text, uid};
+use crate::{App, Tx, active, gemini, ident, now, phase, text, uid};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -203,7 +201,7 @@ impl<'arg> SpawnRequest<'arg> {
             text(args, "model")?
         } else if provider == "gemini_web" || mode.is_some() {
             provider = "gemini_web";
-            optional_text(&config["gemini_defaults"], "model", 80)?.unwrap_or("4_carbon")
+            optional_text(&config["gemini_defaults"], "model", 80)?.unwrap_or("carbon")
         } else {
             provider = "dot";
             text(&config["dot_defaults"], "model")?
@@ -212,14 +210,12 @@ impl<'arg> SpawnRequest<'arg> {
             valid_model_query(model),
             "INVALID_ARGUMENT model 格式不合法"
         );
-        let effort = optional_text(args, "effort", 16)?;
-        if provider == "gemini_web" && effort.is_some() {
-            bail!("EFFORT_UNSUPPORTED_FOR_PROVIDER Gemini 网页端不支持独立思考档位");
-        }
         ensure!(
-            effort.is_none_or(|effort| DOT_EFFORTS.contains(&effort)),
-            "INVALID_ARGUMENT effort 不支持"
+            !gemini::retired(model),
+            "MODEL_UNAVAILABLE {}",
+            gemini::RETIRED_HINT
         );
+        let effort = optional_text(args, "effort", 16)?;
         ensure!(
             mode.is_none_or(|mode| GEMINI_MODES.contains(&mode)),
             "INVALID_ARGUMENT mode 不支持"
@@ -287,51 +283,43 @@ impl<'arg> SpawnRequest<'arg> {
         pool: &Pool<'_>,
         gemini_defaults: &'config Value,
     ) -> Result<SpawnCandidates<'config>> {
+        let (explicit_gemini, gemini) = if self.provider == "dot" {
+            (false, None)
+        } else {
+            pool.gemini_choice(self.model)?
+        };
         let dot = pool.resolve("dot", self.model);
-        let gemini = pool.resolve("gemini_web", self.model);
-        let compact: String = self
-            .model
-            .to_ascii_lowercase()
-            .chars()
-            .filter(|character| character.is_ascii_alphanumeric())
-            .collect();
-        let explicit_gemini = GEMINI_MODELS.iter().any(|model| {
-            let native = model.replace('_', "");
-            native == compact || native.strip_prefix('4') == Some(compact.as_str())
-        });
-        let gemini_only = gemini.is_some()
-            && dot.as_ref().is_none_or(|model| {
-                !pool
-                    .accounts
-                    .iter()
-                    .any(|account| account["provider"] == "dot")
-                    && !pool.catalog("dot").contains(model)
-            });
+        let shared_alias = explicit_gemini
+            && gemini::resolve(self.model).is_none()
+            && dot
+                .as_ref()
+                .is_some_and(|name| pool.catalog("dot").contains(name));
         let requires_gemini = self.provider == "gemini_web"
-            || (self.provider == "auto" && (self.mode.is_some() || explicit_gemini || gemini_only));
+            || (self.provider == "auto"
+                && (self.mode.is_some() || (explicit_gemini && !shared_alias)));
         let gemini_mode = if requires_gemini {
-            ensure!(
-                self.effort.is_none(),
-                "EFFORT_UNSUPPORTED_FOR_PROVIDER Gemini 网页端不支持独立思考档位"
-            );
             let mode = self.effective_gemini_mode(gemini_defaults)?;
             if mode == "chat" {
+                ensure!(
+                    self.effort.is_none_or(gemini::effort),
+                    "INVALID_ARGUMENT effort 仅允许 low、medium、high"
+                );
                 ensure!(
                     self.count() == 1,
                     "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER subagent_count 在 Gemini chat 只接受 1"
                 );
             } else {
                 ensure!(
+                    self.effort.is_none(),
+                    "EFFORT_UNSUPPORTED_FOR_PROVIDER 仅 Gemini chat 支持 low、medium、high"
+                );
+                ensure!(
                     self.count() <= GEMINI_MAX_SUBAGENTS,
                     "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER subagent_count 在 Gemini task 不得超过 {GEMINI_MAX_SUBAGENTS}"
                 );
             }
             Some(mode)
-        } else if self.provider == "auto"
-            && gemini.is_some()
-            && self.effort.is_none()
-            && self.count() == 1
-        {
+        } else if shared_alias && self.effort.is_none() && self.count() == 1 {
             self.effective_gemini_mode(gemini_defaults).ok()
         } else {
             None
@@ -428,8 +416,9 @@ pub(crate) fn sample_slot(
     provider: &str,
     requested: &str,
     slot: Option<&str>,
+    effort: Option<&str>,
 ) -> Result<(Value, String)> {
-    Pool::load(app, tx)?.sample_account(tx, provider, requested, slot)
+    Pool::load(app, tx)?.sample_account(tx, provider, requested, slot, effort)
 }
 
 pub(crate) fn sample_task(app: &App, tx: &Tx<'_>, account: &Value, model: &str) -> Result<Value> {
@@ -489,11 +478,12 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
         }
         if !requests.is_empty() {
             let mut pool = Pool::load(app, tx)?;
+            pool.restrict_routes(tx, false);
             let mut pending = Vec::new();
             for (index, request) in &requests {
                 let candidates = request.candidates(&pool, &app.config["gemini_defaults"])?;
                 let seats = request.seat_units(&candidates);
-                let fitting = pool.fitting_slots(&candidates.models, seats);
+                let fitting = pool.fitting_slots(&candidates.models, seats, request.effort);
                 pending.push((
                     *index,
                     request,
@@ -512,7 +502,7 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
                 (*fitting, std::cmp::Reverse(*seats), *index)
             });
             for (index, request, candidates, name, _, seats) in pending {
-                let account = pool.choose(&candidates.models, seats)?;
+                let account = pool.choose(&candidates.models, seats, request.effort)?;
                 let provider = text(&account, "provider")?;
                 let model = candidates
                     .models

@@ -153,7 +153,9 @@ function record(row, expanded) {
   const facts = element("div", null, "facts");
   facts.append(field("任务代号", row.id), field("账号代号",row.account), field("发出时间", date(row.created_at)),
     field("领取时间", date(row.claimed_at)),field("要求模型", row.requested_model),
-    field("要求档位或模式", row.requested_effort || row.requested_mode),field("要求子代理数", number(row.requested_count)), field("实际档位或模式", row.effort || row.mode),
+    field("要求模式与档位", runtimeLabel(row.requested_mode, row.requested_effort, "网页默认")),
+    field("要求子代理数", number(row.requested_count)),
+    field("实际模式与档位", runtimeLabel(row.mode, row.effort)),
     field("实际子代理数", number(row.subagent_count)), field("领取后耗时", duration(row.claimed_ms)),
     field("重试次数", number(row.retries)), field("网关收 / 发（字节）", number(row.bytes_in) + " / " + number(row.bytes_out)),
     field("网关非空消息数", number(row.token_floor)), field("文件字节数", number(row.artifact_bytes)),
@@ -228,7 +230,36 @@ function usageMetric(label, value) {
   return block;
 }
 
-function measuredBlock(provider, data) {
+function runtimeLabel(mode, effort, fallback = "档位未核实") {
+  if (mode === "task") return "任务";
+  if (mode !== "chat") return effort;
+  const levels = {low:"低", medium:"中", high:"高"};
+  return "对话 · " + (levels[effort] || fallback);
+}
+
+function chatSpeeds(block, groups, expanded) {
+  if (!groups.length) {
+    block.append(element("p", "对话模式待取样", "usage-meta"));
+    return;
+  }
+  const ordered = [...groups].sort((left, right) => right.latest_at - left.latest_at);
+  const more = element("details", null, "usage-company");
+  more.open = expanded;
+  more.append(element("summary", "其余 " + (ordered.length - 1) + " 组对话测速"));
+  for (const [index, group] of ordered.entries()) {
+    const line = element("p");
+    const load = group.load_changed ? "负载有变" : group.concurrent_tasks == null ? "负载未知" :
+      group.concurrent_tasks === 0 ? "空载" : "带载（同槽 " + group.concurrent_tasks + " 单并发）";
+    const speed = group.median_tps == null ? "暂无可用速度" : sampleSpeed(group.median_tps);
+    line.append(element("b", speed), " · " + group.model + " · " + runtimeLabel("chat", group.effort));
+    const note = load + " · 通过 " + group.n + " / " + group.total + " · " + date(group.latest_at);
+    (index ? more : block).append(line, element("p", note, "usage-meta"));
+  }
+  if (ordered.length > 1) block.append(more);
+  block.append(element("p", "对话测速按思考等级分组，不用于估算任务模式。", "usage-meta"));
+}
+
+function measuredBlock(provider, data, expanded) {
   const block = element("div", null, "usage-metric");
   const measured = element("p");
   measured.append(element("b", number(data.active_agent_seconds, " 秒")),
@@ -237,6 +268,10 @@ function measuredBlock(provider, data) {
   const loaded = data.loaded_sample;
   const model = data.default_model == null ? "默认型号未识别" : data.default_model;
   block.append(element("strong", services[provider]), measured);
+  if (provider === "gemini_web" && Array.isArray(data.chat_samples)) {
+    chatSpeeds(block, data.chat_samples, expanded);
+    return block;
+  }
   if (data.v_cloud != null || !loaded) {
     const speed = element("p");
     const rate = data.v_cloud == null
@@ -290,6 +325,10 @@ function estimateRow(label, amount, reason, showParts = false) {
 }
 
 function estimateReason(service, scenario) {
+  if (scenario !== "unscaled" && service.chat_samples?.length &&
+      service.scenario_status[scenario] === "missing_cloud_sample") {
+    return "仅有对话测速，不用于任务模式";
+  }
   if (scenario !== "unscaled" && service.n_segments != null && service.v_cloud == null &&
       service.v_local == null && service.scenario_status[scenario] === "missing_cloud_sample") {
     return "待取样 · 缺本机速度基线";
@@ -300,11 +339,12 @@ function estimateReason(service, scenario) {
 function renderUsage(calibration) {
   const [measured, gateway, estimate] = usageIds.map(find);
   const expanded = estimate.querySelector("details")?.open ?? false;
+  const chatExpanded = measured.querySelector("details")?.open ?? false;
   for (const target of [measured, gateway, estimate]) target.replaceChildren();
   if (!calibration) return;
   const providers = Object.keys(services).filter(provider => calibration.providers[provider]);
   for (const provider of providers) {
-    measured.append(measuredBlock(provider, calibration.providers[provider]));
+    measured.append(measuredBlock(provider, calibration.providers[provider], chatExpanded));
   }
   gateway.append(
     usageMetric("网关接收", number(calibration.gateway.bytes_in, " 字节")),

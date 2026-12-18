@@ -1,6 +1,7 @@
+use crate::gemini;
 use crate::lifecycle::{StopReason, verified_value, visible_verification};
 use crate::local::collect::{KnownTotal, UsageMeasures};
-use crate::local::pool::{DOT_EFFORTS, GEMINI_MODELS};
+use crate::local::pool::DOT_EFFORTS;
 use crate::{Tx, sha};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, TimeZone};
@@ -194,37 +195,41 @@ fn keep_key(keys: &mut PageKeys, limit: usize, stamp: u64, key: String) {
 
 fn safe_model<'catalog>(
     provider: &str,
-    raw: &Value,
+    raw: &'catalog Value,
     catalog: &'catalog BTreeSet<String>,
 ) -> Option<&'catalog str> {
     let label = raw.as_str()?;
-    if provider == "dot" {
-        let lower = label.to_ascii_lowercase();
-        if lower.starts_with("sk-")
-            || lower.starts_with("bearer ")
-            || label.trim() != label
-            || label.contains("..")
-        {
-            return None;
-        }
-        if let Some(known) = catalog.iter().find(|id| id.eq_ignore_ascii_case(label)) {
-            return Some(known);
-        }
+    if provider == "gemini_web" {
+        return gemini::historical(label).map(|_| label);
     }
-    let allowed = match provider {
-        "dot" => DOT_MODELS,
-        "gemini_web" => &GEMINI_MODELS,
-        _ => return None,
-    };
-    allowed
+    if provider != "dot" {
+        return None;
+    }
+    let lower = label.to_ascii_lowercase();
+    if lower.starts_with("sk-")
+        || lower.starts_with("bearer ")
+        || label.trim() != label
+        || label.contains("..")
+    {
+        return None;
+    }
+    if let Some(known) = catalog.iter().find(|id| id.eq_ignore_ascii_case(label)) {
+        return Some(known);
+    }
+    DOT_MODELS
         .iter()
         .copied()
         .find(|known| known.eq_ignore_ascii_case(label))
 }
 
-fn safe_effort(raw: &Value) -> Option<&'static str> {
+fn safe_effort(provider: &str, mode: Option<&str>, raw: &Value) -> Option<&'static str> {
     let label = raw.as_str()?;
-    DOT_EFFORTS.into_iter().find(|known| *known == label)
+    let allowed = match provider {
+        "gemini_web" if mode == Some("chat") => &gemini::EFFORTS[..],
+        "gemini_web" => return None,
+        _ => &DOT_EFFORTS[..],
+    };
+    allowed.iter().copied().find(|known| *known == label)
 }
 
 fn safe_quota(raw: &Value) -> Value {
@@ -255,6 +260,9 @@ fn reason(status: &str, task: &Value) -> &'static str {
         if status == "failed" {
             let raw = &task["error"];
             let code = &raw["code"];
+            if code == "MODEL_UNAVAILABLE" && task["model"].as_str().is_some_and(gemini::retired) {
+                return "Hydrogen 已下线";
+            }
             if raw == 429
                 || code == 429
                 || matches!(
@@ -307,6 +315,12 @@ fn row(
         None => requested["subagent_count"].as_u64(),
     };
     let verified_count = verified_value(&record, "subagent_count").as_u64();
+    let requested_mode = requested["mode"]
+        .as_str()
+        .filter(|mode| matches!(*mode, "task" | "chat"));
+    let mode = verified_value(&record, "mode")
+        .as_str()
+        .filter(|mode| matches!(*mode, "task" | "chat"));
     let mut row = json!({
         "id": &sha(task_id)[..10],
         "account": record["slot_id"].as_str().and_then(|slot| aliases.get(slot)),
@@ -316,18 +330,18 @@ fn row(
         "claimed_at": record["claimed_at"].as_u64(),
         "cooldown_until": record["cooldown_until"].as_u64(),
         "requested_count": requested_count,
-        "requested_mode": requested["mode"].as_str().filter(|mode| matches!(*mode, "task" | "chat")),
+        "requested_mode": requested_mode,
         "completed_at": record["completed_at"].as_u64(),
         "duration_ms": record["wall_duration_ms"].as_u64(),
         "claimed_ms": record["claimed_duration_ms"].as_u64(),
         "active_seconds": record["active_agent_seconds"].as_f64(),
         "retries": record["retry_count"].as_u64(),
         "artifact_bytes": record["artifact_total_bytes"].as_u64(),
-        "mode": verified_value(&record, "mode").as_str().filter(|mode| matches!(*mode, "task" | "chat")),
+        "mode": mode,
         "model": safe_model(provider, verified_value(&record, "model"), catalog),
-        "effort": safe_effort(verified_value(&record, "effort")),
+        "effort": safe_effort(provider, mode, verified_value(&record, "effort")),
         "requested_model": safe_model(provider, &requested["model"], catalog),
-        "requested_effort": safe_effort(&requested["effort"]),
+        "requested_effort": safe_effort(provider, requested_mode, &requested["effort"]),
         "subagent_count": verified_count,
         "artifacts": record["artifact_count"].as_u64(),
         "reported_partial": task["partial_artifacts"].as_array().map_or(0, Vec::len),
@@ -376,7 +390,9 @@ pub(super) fn report(
     query.scan(tx, |key, stamp, record| {
         totals.record(record);
         if record["provider"] == "gemini_web" {
-            let model = safe_model("gemini_web", verified_value(record, "model"), catalog);
+            let model = verified_value(record, "model")
+                .as_str()
+                .and_then(gemini::historical);
             gemini_models.entry(model).or_default().record(record);
         }
         min = min.min(stamp);

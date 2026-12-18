@@ -2,29 +2,12 @@ use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use crate::{ident, sampling::estimate};
+use crate::{
+    gemini, ident,
+    sampling::{estimate, gemini_models_match},
+};
 
 use super::{Probe, probe_id_valid};
-
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-pub(super) enum GeminiModel {
-    #[serde(rename = "4_hydrogen")]
-    Hydrogen,
-    #[serde(rename = "4_neon")]
-    Neon,
-    #[serde(rename = "4_carbon")]
-    Carbon,
-}
-
-impl GeminiModel {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Hydrogen => "4_hydrogen",
-            Self::Neon => "4_neon",
-            Self::Carbon => "4_carbon",
-        }
-    }
-}
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -97,9 +80,11 @@ pub(super) struct Report {
     pub(super) session_gen: u64,
     pub(super) probe_id: String,
     pub(super) slot_id: String,
-    requested_model: GeminiModel,
+    requested_model: String,
+    requested_effort: Option<String>,
     #[serde(deserialize_with = "required_nullable")]
-    observed_model: Option<GeminiModel>,
+    observed_model: Option<String>,
+    observed_effort: Option<String>,
     mode: Mode,
     prompt_profile: PromptProfile,
     outcome: Outcome,
@@ -156,6 +141,18 @@ impl Report {
                 && report.observed_at > 0
                 && probe_id_valid(&report.probe_id)
                 && ident(&report.slot_id)
+                && gemini::historical(&report.requested_model).is_some()
+                && report
+                    .observed_model
+                    .as_deref()
+                    .is_none_or(|model| gemini::historical(model).is_some())
+                && report
+                    .requested_effort
+                    .as_deref()
+                    .is_none_or(gemini::effort)
+                && report.observed_effort.as_deref().is_none_or(|effort| {
+                    report.outcome == Outcome::Completed && gemini::effort(effort)
+                })
                 && [report.max_chunk_jump_ratio, report.dup_ngram_ratio]
                     .into_iter()
                     .flatten()
@@ -204,7 +201,11 @@ impl Report {
     pub(super) fn matches_probe(&self, probe: &Probe) -> bool {
         self.probe_id == probe.probe_id
             && self.slot_id == probe.slot_id
-            && self.requested_model == probe.requested_model
+            && gemini_models_match(&self.requested_model, &probe.requested_model)
+            && self
+                .requested_effort
+                .as_deref()
+                .is_none_or(|effort| probe.requested_effort.as_deref() == Some(effort))
             && self.mode == probe.mode
             && self.prompt_profile == probe.prompt_profile
     }
@@ -231,14 +232,17 @@ impl Report {
             || self.t_req_to_think_ms > self.t_req_to_answer_ms
             || self.t_req_to_answer_ms > self.t_total_ms
             || self.t_10_90_ms > self.t_total_ms
-            || self.observed_model != Some(self.requested_model)
+            || !self
+                .observed_model
+                .as_deref()
+                .is_some_and(|observed| gemini_models_match(&self.requested_model, observed))
         {
             return false;
         }
         self.est_tokens == Some(estimate(cjk, ascii, other))
     }
 
-    fn quality(&self, target_tokens: u64) -> Quality {
+    fn quality(&self, target_tokens: u64, requested_effort: Option<&str>) -> Quality {
         if self.outcome == Outcome::Skipped {
             return Quality::Skipped;
         }
@@ -252,7 +256,11 @@ impl Report {
                 Quality::Failed
             };
         }
-        if self.skip_or_error_reason.is_some() || !self.consistent_observation() {
+        if self.skip_or_error_reason.is_some()
+            || !self.consistent_observation()
+            || requested_effort
+                .is_some_and(|effort| self.observed_effort.as_deref() != Some(effort))
+        {
             return Quality::Failed;
         }
         if self.ols_r2.unwrap_or_default() < 0.95
@@ -285,11 +293,12 @@ impl Report {
         self.sample_quality
     }
 
-    pub(super) fn metrics(&self, target_tokens: u64) -> Value {
+    pub(super) fn metrics(&self, target_tokens: u64, requested_effort: Option<&str>) -> Value {
         json!({
             "observed_model": self.observed_model,
+            "observed_effort": self.observed_effort,
             "outcome": self.outcome,
-            "sample_quality": self.quality(target_tokens),
+            "sample_quality": self.quality(target_tokens, requested_effort),
             "skip_or_error_reason": self.skip_or_error_reason,
             "t_req_to_think_ms": self.t_req_to_think_ms,
             "t_req_to_answer_ms": self.t_req_to_answer_ms,

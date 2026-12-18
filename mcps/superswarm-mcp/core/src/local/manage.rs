@@ -127,12 +127,14 @@ fn models(args: &Value, provider: &str) -> Result<Option<Vec<String>>> {
             .filter(|model| pool::valid_model(model))
             .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT models 存在不合法模型"))?;
         let model = if provider == "gemini_web" {
-            let key = model.trim().to_ascii_lowercase().replace([' ', '-'], "_");
             ensure!(
-                pool::GEMINI_MODELS.contains(&key.as_str()),
-                "MODEL_UNAVAILABLE Gemini 槽位仅支持协议中的三个模型"
+                !crate::gemini::retired(model),
+                "MODEL_UNAVAILABLE {}",
+                crate::gemini::RETIRED_HINT
             );
-            key
+            crate::gemini::resolve(model)
+                .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE Gemini 模型不合法"))?
+                .to_owned()
         } else {
             model.trim().to_owned()
         };

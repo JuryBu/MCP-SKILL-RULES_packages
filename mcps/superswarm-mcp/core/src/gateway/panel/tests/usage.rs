@@ -239,7 +239,7 @@ async fn early_closed_tasks_are_counted_once_across_worker_calls_and_panel() -> 
         .context("cookie")?;
 
     let mut spawned = Vec::new();
-    for model in ["4_carbon", "4_neon", "4_hydrogen"] {
+    for model in ["4_carbon", "4_neon", "carbon"] {
         spawned.push(
             local::call(
                 &app,
@@ -344,10 +344,14 @@ async fn early_closed_tasks_are_counted_once_across_worker_calls_and_panel() -> 
     let progress = worker(&app, "report_progress", &progress_args)?;
     let complete_args = json!({
         "task_id":first["task_id"],"lease_token":first_claim["lease_token"],"result":"fixture complete",
-        "verified_runtime":{"mode":"task"},
+        "verified_runtime":{"mode":"task","effort":"high"},
     });
     let finished = worker(&app, "complete_task", &complete_args)?;
     let saved = app.read(|tx| tx.require(&format!("usage:{}", text(&first, "task_id")?)))?;
+    assert_eq!(
+        saved["verified_runtime"],
+        json!({"model":"carbon","mode":"task"})
+    );
     assert_eq!(worker(&app, "complete_task", &complete_args)?, finished);
     let mut conflict = complete_args.clone();
     conflict["result"] = json!("different result");
@@ -468,9 +472,9 @@ async fn early_closed_tasks_are_counted_once_across_worker_calls_and_panel() -> 
     assert_eq!(models[0]["model"], Value::Null);
     assert_eq!(models[0]["measured_tasks"], 0);
     assert!(models[0]["estimated_tokens"].is_null());
-    assert_eq!(models[1]["model"], "4_carbon");
+    assert_eq!(models[1]["model"], "carbon");
     assert_eq!(models[1]["completed"], 1);
-    assert_eq!(models[2]["model"], "4_neon");
+    assert_eq!(models[2]["model"], "neon");
     assert_eq!(models[2]["failed"], 1);
     let history_rows = history["rows"].as_array().context("history rows")?;
     let failed = history_rows

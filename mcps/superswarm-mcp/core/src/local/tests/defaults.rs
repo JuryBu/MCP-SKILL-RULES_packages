@@ -4,20 +4,20 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 const GEMINI_SLOT: &str = "test-gemini-defaults";
-const GEMINI_RUNNER: &str = "test-defaults-runner";
+pub(super) const GEMINI_RUNNER: &str = "test-defaults-runner";
 
 async fn ready_gemini_slot(app: &App) -> Result<()> {
     ready_gemini_slot_with_cap(app, 1).await
 }
 
-async fn ready_gemini_slot_with_cap(app: &App, cap: u64) -> Result<()> {
+pub(super) async fn ready_gemini_slot_with_cap(app: &App, cap: u64) -> Result<()> {
     call(
         app,
         "pool_manage",
         &json!({
             "action": "add_account", "principal_id": GEMINI_SLOT, "provider": "gemini_web",
             "queue": "test-web-queue", "scopes": ["work"], "soft_cap": cap, "hard_cap": cap,
-            "models": ["4_hydrogen", "4_neon", "4_carbon"],
+            "models": ["neon", "carbon"],
         }),
     )
     .await?;
@@ -31,6 +31,10 @@ async fn ready_gemini_slot_with_cap(app: &App, cap: u64) -> Result<()> {
     )
     .await?;
     app.write(|transaction| {
+        let key = format!("acct:{GEMINI_SLOT}");
+        let mut account = transaction.require(&key)?;
+        account["models"] = json!(["4_hydrogen", "4_neon", "4_carbon"]);
+        transaction.put(&key, &account)?;
         transaction.put(
             &format!("runner:{GEMINI_RUNNER}"),
             &json!({
@@ -75,12 +79,12 @@ async fn gemini_without_private_defaults_uses_carbon_and_task() -> Result<()> {
     let (_directory, app) = test_app()?;
     ready_gemini_slot(&app).await?;
     for (mut args, expected_model, expected_mode) in [
-        (json!({"provider": "gemini_web"}), "4_carbon", "task"),
-        (json!({"mode": "chat"}), "4_carbon", "chat"),
-        (json!({"model": "4_neon"}), "4_neon", "task"),
+        (json!({"provider": "gemini_web"}), "carbon", "task"),
+        (json!({"mode": "chat"}), "carbon", "chat"),
+        (json!({"model": "4_neon"}), "neon", "task"),
         (
-            json!({"model": "4_hydrogen", "mode": "chat"}),
-            "4_hydrogen",
+            json!({"model": " 4-CaRbOn ", "mode": "chat"}),
+            "carbon",
             "chat",
         ),
     ] {
@@ -119,11 +123,11 @@ async fn gemini_private_toml_defaults_fill_only_omissions_and_leave_auto_dot() -
     dot(&app, "test-dot-defaults", 1, 1).await?;
 
     for (mut args, expected_model, expected_mode) in [
-        (json!({"provider": "gemini_web"}), "4_neon", "chat"),
-        (json!({"model": "4_hydrogen"}), "4_hydrogen", "chat"),
+        (json!({"provider": "gemini_web"}), "neon", "chat"),
+        (json!({"model": "carbon"}), "carbon", "chat"),
         (
             json!({"provider": "gemini_web", "model": "4_carbon", "mode": "task"}),
-            "4_carbon",
+            "carbon",
             "task",
         ),
     ] {
@@ -138,7 +142,7 @@ async fn gemini_private_toml_defaults_fill_only_omissions_and_leave_auto_dot() -
         &json!({"provider": "auto", "prompt": PROMPT, "workers": [{"mode": "task"}, {}]}),
     )
     .await?;
-    assert_gemini_runtime(&app, &batch["tasks"][0], "4_neon", "task")?;
+    assert_gemini_runtime(&app, &batch["tasks"][0], "neon", "task")?;
     let dot_row = stored(&app, task_id(&batch["tasks"][1])?)?;
     assert_eq!(
         dot_row["requested_runtime"],
@@ -153,8 +157,9 @@ async fn gemini_private_toml_defaults_fill_only_omissions_and_leave_auto_dot() -
 #[tokio::test]
 async fn gemini_partial_private_defaults_fall_back_per_field() -> Result<()> {
     for (defaults, expected_model, expected_mode) in [
-        (json!({"model": "4_hydrogen"}), "4_hydrogen", "task"),
-        (json!({"mode": "chat"}), "4_carbon", "chat"),
+        (json!({"model": "4_neon"}), "neon", "task"),
+        (json!({"model": "neon"}), "neon", "task"),
+        (json!({"mode": "chat"}), "carbon", "chat"),
     ] {
         let directory = tempfile::tempdir()?;
         let app = App::open(
@@ -173,6 +178,76 @@ async fn gemini_partial_private_defaults_fall_back_per_field() -> Result<()> {
         .await?;
         assert_gemini_runtime(&app, &receipt, expected_model, expected_mode)?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_gemini_hydrogen_is_rejected_before_alias_or_batch_assignment() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let app = App::open(
+        directory.path(),
+        json!({
+            "logical_ingress_urls": ["https://gateway.example.com"],
+            "gemini_defaults": {"model": "4_hydrogen"},
+            "model_aliases": {
+                "dot": {"Hydrogen": MODEL},
+                "gemini_web": {"4-Hydrogen": "carbon", "retired-review": "4_hydrogen"}
+            },
+        }),
+    )?;
+    ready_gemini_slot(&app).await?;
+    dot(&app, "test-dot-defaults", 1, 1).await?;
+    for mut request in [
+        json!({"provider": "gemini_web"}),
+        json!({"provider": "gemini_web", "mode": "chat", "model": "4_hydrogen"}),
+        json!({"provider": "auto", "model": "Hydrogen"}),
+        json!({"provider": "auto", "model": "4-Hydrogen"}),
+        json!({"mode": "task", "model": " 4 HyDrOgEn "}),
+        json!({"provider": "gemini_web", "model": "retired-review"}),
+        json!({"provider": "auto", "workers": [{"model": "neon"}, {"model": "4-Hydrogen"}]}),
+    ] {
+        request["prompt"] = json!(PROMPT);
+        let error = call(&app, "swarm_spawn", &request)
+            .await
+            .expect_err("Hydrogen 不能用于新任务");
+        assert_eq!(
+            error.to_string().split_whitespace().next(),
+            Some("MODEL_UNAVAILABLE"),
+            "{request}: {error}"
+        );
+        assert!(error.to_string().contains("helium"), "{request}: {error}");
+        assert!(app.read(|tx| tx.scan("task:"))?.is_empty());
+    }
+    let request = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "swarm_spawn",
+            "arguments": {"provider": "auto", "model": "4-Hydrogen", "prompt": PROMPT}},
+    }))?;
+    let response = crate::rpc::process(&app, None, &request)
+        .await
+        .expect("应返回本机派单错误");
+    let error = &response["result"]["structuredContent"]["error"];
+    assert_eq!(error["code"], "MODEL_UNAVAILABLE");
+    assert_eq!(error["retryable"], false);
+    assert!(
+        error["suggested_action"]
+            .as_str()
+            .unwrap()
+            .contains("helium")
+    );
+    let receipt = call(
+        &app,
+        "swarm_spawn",
+        &json!({"provider": "gemini_web", "model": "carbon", "prompt": PROMPT}),
+    )
+    .await?;
+    assert_eq!(stored(&app, task_id(&receipt)?)?["assigned_seq"], 1);
+    assert_gemini_runtime(&app, &receipt, "carbon", "task")?;
+    let account = app.read(|tx| tx.require(&format!("acct:{GEMINI_SLOT}")))?;
+    assert_eq!(
+        account["models"],
+        json!(["4_hydrogen", "4_neon", "4_carbon"])
+    );
     Ok(())
 }
 
@@ -198,16 +273,16 @@ async fn gemini_parallelism_validates_the_effective_mode_and_alias_before_admiss
     for (mut args, expected_model, count) in [
         (
             json!({"provider": "gemini_web", "mode": "task"}),
-            "4_carbon",
+            "carbon",
             2,
         ),
         (
             json!({"provider": "auto", "model": "Carbon", "mode": "task"}),
-            "4_carbon",
+            "carbon",
             10,
         ),
-        (json!({"model": "web-review", "mode": "task"}), "4_neon", 1),
-        (json!({"model": "shared", "mode": "task"}), "4_carbon", 2),
+        (json!({"model": "web-review", "mode": "task"}), "neon", 1),
+        (json!({"model": "shared", "mode": "task"}), "carbon", 2),
     ] {
         args["prompt"] = json!(PROMPT);
         args["subagent_count"] = json!(count);
@@ -244,7 +319,7 @@ async fn gemini_parallelism_validates_the_effective_mode_and_alias_before_admiss
         &json!({"provider": "gemini_web", "subagent_count": 1, "prompt": PROMPT}),
     )
     .await?;
-    assert_gemini_runtime(&app, &chat, "4_carbon", "chat")?;
+    assert_gemini_runtime(&app, &chat, "carbon", "chat")?;
 
     let before = app.read(|tx| Ok(tx.scan("task:")?.len()))?;
     let valid = json!({"model": "web-review", "mode": "task", "subagent_count": 2});
@@ -333,7 +408,7 @@ async fn gemini_only_alias_uses_task_default_and_batch_workers_override_parent_c
     for (index, count) in [7, 3].into_iter().enumerate() {
         let row = stored(&app, task_id(&batch["tasks"][index])?)?;
         assert_eq!(row["mode"], "task");
-        assert_eq!(row["model"], "4_neon");
+        assert_eq!(row["model"], "neon");
         assert_eq!(
             row["gemini_parallelism"],
             json!({"kind": "hint", "max": count})

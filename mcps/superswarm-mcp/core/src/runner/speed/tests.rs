@@ -81,23 +81,50 @@ impl Fixture {
     }
 
     fn register_boot(&self, boot_id: &str, at: u64) -> Result<u64> {
+        self.register_with(boot_id, at, None)
+    }
+
+    fn register_with(&self, boot_id: &str, at: u64, capabilities: Option<Value>) -> Result<u64> {
+        let mut request = json!({
+            "runner_id": RUNNER, "machine_role": "training", "boot_instance_id": boot_id,
+            "protocol_version": "0.2", "max_browser_pages": self.policy.max_pages,
+            "slots": [
+                {"slot_id": SLOT, "provider": "gemini_web", "state": "ready", "cdp_port": 19230},
+                {"slot_id": OTHER, "provider": "gemini_web", "state": "ready", "cdp_port": 19231}
+            ]
+        });
+        if let Some(capabilities) = capabilities {
+            request["capabilities"] = capabilities;
+        }
         let response = self.app.write(|tx| {
             presence::register(
                 tx,
                 &self.credentials,
-                serde_json::from_value(json!({
-                    "runner_id": RUNNER, "machine_role": "training", "boot_instance_id": boot_id,
-                    "protocol_version": "0.2", "max_browser_pages": self.policy.max_pages,
-                    "slots": [
-                        {"slot_id": SLOT, "provider": "gemini_web", "state": "ready", "cdp_port": 19230},
-                        {"slot_id": OTHER, "provider": "gemini_web", "state": "ready", "cdp_port": 19231}
-                    ]
-                }))?,
+                serde_json::from_value(request)?,
                 &self.policy,
                 at,
             )
         })?;
         Ok(response["session_gen"].as_u64().unwrap())
+    }
+
+    fn prepare_model(&self, model: &str, models: Value, effort: Option<&str>) -> Result<()> {
+        self.app.write(|tx| {
+            let account_key = format!("acct:{SLOT}");
+            let mut account = tx.require(&account_key)?;
+            if models.is_null() {
+                account.as_object_mut().unwrap().remove("models");
+            } else {
+                account["models"] = models;
+            }
+            tx.put(&account_key, &account)?;
+            let mut pending = tx.require(PENDING)?;
+            pending["requested_model"] = json!(model);
+            if let Some(effort) = effort {
+                pending["requested_effort"] = json!(effort);
+            }
+            tx.put(PENDING, &pending)
+        })
     }
 
     fn beat(
@@ -183,12 +210,15 @@ fn completed_report_keeps_unobserved_timings_null() -> Result<()> {
     let mut sample = example();
     sample["t_req_to_think_ms"] = Value::Null;
     sample["render_lag_ms"] = Value::Null;
-    let metrics = decode(&sample)?.metrics(3500);
+    let metrics = decode(&sample)?.metrics(3500, None);
     assert!(metrics["t_req_to_think_ms"].is_null());
     assert!(metrics["render_lag_ms"].is_null());
     assert_eq!(metrics["sample_quality"], "ok");
     sample["sample_quality"] = json!("bursty");
-    assert_eq!(decode(&sample)?.metrics(3500)["sample_quality"], "bursty");
+    assert_eq!(
+        decode(&sample)?.metrics(3500, None)["sample_quality"],
+        "bursty"
+    );
     for key in ["t_req_to_answer_ms", "t_total_ms"] {
         let mut invalid = sample.clone();
         invalid[key] = Value::Null;
@@ -230,7 +260,7 @@ fn report_requires_every_key_once_even_when_nullable() -> Result<()> {
         assert!(decode(&invalid).is_err(), "invalid {key}");
     }
     let mut skipped = original.clone();
-    let safe_fields = decode(&original)?.metrics(3500);
+    let safe_fields = decode(&original)?.metrics(3500, None);
     for key in safe_fields.as_object().unwrap().keys() {
         if !matches!(key.as_str(), "tokenizer_version" | "observed_at") {
             skipped[key.as_str()] = Value::Null;
@@ -239,7 +269,7 @@ fn report_requires_every_key_once_even_when_nullable() -> Result<()> {
     skipped["outcome"] = json!("skipped");
     skipped["sample_quality"] = json!("skipped");
     skipped["skip_or_error_reason"] = json!("slot_not_ready");
-    let recorded = decode(&skipped)?.metrics(3500);
+    let recorded = decode(&skipped)?.metrics(3500, None);
     assert_eq!(recorded["sample_quality"], "skipped");
     assert!(recorded["steady_est_tps"].is_null());
     Ok(())
@@ -247,7 +277,7 @@ fn report_requires_every_key_once_even_when_nullable() -> Result<()> {
 
 #[test]
 fn recomputes_unicode_estimate_and_classifies_quality_for_health() -> Result<()> {
-    let metrics = decode(&example())?.metrics(3500);
+    let metrics = decode(&example())?.metrics(3500, None);
     assert_eq!(metrics["est_tokens"], 2700);
     assert_eq!(metrics["steady_est_tps"], 44.813);
     assert_eq!(metrics["sample_quality"], "ok");
@@ -282,7 +312,7 @@ fn recomputes_unicode_estimate_and_classifies_quality_for_health() -> Result<()>
         let mut changed = example();
         changed[field] = value;
         assert_eq!(
-            decode(&changed)?.metrics(3500)["sample_quality"],
+            decode(&changed)?.metrics(3500, None)["sample_quality"],
             expected,
             "{field}"
         );
@@ -292,7 +322,10 @@ fn recomputes_unicode_estimate_and_classifies_quality_for_health() -> Result<()>
     for field in ["ols_r2", "t_10_90_ms", "steady_est_tps", "steady_cps"] {
         burst[field] = Value::Null;
     }
-    assert_eq!(decode(&burst)?.metrics(3500)["sample_quality"], "bursty");
+    assert_eq!(
+        decode(&burst)?.metrics(3500, None)["sample_quality"],
+        "bursty"
+    );
     burst["sample_quality"] = json!("ok");
     assert!(decode(&burst).is_err());
     let mut edges = example();
@@ -302,9 +335,219 @@ fn recomputes_unicode_estimate_and_classifies_quality_for_health() -> Result<()>
     edges["render_lag_ms"] = json!(1500);
     edges["dup_ngram_ratio"] = json!(0.25);
     let report = decode(&edges)?;
-    assert_eq!(report.metrics(6750)["sample_quality"], "ok");
-    assert_eq!(report.metrics(6751)["sample_quality"], "short_output");
+    assert_eq!(report.metrics(6750, None)["sample_quality"], "ok");
+    assert_eq!(report.metrics(6751, None)["sample_quality"], "short_output");
     Ok(())
+}
+
+#[test]
+fn dispatch_translates_only_for_the_receiving_runner_and_preserves_pending() -> Result<()> {
+    for (model, models, effort, v2_models, chat_effort, wire_model) in [
+        (
+            "carbon",
+            json!(["4_carbon"]),
+            None,
+            false,
+            false,
+            Some("4_carbon"),
+        ),
+        ("4_neon", json!(["neon"]), None, true, false, Some("neon")),
+        (
+            "4_carbon",
+            json!(["carbon"]),
+            Some("high"),
+            false,
+            true,
+            Some("4_carbon"),
+        ),
+        (
+            "carbon",
+            json!(["4_carbon"]),
+            Some("medium"),
+            true,
+            false,
+            None,
+        ),
+        ("helium", json!(["helium"]), None, false, true, None),
+        ("helium", json!(["4_hydrogen"]), None, true, true, None),
+        (
+            "helium",
+            json!(["helium"]),
+            Some("low"),
+            true,
+            true,
+            Some("helium"),
+        ),
+        (
+            "4_hydrogen",
+            json!(["4_hydrogen", "helium"]),
+            None,
+            true,
+            true,
+            None,
+        ),
+        ("carbon", Value::Null, None, true, true, None),
+        ("carbon", json!([]), None, true, true, None),
+    ] {
+        let fixture = Fixture::new(START, 1)?;
+        fixture.prepare_model(model, models, effort)?;
+        let session = fixture.register_with(
+            "capable-boot",
+            START,
+            Some(json!({"gemini_v2_models":v2_models,"gemini_chat_effort":chat_effort})),
+        )?;
+        let heartbeat = fixture.beat(session, 1, START + 1, 4608, 0, "ready")?;
+        let pending = fixture.app.read(|tx| tx.require(PENDING))?;
+        assert_eq!(pending["requested_model"], model);
+        assert_eq!(pending["requested_effort"], json!(effort));
+        if let Some(wire_model) = wire_model {
+            let probe = &heartbeat["speed_probes"][0];
+            assert_eq!(probe["requested_model"], wire_model);
+            assert_eq!(probe["requested_effort"], json!(effort));
+            assert_eq!(probe.get("requested_effort").is_some(), effort.is_some());
+            assert_eq!(pending["dispatched_at"], START + 1);
+        } else {
+            assert!(
+                heartbeat.get("speed_probes").is_none(),
+                "{model}: {heartbeat}"
+            );
+            assert!(pending.get("dispatched_at").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nullable_report_effort_requires_known_values_and_completed_observation() -> Result<()> {
+    let mut report = example();
+    for field in ["requested_effort", "observed_effort"] {
+        for invalid in [json!("HIGH"), json!(""), json!(3)] {
+            report[field] = invalid;
+            assert!(decode(&report).is_err(), "{field}");
+        }
+        report[field] = Value::Null;
+        decode(&report)?;
+        let encoded = format!("{{{field:?}:null,{}", &report.to_string()[1..]);
+        assert!(Report::decode(encoded.as_bytes()).is_err(), "{field}");
+    }
+    for outcome in ["failed", "timeout", "skipped"] {
+        report["outcome"] = json!(outcome);
+        report["requested_effort"] = json!("high");
+        report["observed_effort"] = json!("high");
+        assert!(decode(&report).is_err(), "{outcome}");
+        report["observed_effort"] = Value::Null;
+        decode(&report)?;
+        report.as_object_mut().unwrap().remove("observed_effort");
+        decode(&report)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_probe_controls_effort_quality_without_rewriting_model_labels() -> Result<()> {
+    for (effort, observed, echo_request, expected) in [
+        (Some("high"), Some("high"), true, "ok"),
+        (Some("high"), Some("high"), false, "ok"),
+        (Some("high"), Some("medium"), true, "failed"),
+        (Some("high"), None, false, "failed"),
+        (None, Some("low"), true, "ok"),
+        (None, None, false, "ok"),
+    ] {
+        let fixture = Fixture::new(START, 1)?;
+        fixture.prepare_model("4_carbon", json!(["carbon"]), effort)?;
+        let session = fixture.register_with(
+            "capable-boot",
+            START,
+            Some(json!({"gemini_v2_models":true,"gemini_chat_effort":true})),
+        )?;
+        fixture.beat(session, 1, START + 1, 4608, 0, "ready")?;
+        let mut report = example();
+        report["session_gen"] = json!(session);
+        report["requested_model"] = json!("carbon");
+        report["observed_effort"] = json!(observed);
+        report["requested_effort"] = json!("low");
+        assert!(!fixture.submit(&report, START + 62_100)?);
+        if echo_request {
+            report["requested_effort"] = json!(effort);
+        } else {
+            report.as_object_mut().unwrap().remove("requested_effort");
+        }
+        assert!(fixture.submit(&report, START + 62_101)?);
+        assert!(!fixture.submit(&report, START + 62_102)?);
+        let record = fixture
+            .app
+            .read(|tx| tx.require(&format!("sample:{PROBE}")))?;
+        assert_eq!(record["model"], "4_carbon");
+        assert_eq!(record["observed_model"], "4_carbon");
+        assert_eq!(record["mode"], "chat");
+        assert_eq!(record["requested_effort"], json!(effort));
+        assert_eq!(record["observed_effort"], json!(observed));
+        assert_eq!(record["sample_quality"], expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn historical_hydrogen_receipt_needs_the_original_pending_and_keeps_its_label() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.prepare_model("4_hydrogen", json!(["4_hydrogen"]), None)?;
+    fixture.app.write(|tx| {
+        let mut pending = tx.require(PENDING)?;
+        pending["runner_id"] = json!(RUNNER);
+        pending["session_gen"] = json!(1);
+        pending["dispatched_at"] = json!(START + 1);
+        tx.put(PENDING, &pending)
+    })?;
+    let mut report = example();
+    report["requested_model"] = json!("helium");
+    report["observed_model"] = json!("helium");
+    assert!(!fixture.submit(&report, START + 62_100)?);
+    report["requested_model"] = json!("4_hydrogen");
+    report["observed_model"] = json!("4_hydrogen");
+    assert!(fixture.submit(&report, START + 62_101)?);
+    let record = fixture
+        .app
+        .read(|tx| tx.require(&format!("sample:{PROBE}")))?;
+    assert_eq!(record["model"], "4_hydrogen");
+    assert_eq!(record["sample_quality"], "ok");
+    assert!(record["requested_effort"].is_null());
+    assert!(record["observed_effort"].is_null());
+    Ok(())
+}
+
+#[test]
+fn explicit_probe_can_cool_once_from_late_rate_limit_without_observed_effort() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.prepare_model("neon", json!(["4_neon"]), Some("medium"))?;
+    let session = fixture.register_with(
+        "capable-boot",
+        START,
+        Some(json!({"gemini_v2_models":true,"gemini_chat_effort":true})),
+    )?;
+    fixture.beat(session, 1, START + 1, 4608, 0, "ready")?;
+    fixture.expire(EXPIRES)?;
+    let mut report = example();
+    report["session_gen"] = json!(session);
+    report["requested_model"] = json!("4_neon");
+    report["observed_model"] = Value::Null;
+    report["outcome"] = json!("failed");
+    report["sample_quality"] = json!("failed");
+    report["skip_or_error_reason"] = json!("rate_limited");
+    assert!(!fixture.submit(&report, EXPIRES + 2)?);
+    assert!(!fixture.submit(&report, EXPIRES + 3)?);
+    fixture.app.read(|tx| {
+        assert!(tx.scan("speed:late:")?.is_empty());
+        let record = tx.require(&format!("sample:{PROBE}"))?;
+        assert_eq!(record["outcome"], "timeout");
+        assert_eq!(record["requested_effort"], "medium");
+        assert!(record["observed_effort"].is_null());
+        assert_eq!(tx.scan("sample:")?.len(), 1);
+        assert_eq!(
+            tx.require(&format!("acct:{SLOT}"))?["cooldown_until"],
+            EXPIRES + 2 + 300_000
+        );
+        Ok(())
+    })
 }
 
 #[test]

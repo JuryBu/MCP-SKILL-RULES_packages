@@ -1,4 +1,8 @@
-use super::{DEFAULT_BYTES, MODEL, PROMPT, call, size, stored, task_id};
+use super::{
+    DEFAULT_BYTES, MODEL, PROMPT, advance, call,
+    defaults::{GEMINI_RUNNER, ready_gemini_slot_with_cap},
+    size, stored, task_id,
+};
 use crate::{App, now};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -130,11 +134,14 @@ async fn local_effort_errors_reach_rpc_and_leave_the_batch_unassigned() -> Resul
         assert_eq!(error["code"], code, "{reply}");
         assert_eq!(error["retryable"], false, "{reply}");
         let hint = error["suggested_action"].as_str().unwrap();
-        assert!(hint.contains(if code == "EFFORT_UNSUPPORTED_FOR_PROVIDER" {
-            "去掉 effort"
+        if code == "EFFORT_UNSUPPORTED_FOR_PROVIDER" {
+            assert!(hint.contains("去掉 effort"));
+            for value in ["chat", "low", "medium", "high"] {
+                assert!(hint.contains(value), "{hint}");
+            }
         } else {
-            "pool_status"
-        }));
+            assert!(hint.contains("pool_status"));
+        }
     }
     assert!(app.read(|tx| tx.scan("task:"))?.is_empty());
     let reply = call(
@@ -147,6 +154,130 @@ async fn local_effort_errors_reach_rpc_and_leave_the_batch_unassigned() -> Resul
     assert_eq!(task["name"], "swarm-1");
     assert_eq!(task["assigned_seq"], 1);
     assert_eq!(task["effort"], "xhigh");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_chat_effort_follows_effective_mode_in_single_and_batch_spawns() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let app = App::open(
+        directory.path(),
+        json!({
+            "logical_ingress_urls": ["https://gateway.example.com"],
+            "early_close_verified": true,
+            "gemini_defaults": {"model": "4_neon", "mode": "chat"},
+        }),
+    )?;
+    ready_gemini_slot_with_cap(&app, 3).await?;
+    app.write(|tx| {
+        let key = format!("runner:{GEMINI_RUNNER}");
+        let mut runner = tx.require(&key)?;
+        runner["gemini_chat_effort"] = json!(true);
+        tx.put(&key, &runner)
+    })?;
+
+    for (mut request, model, effort) in [
+        (
+            json!({"provider": "gemini_web", "mode": "chat"}),
+            "neon",
+            "low",
+        ),
+        (
+            json!({"provider": "auto", "model": "4-CaRbOn"}),
+            "carbon",
+            "medium",
+        ),
+        (json!({"mode": "chat"}), "neon", "high"),
+    ] {
+        request["prompt"] = json!(PROMPT);
+        request["effort"] = json!(effort);
+        let receipt = call(&app, "swarm_spawn", &request).await?;
+        let id = task_id(&receipt)?;
+        let row = stored(&app, id)?;
+        assert_eq!(row["provider"], "gemini_web");
+        assert_eq!(row["model"], model);
+        assert_eq!(row["mode"], "chat");
+        assert_eq!(row["effort"], effort);
+        assert_eq!(row["requested_runtime"]["effort"], effort);
+        assert_eq!(row["requested_runtime"]["model"], model);
+        assert!(row["verified_runtime"].is_null());
+        advance(&app, id, "failed")?;
+    }
+
+    let receipt = call(
+        &app,
+        "swarm_spawn",
+        &json!({
+            "provider": "auto", "model": "4-NeOn", "prompt": PROMPT,
+            "workers": [{"effort": "high"}, {}, {"mode": "task", "model": "carbon"}],
+        }),
+    )
+    .await?;
+    assert_eq!(receipt["tasks"].as_array().map(Vec::len), Some(3));
+    for (worker, (model, mode, effort)) in receipt["tasks"].as_array().unwrap().iter().zip([
+        ("neon", "chat", Some("high")),
+        ("neon", "chat", None),
+        ("carbon", "task", None),
+    ]) {
+        let row = stored(&app, task_id(worker)?)?;
+        assert_eq!(row["provider"], "gemini_web");
+        assert_eq!(row["model"], model);
+        assert_eq!(row["mode"], mode);
+        assert_eq!(row["effort"].as_str(), effort);
+        assert_eq!(row["requested_runtime"]["effort"].as_str(), effort);
+        assert!(row["verified_runtime"].is_null());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_task_rejects_effort_and_invalid_batch_does_not_reserve_a_slot() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    ready_gemini_slot_with_cap(&app, 1).await?;
+    for (mut request, code) in [
+        (
+            json!({"provider": "gemini_web", "mode": "task", "effort": "low"}),
+            "EFFORT_UNSUPPORTED_FOR_PROVIDER",
+        ),
+        (
+            json!({"provider": "auto", "model": "4_neon", "effort": "high"}),
+            "EFFORT_UNSUPPORTED_FOR_PROVIDER",
+        ),
+        (
+            json!({"mode": "task", "effort": "unknown"}),
+            "EFFORT_UNSUPPORTED_FOR_PROVIDER",
+        ),
+        (
+            json!({"provider": "auto", "model": "neon", "workers": [
+                {"mode": "chat"}, {"mode": "task", "effort": "medium"}
+            ]}),
+            "EFFORT_UNSUPPORTED_FOR_PROVIDER",
+        ),
+        (
+            json!({"mode": "chat", "effort": "ultra"}),
+            "INVALID_ARGUMENT",
+        ),
+    ] {
+        request["prompt"] = json!(PROMPT);
+        let error = call(&app, "swarm_spawn", &request)
+            .await
+            .expect_err("非法模式和思考档不能入单");
+        assert_eq!(
+            error.to_string().split_whitespace().next(),
+            Some(code),
+            "{request}"
+        );
+        assert!(app.read(|tx| tx.scan("task:"))?.is_empty(), "{request}");
+    }
+    let receipt = call(
+        &app,
+        "swarm_spawn",
+        &json!({"provider": "gemini_web", "mode": "task", "prompt": PROMPT}),
+    )
+    .await?;
+    let row = stored(&app, task_id(&receipt)?)?;
+    assert_eq!(row["assigned_seq"], 1);
+    assert!(row["effort"].is_null());
     Ok(())
 }
 

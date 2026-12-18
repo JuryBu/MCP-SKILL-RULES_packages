@@ -1,4 +1,4 @@
-use crate::{App, phase};
+use crate::{App, gemini, phase};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -296,6 +296,7 @@ impl GeminiParallelism {
 pub(crate) fn compare_runtime(task: &Value) -> (Option<bool>, Vec<&'static str>) {
     let requested = &task["requested_runtime"];
     let verified = &task["verified_runtime"];
+    let is_gemini = task["provider"] == "gemini_web";
     let has_gemini_policy = GeminiParallelism::from_record(task).is_some();
     let mut fields = Vec::new();
     let mut mismatch = None;
@@ -324,11 +325,15 @@ pub(crate) fn compare_runtime(task: &Value) -> (Option<bool>, Vec<&'static str>)
                 })
             }
         };
-        let Some(actual) = verified
-            .get(field)
-            .or_else(|| verified.get(verified_alias))
-            .filter(known)
-        else {
+        let actual = if is_gemini && field != "subagent_count" {
+            Some(super::verified_value(task, field)).filter(known)
+        } else {
+            verified
+                .get(field)
+                .or_else(|| verified.get(verified_alias))
+                .filter(known)
+        };
+        let Some(actual) = actual else {
             continue;
         };
         fields.push(field);
@@ -338,7 +343,18 @@ pub(crate) fn compare_runtime(task: &Value) -> (Option<bool>, Vec<&'static str>)
             .or_else(|| task.get(field))
             .filter(known)
         {
-            mismatch = Some(mismatch.unwrap_or(false) || wanted != actual);
+            let differs = if is_gemini && field == "model" {
+                let Some(wanted) = wanted.as_str().and_then(gemini::historical) else {
+                    continue;
+                };
+                actual.as_str().and_then(gemini::historical) != Some(wanted)
+            } else {
+                if is_gemini && field == "effort" && !wanted.as_str().is_some_and(gemini::effort) {
+                    continue;
+                }
+                wanted != actual
+            };
+            mismatch = Some(mismatch.unwrap_or(false) || differs);
         }
     }
     (mismatch, fields)
@@ -386,4 +402,49 @@ fn gemini_parallelism_is_not_a_runtime_equality_requirement() {
         compare_runtime(&task),
         (Some(true), vec!["model", "subagent_count"])
     );
+}
+
+#[cfg(test)]
+#[test]
+fn compare_gemini_models_accepts_only_equivalent_old_and_new_names() {
+    for (wanted, observed, mismatch) in [
+        ("carbon", "4_carbon", false),
+        ("4_carbon", "carbon", false),
+        ("neon", "4_neon", false),
+        ("4_neon", "neon", false),
+        ("hydrogen", "4_hydrogen", false),
+        ("4_hydrogen", "helium", true),
+        ("carbon", "neon", true),
+    ] {
+        let task = json!({
+            "provider": "gemini_web",
+            "requested_runtime": {"model": wanted},
+            "verified_runtime": {"model": observed},
+        });
+        assert_eq!(compare_runtime(&task), (Some(mismatch), vec!["model"]));
+        assert_eq!(task["verified_runtime"]["model"], observed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compare_gemini_effort_ignores_unverified_and_task_effort() {
+    let mut task = json!({
+        "provider":"gemini_web",
+        "requested_runtime":{"mode":"chat","effort":"high"},
+        "verified_runtime":{"mode":"chat","effort":"low"},
+        "verification_field_sources":{"mode":"runner_dom_verified","effort":"runner_dom_verified"},
+    });
+    assert_eq!(compare_runtime(&task), (Some(true), vec!["mode", "effort"]));
+    task["verification_field_sources"]["effort"] = json!("worker_report");
+    assert_eq!(compare_runtime(&task), (Some(false), vec!["mode"]));
+    task.as_object_mut()
+        .unwrap()
+        .remove("verification_field_sources");
+    assert_eq!(compare_runtime(&task), (Some(false), vec!["mode"]));
+    task["verification_source"] = json!("runner_dom_verified");
+    assert_eq!(compare_runtime(&task), (Some(true), vec!["mode", "effort"]));
+    task["requested_runtime"]["mode"] = json!("task");
+    task["verified_runtime"]["mode"] = json!("task");
+    assert_eq!(compare_runtime(&task), (Some(false), vec!["mode"]));
 }

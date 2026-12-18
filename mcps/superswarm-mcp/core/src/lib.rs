@@ -8,6 +8,7 @@ mod archive;
 pub mod auth;
 pub mod events;
 pub mod gateway;
+mod gemini;
 mod ledger;
 mod lifecycle;
 pub mod local;

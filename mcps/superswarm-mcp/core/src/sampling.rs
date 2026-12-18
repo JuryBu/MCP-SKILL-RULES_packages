@@ -4,7 +4,7 @@ mod dot;
 mod records;
 pub(crate) mod timing;
 
-use crate::{Tx, active, now, phase, text};
+use crate::{Tx, active, gemini, now, phase, text};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
@@ -13,6 +13,8 @@ pub(crate) use records::samples;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wire_tests;
 
 pub(crate) fn is_sample(task: &Value) -> bool {
     task["purpose"] == "speed_sample"
@@ -97,6 +99,10 @@ pub(crate) fn observe(
     dot::step(task, name, args, elapsed)
 }
 
+pub(crate) fn gemini_models_match(expected: &str, actual: &str) -> bool {
+    gemini::historical(expected).is_some_and(|model| gemini::historical(actual) == Some(model))
+}
+
 pub(crate) fn finish_gemini(
     tx: &mut Tx<'_>,
     pending: &Value,
@@ -110,9 +116,21 @@ pub(crate) fn finish_gemini(
     let mut record = metrics.clone();
     record["provider"] = json!("gemini_web");
     record["model"] = pending["requested_model"].clone();
+    record["mode"] = pending["mode"].clone();
+    record["requested_effort"] = pending["requested_effort"].clone();
+    record["observed_effort"] = if record["outcome"] == "completed" {
+        metrics["observed_effort"].clone()
+    } else {
+        Value::Null
+    };
     record["target_tokens"] = pending["target_tokens"].clone();
     record["sample_quality"] = metrics["sample_quality"].clone();
-    if record["outcome"] == "completed" && metrics["observed_model"] != pending["requested_model"] {
+    if record["outcome"] == "completed"
+        && !pending["requested_model"]
+            .as_str()
+            .zip(metrics["observed_model"].as_str())
+            .is_some_and(|(expected, actual)| gemini_models_match(expected, actual))
+    {
         record["sample_quality"] = json!("model_mismatch");
     }
     records::insert(tx, pending, record, at)?;

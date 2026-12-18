@@ -146,13 +146,13 @@ fn gemini_model_totals_cover_all_pages_and_keep_unknown_separate_from_zero() -> 
     assert_eq!(models[0]["model"], Value::Null);
     assert_eq!(models[0]["total"], 2);
     assert!(models[0]["estimated_tokens"].is_null());
-    assert_eq!(models[1]["model"], "4_carbon");
-    assert_eq!(models[1]["total"], 31);
-    assert_eq!(models[2]["model"], "4_hydrogen");
-    assert_eq!(models[2]["measured_tasks"], 1);
-    assert_eq!(models[2]["estimated_tokens"], 0);
-    assert_eq!(models[2]["active_seconds"], 0.0);
-    assert_eq!(models[3]["model"], "4_neon");
+    assert_eq!(models[1]["model"], "4_hydrogen");
+    assert_eq!(models[1]["measured_tasks"], 1);
+    assert_eq!(models[1]["estimated_tokens"], 0);
+    assert_eq!(models[1]["active_seconds"], 0.0);
+    assert_eq!(models[2]["model"], "carbon");
+    assert_eq!(models[2]["total"], 31);
+    assert_eq!(models[3]["model"], "neon");
     assert!(!first.to_string().contains("unapproved-model-fixture"));
     let status = crate::local::pool_status(&app)?;
     assert_eq!(

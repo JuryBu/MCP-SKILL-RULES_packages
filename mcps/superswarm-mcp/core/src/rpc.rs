@@ -27,8 +27,8 @@ fn description(code: &str) -> (&'static str, &'static str, bool) {
             false,
         ),
         "EFFORT_UNSUPPORTED_FOR_PROVIDER" => (
-            "此平台没有独立的思考档位",
-            "请去掉 effort，只选模型和模式。",
+            "Gemini task 不支持思考档位",
+            "请去掉 effort；仅 chat 支持 low、medium、high。",
             false,
         ),
         "RUNNER_PINNED_OFFLINE" | "CHAT_URL_MISSING" => (
@@ -121,7 +121,13 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
             "structuredContent":{"ok":false,"error":info}});
     }
     let code = error_code(error);
+    let detail = error.to_string();
     let (message, suggested, retryable) = match (remote, code.as_str()) {
+        (false, "MODEL_UNAVAILABLE") if detail.ends_with(crate::gemini::RETIRED_HINT) => (
+            crate::gemini::RETIRED_HINT,
+            "请明确指定 helium，并用 pool_status 确认账号已启用。",
+            false,
+        ),
         (false, "EFFORT_UNSUPPORTED_FOR_MODEL") => (
             "此模型不支持所选思考档位",
             "6.2 Astra 和 6.2 Sol 可用 low/medium/high/xhigh/max/ultra，请改用 ultra 或省略 effort 沿用默认档位；其他 Dot 型号看 pool_status 的 efforts。",
@@ -129,7 +135,6 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
         ),
         _ => description(&code),
     };
-    let detail = error.to_string();
     let candidate = detail.split_whitespace().nth(1).unwrap_or_default();
     let field = candidate
         .split(['：', '，', '须', '必', '不', '只', '含', '超', '格', '应'])
@@ -208,7 +213,7 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
             "Gemini task 可省略或建议 1～10 路，chat 仅支持 1；Dot 按账号的可用容量派单。"
         }
         ("INVALID_ARGUMENT", "effort") if !remote => {
-            "请使用小写档位，以 pool_status 对应模型的 model_efforts 为准，没有专属档位的 Dot 型号用 efforts；Gemini 不传 effort。"
+            "请用小写。Dot 看 pool_status 的 model_efforts；Gemini 仅 chat 可用 low/medium/high，task 不传 effort。"
         }
         _ => suggested,
     };

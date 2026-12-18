@@ -54,7 +54,7 @@ fn started_with_parallelism(
         };
         task["subagent_count"] = json!(count);
         task["requested_runtime"] = json!({
-            "provider": "gemini_web", "model": "4_hydrogen", "mode": mode, "subagent_count": count
+            "provider": "gemini_web", "model": "carbon", "mode": mode, "subagent_count": count
         });
         if !parallelism.is_null() {
             task["gemini_parallelism"] = parallelism;
@@ -163,7 +163,7 @@ fn gemini_worker_report_records_actual_count_separately_from_the_hint_and_dom() 
             serde_json::from_value(json!({
                 "session_gen": session, "task_id": FIRST, "lease_generation": assignment["lease_generation"],
                 "message_seq": 0, "op_id": "first", "phase": "prompt_sent_unconfirmed",
-                "observed_runtime": {"model": "4_hydrogen", "mode": "task"}
+                "observed_runtime": {"model": "4_carbon", "mode": "task"}
             }))?,
             START + 4,
         )
@@ -487,7 +487,7 @@ fn repeated_progress_can_add_observations_but_does_not_replace_them() -> Result<
         "prompt_sent_unconfirmed",
         START + 4,
     )?;
-    for model in ["4_neon", "4_hydrogen"] {
+    for model in ["4_neon", "4_carbon"] {
         app.write(|tx| lease::progress(tx,&runner,serde_json::from_value(json!({
             "session_gen":session,"lease_generation":lease["lease_generation"],"task_id":FIRST,
             "message_seq":0,"op_id":"observed","phase":"prompt_sent_unconfirmed",
@@ -497,7 +497,7 @@ fn repeated_progress_can_add_observations_but_does_not_replace_them() -> Result<
     let result = task(&app)?;
     assert_eq!(
         result["verified_runtime"],
-        json!({"model":"4_neon","mode":"task"})
+        json!({"model":"neon","mode":"task"})
     );
     assert_eq!(result["verification_source"], "runner_dom_verified");
     Ok(())

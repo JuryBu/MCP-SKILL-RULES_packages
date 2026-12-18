@@ -7,6 +7,7 @@ use super::{Credentials, Policy, lease, presence};
 
 mod approval;
 mod dispatch;
+mod gemini_compat;
 mod many;
 mod quota;
 mod r2;
@@ -76,7 +77,7 @@ fn spawn_task(tx: &mut Tx<'_>, task_id: &str, at: u64) -> Result<()> {
     )?;
     tx.save_task(&json!({
         "id": task_id, "task_id": task_id, "provider": "gemini_web", "slot_id": SLOT,
-        "queue": "fixture", "name": task_id, "model": "4_hydrogen", "mode": "task",
+        "queue": "fixture", "name": task_id, "model": "carbon", "mode": "task",
         "prompt": "测试", "instructions": "", "created_at": at, "revision": 1,
         "internal_phase": "queued", "status": "queued", "lease_generation": 0,
         "message_seq": 0, "steers": [], "inbox_manifest": [], "manifest": []
@@ -84,11 +85,34 @@ fn spawn_task(tx: &mut Tx<'_>, task_id: &str, at: u64) -> Result<()> {
 }
 
 fn register(app: &App, credentials: &Credentials, role: &str, boot: &str, at: u64) -> Result<u64> {
-    let response = app.write(|tx| presence::register(tx, credentials, serde_json::from_value(json!({
+    register_with_capabilities(app, credentials, role, boot, at, None)
+}
+
+fn register_with_capabilities(
+    app: &App,
+    credentials: &Credentials,
+    role: &str,
+    boot: &str,
+    at: u64,
+    capabilities: Option<Value>,
+) -> Result<u64> {
+    let mut request = json!({
         "runner_id": credentials.runner_id, "machine_role": role, "boot_instance_id": boot,
-        "max_browser_pages": 2, "protocol_version": "0.2", "capabilities": {},
+        "max_browser_pages": 2, "protocol_version": "0.2",
         "slots": [{"slot_id": SLOT, "provider": "gemini_web", "cdp_port": 19230, "state": "ready"}]
-    }))?, &policy(), at))?;
+    });
+    if let Some(capabilities) = capabilities {
+        request["capabilities"] = capabilities;
+    }
+    let response = app.write(|tx| {
+        presence::register(
+            tx,
+            credentials,
+            serde_json::from_value(request)?,
+            &policy(),
+            at,
+        )
+    })?;
     Ok(response["session_gen"].as_u64().expect("应有会话代次"))
 }
 

@@ -33,10 +33,10 @@ fn fresh_slot(task: &Value) -> Option<&str> {
                 .is_some_and(|gates| gates.is_empty()))
         || !(task["steers"].is_null() || task["steers"].as_array().is_some_and(Vec::is_empty))
         || !matches!(task["mode"].as_str(), Some("task" | "chat"))
-        || !matches!(
-            task["model"].as_str(),
-            Some("4_carbon" | "4_neon" | "4_hydrogen")
-        )
+        || task["model"]
+            .as_str()
+            .and_then(crate::gemini::canonical)
+            .is_none()
     {
         return None;
     }
@@ -63,14 +63,15 @@ pub(crate) fn redistribute(app: &App, tx: &mut Tx<'_>, tasks: &mut [Value]) -> R
     }
     waiting.sort_by_key(|task| task["cursor"].as_u64().unwrap_or_default());
     let mut pool = Pool::load(app, tx)?;
-    pool.retain_ready_destinations(tx);
+    pool.restrict_routes(tx, true);
     let mut assigned = tx
         .get(ASSIGNMENT_COUNTER)?
         .and_then(|value| value.as_u64())
         .unwrap_or_default();
     for task in waiting {
         let model = text(task, "model")?.to_owned();
-        let Ok(mut target) = pool.choose(&[("gemini_web", model)], 1) else {
+        let Ok(mut target) = pool.choose(&[("gemini_web", model)], 1, task["effort"].as_str())
+        else {
             continue;
         };
         let slot = text(&target, "principal_id")?;

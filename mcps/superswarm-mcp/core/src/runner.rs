@@ -54,9 +54,17 @@ pub fn tick(app: &App, tx: &mut Tx<'_>) -> Result<()> {
 
 pub(crate) use lease::{page_open, prefer_heartbeat};
 
-pub(crate) fn can_accept_queue_move(tx: &Tx<'_>, slot_id: &str, owner: &str) -> bool {
-    presence::Slot::load(tx, slot_id)
-        .is_ok_and(|slot| !slot.page_busy() && (slot.holds.is_empty() || slot.owned_by(owner)))
+pub(crate) fn can_queue(
+    tx: &Tx<'_>,
+    slot_id: &str,
+    runner: &str,
+    immediate: bool,
+    at: u64,
+) -> bool {
+    presence::Slot::load(tx, slot_id).is_ok_and(|mut slot| {
+        matches!(slot.can_queue(tx, slot_id, runner, at), Ok(true))
+            && (!immediate || !slot.page_busy())
+    })
 }
 
 pub fn check_follow_up(tx: &Tx<'_>, task: &Value) -> Result<()> {
@@ -237,6 +245,10 @@ struct Counters {
 struct Runner {
     runner_id: String,
     machine_role: String,
+    #[serde(default)]
+    gemini_v2_models: bool,
+    #[serde(default)]
+    gemini_chat_effort: bool,
     session_gen: u64,
     #[serde(default)]
     boot_first_session_gen: u64,
@@ -301,6 +313,8 @@ struct Register {
     runner_id: String,
     machine_role: String,
     protocol_version: String,
+    #[serde(default)]
+    capabilities: Value,
     boot_instance_id: String,
     max_browser_pages: u64,
     slots: Vec<SlotReport>,

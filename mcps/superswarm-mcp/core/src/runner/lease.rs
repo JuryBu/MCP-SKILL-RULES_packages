@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Tx, active, lifecycle::lease_elapsed, phase, text, token};
+use crate::{Tx, active, gemini, lifecycle::lease_elapsed, phase, text, token};
 
 use super::{
     Begin, Credentials, Device, LeaseRef, LeaseReport, MAX_ACTIVE_PER_SLOT, MAX_LEASE_REPORTS,
@@ -259,6 +259,16 @@ pub(super) fn slot_limit(account: &Value, policy: &Policy) -> usize {
     }
 }
 
+fn delivery_model(task: &Value, runner: &Runner) -> Option<&'static str> {
+    match (task["mode"].as_str(), &task["effort"]) {
+        (Some("chat" | "task"), Value::Null) => {}
+        (Some("chat"), Value::String(level))
+            if runner.gemini_chat_effort && gemini::effort(level) => {}
+        _ => return None,
+    }
+    gemini::wire_model(task["model"].as_str()?, runner.gemini_v2_models)
+}
+
 fn find_candidate(
     tx: &Tx<'_>,
     paired: &Device,
@@ -299,6 +309,7 @@ fn find_candidate(
         if phase(task) != "claimed_by_model"
             || lease_elapsed(task, at)
             || task["runner_id"] != runner.runner_id.as_str()
+            || delivery_model(task, runner).is_none()
         {
             continue;
         }
@@ -370,14 +381,10 @@ fn find_candidate(
         };
         if account["queue"] != task["queue"]
             || account["queue"].as_str().is_none()
-            || account["models"]
-                .as_array()
-                .is_some_and(|models| !models.contains(&task["model"]))
-            || !matches!(task["mode"].as_str(), Some("chat" | "task"))
-            || !matches!(
-                task["model"].as_str(),
-                Some("4_hydrogen" | "4_neon" | "4_carbon")
-            )
+            || delivery_model(task, runner).is_none()
+            || !task["model"]
+                .as_str()
+                .is_some_and(|name| gemini::allowed(&account, name))
         {
             continue;
         }
@@ -522,7 +529,7 @@ fn assign(
         lease: task_lease(&task)?,
         message_seq: sequence,
     };
-    let response = lease_payload(&task, &receipt, &operation, policy)?;
+    let response = lease_payload(&task, &receipt, &operation, policy, runner)?;
     Ok((receipt, response))
 }
 
@@ -575,7 +582,12 @@ fn replay(
     {
         return Ok(None);
     }
-    Ok(Some(lease_payload(&task, receipt, &operation, policy)?))
+    if delivery_model(&task, runner).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(lease_payload(
+        &task, receipt, &operation, policy, runner,
+    )?))
 }
 
 fn lease_payload(
@@ -583,7 +595,9 @@ fn lease_payload(
     receipt: &Receipt,
     operation: &Gate,
     policy: &Policy,
+    runner: &Runner,
 ) -> Result<Value> {
+    let model = delivery_model(task, runner).ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?;
     let (claim_prompt, hint, manifest) = if receipt.message_seq == 0 {
         let hint = text(task, "claim_token_hint")?;
         let soft_deadline = task["soft_deadline_minutes"]
@@ -626,12 +640,15 @@ fn lease_payload(
         "action_kind": operation.route,
         "message_seq": receipt.message_seq,
         "mode": task["mode"],
-        "model": task["model"],
+        "model": model,
         "claim_prompt": claim_prompt,
         "claim_token_hint": hint,
         "fallback_attachments": attachment::wire_manifest(&receipt.lease.task_id, manifest)?,
         "lease_ttl_sec": policy.lease_sec
     });
+    if task["mode"] == "chat" && !task["effort"].is_null() {
+        result["effort"] = task["effort"].clone();
+    }
     if receipt.message_seq > 0 {
         result["op_id"] = json!(operation.op_id);
     }
@@ -682,6 +699,7 @@ pub(super) fn check_follow_up(tx: &Tx<'_>, task: &Value, at: u64) -> Result<()> 
         .ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
     let runner =
         Runner::load(tx, runner_id)?.ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
+    ensure!(delivery_model(task, &runner).is_some(), "MODEL_UNAVAILABLE");
     let paired = device(tx, runner_id)?.ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
     let slot_id = text(task, "slot_id")?;
     let slot = Slot::load(tx, slot_id)?;
@@ -780,6 +798,17 @@ fn deny(reason: &str) -> Value {
     json!({"permit_granted": false, "reason": reason})
 }
 
+fn confirmed_chat_settings(task: &Value, observed: &Value) -> bool {
+    observed["mode"] == "chat"
+        && observed["effort"] == task["effort"]
+        && observed["model"]
+            .as_str()
+            .and_then(gemini::canonical)
+            .is_some_and(|actual| {
+                Some(actual) == task["model"].as_str().and_then(gemini::canonical)
+            })
+}
+
 pub(super) fn begin(
     tx: &mut Tx<'_>,
     credentials: &Credentials,
@@ -851,9 +880,30 @@ pub(super) fn begin(
     {
         return Ok(deny("stale_generation"));
     }
-    if sequence == 0 && (slot.holds.len() as u64) > account["hard_cap"].as_u64().unwrap_or(0) {
+    if sequence == 0
+        && ((slot.holds.len() as u64) > account["hard_cap"].as_u64().unwrap_or(0)
+            || delivery_model(&task, &runner).is_none()
+            || !task["model"]
+                .as_str()
+                .is_some_and(|name| gemini::allowed(&account, name)))
+    {
         recover_unsent(tx, &mut task)?;
         return Ok(deny("slot_fenced"));
+    }
+    if sequence == 0
+        && task["mode"] == "chat"
+        && task["effort"].is_string()
+        && !confirmed_chat_settings(&task, &request.observed_runtime)
+    {
+        operation.stage = "dispatch_failed".to_owned();
+        put_gate(&mut task, sequence, &operation)?;
+        update_progress(&mut task, sequence, &operation.stage, at);
+        task["runner_progress"]["unsent_lease_generation"] = json!(target.lease_generation);
+        task["runner_progress"]["reason_code"] = json!("DOM_VERIFICATION_FAILED");
+        task["internal_phase"] = json!("failed");
+        task["completed_at"] = json!(at);
+        save(tx, &mut task)?;
+        return Ok(deny("DOM_VERIFICATION_FAILED"));
     }
     if sequence > 0 && task["last_auto_nudge_seq"] == sequence {
         if !nudge_retry::is_current(&task, sequence)
@@ -1241,6 +1291,25 @@ pub(super) fn tick(tx: &mut Tx<'_>, policy: &Policy, at: u64) -> Result<()> {
             continue;
         }
         match phase(&task) {
+            "queued"
+                if task["model"].as_str().is_some_and(gemini::retired)
+                    && task["message_seq"] == 0
+                    && task["send_permitted_at"].is_null()
+                    && task["claimed_at"].is_null()
+                    && task["runner_id"].is_null()
+                    && task["runner_last_dispatch_seq"].is_null()
+                    && task["lease_hash"].is_null()
+                    && task["runner_progress"].is_null()
+                    && (task["runner_gates"].is_null()
+                        || task["runner_gates"]
+                            .as_object()
+                            .is_some_and(|gates| gates.is_empty())) =>
+            {
+                task["internal_phase"] = json!("failed");
+                task["completed_at"] = json!(at);
+                task["error"] = json!({"code":"MODEL_UNAVAILABLE","message":gemini::RETIRED_HINT});
+                save(tx, &mut task)?;
+            }
             "lease_reserved"
                 if task["runner_lease_expires_at"]
                     .as_u64()

@@ -4,6 +4,8 @@ mod sample;
 #[cfg(test)]
 mod tests;
 
+use super::records::{GEMINI_STREAM, Load, gemini_effort_bucket, gemini_sample_mode};
+use crate::gemini;
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -329,6 +331,49 @@ fn aggregate(
     combined
 }
 
+fn gemini_chat_sample(row: &Value) -> Option<Value> {
+    if row["provider"] != "gemini_web"
+        || row["sample_kind"] != GEMINI_STREAM
+        || gemini_sample_mode(row) != "chat"
+    {
+        return None;
+    }
+    let model = gemini::historical(row["model"].as_str()?)?;
+    let load = Load::read(row)?;
+    let count = row["n"].as_u64()?;
+    let total = row["total"].as_u64()?;
+    let rejected = row["rejected"].as_u64()?;
+    let latest_at = row["latest_at"].as_u64()?;
+    if count.checked_add(rejected)? > total || !(1..=8_640_000_000_000_000).contains(&latest_at) {
+        return None;
+    }
+    let load_changed = load.changed() || row["quality_flag"] == "load_changed";
+    let median_tps = row["median_tps"].as_f64().filter(|rate| {
+        count != 0
+            && !load_changed
+            && row["interval_crosses_zero"] != true
+            && !matches!(
+                row["quality_flag"].as_str(),
+                Some("interval_crosses_zero" | "no_valid_sample")
+            )
+            && positive(*rate)
+    });
+    Some(json!({
+        "model": model,
+        "mode": "chat",
+        "effort": gemini_effort_bucket(&row["effort"]),
+        "sample_kind": GEMINI_STREAM,
+        "concurrent_tasks": row["concurrent_tasks"].as_u64(),
+        "first_concurrent_tasks": row["first_concurrent_tasks"].as_u64(),
+        "load_changed": load_changed,
+        "n": count,
+        "total": total,
+        "rejected": rejected,
+        "median_tps": median_tps,
+        "latest_at": latest_at,
+    }))
+}
+
 pub(crate) fn view(app: &crate::App, tx: &crate::Tx<'_>, samples: &Value) -> Result<Value> {
     let profile = profile::load(app.root());
     let profile = profile.as_ref();
@@ -348,7 +393,17 @@ pub(crate) fn view(app: &crate::App, tx: &crate::Tx<'_>, samples: &Value) -> Res
     let mut estimates = [[None; 3]; 2];
     for (index, provider) in PROVIDERS.into_iter().enumerate() {
         let selection = sample::select(&app.config, provider, samples);
-        let (detail, amounts) = provider_view(profile, provider, &work[index], selection);
+        let (mut detail, amounts) = provider_view(profile, provider, &work[index], selection);
+        if provider == "gemini_web" {
+            detail["chat_samples"] = json!(
+                samples["summary"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(gemini_chat_sample)
+                    .collect::<Vec<_>>()
+            );
+        }
         data["providers"][provider] = detail;
         estimates[index] = amounts;
     }

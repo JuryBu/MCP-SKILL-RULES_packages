@@ -7,7 +7,7 @@ const REASONS: [(&str, &str); 3] = [
     ),
     (
         "DOM_VERIFICATION_FAILED",
-        "未能核对网页选中的模式或模型，首条消息确认未发送到模型。",
+        "未能核对网页选中的模式或模型，或未确认指定的思考等级，首条消息确认未发送到模型。",
     ),
     (
         "DISPATCH_ERROR",

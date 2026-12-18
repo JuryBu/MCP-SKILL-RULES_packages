@@ -1,5 +1,5 @@
 use super::{calibration, samples};
-use crate::{App, Tx, ident, local::tasks, now, sha, text, uid};
+use crate::{App, Tx, gemini, ident, local::tasks, now, sha, text, uid};
 use anyhow::{Result, bail, ensure};
 use axum::{
     Json, Router,
@@ -25,6 +25,7 @@ pub(super) struct Trigger {
     sample_kind: String,
     slot_id: Option<String>,
     requested_model: Option<String>,
+    requested_effort: Option<String>,
     target_tokens: Option<u64>,
     order: Option<String>,
 }
@@ -60,6 +61,18 @@ fn check_host(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
 async fn run(op: impl FnOnce() -> Result<Value> + Send + 'static) -> Reply {
     match tokio::task::spawn_blocking(op).await {
         Ok(Ok(value)) => Ok(Json(value)),
+        Ok(Err(error))
+            if error.to_string().strip_prefix("MODEL_UNAVAILABLE ")
+                == Some(gemini::RETIRED_HINT) =>
+        {
+            Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": {"code":"MODEL_UNAVAILABLE","message":gemini::RETIRED_HINT}
+                })),
+            ))
+        }
         Ok(Err(error)) => match error.to_string().split_whitespace().next() {
             Some("INVALID_ARGUMENT") => Err(failure("INVALID_ARGUMENT", StatusCode::BAD_REQUEST)),
             Some("MODEL_UNAVAILABLE") => Err(failure("MODEL_UNAVAILABLE", StatusCode::BAD_REQUEST)),
@@ -140,7 +153,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     let provider = request.provider.as_str();
     let is_long = kind == "dot_result_long";
     let (default, length) = match (provider, kind) {
-        ("gemini_web", "gemini_cdp_stream") => ("4_carbon", 3500),
+        ("gemini_web", "gemini_cdp_stream") => ("carbon", 3500),
         ("dot", "dot_result_long" | "dot_progress_diff") => (
             app.config["dot_defaults"]["model"]
                 .as_str()
@@ -150,8 +163,16 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
         _ => bail!("INVALID_ARGUMENT"),
     };
     let requested = request.requested_model.as_deref().unwrap_or(default);
+    let effort = request.requested_effort.as_deref();
     ensure!(
-        safe_model(requested) && request.slot_id.as_deref().is_none_or(ident),
+        provider != "gemini_web" || !gemini::retired(requested),
+        "MODEL_UNAVAILABLE {}",
+        gemini::RETIRED_HINT
+    );
+    ensure!(
+        safe_model(requested)
+            && request.slot_id.as_deref().is_none_or(ident)
+            && effort.is_none_or(|effort| provider == "gemini_web" && gemini::effort(effort)),
         "INVALID_ARGUMENT"
     );
     let order = match request.order.as_deref().unwrap_or("auto") {
@@ -175,8 +196,14 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
         tx.get("speed:pending")?.is_none() && !tx.active_tasks()?.iter().any(super::is_sample),
         "SAMPLE_BUSY"
     );
-    let (account, model) =
-        tasks::sample_slot(app, tx, provider, requested, request.slot_id.as_deref())?;
+    let (account, model) = tasks::sample_slot(
+        app,
+        tx,
+        provider,
+        requested,
+        request.slot_id.as_deref(),
+        effort,
+    )?;
     let slot = text(&account, "principal_id")?;
     ensure!(safe_model(&model), "MODEL_UNAVAILABLE");
     let group = uid("grp_");
@@ -185,14 +212,12 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     let mut receipt =
         json!({"ok":true,"sample_id":sample,"sample_group_id":group,"sample_kind":kind});
     if provider == "gemini_web" {
-        ensure!(
-            matches!(model.as_str(), "4_carbon" | "4_neon" | "4_hydrogen"),
-            "MODEL_UNAVAILABLE"
-        );
+        let model =
+            gemini::canonical(&model).ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?;
         tx.put("speed:pending",&json!({
             "purpose":"speed_sample","sample_id":sample,"probe_id":sample,"sample_group_id":group,
             "sample_kind":kind,"sample_role":"single","created_at":created,
-            "slot_id":slot,"requested_model":model,"mode":"chat",
+            "slot_id":slot,"requested_model":model,"requested_effort":effort,"mode":"chat",
             "prompt_profile":"high_entropy_zh_en_v1","target_tokens":target,
             "max_duration_sec":180,"expires_at":created+210_000
         }))?;
