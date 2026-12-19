@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::serve::config::PrincipalConfig;
 use crate::serve::engine::auth::{
     default_surface_for_host, find_static_target_by_identity, has_control_chars,
-    is_local_shared_host_principal, principal_allows_target, safe_utf8_prefix, sha256_hex,
-    validate_conversation_id_for_host,
+    is_local_shared_host_principal, principal_allows_target, resolve_caller_identity,
+    safe_utf8_prefix, sha256_hex, validate_conversation_id_for_host,
 };
 use crate::serve::engine::contacts::resolve_contact_alias;
 use crate::serve::engine::errors::EngineError;
@@ -213,6 +213,235 @@ fn parse_event_provider(raw: &str) -> Result<EventProvider, EngineError> {
     }
 }
 
+const TARGET_PERMISSION_DENIED: &str = "target_permission_denied";
+
+fn feature_allows(engine: &CoreEngine, principal: &PrincipalConfig, ids: &[String]) -> bool {
+    ids.is_empty()
+        || ids.contains(&principal.id)
+        || is_local_shared_host_principal(principal, &engine.local_machine_id)
+}
+
+fn verify_event_access<'engine>(
+    engine: &'engine CoreEngine,
+    principal: &PrincipalConfig,
+) -> Result<&'engine crate::serve::config::EventsDeploymentConfig, EngineError> {
+    let Some(config) = engine.events_config.as_ref().filter(|cfg| cfg.enabled) else {
+        return Err(EngineError::new(
+            "events_unavailable",
+            "本机事件订阅尚未启用",
+        ));
+    };
+    if !feature_allows(engine, principal, &config.principal_ids) {
+        return Err(EngineError::forbidden("当前连接未获事件订阅使用授权"));
+    }
+    Ok(config)
+}
+
+fn verify_event_target(
+    engine: &CoreEngine,
+    principal: &PrincipalConfig,
+    caller_key: &str,
+    target: &EventTarget,
+) -> Result<(), EngineError> {
+    match target {
+        EventTarget::Board { board } => {
+            let board_id = &board.board_id;
+            if board_id.trim().is_empty()
+                || board_id.len() > 128
+                || board_id.trim() != board_id
+                || has_control_chars(board_id)
+                || board_id.contains(['/', '\\'])
+                || board_id.contains("..")
+            {
+                return Err(EngineError::invalid_input("board_id 格式无效"));
+            }
+            if !engine.boards_config.as_ref().is_some_and(|config| {
+                config.enabled && feature_allows(engine, principal, &config.principal_ids)
+            }) {
+                return Err(EngineError::forbidden("当前连接未获向交流板投递事件的授权"));
+            }
+        }
+        EventTarget::Conversation { identity } => {
+            let dest = StoreIdentity {
+                machine_id: identity.machine_id.clone(),
+                host: identity.host.clone(),
+                surface: identity.surface.clone(),
+                conversation_id: identity.conversation_id.clone(),
+            };
+            if !matches!(dest.host.as_str(), "antigravity" | "codex" | "windsurf") {
+                return Err(EngineError::invalid_input(
+                    "事件订阅目标目前支持模型对话或交流板，暂不支持直接发往外部人类聊天窗口",
+                ));
+            }
+            if dest.machine_id != engine.local_machine_id {
+                return Err(EngineError::invalid_input(
+                    "事件订阅对话目标当前仅支持本机对话；跨机提醒请指向跨机交流板或在目标机器上订阅",
+                ));
+            }
+            validate_conversation_id_for_host(&dest.host, &dest.conversation_id)?;
+            let dest_key = identity_key(&dest).map_err(EngineError::from_store)?;
+            if dest_key != caller_key {
+                let binding = find_static_target_by_identity(&engine.config, &dest)
+                    .map(|target| target.binding_id.as_str());
+                if !principal_allows_target(principal, binding, &dest) {
+                    return Err(EngineError::forbidden("当前对话不能向所选目标投递事件"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn event_target_authorized(
+    engine: &CoreEngine,
+    owner_key: &str,
+    principal_id: Option<&str>,
+    target: &EventTarget,
+) -> bool {
+    let Ok(owner) = StoreIdentity::from_key(owner_key) else {
+        return false;
+    };
+    let raw = json!(owner);
+    let eligible = |principal: &&PrincipalConfig| {
+        verify_event_access(engine, principal).is_ok()
+            && resolve_caller_identity(principal, Some(&raw), &engine.local_machine_id)
+                .is_ok_and(|caller| caller == owner)
+    };
+    match principal_id {
+        Some(id) => engine
+            .find_principal(id)
+            .filter(eligible)
+            .is_some_and(|principal| {
+                verify_event_target(engine, principal, owner_key, target).is_ok()
+            }),
+        None => engine
+            .config
+            .principals
+            .iter()
+            .filter(eligible)
+            .any(|principal| verify_event_target(engine, principal, owner_key, target).is_ok()),
+    }
+}
+
+pub(crate) fn bind_event_authority(
+    message: &mut Value,
+    subscription: &EventSubscription,
+    enqueued_principal_id: Option<Option<&str>>,
+) {
+    let effective_principal = match enqueued_principal_id {
+        Some(pinned) => pinned,
+        None => subscription.owner_principal_id.as_deref(),
+    };
+    message["event_authority"] = json!({
+        "owner_key": subscription.owner_key,
+        "principal_id": effective_principal,
+    });
+    if source_cancels_pending_on_unsubscribe(subscription.provider, &subscription.source) {
+        message["event_subscription_guard"] = json!(EventSubscriptionGuard {
+            subscription_id: subscription.subscription_id.clone(),
+            owner_key: subscription.owner_key.clone(),
+            cancel_pending_on_unsubscribe: true,
+        });
+    }
+}
+
+fn evaluate_event_authority_binding(
+    engine: &CoreEngine,
+    binding: &Value,
+    target: &EventTarget,
+) -> Option<&'static str> {
+    let Some(owner_key) = binding.get("owner_key").and_then(Value::as_str) else {
+        return Some(TARGET_PERMISSION_DENIED);
+    };
+    let principal_id = match binding.get("principal_id") {
+        Some(Value::String(id)) => Some(id.as_str()),
+        Some(Value::Null) => None,
+        _ => return Some(TARGET_PERMISSION_DENIED),
+    };
+    (!event_target_authorized(engine, owner_key, principal_id, target))
+        .then_some(TARGET_PERMISSION_DENIED)
+}
+
+pub async fn pending_event_denial(
+    engine: &CoreEngine,
+    message: &Value,
+) -> Result<Option<&'static str>, EngineError> {
+    if message.get("principal_id").and_then(Value::as_str) != Some("system:event-notifier") {
+        return Ok(None);
+    }
+    if !engine.events_config.as_ref().is_some_and(|cfg| cfg.enabled) {
+        return Ok(Some(TARGET_PERMISSION_DENIED));
+    }
+    let Some(identity) = message
+        .get("target_key")
+        .and_then(Value::as_str)
+        .and_then(|key| StoreIdentity::from_key(key).ok())
+    else {
+        return Ok(Some(TARGET_PERMISSION_DENIED));
+    };
+    let target = EventTarget::Conversation {
+        identity: to_event_identity(&identity),
+    };
+    if let Some(binding) = message.get("event_authority") {
+        return Ok(evaluate_event_authority_binding(engine, binding, &target));
+    }
+    let Some(message_id) = message
+        .get("message_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(Some(TARGET_PERMISSION_DENIED));
+    };
+    let Some(subscription_id) = message
+        .pointer("/envelope/caller/conversation_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(Some(TARGET_PERMISSION_DENIED));
+    };
+    // Re-read the persisted message row AND subscription row under the SAME store lock so a
+    // concurrent principal update or unsubscribe that snapshotted `event_authority` after the
+    // dispatcher pre-read `message` can NEVER expose a torn view borrowing the new principal.
+    enum FreshAuthority {
+        MissingMessage,
+        Binding(Value),
+        Subscription(Option<EventSubscription>),
+    }
+    let fresh = engine
+        .with_store(move |store| -> Result<FreshAuthority, crate::serve::store::StoreError> {
+            let Some(latest_msg) = store.get_message(&message_id)? else {
+                return Ok(FreshAuthority::MissingMessage);
+            };
+            if let Some(binding) = latest_msg.get("event_authority") {
+                return Ok(FreshAuthority::Binding(binding.clone()));
+            }
+            let sub = store.get_event_subscription_by_id(&subscription_id)?;
+            Ok(FreshAuthority::Subscription(sub))
+        })
+        .await
+        .map_err(EngineError::from_store)?;
+    match fresh {
+        FreshAuthority::MissingMessage => Ok(Some(TARGET_PERMISSION_DENIED)),
+        FreshAuthority::Binding(binding) => {
+            Ok(evaluate_event_authority_binding(engine, &binding, &target))
+        }
+        FreshAuthority::Subscription(None) => {
+            // Fail closed when both `event_authority` AND the subscription row are absent:
+            // update/unsubscribe snapshot `event_authority` onto legacy pending rows before
+            // mutating or deleting the subscription, so a message with neither provenance cannot
+            // be authorized.
+            Ok(Some(TARGET_PERMISSION_DENIED))
+        }
+        FreshAuthority::Subscription(Some(subscription)) => Ok((!event_target_authorized(
+            engine,
+            &subscription.owner_key,
+            subscription.owner_principal_id.as_deref(),
+            &target,
+        ))
+        .then_some(TARGET_PERMISSION_DENIED)),
+    }
+}
+
 fn parse_event_targets(
     engine: &CoreEngine,
     principal: &PrincipalConfig,
@@ -228,57 +457,6 @@ fn parse_event_targets(
     let mut out = Vec::with_capacity(arr.len());
     let mut seen_keys: HashSet<String> = HashSet::new();
 
-    let verify_board_target = |board_id: &str| -> Result<(), EngineError> {
-        if board_id.trim().is_empty()
-            || board_id.len() > 128
-            || board_id.trim() != board_id
-            || has_control_chars(board_id)
-            || board_id.contains(['/', '\\'])
-            || board_id.contains("..")
-        {
-            return Err(EngineError::invalid_input("board_id 格式无效"));
-        }
-        let boards_allowed = engine.boards_config.as_ref().is_some_and(|b| {
-            b.enabled
-                && (b.principal_ids.is_empty()
-                    || b.principal_ids.iter().any(|p| p == &principal.id)
-                    || is_local_shared_host_principal(principal, &engine.local_machine_id))
-        });
-        if !boards_allowed {
-            return Err(EngineError::forbidden("当前连接未获向交流板投递事件的授权"));
-        }
-        Ok(())
-    };
-
-    let verify_conv_target = |dest: &StoreIdentity| -> Result<(), EngineError> {
-        if !matches!(dest.host.as_str(), "antigravity" | "codex" | "windsurf") {
-            return Err(EngineError::invalid_input(
-                "事件订阅目标目前支持模型对话或交流板，暂不支持直接发往外部人类聊天窗口",
-            ));
-        }
-        if dest.machine_id != engine.local_machine_id {
-            return Err(EngineError::invalid_input(
-                "事件订阅对话目标当前仅支持本机对话；跨机提醒请指向跨机交流板或在目标机器上订阅",
-            ));
-        }
-        validate_conversation_id_for_host(&dest.host, &dest.conversation_id)?;
-        let dest_key = identity_key(dest).map_err(EngineError::from_store)?;
-        // Explicit self-reminder exception (matches Node `live-runtime.mjs:1031`):
-        // an authenticated local model conversation that is authorized to use `communication_events`
-        // may always target itself (including when `targets` is omitted) without requiring an
-        // explicit self-entry in `allowed_targets`; cross-conversation targets still require
-        // `principal_allows_target`. (Post-creation revocation re-check at trigger time is tracked
-        // separately from this subscription-creation validation.)
-        if dest_key != caller_key {
-            let static_bid = find_static_target_by_identity(&engine.config, dest)
-                .map(|t| t.binding_id.as_str());
-            if !principal_allows_target(principal, static_bid, dest) {
-                return Err(EngineError::forbidden("当前对话不能向所选目标投递事件"));
-            }
-        }
-        Ok(())
-    };
-
     for item in arr {
         let target = if let Some(contact_str) = item.as_str() {
             let Some(ref ab) = engine.address_book else {
@@ -289,21 +467,15 @@ fn parse_event_targets(
                 resolve_contact_alias(&mut store, ab, caller, contact_str)?
             };
             match entry.target {
-                ContactTarget::Board(b) => {
-                    verify_board_target(&b.board_id)?;
-                    EventTarget::Board {
-                        board: EventBoardTarget {
-                            machine_id: b.machine_id,
-                            board_id: b.board_id,
-                        },
-                    }
-                }
-                ContactTarget::Conversation(c) => {
-                    verify_conv_target(&c)?;
-                    EventTarget::Conversation {
-                        identity: to_event_identity(&c),
-                    }
-                }
+                ContactTarget::Board(b) => EventTarget::Board {
+                    board: EventBoardTarget {
+                        machine_id: b.machine_id,
+                        board_id: b.board_id,
+                    },
+                },
+                ContactTarget::Conversation(c) => EventTarget::Conversation {
+                    identity: to_event_identity(&c),
+                },
             }
         } else {
             let obj = item
@@ -318,24 +490,17 @@ fn parse_event_targets(
                     resolve_contact_alias(&mut store, ab, caller, contact_str)?
                 };
                 match entry.target {
-                    ContactTarget::Board(b) => {
-                        verify_board_target(&b.board_id)?;
-                        EventTarget::Board {
-                            board: EventBoardTarget {
-                                machine_id: b.machine_id,
-                                board_id: b.board_id,
-                            },
-                        }
-                    }
-                    ContactTarget::Conversation(c) => {
-                        verify_conv_target(&c)?;
-                        EventTarget::Conversation {
-                            identity: to_event_identity(&c),
-                        }
-                    }
+                    ContactTarget::Board(b) => EventTarget::Board {
+                        board: EventBoardTarget {
+                            machine_id: b.machine_id,
+                            board_id: b.board_id,
+                        },
+                    },
+                    ContactTarget::Conversation(c) => EventTarget::Conversation {
+                        identity: to_event_identity(&c),
+                    },
                 }
             } else if let Some(board_id) = obj.get("board_id").and_then(Value::as_str) {
-                verify_board_target(board_id)?;
                 let machine_id = obj
                     .get("machine_id")
                     .and_then(Value::as_str)
@@ -356,7 +521,6 @@ fn parse_event_targets(
                     .get("board_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| EngineError::invalid_input("缺少 board_id"))?;
-                verify_board_target(board_id)?;
                 EventTarget::Board {
                     board: EventBoardTarget {
                         machine_id: b
@@ -392,13 +556,6 @@ fn parse_event_targets(
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| default_surface_for_host(&host))
                     .to_string();
-                let dest = StoreIdentity {
-                    machine_id: machine_id.clone(),
-                    host: host.clone(),
-                    surface: surface.clone(),
-                    conversation_id: conversation_id.clone(),
-                };
-                verify_conv_target(&dest)?;
                 EventTarget::Conversation {
                     identity: EventIdentity {
                         machine_id,
@@ -409,6 +566,7 @@ fn parse_event_targets(
                 }
             }
         };
+        verify_event_target(engine, principal, &caller_key, &target)?;
         let dedupe_tag = match &target {
             EventTarget::Board { board } => format!("board:{}:{}", board.machine_id, board.board_id),
             EventTarget::Conversation { identity } => format!(
@@ -949,18 +1107,7 @@ pub fn handle_events_tool(
     caller: &StoreIdentity,
     args: &Value,
 ) -> Result<Value, EngineError> {
-    let Some(ref ev_cfg) = engine.events_config else {
-        return Err(EngineError::new("events_unavailable", "本机事件订阅尚未启用"));
-    };
-    if !ev_cfg.enabled {
-        return Err(EngineError::new("events_unavailable", "本机事件订阅尚未启用"));
-    }
-    let principal_allowed = ev_cfg.principal_ids.is_empty()
-        || ev_cfg.principal_ids.iter().any(|p| p == &principal.id)
-        || is_local_shared_host_principal(principal, &engine.local_machine_id);
-    if !principal_allowed {
-        return Err(EngineError::forbidden("当前连接未获事件订阅使用授权"));
-    }
+    let ev_cfg = verify_event_access(engine, principal)?;
 
     let action = args
         .get("action")
@@ -1209,10 +1356,13 @@ pub fn handle_events_tool(
                 .get("targets")
                 .map(|v| parse_event_targets(engine, principal, caller, v))
                 .transpose()?;
+            let next_owner_principal_id = targets
+                .as_ref()
+                .map(|_| Some(principal.id.clone()));
             let patch = EventSubscriptionPatch {
                 alias: args.get("new_alias").and_then(Value::as_str).map(str::to_string),
                 targets,
-                owner_principal_id: None,
+                owner_principal_id: next_owner_principal_id,
                 expected_revision: None,
                 options,
             };
@@ -1948,6 +2098,7 @@ async fn inspect_event_core_delivery(
     engine: &CoreEngine,
     message_id: &str,
     now_ms: i64,
+    authorized: bool,
 ) -> (EventDeliveryOutcome, Option<i64>, Option<String>, bool) {
     let mid_owned = message_id.to_string();
     let delivery_opt = engine
@@ -1982,7 +2133,7 @@ async fn inspect_event_core_delivery(
             (EventDeliveryOutcome::Failed, None, Some(code), true)
         }
         "prepared" | "dispatching" => {
-            if status == "prepared" {
+            if status == "prepared" && authorized {
                 engine.wake_dispatcher();
             }
             let retry_after_ms = delivery
@@ -2068,19 +2219,38 @@ async fn wait_for_initial_event_delivery_attempt(
 
 /// Background tick: evaluates due `timer` & `local_file` subscriptions and delivers ready event batches.
 pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
+    let events_enabled = engine.events_config.as_ref().is_some_and(|cfg| cfg.enabled);
+    if !events_enabled {
+        if engine.is_disabled_events_drained() {
+            return;
+        }
+        let has_pending = engine
+            .with_store(|store| store.has_pending_event_deliveries().unwrap_or(true))
+            .await;
+        if !has_pending {
+            engine.mark_disabled_events_drained();
+            return;
+        }
+    }
     let now_ms = Utc::now().timestamp_millis();
-    let due_subs: Vec<EventSubscription> = engine
-        .with_store(move |store| {
-            store
-                .list_active_event_subscriptions()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| {
-                    !subscription_intake_exhausted(s) && s.next_poll_at > 0 && s.next_poll_at <= now_ms
-                })
-                .collect()
-        })
-        .await;
+    let due_subs: Vec<EventSubscription> = if events_enabled {
+        engine
+            .with_store(move |store| {
+                store
+                    .list_active_event_subscriptions()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|sub| {
+                        !subscription_intake_exhausted(sub)
+                            && sub.next_poll_at > 0
+                            && sub.next_poll_at <= now_ms
+                    })
+                    .collect()
+            })
+            .await
+    } else {
+        Vec::new()
+    };
 
     for sub in due_subs {
         match sub.provider {
@@ -2324,102 +2494,90 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
         let leases: Vec<_> = rows.iter().map(|r| r.lease.clone()).collect();
         let first = &rows[0];
         let rendered = render_external_event_batch(&rows);
-        let mut settled_outcome = EventDeliveryOutcome::Accepted;
+        let settled_outcome;
         let mut core_msg_id: Option<String> = first.delivery.core_message_id.clone();
         let mut next_retry_at: Option<i64> = None;
-        let mut settle_error: Option<String> = None;
+        let settle_error: Option<String>;
         let mut permanent = false;
 
+        let effective_principal_id: Option<&str> = match &first.delivery.enqueued_principal_id {
+            Some(pinned) => pinned.as_deref(),
+            None => first.subscription.owner_principal_id.as_deref(),
+        };
+        let authorized = first.subscription.owner.key().ok().as_ref()
+            == Some(&first.subscription.owner_key)
+            && event_target_authorized(
+                engine,
+                &first.subscription.owner_key,
+                effective_principal_id,
+                &first.delivery.target,
+            );
         match &first.delivery.target {
             EventTarget::Conversation { identity } => {
-                // Fail-closed: verify owner principal still exists AND still authorizes cross-target delivery.
-                let owner_principal_opt = engine.config.principals.iter().find(|p| {
-                    Some(p.id.as_str()) == first.subscription.owner_principal_id.as_deref()
-                        || p.caller_scope.as_ref().is_some_and(|s| {
-                            s.machine_id == first.subscription.owner.machine_id
-                                && s.host == first.subscription.owner.host
-                                && s.surface == first.subscription.owner.surface
-                        })
-                });
-                let dest_identity = StoreIdentity {
-                    machine_id: identity.machine_id.clone(),
-                    host: identity.host.clone(),
-                    surface: identity.surface.clone(),
-                    conversation_id: identity.conversation_id.clone(),
+                let event_caller = StoreIdentity {
+                    machine_id: engine.local_machine_id.clone(),
+                    host: "event".to_string(),
+                    surface: "system".to_string(),
+                    conversation_id: first.subscription.subscription_id.clone(),
                 };
-                let is_self_target = identity.key().ok().as_deref()
-                    == Some(first.subscription.owner_key.as_str());
-                let owner_principal_exists = owner_principal_opt.is_some_and(|op| {
-                    if is_self_target {
-                        true
-                    } else {
-                        let static_bid = find_static_target_by_identity(&engine.config, &dest_identity)
-                            .map(|t| t.binding_id.as_str());
-                        principal_allows_target(op, static_bid, &dest_identity)
+                let dedupe_key = safe_utf8_prefix(&first.lease.batch_key, 128).to_string();
+                let source_key = identity_key(&event_caller).unwrap_or_default();
+                let existing_cid = core_msg_id.clone();
+                let expected_target = identity.key().ok();
+                let batch = dedupe_key.clone();
+                let existing = engine
+                    .with_store(move |store| {
+                        let prior = match existing_cid.as_deref() {
+                            Some(id) => store.get_message(id)?,
+                            None => store.find_message_by_dedupe(&source_key, &batch)?,
+                        };
+                        match prior {
+                            Some(message)
+                                if message["source_key"] == source_key
+                                    && message["dedupe_key"] == batch
+                                    && expected_target
+                                        .as_ref()
+                                        .is_some_and(|key| message["target_key"] == *key) =>
+                            {
+                                message["message_id"]
+                                    .as_str()
+                                    .map(|id| Some(id.to_owned()))
+                                    .ok_or(crate::serve::store::StoreError::Invalid("message_id"))
+                            }
+                            None if existing_cid.is_none() => Ok(None),
+                            _ => Err(crate::serve::store::StoreError::Invalid("event_delivery")),
+                        }
+                    })
+                    .await;
+                match existing {
+                    Err(_) => {
+                        settled_outcome = EventDeliveryOutcome::Retry;
+                        settle_error = Some("delivery_unconfirmed".to_string());
                     }
-                });
-                if owner_principal_exists {
-                    // Match Node `src/core.mjs:1809-1925` verbatim:
-                    // caller = { machine_id, host: "event", surface: "system", conversation_id: subscription_id }
-                    // origin = { kind: "external_event", channel: "event_hub", source_ref: "<sub_id>:<batch_key>" }
-                    let event_caller = StoreIdentity {
-                        machine_id: engine.local_machine_id.clone(),
-                        host: "event".to_string(),
-                        surface: "system".to_string(),
-                        conversation_id: first.subscription.subscription_id.clone(),
-                    };
-                    let dedupe_key = safe_utf8_prefix(&first.lease.batch_key, 128).to_string();
-                    let source_key = identity_key(&event_caller).unwrap_or_default();
-
-                    // 1) Reconcile existing core message first (never re-stage duplicates!)
-                    let existing_cid = first.delivery.core_message_id.clone();
-                    let sk_q = source_key.clone();
-                    let dk_q = dedupe_key.clone();
-                    let existing_mid: Option<String> = engine
-                        .with_store(move |store| {
-                            let by_id = existing_cid
-                                .as_deref()
-                                .filter(|s| !s.trim().is_empty())
-                                .and_then(|mid| store.get_message(mid).ok().flatten())
-                                .filter(|m| {
-                                    m.get("source_key").and_then(Value::as_str)
-                                        == Some(sk_q.as_str())
-                                        && m.get("dedupe_key").and_then(Value::as_str)
-                                            == Some(dk_q.as_str())
-                                })
-                                .and_then(|m| {
-                                    m.get("message_id").and_then(Value::as_str).map(str::to_string)
-                                });
-                            by_id.or_else(|| {
-                                store
-                                    .find_message_by_dedupe(&sk_q, &dk_q)
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|m| {
-                                        m.get("message_id")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_string)
-                                    })
-                            })
-                        })
-                        .await;
-
-                    if let Some(mid) = existing_mid {
+                    Ok(Some(mid)) => {
                         core_msg_id = Some(mid.clone());
                         let (out, retry_at, err, perm) = inspect_event_core_delivery(
                             engine,
                             &mid,
                             Utc::now().timestamp_millis(),
+                            authorized,
                         )
                         .await;
                         settled_outcome = out;
                         next_retry_at = retry_at;
                         settle_error = err;
                         permanent = perm;
-                    } else if first.reconcile_only(now_ms) {
+                    }
+                    Ok(None) if first.reconcile_only(now_ms) => {
                         settled_outcome = EventDeliveryOutcome::Expired;
                         settle_error = Some("expired".to_string());
-                    } else {
+                    }
+                    Ok(None) if !authorized => {
+                        settled_outcome = EventDeliveryOutcome::Failed;
+                        permanent = true;
+                        settle_error = Some(TARGET_PERMISSION_DENIED.to_string());
+                    }
+                    Ok(None) => {
                         let event_principal = crate::serve::config::PrincipalConfig {
                             id: "system:event-notifier".to_string(),
                             token: String::new(),
@@ -2476,25 +2634,18 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                             "reply_required": false,
                             "text": rendered,
                         });
-                        let subscription_guard = if source_cancels_pending_on_unsubscribe(
-                            first.subscription.provider,
-                            &first.subscription.source,
-                        ) {
-                            Some(EventSubscriptionGuard {
-                                subscription_id: first.subscription.subscription_id.clone(),
-                                owner_key: first.subscription.owner_key.clone(),
-                                cancel_pending_on_unsubscribe: true,
-                            })
-                        } else {
-                            None
-                        };
                         let mut ev_rx = engine.subscribe_message_events();
+                        let guard_principal = first
+                            .delivery
+                            .enqueued_principal_id
+                            .as_ref()
+                            .map(|opt| opt.as_deref());
                         match handle_send_message_with_guard(
                             engine,
                             &event_principal,
                             &event_caller,
                             &send_args,
-                            subscription_guard.as_ref(),
+                            Some((&first.subscription, guard_principal)),
                         )
                         .await
                         {
@@ -2510,6 +2661,7 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                                         engine,
                                         &mid,
                                         Utc::now().timestamp_millis(),
+                                        authorized,
                                     )
                                     .await;
                                     settled_outcome = out;
@@ -2540,10 +2692,6 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                             }
                         }
                     }
-                } else {
-                    settled_outcome = EventDeliveryOutcome::Failed;
-                    permanent = true;
-                    settle_error = Some("target_permission_denied".to_string());
                 }
             }
             EventTarget::Board { board } => {
@@ -2558,35 +2706,62 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                 let body_cl = rendered.clone();
                 let batch_k = first.lease.batch_key.clone();
                 let local_mid = engine.local_machine_id.clone();
+                let reconcile_only = first.reconcile_only(now_ms);
+                let board_leases = leases.clone();
                 let board_res: Result<(), &'static str> = engine
                     .with_store(move |store| {
-                        let board_opt = store.get_board(&board_id).ok().flatten();
-                        let res = store.append_board_post(crate::serve::store::BoardPostAppend {
-                            board_id: &board_id,
-                            host_machine_id: &host_mid,
-                            post: crate::serve::store::BoardPostDraft {
-                                author: &actor,
-                                body: &body_cl,
-                                mentions: &[],
-                                files: &[],
-                                created_at: &Utc::now()
-                                    .to_rfc3339_opts(SecondsFormat::Millis, true),
-                                origin_client_post_id: &batch_k,
-                            },
-                        });
-                        match res {
-                            Ok(appended) => {
-                                if !appended.deduplicated {
-                                    if let Some(b) = board_opt {
-                                        crate::serve::engine::board_notifier::enqueue_post_notifications(
-                                            store,
-                                            &b,
-                                            &appended.post,
-                                            &local_mid,
-                                        );
-                                    }
+                        if !authorized {
+                            return Err(TARGET_PERMISSION_DENIED);
+                        }
+                        if reconcile_only {
+                            return Err("expired");
+                        }
+                        let result = store.transaction(|store| {
+                            let board = store.get_board(&board_id)?;
+                            let appended = store.append_board_post(crate::serve::store::BoardPostAppend {
+                                board_id: &board_id,
+                                host_machine_id: &host_mid,
+                                post: crate::serve::store::BoardPostDraft {
+                                    author: &actor,
+                                    body: &body_cl,
+                                    mentions: &[],
+                                    files: &[],
+                                    created_at: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                                    origin_client_post_id: &batch_k,
+                                },
+                            })?;
+                            let expected = board_leases.len();
+                            let settled = store.mark_event_delivery_results(
+                                EventDeliverySettlement {
+                                    leases: board_leases,
+                                    outcome: EventDeliveryOutcome::Accepted,
+                                    core_message_id: None,
+                                    next_retry_at: None,
+                                    error: None,
+                                    permanent: false,
+                                },
+                                Utc::now().timestamp_millis(),
+                            )?;
+                            if settled.len() != expected {
+                                return Err(crate::serve::store::StoreError::Conflict("event_delivery_claim_stale"));
+                            }
+                            if !appended.deduplicated {
+                                if let Some(board) = board {
+                                    crate::serve::engine::board_notifier::enqueue_post_notifications(
+                                        store, &board, &appended.post, &local_mid,
+                                    );
                                 }
-                                Ok(())
+                            }
+                            Ok(())
+                        });
+                        match result {
+                            Ok(()) => Ok(()),
+                            Err(crate::serve::store::StoreError::Conflict("board_member_not_active"))
+                            | Err(crate::serve::store::StoreError::Invalid("board_member_not_found")) => {
+                                Err(TARGET_PERMISSION_DENIED)
+                            }
+                            Err(crate::serve::store::StoreError::Invalid("board_not_found")) => {
+                                Err("board_not_found")
                             }
                             Err(crate::serve::store::StoreError::Conflict(code)) => Err(code),
                             Err(crate::serve::store::StoreError::Invalid(_)) => Err("invalid_input"),
@@ -2594,18 +2769,29 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                         }
                     })
                     .await;
-                if let Err(code) = board_res {
-                    let is_perm = matches!(
-                        code,
-                        "board_not_found" | "board_archived" | "forbidden" | "invalid_input"
-                    );
-                    settled_outcome = if is_perm {
-                        EventDeliveryOutcome::Failed
-                    } else {
-                        EventDeliveryOutcome::Retry
-                    };
-                    permanent = is_perm;
-                    settle_error = Some(code.to_string());
+                match board_res {
+                    Ok(()) => continue,
+                    Err(code) => {
+                        let is_perm = matches!(
+                            code,
+                            "board_not_found"
+                                | "board_archived"
+                                | "forbidden"
+                                | "invalid_input"
+                                | "board_deleted_tombstone"
+                                | "board_host_mismatch"
+                                | TARGET_PERMISSION_DENIED
+                        );
+                        settled_outcome = if code == "expired" {
+                            EventDeliveryOutcome::Expired
+                        } else if is_perm {
+                            EventDeliveryOutcome::Failed
+                        } else {
+                            EventDeliveryOutcome::Retry
+                        };
+                        permanent = is_perm;
+                        settle_error = Some(code.to_string());
+                    }
                 }
             }
         }
@@ -2624,6 +2810,14 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                 let _ = store.mark_event_delivery_results(settlement, settle_now);
             })
             .await;
+    }
+    if !events_enabled {
+        let still_pending = engine
+            .with_store(|store| store.has_pending_event_deliveries().unwrap_or(true))
+            .await;
+        if !still_pending {
+            engine.mark_disabled_events_drained();
+        }
     }
 }
 

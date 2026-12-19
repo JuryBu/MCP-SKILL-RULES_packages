@@ -17,6 +17,10 @@ use crate::serve::channels::napcat_mcp::NapcatMcpError;
 use crate::serve::channels::onebot::OneBotError;
 use crate::serve::config::PrincipalConfig;
 use crate::serve::engine::ag_recovery;
+use crate::serve::engine::attachment_cleanup::{
+    capture_cleanup_spec, cleanup_accepted_messages_blocking, pin_staging_attachments_async,
+    AttachmentCleanupSpec,
+};
 use crate::serve::engine::auth::{
     find_static_target_by_binding, find_static_target_by_identity, open_allowed_attachment_file,
     open_validated_regular_file, principal_allows_origin_kind, safe_utf8_prefix, sha256_hex,
@@ -28,8 +32,8 @@ use crate::serve::engine::status::resolve_target_for_caller_async;
 use crate::serve::engine::CoreEngine;
 use crate::serve::relay::{RelayAttachmentRef, RelaySendRequest};
 use crate::serve::store::{
-    encode_message_cursor, identity_key, ClaimDeliveryOutcome, EventSubscriptionGuard,
-    ProcessingAck, RelayAckRoute, StoreIdentity, WaitFor,
+    encode_message_cursor, identity_key, ClaimDeliveryOutcome, EventSubscription, ProcessingAck,
+    RelayAckRoute, StoreIdentity, WaitFor,
 };
 
 const DEFAULT_EXPIRES_MS: i64 = 24 * 60 * 60 * 1000;
@@ -174,7 +178,32 @@ fn format_host_delivery_text(
     lines.join("\n")
 }
 
-fn project_message_preview(mut message: Value, verbose_receipt: bool) -> Value {
+fn sanitize_message_for_client(mut message: Value) -> Value {
+    if let Some(obj) = message.as_object_mut() {
+        obj.remove("event_authority");
+        if let Some(raw_cleanup) = obj.get("attachment_cleanup").and_then(Value::as_object) {
+            let enabled = raw_cleanup
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let file_count = raw_cleanup
+                .get("files")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            obj.insert(
+                "attachment_cleanup".to_string(),
+                json!({
+                    "enabled": enabled,
+                    "file_count": file_count,
+                }),
+            );
+        }
+    }
+    message
+}
+
+fn project_message_preview(message: Value, verbose_receipt: bool) -> Value {
+    let mut message = sanitize_message_for_client(message);
     if verbose_receipt {
         return message;
     }
@@ -195,15 +224,55 @@ fn project_message_preview(mut message: Value, verbose_receipt: bool) -> Value {
     message
 }
 
+fn compute_message_payload_hash(
+    target_key: &str,
+    text: &str,
+    attachment_refs: &[String],
+    delivery_policy: &str,
+    in_reply_to: Option<&str>,
+    reference_message_id: Option<&str>,
+    cleanup_after_accepted: bool,
+) -> String {
+    let mut payload_fp = json!({
+        "target_key": target_key,
+        "text": text,
+        "attachment_refs": attachment_refs,
+        "delivery_policy": delivery_policy,
+        "in_reply_to": in_reply_to,
+    });
+    if let Some(ref_id) = reference_message_id {
+        payload_fp["reference_message_id"] = json!(ref_id);
+    }
+    if cleanup_after_accepted {
+        payload_fp["cleanup_after_accepted"] = json!(true);
+    }
+    sha256_hex(payload_fp.to_string().as_bytes())
+}
+
+fn deterministic_uuid_from_seed(seed: &str) -> String {
+    let hex_hash = sha256_hex(seed.as_bytes());
+    let mut bytes = [0u8; 16];
+    if let Ok(decoded) = hex::decode(&hex_hash[..32]) {
+        if decoded.len() == 16 {
+            bytes.copy_from_slice(&decoded);
+        }
+    }
+    // Stamp RFC 4122 v5/variant bits so downstream UUID validators accept the ID cleanly.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
+
 fn build_auto_dedupe_key(
     source_key: &str,
     target_key: &str,
     in_reply_to: Option<&str>,
     reference_message_id: Option<&str>,
     text: &str,
+    cleanup_after_accepted: bool,
 ) -> String {
     let minute_bucket = Utc::now().timestamp() / 60;
-    let raw = match reference_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let mut raw = match reference_message_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ref_id) => format!(
             "{source_key}|{target_key}|{}|ref:{ref_id}|{text}|{minute_bucket}",
             in_reply_to.unwrap_or("")
@@ -213,6 +282,9 @@ fn build_auto_dedupe_key(
             in_reply_to.unwrap_or("")
         ),
     };
+    if cleanup_after_accepted {
+        raw.push_str("|cleanup:1");
+    }
     format!("auto-{}", &sha256_hex(raw.as_bytes())[..24])
 }
 
@@ -319,7 +391,7 @@ pub(crate) async fn handle_send_message_with_guard(
     principal: &PrincipalConfig,
     caller: &StoreIdentity,
     args: &Value,
-    subscription_guard: Option<&EventSubscriptionGuard>,
+    subscription_guard: Option<(&EventSubscription, Option<Option<&str>>)>,
 ) -> Result<Value, EngineError> {
     let text = args
         .get("text")
@@ -349,6 +421,15 @@ pub(crate) async fn handle_send_message_with_guard(
         .get("verbose_receipt")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let cleanup_after_accepted = match args.get("cleanup_after_accepted") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(EngineError::invalid_input(
+                "cleanup_after_accepted 须为布尔值",
+            ))
+        }
+    };
     let in_reply_to = args
         .get("in_reply_to")
         .and_then(Value::as_str)
@@ -464,6 +545,7 @@ pub(crate) async fn handle_send_message_with_guard(
             (None, Some(mixed_sig))
         };
 
+        let enable_cleanup = cleanup_after_accepted && !attachment_refs.is_empty();
         let batch_dedupe = args
             .get("dedupe_key")
             .and_then(Value::as_str)
@@ -480,6 +562,7 @@ pub(crate) async fn handle_send_message_with_guard(
                     batch_eff_reply.as_deref(),
                     batch_eff_ref.as_deref(),
                     text,
+                    enable_cleanup,
                 )
             });
 
@@ -488,6 +571,9 @@ pub(crate) async fn handle_send_message_with_guard(
             "text": text,
             "attachments": &attachment_refs,
         });
+        if enable_cleanup {
+            batch_fp["cleanup_after_accepted"] = json!(true);
+        }
         if all_same_norm {
             if let Some(ref ref_id) = batch_eff_ref {
                 batch_fp["reference_message_id"] = json!(ref_id);
@@ -499,8 +585,113 @@ pub(crate) async fn handle_send_message_with_guard(
             batch_fp["normalized_refs"] = json!(normalized_refs);
         }
         let batch_hash = sha256_hex(batch_fp.to_string().as_bytes());
-        let batch_id = format!("batch-{}", Uuid::new_v4());
+        if enable_cleanup {
+            // Idempotent replay short-circuit BEFORE re-reading source files that may have
+            // already been cleaned up after the first accepted send.
+            let sk_chk = source_key.clone();
+            let bd_chk = batch_dedupe.clone();
+            if let Some(existing_batch) = engine
+                .with_store(move |store| store.find_message_batch(&sk_chk, &bd_chk))
+                .await
+                .map_err(EngineError::from_store)?
+            {
+                if existing_batch["batch_payload_hash"].as_str() != Some(batch_hash.as_str()) {
+                    return Err(EngineError::new(
+                        "dedupe_conflict",
+                        "相同 dedupe_key 已被不同内容批次占用",
+                    ));
+                }
+                return Ok(json!({
+                    "batch_id": existing_batch["batch_id"],
+                    "recipient_count": existing_batch["recipient_count"],
+                    "recipients": existing_batch["recipients"],
+                    "duplicate": true,
+                }));
+            }
+        }
+        // Pin candidate attachment paths until all batch messages finish committing into SQLite
+        // so a concurrent post-accepted cleanup cannot unlink a file mid-staging.
+        let _staging_pin = pin_staging_attachments_async(engine, &attachment_refs).await;
+        // Derive deterministic batch & per-recipient IDs from `(source_key, batch_dedupe, batch_hash)`
+        // so retrying a partially failed batch with the same dedupe_key keeps identical
+        // `group_id` and `group_message_ids` across previously staged and newly staged members.
+        let batch_id = format!(
+            "batch-{}",
+            deterministic_uuid_from_seed(&format!(
+                "batch-id|{source_key}|{batch_dedupe}|{batch_hash}"
+            ))
+        );
         let created_at = now_iso();
+        let planned_message_ids: Vec<String> = (0..resolved_list.len())
+            .map(|idx| {
+                deterministic_uuid_from_seed(&format!(
+                    "batch-msg|{source_key}|{batch_dedupe}|{batch_hash}|{idx}"
+                ))
+            })
+            .collect();
+        let cleanup_spec: Option<AttachmentCleanupSpec> = if enable_cleanup {
+            let first_reply = normalized_refs
+                .first()
+                .and_then(|(rep, _)| rep.as_deref());
+            let (allowed_roots, max_bytes) = resolve_cleanup_policy_for_targets(
+                engine,
+                &resolved_list,
+                attachment_refs.len(),
+                first_reply,
+            )
+            .await?;
+            let att_owned = attachment_refs.clone();
+            let state_dir_owned = engine.state_dir.clone();
+            let gid = batch_id.clone();
+            let gmids = planned_message_ids.clone();
+            let fresh_spec = tokio::task::spawn_blocking(move || {
+                capture_cleanup_spec(
+                    &att_owned,
+                    &allowed_roots,
+                    &state_dir_owned,
+                    max_bytes,
+                    gid,
+                    gmids,
+                )
+            })
+            .await
+            .map_err(|_| EngineError::new("internal_error", "附件清理指纹校验任务异常中止"))??;
+
+            // Partial-batch retry consistency guard: if any member of this deterministic batch
+            // was already staged on an earlier attempt, require the exact same attachment
+            // fingerprint snapshot so a mixed-version retry can NEVER delete a newer file version
+            // that an already-accepted member never received.
+            let check_mids = planned_message_ids.clone();
+            let prior_specs: Vec<Option<AttachmentCleanupSpec>> = engine
+                .with_store(move |store| {
+                    let mut out = Vec::new();
+                    for mid in &check_mids {
+                        if let Ok(Some(msg)) = store.get_message(mid) {
+                            let parsed = msg
+                                .get("attachment_cleanup")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value::<AttachmentCleanupSpec>(v).ok());
+                            out.push(parsed);
+                        }
+                    }
+                    out
+                })
+                .await;
+            if let Some(first_prior) = prior_specs.first() {
+                let all_match = prior_specs
+                    .iter()
+                    .all(|opt| opt.as_ref() == Some(&fresh_spec));
+                if first_prior.is_none() || !all_match {
+                    return Err(EngineError::new(
+                        "dedupe_conflict",
+                        "部分失败群发重试时检测到源附件已变更，拒绝沿原去重键混版续组，请更换新 dedupe_key 重新发送",
+                    ));
+                }
+            }
+            Some(fresh_spec)
+        } else {
+            None
+        };
 
         let mut per_recipient = Vec::with_capacity(resolved_list.len());
         for (idx, resolved) in resolved_list.iter().enumerate() {
@@ -528,6 +719,8 @@ pub(crate) async fn handle_send_message_with_guard(
                 rec_ref.as_deref(),
                 &origin_receipt_binding,
                 None,
+                Some(&planned_message_ids[idx]),
+                cleanup_spec.as_ref(),
             )
             .await?;
             per_recipient.push(json!({
@@ -572,6 +765,7 @@ pub(crate) async fn handle_send_message_with_guard(
         reference_message_id.as_deref(),
     )
     .await;
+    let enable_cleanup = cleanup_after_accepted && !attachment_refs.is_empty();
     let dedupe_key = args
         .get("dedupe_key")
         .and_then(Value::as_str)
@@ -583,8 +777,98 @@ pub(crate) async fn handle_send_message_with_guard(
                 eff_in_reply_to.as_deref(),
                 eff_reference_id.as_deref(),
                 text,
+                enable_cleanup,
             )
         });
+
+    let _staging_pin = pin_staging_attachments_async(engine, &attachment_refs).await;
+    let planned_mid = Uuid::new_v4().to_string();
+    let cleanup_spec: Option<AttachmentCleanupSpec> = if enable_cleanup {
+        // Compute expected payload_hash via the single shared helper so an idempotent retry AFTER
+        // cleanup completed returns `duplicate: true` cleanly instead of failing because the file is gone.
+        let expected_hash = compute_message_payload_hash(
+            &resolved.target_key,
+            text,
+            &attachment_refs,
+            delivery_policy,
+            eff_in_reply_to.as_deref(),
+            eff_reference_id.as_deref(),
+            true,
+        );
+        let sk_chk = source_key.clone();
+        let dk_chk = dedupe_key.clone();
+        let existing_opt = engine
+            .with_store(move |store| {
+                let Some(existing) = store.find_message_by_dedupe(&sk_chk, &dk_chk)? else {
+                    return Ok::<_, crate::serve::store::StoreError>(None);
+                };
+                let del = existing
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .and_then(|mid| store.get_delivery_for_message(mid).ok().flatten());
+                Ok(Some((existing, del)))
+            })
+            .await
+            .map_err(EngineError::from_store)?;
+        if let Some((existing_msg, existing_del)) = existing_opt {
+            if existing_msg["payload_hash"].as_str() != Some(expected_hash.as_str())
+                || existing_msg["target_key"].as_str() != Some(resolved.target_key.as_str())
+            {
+                return Err(EngineError::new(
+                    "dedupe_conflict",
+                    "相同 dedupe_key 已被不同内容消息占用",
+                ));
+            }
+            let message_id = existing_msg["message_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let next_cursor = encode_message_cursor(&message_id, 0).unwrap_or_default();
+            let status = existing_msg["delivery_status"]
+                .as_str()
+                .unwrap_or("prepared")
+                .to_string();
+            return Ok(json!({
+                "message": project_message_preview(existing_msg, verbose_receipt),
+                "delivery": existing_del,
+                "next_cursor": next_cursor,
+                "duplicate": true,
+                "status_hint": send_status_hint(&status),
+                "query_hint": {
+                    "get_message": { "message_id": message_id },
+                    "wait": { "message_id": message_id, "after_cursor": next_cursor },
+                }
+            }));
+        }
+
+        let (allowed_roots, max_bytes) = resolve_cleanup_policy_for_targets(
+            engine,
+            std::slice::from_ref(&resolved),
+            attachment_refs.len(),
+            eff_in_reply_to.as_deref(),
+        )
+        .await?;
+        let att_owned = attachment_refs.clone();
+        let state_dir_owned = engine.state_dir.clone();
+        let gid = planned_mid.clone();
+        let gmids = vec![planned_mid.clone()];
+        Some(
+            tokio::task::spawn_blocking(move || {
+                capture_cleanup_spec(
+                    &att_owned,
+                    &allowed_roots,
+                    &state_dir_owned,
+                    max_bytes,
+                    gid,
+                    gmids,
+                )
+            })
+            .await
+            .map_err(|_| EngineError::new("internal_error", "附件清理指纹校验任务异常中止"))??,
+        )
+    } else {
+        None
+    };
 
     let staged = stage_single_message(
         engine,
@@ -604,6 +888,8 @@ pub(crate) async fn handle_send_message_with_guard(
         eff_reference_id.as_deref(),
         &origin_receipt_binding,
         subscription_guard,
+        Some(&planned_mid),
+        cleanup_spec.as_ref(),
     )
     .await?;
 
@@ -632,6 +918,103 @@ pub(crate) async fn handle_send_message_with_guard(
     }))
 }
 
+async fn resolve_cleanup_policy_for_targets(
+    engine: &CoreEngine,
+    targets: &[ResolvedTarget],
+    attachment_count: usize,
+    effective_in_reply_to: Option<&str>,
+) -> Result<(Vec<std::path::PathBuf>, u64), EngineError> {
+    let mut has_local_owner_channel = false;
+    for t in targets {
+        let is_local_owner = !t.is_remote
+            && (t.identity.host == "qq" || t.adapter_id.starts_with("catlink-owner:"));
+        if !t.is_remote && !is_local_owner {
+            return Err(EngineError::invalid_input(
+                "cleanup_after_accepted 仅支持跨机消息或 QQ/猫猫连线外发附件（本机模型对话直接按原路径读取文件，不能送达即删）",
+            ));
+        }
+        if is_local_owner {
+            has_local_owner_channel = true;
+        }
+    }
+    if has_local_owner_channel {
+        if attachment_count > 4 {
+            return Err(EngineError::invalid_input(
+                "QQ/猫猫连线每次最多发送 4 个附件",
+            ));
+        }
+        let mut effective_adapter = targets
+            .first()
+            .map(|t| t.adapter_id.clone())
+            .unwrap_or_default();
+        if let (Some(first), Some(reply_id)) = (targets.first(), effective_in_reply_to) {
+            if effective_adapter.starts_with("catlink-owner:") {
+                let reply_id_owned = reply_id.to_string();
+                let orig_is_qq = engine
+                    .with_store(move |store| {
+                        Ok::<_, crate::serve::store::StoreError>(
+                            store
+                                .get_message(&reply_id_owned)?
+                                .is_some_and(|orig| {
+                                    orig.pointer("/envelope/origin/channel")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|c| c == "qq")
+                                        || orig
+                                            .get("source_key")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|sk| sk.contains(",\"qq\","))
+                                }),
+                        )
+                    })
+                    .await
+                    .unwrap_or(false);
+                if orig_is_qq {
+                    if let Some(static_t) =
+                        find_static_target_by_binding(&engine.config, &first.binding_id).or_else(
+                            || find_static_target_by_identity(&engine.config, &first.identity),
+                        )
+                    {
+                        effective_adapter = static_t.adapter_id.clone();
+                    }
+                }
+            }
+        }
+        let roots: Vec<std::path::PathBuf> =
+            if engine.catlink_clients.contains_key(&effective_adapter) {
+                engine
+                    .catlink_attachment_roots
+                    .get(&effective_adapter)
+                    .map(|r| {
+                        r.iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(std::path::PathBuf::from)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else if let Some(mcp) = engine.napcat_mcp_clients.get(&effective_adapter) {
+                mcp.cfg
+                    .allowed_attachment_roots
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .collect()
+            } else {
+                return Err(EngineError::invalid_input(
+                    "当前 QQ 通道适配器不支持附件发送，不能启用 cleanup_after_accepted",
+                ));
+            };
+        return Ok((roots, 50 * 1024 * 1024));
+    }
+    let relay_roots = engine
+        .boards_config
+        .as_ref()
+        .map(|b| b.allowed_upload_roots.clone())
+        .unwrap_or_default();
+    Ok((relay_roots, 64 * 1024 * 1024))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stage_single_message(
     engine: &CoreEngine,
@@ -650,9 +1033,13 @@ async fn stage_single_message(
     in_reply_to: Option<&str>,
     reference_message_id: Option<&str>,
     origin_receipt_binding: &Value,
-    subscription_guard: Option<&EventSubscriptionGuard>,
+    subscription_guard: Option<(&EventSubscription, Option<Option<&str>>)>,
+    pre_message_id: Option<&str>,
+    attachment_cleanup: Option<&AttachmentCleanupSpec>,
 ) -> Result<crate::serve::store::StoredDelivery, EngineError> {
-    let message_id = Uuid::new_v4().to_string();
+    let message_id = pre_message_id
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let delivery_id = Uuid::new_v4().to_string();
     let created_at = now_iso();
 
@@ -665,7 +1052,7 @@ async fn stage_single_message(
     )
     .await;
 
-    let envelope = json!({
+    let mut envelope = json!({
         "caller": caller,
         "origin": origin,
         "target": resolved.to_target_json(),
@@ -680,17 +1067,18 @@ async fn stage_single_message(
         "reference_message_id": effective_reference_id,
         "origin_receipt_binding": origin_receipt_binding,
     });
-    let mut payload_fp = json!({
-        "target_key": resolved.target_key,
-        "text": text,
-        "attachment_refs": attachment_refs,
-        "delivery_policy": delivery_policy,
-        "in_reply_to": effective_in_reply_to,
-    });
-    if let Some(ref ref_id) = effective_reference_id {
-        payload_fp["reference_message_id"] = json!(ref_id);
+    if attachment_cleanup.is_some() {
+        envelope["cleanup_after_accepted"] = json!(true);
     }
-    let payload_hash = sha256_hex(payload_fp.to_string().as_bytes());
+    let payload_hash = compute_message_payload_hash(
+        &resolved.target_key,
+        text,
+        attachment_refs,
+        delivery_policy,
+        effective_in_reply_to.as_deref(),
+        effective_reference_id.as_deref(),
+        attachment_cleanup.is_some(),
+    );
 
     let mut message_rec = json!({
         "message_id": message_id,
@@ -704,12 +1092,16 @@ async fn stage_single_message(
         "created_at": created_at,
         "delivery_status": "prepared",
     });
+    if let Some(spec) = attachment_cleanup {
+        message_rec["attachment_cleanup"] = serde_json::to_value(spec)
+            .map_err(|_| EngineError::new("internal_error", "序列化附件自动清理指纹失败"))?;
+    }
     if principal.caller_scope.is_none() && principal.identity.conversation_id != "*" {
         message_rec["source_identity_verified"] = json!(true);
     }
     if principal.id == "system:event-notifier" {
-        if let Some(guard) = subscription_guard {
-            message_rec["event_subscription_guard"] = json!(guard);
+        if let Some((sub, enqueued_principal)) = subscription_guard {
+            super::events::bind_event_authority(&mut message_rec, sub, enqueued_principal);
         }
     }
 
@@ -822,7 +1214,7 @@ pub async fn handle_ack_processing(
 
     engine.notify_message_event(message_id);
     Ok(json!({
-        "message": stored.message,
+        "message": sanitize_message_for_client(stored.message),
         "delivery": stored.delivery,
         "next_cursor": next_cursor,
         "duplicate": stored.duplicate,
@@ -863,7 +1255,7 @@ pub async fn handle_get_message(
         .await?;
 
     Ok(json!({
-        "message": message,
+        "message": sanitize_message_for_client(message),
         "delivery": delivery,
         "events": page.events,
         "next_cursor": page.next_cursor,
@@ -1626,36 +2018,98 @@ async fn dispatch_target_bucket(
         } else {
             finish_patch["error"] = Value::Null;
         }
-        let is_relay_inbound_terminal = matches!(final_status, "accepted" | "failed_before_send")
-            && message
-                .get("relay_inbound")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        let is_relay_inbound = message
+            .get("relay_inbound")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let did_finish = delivery_id.clone();
         let mid_finish = message_id.clone();
         let outcome_label_owned = outcome_label.map(str::to_string);
-        let (committed_status, relay_ack_route) = engine
+        let is_awaiting_remote_ack = final_status == "unknown"
+            && finish_patch
+                .pointer("/evidence/evidence/awaiting_remote_delivery_ack")
+                .and_then(Value::as_bool)
+                == Some(true);
+        let (committed_status, relay_ack) = engine
             .with_store(move |store| {
-                let committed = store
-                    .commit_dispatch_outcome_with_guard(
-                        &did_finish,
-                        next_attempt,
-                        &finish_patch,
-                        outcome_label_owned.as_deref(),
-                        record_finish_event,
-                    )
-                    .ok()
-                    .flatten();
-                let st = committed
-                    .as_ref()
-                    .and_then(|d| d.get("status").and_then(Value::as_str))
-                    .map(str::to_string);
-                let route = if is_relay_inbound_terminal {
-                    store.relay_inbound_route(&mid_finish).ok().flatten()
+                // Early remote `processing_ack` reconciliation: if the peer already sent a valid
+                // `processing_ack` while this outbound send was still in `dispatching`, promote
+                // directly to `accepted` instead of downgrading to `unknown`.
+                let mut effective_patch = finish_patch;
+                let mut effective_label = outcome_label_owned;
+                if is_awaiting_remote_ack {
+                    if let Ok(Some(cur_msg)) = store.get_message(&mid_finish) {
+                        let has_remote_proc = cur_msg
+                            .get("remote_processing_sequence")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            > 0
+                            && matches!(
+                                cur_msg.get("processing").and_then(Value::as_str),
+                                Some("processing" | "done" | "failed")
+                            );
+                        if has_remote_proc {
+                            effective_patch["status"] = json!("accepted");
+                            effective_patch["error"] = Value::Null;
+                            effective_patch["evidence"]["outcome"] = json!("accepted");
+                            effective_label = Some("accepted".to_string());
+                        }
+                    }
+                }
+                let commit_res = store.commit_dispatch_outcome_with_guard(
+                    &did_finish,
+                    next_attempt,
+                    &effective_patch,
+                    effective_label.as_deref(),
+                    record_finish_event,
+                );
+                // Only emit cross-machine terminal `delivery_ack` from an authoritative persisted
+                // terminal status (`accepted` or `failed_before_send`). Never emit a stale
+                // pre-commit status when CAS missed (e.g., `ack_processing` already promoted
+                // `dispatching` -> `accepted`) or when the store write failed!
+                let (st, ack_terminal): (Option<String>, Option<&'static str>) = match commit_res {
+                    Ok(Some(del)) => {
+                        let s = del
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let ack_st = match s.as_deref() {
+                            Some("accepted") => Some("accepted"),
+                            Some("failed_before_send") => Some("failed_before_send"),
+                            _ => None,
+                        };
+                        (s, ack_st)
+                    }
+                    Ok(None) => {
+                        let persisted_ack = if is_relay_inbound {
+                            store
+                                .get_delivery(&did_finish)
+                                .ok()
+                                .flatten()
+                                .and_then(|d| match d.get("status").and_then(Value::as_str) {
+                                    Some("accepted") => Some("accepted"),
+                                    Some("failed_before_send") => Some("failed_before_send"),
+                                    _ => None,
+                                })
+                        } else {
+                            None
+                        };
+                        (None, persisted_ack)
+                    }
+                    Err(_) => (None, None),
+                };
+                let relay_ack = if is_relay_inbound {
+                    ack_terminal.and_then(|ack_st| {
+                        store
+                            .relay_inbound_route(&mid_finish)
+                            .ok()
+                            .flatten()
+                            .map(|route| (route, ack_st))
+                    })
                 } else {
                     None
                 };
-                (st, route)
+                (st, relay_ack)
             })
             .await;
         let cancelled_on_unsub =
@@ -1663,8 +2117,16 @@ async fn dispatch_target_bucket(
         if cancelled_on_unsub {
             engine.clear_delivery_backoff(&delivery_id);
         }
-        if let Some(route) = relay_ack_route {
-            spawn_relay_inbound_terminal_ack(engine, &message, &message_id, route, final_status);
+        if let Some((route, ack_status)) = relay_ack {
+            spawn_relay_inbound_terminal_ack(engine, &message, &message_id, route, ack_status);
+        }
+        if committed_status.as_deref() == Some("accepted") {
+            let eng_clean = Arc::clone(engine);
+            let mid_clean = message_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_accepted_messages_blocking(&eng_clean, &[mid_clean]);
+            })
+            .await;
         }
         if record_finish_event || next_attempt <= 1 || cancelled_on_unsub {
             engine.notify_message_event(&message_id);
@@ -1808,6 +2270,12 @@ pub async fn reconcile_unknown_catlink_deliveries_once(engine: &Arc<CoreEngine>)
                         .await;
                     if transitioned.is_some() {
                         engine.clear_catlink_query_backoff(&delivery_id);
+                        let eng_clean = Arc::clone(engine);
+                        let mid_clean = message_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            cleanup_accepted_messages_blocking(&eng_clean, &[mid_clean]);
+                        })
+                        .await;
                         engine.notify_message_event(&message_id);
                         promoted += 1;
                     }
@@ -1947,6 +2415,19 @@ async fn execute_single_delivery(
             )
         }
     };
+
+    match super::events::pending_event_denial(engine, message).await {
+        Ok(Some(code)) => {
+            return DeliveryExecOutcome::FailedBeforeSend(
+                code.to_string(),
+                "事件订阅权限已撤销".to_string(),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return DeliveryExecOutcome::Busy(err.code, err.message);
+        }
+    }
 
     // 1) Remote machine via M4 RelayBridge
     if adapter_id == "core-remote-relay" || machine_id != engine.local_machine_id {
@@ -2951,7 +3432,7 @@ async fn deliver_to_windsurf_oneshot(
         );
     };
     let req_json = json!({
-        "message": message,
+        "message": sanitize_message_for_client(message.clone()),
         "delivery": delivery,
         "target": target_snap,
         "timeout_ms": engine.config.delivery_timeout_ms.clamp(5_000, 25_000),

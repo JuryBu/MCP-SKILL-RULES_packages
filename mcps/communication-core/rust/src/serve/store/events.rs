@@ -573,8 +573,37 @@ impl CoreStore {
             } else {
                 current.next_poll_at
             };
+            let principal_changed = principal != current.owner_principal_id.as_deref();
             let reset_match_state = patch.options.match_filter.is_some() && !is_intake_exhausted;
-            let changed = conn.execute(
+            if principal_changed {
+                if matches!(patch.owner_principal_id, Some(None)) {
+                    // Explicit clear to legacy `None` principal (e.g. legacy-store test fixtures):
+                    // align queued deliveries so they evaluate under the cleared legacy authority.
+                    stamp_queued_deliveries_principal(
+                        &store.conn,
+                        &current.subscription_id,
+                        None,
+                        true,
+                    )?;
+                } else {
+                    // Freeze any un-stamped legacy queued deliveries AND legacy staged `messages`
+                    // under the PREVIOUS principal before updating `event_subscriptions.owner_principal_id`,
+                    // preventing old queued/prepared targets from inheriting a wider updater principal's
+                    // authority (including if the subscription is later unsubscribed).
+                    stamp_queued_deliveries_principal(
+                        &store.conn,
+                        &current.subscription_id,
+                        current.owner_principal_id.as_deref(),
+                        false,
+                    )?;
+                    store.snapshot_event_authority_for_subscription(
+                        &current.subscription_id,
+                        owner_key,
+                        current.owner_principal_id.as_deref(),
+                    )?;
+                }
+            }
+            let changed = store.conn.execute(
                 "UPDATE event_subscriptions SET owner_principal_id=?,alias=?,alias_key=?,note=?,match_json=?,
                    match_state_json=CASE WHEN ? THEN '{}' ELSE match_state_json END,
                    targets_json=coalesce(?,targets_json),notify_mode=?,delivery_policy=?,coalesce_ms=?,digest_interval_ms=?,
@@ -587,7 +616,7 @@ impl CoreStore {
                     current.subscription_id, owner_key, current.revision],
             )?;
             require_one(changed, "event_subscription_stale")?;
-            Ok(Some(required_event_subscription(conn, &current.subscription_id)?))
+            Ok(Some(required_event_subscription(&store.conn, &current.subscription_id)?))
         })
     }
 
@@ -623,6 +652,14 @@ impl CoreStore {
             };
             let cancel_enabled =
                 source_cancels_pending_on_unsubscribe(current.provider, &current.source);
+            // Snapshot original subscription authority onto any legacy `system:event-notifier`
+            // core messages BEFORE deleting the subscription row so ordinary unsubscribe retains
+            // accurate provenance while later revocation still blocks dispatch.
+            store.snapshot_event_authority_for_subscription(
+                &current.subscription_id,
+                owner_key,
+                current.owner_principal_id.as_deref(),
+            )?;
             require_one(
                 store.conn.execute(
                     "DELETE FROM event_subscriptions WHERE subscription_id=? AND owner_key=?",
@@ -1052,6 +1089,8 @@ fn safe_event_error<'code>(error: Option<&'code str>, fallback: &'code str) -> &
             | "board_post_conflict"
             | "board_archived"
             | "board_not_found"
+            | "board_deleted_tombstone"
+            | "board_host_mismatch"
             | "board_unavailable"
             | "invalid_input"
             | "unsupported"
@@ -1566,13 +1605,17 @@ fn insert_event(
               window_ms,next_retry_at,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,'coalescing',?,?,?,?,?)",
         )?;
         for target in targets {
+            let stamped_target_json = stamp_target_json_principal(
+                &target.json,
+                subscription.owner_principal_id.as_deref(),
+            )?;
             require_one(
                 statement.execute(params![
                     event_id("evd-"),
                     subscription.subscription_id,
                     uid,
                     target.key,
-                    target.json,
+                    stamped_target_json,
                     subscription.delivery_policy,
                     window,
                     due,
@@ -1664,6 +1707,10 @@ pub struct EventDeliveryDetails {
     pub event_uid: String,
     pub target_key: String,
     pub target: EventTarget,
+    /// Enqueue-time `owner_principal_id` snapshot (`Some(Some(pid))` / `Some(None)`), or `None`
+    /// for pre-Plan-17 rows written without a per-delivery authority stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueued_principal_id: Option<Option<String>>,
     pub delivery_policy: EventDeliveryPolicy,
     pub status: EventDeliveryStatus,
     pub window_ms: i64,
@@ -1730,7 +1777,64 @@ struct DeliveryRow {
     details: EventDeliveryDetails,
 }
 
+fn stamp_target_json_principal(
+    target_json: &str,
+    principal_id: Option<&str>,
+) -> StoreResult<String> {
+    let mut val: Value = serde_json::from_str(target_json)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("_enqueued_principal_id".to_string(), json!(principal_id));
+    }
+    encode(&val, MAX_JSON_BYTES, "event delivery target")
+}
+
+fn stamp_queued_deliveries_principal(
+    conn: &Connection,
+    subscription_id: &str,
+    principal_id: Option<&str>,
+    overwrite_existing: bool,
+) -> StoreResult<()> {
+    let mut pending: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT delivery_uid, target_json FROM event_deliveries
+             WHERE subscription_id=? AND status IN ('pending','coalescing','delivering')",
+        )?;
+        let mut rows = stmt.query(params![subscription_id])?;
+        while let Some(row) = rows.next()? {
+            pending.push((row.get(0)?, row.get(1)?));
+        }
+    }
+    for (uid, raw_json) in pending {
+        let mut val: Value = serde_json::from_str(&raw_json)?;
+        let Some(obj) = val.as_object_mut() else {
+            continue;
+        };
+        if !overwrite_existing && obj.contains_key("_enqueued_principal_id") {
+            continue;
+        }
+        obj.insert("_enqueued_principal_id".to_string(), json!(principal_id));
+        let encoded = encode(&val, MAX_JSON_BYTES, "event delivery target")?;
+        conn.prepare_cached("UPDATE event_deliveries SET target_json=? WHERE delivery_uid=?")?
+            .execute(params![encoded, uid])?;
+    }
+    Ok(())
+}
+
 fn delivery_row(row: &Row<'_>) -> rusqlite::Result<DeliveryRow> {
+    let raw_target: Value = json_column(row, "target_json")?;
+    let enqueued_principal_id = raw_target
+        .as_object()
+        .and_then(|obj| obj.get("_enqueued_principal_id"))
+        .map(|val| val.as_str().map(str::to_owned));
+    let target: EventTarget = serde_json::from_value(raw_target).map_err(|error| {
+        let column = row.as_ref().column_index("target_json").unwrap_or(0);
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })?;
     Ok(DeliveryRow {
         delivery_uid: row.get("delivery_uid")?,
         batch_key: row.get("batch_key")?,
@@ -1739,7 +1843,8 @@ fn delivery_row(row: &Row<'_>) -> rusqlite::Result<DeliveryRow> {
             subscription_id: row.get("subscription_id")?,
             event_uid: row.get("event_uid")?,
             target_key: row.get("target_key")?,
-            target: json_column(row, "target_json")?,
+            target,
+            enqueued_principal_id,
             delivery_policy: row.get("delivery_policy")?,
             status: row.get("status")?,
             window_ms: row.get("window_ms")?,
@@ -1754,6 +1859,23 @@ fn delivery_row(row: &Row<'_>) -> rusqlite::Result<DeliveryRow> {
 }
 
 impl CoreStore {
+    /// Lightweight read-only check for any active-subscription event deliveries that still need
+    /// draining (used to avoid periodic write transactions when `events.enabled == false`).
+    pub fn has_pending_event_deliveries(&self) -> StoreResult<bool> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(
+               SELECT 1
+               FROM event_deliveries item
+               JOIN event_subscriptions sub ON sub.subscription_id = item.subscription_id
+               WHERE sub.status = 'active'
+                 AND item.status IN ('pending', 'coalescing', 'delivering')
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
+
     /// Call only when taking over the single dispatcher or when its current drain has stopped.
     pub fn recover_interrupted_event_deliveries(&mut self, now_ms: i64) -> StoreResult<usize> {
         let timestamp = iso_time(now_ms)?;
@@ -1916,6 +2038,7 @@ impl CoreStore {
 fn same_delivery_group(row: &DeliveryRow, anchor: &DeliveryRow) -> bool {
     row.details.subscription_id == anchor.details.subscription_id
         && row.details.target_key == anchor.details.target_key
+        && row.details.enqueued_principal_id == anchor.details.enqueued_principal_id
         && row.details.delivery_policy == anchor.details.delivery_policy
         && row.details.expires_at.is_none() == anchor.details.expires_at.is_none()
         && row.batch_key == anchor.batch_key
@@ -1933,23 +2056,83 @@ fn delivery_group(
         return rows(&mut statement, [batch], delivery_row);
     }
     let data = &anchor.details;
-    let mut statement = conn.prepare_cached(
-        "SELECT * FROM event_deliveries WHERE subscription_id=? AND target_key=? AND delivery_policy=?
-          AND batch_key IS NULL AND status IN ('pending','coalescing') AND window_ms=? AND created_at<=?
-          AND ((? IS NULL AND expires_at IS NULL) OR (? IS NOT NULL AND expires_at IS NOT NULL)) ORDER BY rowid LIMIT ?",
-    )?;
-    rows(
-        &mut statement,
-        params![
-            data.subscription_id,
-            data.target_key,
-            data.delivery_policy,
-            data.window_ms,
-            iso_time(data.next_retry_at)?,
-            data.expires_at,
-            data.expires_at,
-            remain.min(MAX_NEW_BATCH)
-        ],
-        delivery_row,
-    )
+    let cutoff = iso_time(data.next_retry_at)?;
+    let batch_limit = remain.min(MAX_NEW_BATCH);
+    // Partition unbatched rows by `_enqueued_principal_id` BEFORE `ORDER BY rowid LIMIT ?` so
+    // same-window, same-target deliveries enqueued under different principals coalesce into
+    // separate authoritative batches without tripping `same_delivery_group` or starving later rows.
+    match &data.enqueued_principal_id {
+        None => {
+            let mut statement = conn.prepare_cached(
+                "SELECT * FROM event_deliveries WHERE subscription_id=? AND target_key=? AND delivery_policy=?
+                  AND batch_key IS NULL AND status IN ('pending','coalescing') AND window_ms=? AND created_at<=?
+                  AND ((? IS NULL AND expires_at IS NULL) OR (? IS NOT NULL AND expires_at IS NOT NULL))
+                  AND json_type(target_json, '$._enqueued_principal_id') IS NULL
+                  ORDER BY rowid LIMIT ?",
+            )?;
+            rows(
+                &mut statement,
+                params![
+                    data.subscription_id,
+                    data.target_key,
+                    data.delivery_policy,
+                    data.window_ms,
+                    cutoff,
+                    data.expires_at,
+                    data.expires_at,
+                    batch_limit
+                ],
+                delivery_row,
+            )
+        }
+        Some(None) => {
+            let mut statement = conn.prepare_cached(
+                "SELECT * FROM event_deliveries WHERE subscription_id=? AND target_key=? AND delivery_policy=?
+                  AND batch_key IS NULL AND status IN ('pending','coalescing') AND window_ms=? AND created_at<=?
+                  AND ((? IS NULL AND expires_at IS NULL) OR (? IS NOT NULL AND expires_at IS NOT NULL))
+                  AND json_type(target_json, '$._enqueued_principal_id') IS NOT NULL
+                  AND json_type(target_json, '$._enqueued_principal_id') != 'text'
+                  ORDER BY rowid LIMIT ?",
+            )?;
+            rows(
+                &mut statement,
+                params![
+                    data.subscription_id,
+                    data.target_key,
+                    data.delivery_policy,
+                    data.window_ms,
+                    cutoff,
+                    data.expires_at,
+                    data.expires_at,
+                    batch_limit
+                ],
+                delivery_row,
+            )
+        }
+        Some(Some(pid)) => {
+            let mut statement = conn.prepare_cached(
+                "SELECT * FROM event_deliveries WHERE subscription_id=? AND target_key=? AND delivery_policy=?
+                  AND batch_key IS NULL AND status IN ('pending','coalescing') AND window_ms=? AND created_at<=?
+                  AND ((? IS NULL AND expires_at IS NULL) OR (? IS NOT NULL AND expires_at IS NOT NULL))
+                  AND json_type(target_json, '$._enqueued_principal_id') = 'text'
+                  AND json_extract(target_json, '$._enqueued_principal_id') = ?
+                  ORDER BY rowid LIMIT ?",
+            )?;
+            rows(
+                &mut statement,
+                params![
+                    data.subscription_id,
+                    data.target_key,
+                    data.delivery_policy,
+                    data.window_ms,
+                    cutoff,
+                    data.expires_at,
+                    data.expires_at,
+                    pid,
+                    batch_limit
+                ],
+                delivery_row,
+            )
+        }
+    }
 }

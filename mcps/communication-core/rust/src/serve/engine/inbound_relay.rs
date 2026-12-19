@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::serve::config::{IdentityConfig, PrincipalConfig};
+use crate::serve::engine::attachment_cleanup::cleanup_accepted_messages_blocking;
 use crate::serve::engine::auth::{default_surface_for_host, safe_utf8_prefix, sha256_hex};
 use crate::serve::engine::boards::{
     board_file_rel_path, cleanup_board_outbox_dir, compute_board_file_sync_targets,
@@ -178,16 +179,30 @@ pub async fn ingest_relay_inbound_event(engine: &Arc<CoreEngine>, event: RelayIn
         "message" => ingest_remote_message(engine, event).await,
         "delivery_ack" => {
             let eng = Arc::clone(engine);
-            engine
+            let accepted_mids = engine
                 .run_blocking_serialized(move || ingest_delivery_ack(&eng, &event))
                 .await;
+            if !accepted_mids.is_empty() {
+                let eng_clean = Arc::clone(engine);
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_accepted_messages_blocking(&eng_clean, &accepted_mids);
+                })
+                .await;
+            }
             true
         }
         "processing_ack" => {
             let eng = Arc::clone(engine);
-            engine
+            let accepted_mids = engine
                 .run_blocking_serialized(move || ingest_processing_ack(&eng, &event))
                 .await;
+            if !accepted_mids.is_empty() {
+                let eng_clean = Arc::clone(engine);
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_accepted_messages_blocking(&eng_clean, &accepted_mids);
+                })
+                .await;
+            }
             true
         }
         "status_query" => {
@@ -2428,13 +2443,132 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
     all_persisted
 }
 
-fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
+fn relay_dispatch_authorizes_member(
+    disp: &Value,
+    from_machine: &str,
+    orig_msg_id: &str,
+    local_delivery_id: &str,
+    local_target_key: &str,
+) -> bool {
+    if disp.get("to_machine").and_then(Value::as_str) != Some(from_machine) {
+        return false;
+    }
+    let Some(members) = disp.get("members").and_then(Value::as_array) else {
+        return false;
+    };
+    members.iter().any(|m| {
+        if m.get("message_id").and_then(Value::as_str) != Some(orig_msg_id) {
+            return false;
+        }
+        if let Some(m_did) = m.get("delivery_id").and_then(Value::as_str) {
+            if m_did != local_delivery_id {
+                return false;
+            }
+        }
+        if let Some(m_tk) = m.get("target_key").and_then(Value::as_str) {
+            if m_tk != local_target_key {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+/// Strictly verify that an inbound cross-machine `delivery_ack` belongs to the exact remote relay
+/// message, peer machine, adapter (`core-remote-relay`), and (when present) `relay_dispatches`
+/// request/member tuple while preserving compatibility with legacy single-message ACKs that omit
+/// `request_id`.
+fn delivery_ack_authorized_for_message(
+    store: &crate::serve::store::CoreStore,
+    from_machine: &str,
+    request_id: Option<&str>,
+    orig_msg_id: &str,
+    row_delivery_id: Option<&str>,
+    row_target_key: Option<&str>,
+) -> Option<(Value, Value)> {
+    let msg = store.get_message(orig_msg_id).ok().flatten()?;
+    let del = store.get_delivery_for_message(orig_msg_id).ok().flatten()?;
+    if del
+        .pointer("/target_snapshot/adapter_id")
+        .and_then(Value::as_str)
+        != Some("core-remote-relay")
+    {
+        return None;
+    }
+    if del
+        .pointer("/target_snapshot/machine_id")
+        .and_then(Value::as_str)
+        != Some(from_machine)
+    {
+        return None;
+    }
+    let local_target_key = msg.get("target_key").and_then(Value::as_str)?;
+    let target_machine_ok = serde_json::from_str::<Vec<String>>(local_target_key)
+        .ok()
+        .and_then(|parts| parts.first().cloned())
+        .is_some_and(|mid| mid == from_machine);
+    if !target_machine_ok {
+        return None;
+    }
+    let local_delivery_id = del.get("delivery_id").and_then(Value::as_str)?;
+    if let Some(expected_did) = row_delivery_id {
+        if expected_did != local_delivery_id {
+            return None;
+        }
+    }
+    if let Some(expected_tk) = row_target_key {
+        if expected_tk != local_target_key {
+            return None;
+        }
+    }
+
+    let msg_req_id = msg.get("relay_request_id").and_then(Value::as_str);
+    if let Some(req_id) = request_id {
+        if let Some(bound_req) = msg_req_id {
+            if bound_req != req_id {
+                return None;
+            }
+        }
+        if let Ok(Some(disp)) = store.read_relay_dispatch(req_id) {
+            if !relay_dispatch_authorizes_member(
+                &disp,
+                from_machine,
+                orig_msg_id,
+                local_delivery_id,
+                local_target_key,
+            ) {
+                return None;
+            }
+        } else if msg_req_id != Some(req_id) {
+            // Unknown request_id not matching any local relay_dispatch or message binding
+            return None;
+        }
+    } else if let Some(bound_req) = msg_req_id {
+        // Legacy single-message ACK omitting `request_id`: still verify against local dispatch
+        // record when present so wrong-machine / wrong-member ACKs cannot pass.
+        if let Ok(Some(disp)) = store.read_relay_dispatch(bound_req) {
+            if !relay_dispatch_authorizes_member(
+                &disp,
+                from_machine,
+                orig_msg_id,
+                local_delivery_id,
+                local_target_key,
+            ) {
+                return None;
+            }
+        }
+    }
+
+    Some((msg, del))
+}
+
+fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) -> Vec<String> {
     let meta = event.frame.get("meta").unwrap_or(&Value::Null);
     let meta_ok = meta.get("ok").and_then(Value::as_bool);
     let request_id = meta.get("request_id").and_then(Value::as_str);
 
-    // Collect (origin_message_id, target_status) updates cleanly without defaulting failures to "accepted"!
-    let mut updates: Vec<(String, String)> = Vec::new();
+    // Collect (origin_message_id, target_status, optional row_delivery_id, optional row_target_key)
+    let mut updates: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
     if meta_ok == Some(false) {
         let rej_code = meta
             .pointer("/error/code")
@@ -2443,10 +2577,17 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
         if let Some(req_id) = request_id {
             let store = engine.lock_store();
             if let Ok(Some(disp)) = store.read_relay_dispatch(req_id) {
-                if let Some(members) = disp.get("members").and_then(Value::as_array) {
-                    for m in members {
-                        if let Some(mid) = m.get("message_id").and_then(Value::as_str) {
-                            updates.push((mid.to_string(), format!("rejected:{rej_code}")));
+                if disp.get("to_machine").and_then(Value::as_str) == Some(event.from_machine.as_str()) {
+                    if let Some(members) = disp.get("members").and_then(Value::as_array) {
+                        for m in members {
+                            if let Some(mid) = m.get("message_id").and_then(Value::as_str) {
+                                updates.push((
+                                    mid.to_string(),
+                                    format!("rejected:{rej_code}"),
+                                    m.get("delivery_id").and_then(Value::as_str).map(str::to_string),
+                                    m.get("target_key").and_then(Value::as_str).map(str::to_string),
+                                ));
+                            }
                         }
                     }
                 }
@@ -2458,12 +2599,18 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
                 .or_else(|| meta.get("request_id"))
                 .and_then(Value::as_str)
             {
-                updates.push((orig.to_string(), format!("rejected:{rej_code}")));
+                updates.push((
+                    orig.to_string(),
+                    format!("rejected:{rej_code}"),
+                    meta.get("delivery_id").and_then(Value::as_str).map(str::to_string),
+                    meta.get("target_key").and_then(Value::as_str).map(str::to_string),
+                ));
             }
         }
     } else if let Some(rows) = meta.get("recipient_deliveries").and_then(Value::as_array) {
         let disp_members: std::collections::HashMap<String, String> = request_id
             .and_then(|rid| engine.lock_store().read_relay_dispatch(rid).ok().flatten())
+            .filter(|d| d.get("to_machine").and_then(Value::as_str) == Some(event.from_machine.as_str()))
             .and_then(|d| d.get("members").and_then(Value::as_array).cloned())
             .map(|arr| {
                 arr.into_iter()
@@ -2480,18 +2627,16 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
             let Some(st) = row.get("delivery_status").and_then(Value::as_str) else {
                 continue;
             };
+            let row_did = row.get("delivery_id").and_then(Value::as_str).map(str::to_string);
+            let row_tk = row.get("target_key").and_then(Value::as_str).map(str::to_string);
             let mid = row
                 .get("origin_message_id")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .or_else(|| {
-                    row.get("target_key")
-                        .and_then(Value::as_str)
-                        .and_then(|tk| disp_members.get(tk).cloned())
-                });
+                .or_else(|| row_tk.as_deref().and_then(|tk| disp_members.get(tk).cloned()));
             if let Some(mid) = mid {
                 if matches!(st, "accepted" | "failed_before_send" | "unknown") {
-                    updates.push((mid, st.to_string()));
+                    updates.push((mid, st.to_string(), row_did, row_tk));
                 }
             }
         }
@@ -2502,7 +2647,12 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
         meta.get("delivery_status").and_then(Value::as_str),
     ) {
         if matches!(st, "accepted" | "failed_before_send" | "unknown") {
-            updates.push((orig.to_string(), st.to_string()));
+            updates.push((
+                orig.to_string(),
+                st.to_string(),
+                meta.get("delivery_id").and_then(Value::as_str).map(str::to_string),
+                meta.get("target_key").and_then(Value::as_str).map(str::to_string),
+            ));
         }
     }
 
@@ -2512,14 +2662,25 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("远端机器拒收了跨机消息");
-    let mut store = engine.lock_store();
-    for (orig_msg_id, raw_st) in updates {
-        let (final_st, err_code) = if let Some(code) = raw_st.strip_prefix("rejected:") {
-            ("failed_before_send", Some(code))
-        } else {
-            (raw_st.as_str(), None)
-        };
-        if let Ok(Some(del)) = store.get_delivery_for_message(&orig_msg_id) {
+    let mut accepted_mids: Vec<String> = Vec::new();
+    {
+        let mut store = engine.lock_store();
+        for (orig_msg_id, raw_st, row_did, row_tk) in updates {
+            let Some((msg, del)) = delivery_ack_authorized_for_message(
+                &store,
+                &event.from_machine,
+                request_id,
+                &orig_msg_id,
+                row_did.as_deref(),
+                row_tk.as_deref(),
+            ) else {
+                continue;
+            };
+            let (final_st, err_code) = if let Some(code) = raw_st.strip_prefix("rejected:") {
+                ("failed_before_send", Some(code))
+            } else {
+                (raw_st.as_str(), None)
+            };
             let prev_status = del["status"].as_str().unwrap_or("");
             let prev_attempt = del["attempt_count"].as_i64().unwrap_or(0);
             if let Some(did) = del["delivery_id"].as_str() {
@@ -2538,18 +2699,43 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
                     } else if final_st == "accepted" {
                         patch["error"] = Value::Null;
                     }
-                    let _ = store.commit_delivery_transition(
-                        did,
-                        prev_status,
-                        prev_attempt,
-                        &patch,
-                        Some(final_st),
-                    );
-                    engine.notify_message_event(&orig_msg_id);
+                    if store
+                        .commit_delivery_transition(
+                            did,
+                            prev_status,
+                            prev_attempt,
+                            &patch,
+                            Some(final_st),
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        if final_st == "accepted" {
+                            accepted_mids.push(orig_msg_id.clone());
+                        }
+                        engine.notify_message_event(&orig_msg_id);
+                    }
+                } else if prev_status == "accepted" && final_st == "accepted" {
+                    // Crash-recovery idempotency: if a prior run committed `accepted` but
+                    // crashed before finishing `attachment_cleanup_result`, allow a replayed
+                    // `delivery_ack` to complete cleanup cleanly.
+                    let pending_cleanup = msg
+                        .pointer("/attachment_cleanup/enabled")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                        && msg
+                            .pointer("/attachment_cleanup_result/status")
+                            .and_then(Value::as_str)
+                            != Some("completed");
+                    if pending_cleanup {
+                        accepted_mids.push(orig_msg_id.clone());
+                    }
                 }
             }
         }
     }
+    accepted_mids
 }
 
 fn processing_rank(state: &str) -> u8 {
@@ -2561,23 +2747,23 @@ fn processing_rank(state: &str) -> u8 {
     }
 }
 
-fn ingest_processing_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
+fn ingest_processing_ack(engine: &CoreEngine, event: &RelayInboundEvent) -> Vec<String> {
     let Some(orig_msg_id) = event
         .frame
         .pointer("/meta/origin_message_id")
         .and_then(Value::as_str)
     else {
-        return;
+        return Vec::new();
     };
     let Some(processing) = event
         .frame
         .pointer("/meta/processing")
         .and_then(Value::as_str)
     else {
-        return;
+        return Vec::new();
     };
     if !matches!(processing, "processing" | "done" | "failed") {
-        return;
+        return Vec::new();
     }
     let ack_seq = event
         .frame
@@ -2585,9 +2771,10 @@ fn ingest_processing_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
         .and_then(Value::as_i64)
         .unwrap_or(1);
 
+    let mut accepted_mids = Vec::new();
     let mut store = engine.lock_store();
     if let Ok(Some(msg)) = store.get_message(orig_msg_id) {
-        // Verify source machine matches the original message's target machine (prevents cross-peer spoof!)
+        // Verify source machine and remote relay adapter match the original message (prevents cross-peer spoof!)
         let target_machine_ok = msg
             .get("target_key")
             .and_then(Value::as_str)
@@ -2595,56 +2782,99 @@ fn ingest_processing_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
             .and_then(|parts| parts.first().cloned())
             .is_some_and(|mid| mid == event.from_machine);
         if !target_machine_ok {
-            return;
+            return Vec::new();
         }
-        // Strictly enforce monotonic partial order: terminal (`done`/`failed`) is NEVER overwritten or regressed!
+        let del_opt = store.get_delivery_for_message(orig_msg_id).ok().flatten();
+        if let Some(ref del) = del_opt {
+            if del
+                .pointer("/target_snapshot/adapter_id")
+                .and_then(Value::as_str)
+                != Some("core-remote-relay")
+                || del
+                    .pointer("/target_snapshot/machine_id")
+                    .and_then(Value::as_str)
+                    != Some(event.from_machine.as_str())
+            {
+                return Vec::new();
+            }
+        } else {
+            return Vec::new();
+        }
+
+        // Strictly enforce monotonic partial order for `processing`, while STILL reconciling a
+        // delivery stuck in `dispatching`/`unknown`/`prepared` even if `processing` is already
+        // terminal (e.g. an early `done` arrived during `dispatching` before outbound settled).
         let cur_state = msg.get("processing").and_then(Value::as_str).unwrap_or("pending");
         let cur_rank = processing_rank(cur_state);
         let in_rank = processing_rank(processing);
-        if cur_rank >= 2 || in_rank < cur_rank {
-            return;
-        }
         let prev_seq = msg
             .get("remote_processing_sequence")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        if ack_seq <= prev_seq {
-            return;
+        let should_update_processing = cur_rank < 2 && in_rank >= cur_rank && ack_seq > prev_seq;
+
+        let mut msg_updated = false;
+        if should_update_processing {
+            let mut patch = json!({
+                "processing": processing,
+                "remote_processing_sequence": ack_seq,
+            });
+            if let Some(note) = event.frame.pointer("/meta/note").and_then(Value::as_str) {
+                patch["processing_note"] = json!(note);
+            }
+            if store.update_message(orig_msg_id, &patch).is_ok() {
+                msg_updated = true;
+            }
         }
-        let mut patch = json!({
-            "processing": processing,
-            "remote_processing_sequence": ack_seq,
-        });
-        if let Some(note) = event.frame.pointer("/meta/note").and_then(Value::as_str) {
-            patch["processing_note"] = json!(note);
-        }
-        if store.update_message(orig_msg_id, &patch).is_ok() {
-            // Align with Node `core-relay-bridge.mjs:1141`: a valid remote `processing_ack` proves
-            // the message was delivered and observed, so promote `unknown`/`prepared` delivery -> `accepted`!
-            if let Ok(Some(del)) = store.get_delivery_for_message(orig_msg_id) {
-                let prev_status = del["status"].as_str().unwrap_or("");
-                let prev_attempt = del["attempt_count"].as_i64().unwrap_or(0);
-                if matches!(prev_status, "unknown" | "prepared") {
-                    if let Some(did) = del["delivery_id"].as_str() {
-                        let del_patch = json!({
-                            "status": "accepted",
-                            "updated_at": now_iso(),
-                            "evidence": {
-                                "outcome": "accepted",
-                                "source": "remote_relay_processing_ack",
-                                "relay_id": event.relay_id,
-                            }
-                        });
-                        let _ = store.commit_delivery_transition(
+
+        let mut delivery_promoted = false;
+        if let Some(del) = del_opt {
+            let prev_status = del["status"].as_str().unwrap_or("");
+            let prev_attempt = del["attempt_count"].as_i64().unwrap_or(0);
+            if matches!(prev_status, "unknown" | "prepared" | "dispatching") {
+                if let Some(did) = del["delivery_id"].as_str() {
+                    let del_patch = json!({
+                        "status": "accepted",
+                        "updated_at": now_iso(),
+                        "error": Value::Null,
+                        "evidence": {
+                            "outcome": "accepted",
+                            "source": "remote_relay_processing_ack",
+                            "relay_id": event.relay_id,
+                        }
+                    });
+                    if store
+                        .commit_delivery_transition(
                             did,
                             prev_status,
                             prev_attempt,
                             &del_patch,
                             Some("accepted"),
-                        );
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        delivery_promoted = true;
+                        accepted_mids.push(orig_msg_id.to_string());
                     }
                 }
+            } else if prev_status == "accepted" {
+                let pending_cleanup = msg
+                    .pointer("/attachment_cleanup/enabled")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    && msg
+                        .pointer("/attachment_cleanup_result/status")
+                        .and_then(Value::as_str)
+                        != Some("completed");
+                if pending_cleanup {
+                    accepted_mids.push(orig_msg_id.to_string());
+                }
             }
+        }
+
+        if msg_updated {
             let _ = store.append_event(
                 orig_msg_id,
                 "processing",
@@ -2654,7 +2884,10 @@ fn ingest_processing_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
                     "ack_seq": ack_seq,
                 }),
             );
+        }
+        if msg_updated || delivery_promoted {
             engine.notify_message_event(orig_msg_id);
         }
     }
+    accepted_mids
 }

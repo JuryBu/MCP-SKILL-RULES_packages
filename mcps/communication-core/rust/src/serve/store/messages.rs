@@ -20,6 +20,7 @@ const MESSAGE_PATCH_FIELDS: &[&str] = &[
     "updated_at",
     "relay_request_id",
     "remote_processing_sequence",
+    "attachment_cleanup_result",
 ];
 const DELIVERY_PATCH_FIELDS: &[&str] = &[
     "status",
@@ -149,6 +150,149 @@ impl CoreStore {
                 .execute(params![serde_json::to_string(&record)?, message_id])?;
             Ok(Some(record))
         })
+    }
+
+    /// Atomically persist `attachment_cleanup_result` across all messages belonging to the same
+    /// send group in a single SQLite transaction so partial crashes never split group state.
+    pub fn update_messages_attachment_cleanup_result(
+        &mut self,
+        message_ids: &[String],
+        result: &Value,
+    ) -> StoreResult<Vec<String>> {
+        let patch = json!({ "attachment_cleanup_result": result });
+        check_fields(&patch, MESSAGE_PATCH_FIELDS)?;
+        self.transaction(|store| {
+            let mut updated = Vec::with_capacity(message_ids.len());
+            for mid in message_ids {
+                let Some(mut record) = store.get_message(mid)? else {
+                    continue;
+                };
+                merge(&mut record, &patch)?;
+                validate_message(&record)?;
+                store
+                    .conn
+                    .prepare_cached("UPDATE messages SET record_json = ? WHERE message_id = ?")?
+                    .execute(params![serde_json::to_string(&record)?, mid])?;
+                updated.push(mid.clone());
+            }
+            Ok(updated)
+        })
+    }
+
+    /// Cursor-paged scan of active (`prepared` / `dispatching` / `unknown`) deliveries that carry
+    /// attachments (or whose message row is missing so callers can fail closed). Callers filter
+    /// expired zombie `unknown` rows per page and count only live rows toward truncation caps.
+    pub fn list_active_attachment_deliveries_page(
+        &self,
+        after_delivery_id: Option<&str>,
+        page_size: usize,
+    ) -> StoreResult<Vec<(Value, Option<Value>)>> {
+        let row_limit = page_size.clamp(1, 256) as i64;
+        let cursor = after_delivery_id.unwrap_or("");
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT d.record_json, m.record_json
+             FROM deliveries d
+             LEFT JOIN messages m ON m.message_id = d.message_id
+             WHERE d.delivery_id > ?
+               AND d.status IN ('prepared', 'dispatching', 'unknown')
+               AND (
+                 m.record_json IS NULL
+                 OR json_array_length(m.record_json, '$.envelope.attachment_refs') > 0
+                 OR json_array_length(m.record_json, '$.attachment_cleanup.files') > 0
+               )
+             ORDER BY d.delivery_id ASC
+             LIMIT ?",
+        )?;
+        let mut rows = stmt.query(params![cursor, row_limit])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let d_raw: String = row.get(0)?;
+            let m_raw: Option<String> = row.get(1)?;
+            let del: Value = serde_json::from_str(&d_raw)?;
+            let msg = match m_raw {
+                Some(raw) => Some(serde_json::from_str(&raw)?),
+                None => None,
+            };
+            out.push((del, msg));
+        }
+        Ok(out)
+    }
+
+    /// Cursor-paged scan of `accepted` messages with pending `attachment_cleanup` (returns
+    /// `(rowid, message_id)` so startup crash-recovery can advance past still-incomplete batch
+    /// groups without starving later ready groups).
+    pub fn list_pending_accepted_cleanup_message_ids_after(
+        &self,
+        after_rowid: i64,
+        page_size: usize,
+    ) -> StoreResult<Vec<(i64, String)>> {
+        let row_limit = page_size.clamp(1, 256) as i64;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.rowid, m.message_id
+             FROM messages m
+             JOIN deliveries d ON d.message_id = m.message_id
+             WHERE m.rowid > ?
+               AND d.status = 'accepted'
+               AND json_extract(m.record_json, '$.attachment_cleanup.enabled') IN (1, 'true')
+               AND COALESCE(json_extract(m.record_json, '$.attachment_cleanup_result.status'), '') != 'completed'
+             ORDER BY m.rowid ASC
+             LIMIT ?",
+        )?;
+        let mut rows = stmt.query(params![after_rowid, row_limit])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+        }
+        Ok(out)
+    }
+
+    /// Freeze original `event_authority` onto any legacy `system:event-notifier` messages lacking
+    /// it inside the caller's unsubscribe transaction BEFORE the subscription row is deleted, so
+    /// ordinary unsubscribe preserves valid credentials while subsequent revocation still blocks.
+    pub(super) fn snapshot_event_authority_for_subscription(
+        &mut self,
+        subscription_id: &str,
+        owner_key: &str,
+        owner_principal_id: Option<&str>,
+    ) -> StoreResult<usize> {
+        let mut targets: Vec<(String, Value)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT m.message_id, m.record_json
+                 FROM messages m
+                 JOIN deliveries d ON d.message_id = m.message_id
+                 WHERE d.status IN ('prepared', 'dispatching', 'unknown')
+                   AND json_extract(m.record_json, '$.principal_id') = 'system:event-notifier'
+                   AND json_extract(m.record_json, '$.envelope.caller.conversation_id') = ?
+                   AND json_extract(m.record_json, '$.event_authority') IS NULL",
+            )?;
+            let mut rows = stmt.query(params![subscription_id])?;
+            while let Some(row) = rows.next()? {
+                let mid: String = row.get(0)?;
+                let raw: String = row.get(1)?;
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.insert(
+                            "event_authority".to_string(),
+                            json!({
+                                "owner_key": owner_key,
+                                "principal_id": owner_principal_id,
+                            }),
+                        );
+                        targets.push((mid, parsed));
+                    }
+                }
+            }
+        }
+        let mut updated = 0usize;
+        for (mid, record) in targets {
+            let encoded = serde_json::to_string(&record)?;
+            self.conn
+                .prepare_cached("UPDATE messages SET record_json = ? WHERE message_id = ?")?
+                .execute(params![encoded, mid])?;
+            updated += 1;
+        }
+        Ok(updated)
     }
 
     pub fn get_delivery(&self, delivery_id: &str) -> StoreResult<Option<Value>> {

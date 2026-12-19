@@ -301,6 +301,145 @@ pub fn step_absolute_index(step: &Value, fallback_abs_idx: u64) -> u64 {
         .unwrap_or(fallback_abs_idx)
 }
 
+fn has_secret_token_prefix(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    const SECRET_PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "aiza",
+        "akia",
+        "asia",
+        "glpat-",
+        "bearer-",
+        "bearer_",
+        "eyj",
+    ];
+    SECRET_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn safe_mcp_target(target: &str) -> Option<&str> {
+    static SEG_RE: OnceLock<Regex> = OnceLock::new();
+    let seg_re = SEG_RE.get_or_init(|| Regex::new(r"\A[A-Za-z0-9][A-Za-z0-9_-]*\z").unwrap());
+    let (server, tool) = target.split_once('/')?;
+    if tool.contains('/') || server.len() > 64 || tool.len() > 128 {
+        return None;
+    }
+    if has_secret_token_prefix(server) || has_secret_token_prefix(tool) {
+        return None;
+    }
+    if seg_re.is_match(server) && seg_re.is_match(tool) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn is_active_waiting_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("CORTEX_STEP_STATUS_WAITING" | "WAITING" | "CORTEX_STEP_STATUS_PENDING" | "PENDING")
+    )
+}
+
+pub fn extract_waiting_interaction(summary: &Value) -> Option<Value> {
+    let waiting = summary.get("waitingSteps")?.as_array()?;
+    let valid_entries: Vec<&Value> = waiting
+        .iter()
+        .filter(|entry| entry.is_object() && entry.get("step").is_some_and(Value::is_object))
+        .collect();
+    if valid_entries.is_empty() {
+        return None;
+    }
+    let selected = valid_entries
+        .iter()
+        .copied()
+        .find(|entry| {
+            let step = &entry["step"];
+            is_active_waiting_status(step.get("status").and_then(Value::as_str))
+                || step
+                    .get("requestedInteraction")
+                    .and_then(Value::as_object)
+                    .is_some_and(|obj| !obj.is_empty())
+        })
+        .unwrap_or(valid_entries[0]);
+    let step = &selected["step"];
+    let request = step.get("requestedInteraction").and_then(Value::as_object);
+    let kind = ["permission", "confirmation", "question", "input", "choice"]
+        .into_iter()
+        .find(|key| {
+            request
+                .and_then(|obj| obj.get(*key))
+                .is_some_and(Value::is_object)
+        })
+        .unwrap_or("unknown");
+    let mut result = json!({"waiting_step_count": valid_entries.len(), "kind": kind});
+    if let Some(index) = selected.get("stepIndex").and_then(Value::as_u64) {
+        result["step_index"] = json!(index);
+    }
+    if let Some(
+        status @ ("CORTEX_STEP_STATUS_WAITING"
+        | "WAITING"
+        | "CORTEX_STEP_STATUS_PENDING"
+        | "PENDING"),
+    ) = step.get("status").and_then(Value::as_str)
+    {
+        result["step_status"] = json!(status);
+    }
+    if let Some(resource) = step.pointer("/requestedInteraction/permission/resource") {
+        let action = resource.get("action").and_then(Value::as_str).unwrap_or("");
+        if matches!(
+            action,
+            "mcp"
+                | "mcp_tool"
+                | "read"
+                | "write"
+                | "execute"
+                | "command"
+                | "shell"
+                | "terminal"
+                | "bash"
+                | "powershell"
+                | "browser"
+                | "web"
+                | "fetch"
+                | "file"
+                | "network"
+                | "read_file"
+                | "write_file"
+                | "write_to_file"
+                | "edit_file"
+                | "view_file"
+                | "search_web"
+                | "run_command"
+                | "open"
+                | "edit"
+                | "delete"
+        ) {
+            result["action"] = json!(action);
+        }
+        if matches!(action, "mcp" | "mcp_tool") {
+            if let Some(target) = resource
+                .get("target")
+                .and_then(Value::as_str)
+                .and_then(safe_mcp_target)
+            {
+                result["target"] = json!(target);
+            }
+        }
+    }
+    Some(result)
+}
+
 pub fn classify_error_step(step: &Value) -> Option<ClassifiedErrorStep> {
     if !is_error_step(step) {
         return None;
@@ -337,6 +476,7 @@ pub fn classify_error_step(step: &Value) -> Option<ClassifiedErrorStep> {
     static POLICY_RE: OnceLock<Regex> = OnceLock::new();
     static PLAN_MODEL_RE: OnceLock<Regex> = OnceLock::new();
     static CONSTRUCT_RE: OnceLock<Regex> = OnceLock::new();
+    static MISSING_MODEL_KEY_RE: OnceLock<Regex> = OnceLock::new();
     static LOCATION_RE: OnceLock<Regex> = OnceLock::new();
     static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
     static AUTH_RE: OnceLock<Regex> = OnceLock::new();
@@ -356,8 +496,10 @@ pub fn classify_error_step(step: &Value) -> Option<ClassifiedErrorStep> {
     let plan_model_re = PLAN_MODEL_RE.get_or_init(|| {
         Regex::new(r"(?i)plan\s+model\s+not\s+specified|you\s+must\s+specify\s+a\s+valid\s+model").unwrap()
     });
-    let construct_re = CONSTRUCT_RE.get_or_init(|| {
-        Regex::new(r"(?i)failed\s+to\s+construct\s+executor").unwrap()
+    let construct_re =
+        CONSTRUCT_RE.get_or_init(|| Regex::new(r"(?i)failed\s+to\s+construct\s+executor").unwrap());
+    let missing_model_key_re = MISSING_MODEL_KEY_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bfailed\s+to\s+construct\s+executor\s*:\s*unknown\s+model\s+key\s+\S{1,256}\s*:\s*model\s+not\s+found\b").unwrap()
     });
     let location_re = LOCATION_RE.get_or_init(|| {
         Regex::new(r"(?i)user\s+location\s+is\s+not\s+supported|location\s+is\s+not\s+supported|unsupported\s+(?:region|location)|region\s+(?:is\s+)?not\s+supported").unwrap()
@@ -408,6 +550,12 @@ pub fn classify_error_step(step: &Value) -> Option<ClassifiedErrorStep> {
 
     let (code, detail_code, retryability) = if policy_re.is_match(&scan) {
         ("policy_blocked", "policy_blocked", ErrorRetryability::Never)
+    } else if parts.iter().any(|part| missing_model_key_re.is_match(part)) {
+        (
+            "executor_error",
+            "executor_model_not_found",
+            ErrorRetryability::Never,
+        )
     } else if plan_model_re.is_match(&scan) {
         ("plan_model_not_specified", "plan_model_not_specified", ErrorRetryability::PlanModel)
     } else if construct_re.is_match(&scan) {

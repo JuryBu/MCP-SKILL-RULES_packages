@@ -3,6 +3,7 @@
 //! lock-free event wakeup broadcasts, and background dispatch/event loops.
 
 pub mod ag_recovery;
+pub mod attachment_cleanup;
 pub mod auth;
 pub mod board_notifier;
 pub mod boards;
@@ -162,9 +163,63 @@ pub struct CoreEngine {
     recovery_cooldown: Mutex<HashMap<String, Instant>>,
     qq_offline_tracker: Mutex<QqOfflineTracker>,
     pub(crate) local_file_poll_mutex: Mutex<()>,
+    attachment_path_state: Mutex<HashMap<String, AttachmentPathState>>,
+    attachment_path_notify: Arc<Notify>,
+    disabled_events_drained: AtomicBool,
     event_tx: broadcast::Sender<String>,
     dispatch_notify: Arc<Notify>,
     pub shutdown: CancellationToken,
+}
+
+#[derive(Default)]
+struct AttachmentPathState {
+    staging_pins: usize,
+    cleaning_active: bool,
+}
+
+/// RAII guard pinning candidate attachment paths in memory from pre-staging validation until
+/// `CoreStore::stage_message` finishes committing, atomically coordinated with per-path cleanup
+/// reservations so concurrent senders and cleanups never collide or race on file handles.
+pub(crate) struct AttachmentStagingPinGuard {
+    engine: Arc<CoreEngine>,
+    keys: Vec<String>,
+}
+
+impl Drop for AttachmentStagingPinGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.engine.attachment_path_state.lock() {
+            for k in &self.keys {
+                if let Some(st) = map.get_mut(k) {
+                    st.staging_pins = st.staging_pins.saturating_sub(1);
+                    if st.staging_pins == 0 && !st.cleaning_active {
+                        map.remove(k);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// RAII per-path exclusive cleanup reservation. While active, new concurrent senders register
+/// their `staging_pins` and wait on `attachment_path_notify` before opening the file, and the
+/// cleaner aborts deletion whenever `staging_pins > 0` before releasing the reservation.
+pub(crate) struct AttachmentCleanupReservationGuard<'a> {
+    engine: &'a CoreEngine,
+    key: String,
+}
+
+impl Drop for AttachmentCleanupReservationGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.engine.attachment_path_state.lock() {
+            if let Some(st) = map.get_mut(&self.key) {
+                st.cleaning_active = false;
+                if st.staging_pins == 0 {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        self.engine.attachment_path_notify.notify_waiters();
+    }
 }
 
 impl CoreEngine {
@@ -429,10 +484,121 @@ impl CoreEngine {
             recovery_cooldown: Mutex::new(HashMap::new()),
             qq_offline_tracker: Mutex::new(QqOfflineTracker::default()),
             local_file_poll_mutex: Mutex::new(()),
+            attachment_path_state: Mutex::new(HashMap::new()),
+            attachment_path_notify: Arc::new(Notify::new()),
+            disabled_events_drained: AtomicBool::new(false),
             event_tx,
             dispatch_notify: Arc::new(Notify::new()),
             shutdown: CancellationToken::new(),
         }))
+    }
+
+    pub(crate) fn pin_staging_attachment_keys(
+        self: &Arc<Self>,
+        keys: Vec<String>,
+    ) -> AttachmentStagingPinGuard {
+        if !keys.is_empty() {
+            if let Ok(mut map) = self.attachment_path_state.lock() {
+                for k in &keys {
+                    map.entry(k.clone()).or_default().staging_pins += 1;
+                }
+            }
+        }
+        AttachmentStagingPinGuard {
+            engine: Arc::clone(self),
+            keys,
+        }
+    }
+
+    /// Pin attachment keys and wait (without holding any SQLite lock) if a cleaner currently holds
+    /// an exclusive delete-verification handle on any of these paths. Because the cleaner checks
+    /// `staging_pins > 0` before committing delete and immediately yields + notifies, this prevents
+    /// Windows `ERROR_SHARING_VIOLATION` while guaranteeing the sender wins cleanly.
+    pub(crate) async fn pin_staging_attachment_keys_and_wait(
+        self: &Arc<Self>,
+        keys: Vec<String>,
+    ) -> AttachmentStagingPinGuard {
+        let guard = self.pin_staging_attachment_keys(keys);
+        if guard.keys.is_empty() {
+            return guard;
+        }
+        loop {
+            let notified = self.attachment_path_notify.notified();
+            let cleaning_any = self
+                .attachment_path_state
+                .lock()
+                .map(|map| {
+                    guard
+                        .keys
+                        .iter()
+                        .any(|k| map.get(k).is_some_and(|st| st.cleaning_active))
+                })
+                .unwrap_or(false);
+            if !cleaning_any {
+                break;
+            }
+            notified.await;
+        }
+        guard
+    }
+
+    /// Atomically reserve a path for exclusive single-handle verification + deletion.
+    /// Returns `Err("skipped_referenced")` if any sender currently pins this path, or
+    /// `Err("skipped_in_use")` if another cleaner already holds the reservation.
+    pub(crate) fn try_reserve_attachment_cleanup(
+        &self,
+        normalized_key: &str,
+    ) -> Result<AttachmentCleanupReservationGuard<'_>, &'static str> {
+        let Ok(mut map) = self.attachment_path_state.lock() else {
+            return Err("skipped_referenced");
+        };
+        let entry = map.entry(normalized_key.to_string()).or_default();
+        if entry.staging_pins > 0 {
+            return Err("skipped_referenced");
+        }
+        if entry.cleaning_active {
+            return Err("skipped_in_use");
+        }
+        entry.cleaning_active = true;
+        Ok(AttachmentCleanupReservationGuard {
+            engine: self,
+            key: normalized_key.to_string(),
+        })
+    }
+
+    /// Atomically check `staging_pins == 0` and execute `commit_delete` while holding the
+    /// per-path state lock (called under `CoreStore` mutex right after active peer scan), so no
+    /// concurrent `pin_staging_attachment_keys` can slip between pin check and handle delete.
+    pub(crate) fn commit_reserved_cleanup_if_unpinned<F>(
+        &self,
+        normalized_key: &str,
+        commit_delete: F,
+    ) -> &'static str
+    where
+        F: FnOnce() -> &'static str,
+    {
+        let Ok(map) = self.attachment_path_state.lock() else {
+            return "skipped_referenced";
+        };
+        if map.get(normalized_key).is_some_and(|st| st.staging_pins > 0) {
+            return "skipped_referenced";
+        }
+        commit_delete()
+    }
+
+    pub(crate) fn is_attachment_path_pinned(&self, normalized_key: &str) -> bool {
+        self.attachment_path_state
+            .lock()
+            .map(|map| map.get(normalized_key).is_some_and(|st| st.staging_pins > 0))
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn is_disabled_events_drained(&self) -> bool {
+        self.disabled_events_drained.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_disabled_events_drained(&self) {
+        self.disabled_events_drained.store(true, Ordering::Release);
     }
 
     pub fn set_relay_peer_policies(&self, policies: HashMap<String, RelayPeerInboundPolicy>) {
@@ -1039,16 +1205,53 @@ impl CoreEngine {
         }));
 
         // 2) Universal event scheduler & delivery loop (500ms tick)
+        // Always tick on startup even when `events_config.enabled == false` so already-queued
+        // deliveries settle promptly; once drained under disabled config, stop ticking cleanly so
+        // disabled production instances perform zero periodic SQLite write transactions.
         let ev_engine = Arc::clone(self);
         handles.push(tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = ev_engine.shutdown.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                        if ev_engine.events_config.as_ref().is_some_and(|e| e.enabled) {
-                            events::tick_events_once(&ev_engine).await;
+                        events::tick_events_once(&ev_engine).await;
+                        if !ev_engine.events_config.as_ref().is_some_and(|c| c.enabled)
+                            && ev_engine.is_disabled_events_drained()
+                        {
+                            break;
                         }
                     }
+                }
+            }
+        }));
+
+        // 2b) Startup crash-recovery reconciliation for interrupted post-accepted attachment cleanups
+        // Scans in bounded 16x128 batches, yielding briefly between batches while preserving the
+        // rowid cursor until the full table is drained so >2048 incomplete head rows never starve.
+        let cleanup_engine = Arc::clone(self);
+        handles.push(tokio::spawn(async move {
+            let mut cursor = 0i64;
+            loop {
+                if cleanup_engine.shutdown.is_cancelled() {
+                    break;
+                }
+                let eng_step = Arc::clone(&cleanup_engine);
+                let step = tokio::task::spawn_blocking(move || {
+                    attachment_cleanup::reconcile_pending_accepted_cleanups_batch_blocking(
+                        &eng_step, cursor, 16,
+                    )
+                })
+                .await;
+                let Ok((_, Some(next_cursor))) = step else {
+                    break;
+                };
+                if next_cursor <= cursor {
+                    break;
+                }
+                cursor = next_cursor;
+                tokio::select! {
+                    _ = cleanup_engine.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
                 }
             }
         }));

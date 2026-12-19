@@ -184,6 +184,11 @@
               "maxItems": 32,
               "description": "可选本地附件绝对路径数组（支持 ~/ 或 %TEMP%；默认放行本机任意常规非敏感本地文件，自动拦截敏感凭据与网络共享盘）。"
             },
+            "cleanup_after_accepted": {
+              "type": "boolean",
+              "default": false,
+              "description": "可选（默认 false）：仅对跨机或 QQ/猫猫连线外发的 attachment_refs 生效（无附件时自动忽略；本机模型对话带附件传 true 会拒收防误删）。开启后在所有收件人确认 accepted 后，校验文件指纹未被改写且无其他在途发送引用，自动安全删除原临时附件；结果可在 communication_get_message 的 attachment_cleanup_result 中核查。"
+            },
             "delivery_policy": {
               "type": "string",
               "enum": [
@@ -504,6 +509,11 @@
               "maxItems": 32,
               "description": "可选本地附件绝对路径数组（支持 ~/ 或 %TEMP%；默认放行本机任意常规非敏感本地文件，自动拦截敏感凭据与网络共享盘）。"
             },
+            "cleanup_after_accepted": {
+              "type": "boolean",
+              "default": false,
+              "description": "可选（默认 false）：仅对跨机或 QQ/猫猫连线外发的 attachment_refs 生效（无附件时自动忽略；本机模型对话带附件传 true 会拒收防误删）。开启后在所有收件人确认 accepted 后，校验文件指纹未被改写且无其他在途发送引用，自动安全删除原临时附件；结果可在 communication_get_message 的 attachment_cleanup_result 中核查。"
+            },
             "delivery_policy": {
               "type": "string",
               "enum": [
@@ -760,7 +770,7 @@
       "feature": null,
       "definition": {
         "name": "communication_get_status",
-        "description": "只读查询宿主在线、目标对话运行与中途投递能力；具体对话另含可取得的模型观察（区分当前配置与最近实际调用）、近期消费活跃度与尾部执行器报错状态。未知明确保留，不从旧回复或本人休息推断状态。",
+        "description": "只读查询宿主在线、目标对话运行与中途投递能力；具体对话另含可取得的模型观察（区分当前配置与最近实际调用）、近期消费活跃度、尾部执行器报错状态，以及等待人工确认/权限交互状态（waiting_interaction，无等待时省略）。未知明确保留，不从旧回复或本人休息推断状态。",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -927,7 +937,7 @@
       "feature": null,
       "definition": {
         "name": "communication_get_message",
-        "description": "读取当前来源或接收方有权访问的消息、投递状态与后续事件游标。",
+        "description": "读取当前来源或接收方有权访问的消息、投递状态、附件发后自动清理结果（attachment_cleanup_result，开启清理时提供）与后续事件游标。",
         "inputSchema": {
           "type": "object",
           "properties": {

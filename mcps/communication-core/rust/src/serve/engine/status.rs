@@ -24,8 +24,8 @@ use crate::serve::engine::contacts::resolve_contact_alias;
 use crate::serve::engine::errors::EngineError;
 use crate::serve::engine::CoreEngine;
 use crate::serve::hosts::antigravity::{
-    evaluate_execution_failure, is_recovery_client_message_id, AntigravityLsError,
-    ResolvedLsEndpoint,
+    evaluate_execution_failure, extract_waiting_interaction, is_recovery_client_message_id,
+    AntigravityLsError, ResolvedLsEndpoint,
 };
 use crate::serve::hosts::antigravity_catalog::{
     extract_workspace_labels_from_ls_summary, is_root_live_summary_for_listing,
@@ -884,6 +884,7 @@ async fn observe_antigravity_status(
     let mut running = false;
     let mut raw_status = "unknown".to_string();
     let mut execution_failure: Option<Value> = None;
+    let mut waiting_interaction = None;
     let mut model_obs = json!({
         "current_selection": { "model": "unknown", "source": "antigravity_ls" },
         "last_invocation": { "model": "unknown", "source": "antigravity_ls" }
@@ -918,6 +919,7 @@ async fn observe_antigravity_status(
                             continue;
                         }
                         exists = true;
+                        waiting_interaction = extract_waiting_interaction(summary);
                         let st = summary.get("status").and_then(Value::as_str).unwrap_or("IDLE");
                         raw_status = st.to_string();
                         running = matches!(st, "RUNNING" | "CASCADE_RUN_STATUS_RUNNING" | "running");
@@ -1041,6 +1043,9 @@ async fn observe_antigravity_status(
     });
     if let Some(ef) = execution_failure {
         payload["execution_failure"] = ef;
+    }
+    if let Some(waiting) = waiting_interaction {
+        payload["waiting_interaction"] = waiting;
     }
     if let Some(issue) = latest_issue {
         payload["latest_delivery_issue"] = issue;
