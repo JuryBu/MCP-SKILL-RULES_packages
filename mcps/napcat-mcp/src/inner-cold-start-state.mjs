@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { spawnSync } from "node:child_process";
 import { checkedRuntimePath } from "./inner-runtime-profile.mjs";
 import { createModelOperationLedger, mergeRecoveredOperation } from "./model-operation-ledger.mjs";
@@ -16,11 +17,37 @@ const workerMarker = ".inner-worker-owner.json";
 const sessionPattern = /^\.inner-cold-session-([a-f0-9-]{36})\.json$/u;
 const workerPattern = /^(?:[a-f0-9-]{36}-)?worker-[0-9]+$/u;
 
-function readJson(target, maximum = 65536) {
+const ledgerFields = new Set(["phase", "acceptance", "reason", "updatedAt", "threadHash", "requiresReconciliation",
+  "continuation", "reconciliationProof", "spentInputs", "receiptOnly", "clientContinuation", "toolCheckpoint"]);
+
+function coldLedgerSnapshot(state) {
+  const expired = new Set();
+  const restored = createModelOperationLedger({ state, onExpired: items => {
+    for (const item of items) expired.add(item.key);
+  } }).snapshot();
+  const byKey = new Map(restored.entries);
+  for (const [key, original] of state.entries) {
+    if (Object.keys(original).some(field => !ledgerFields.has(field))) fail("COLD_START_OPERATION_PROOF_UNSUPPORTED");
+    const entry = byKey.get(key);
+    if (!entry && expired.has(key)) continue;
+    if (!entry || entry.updatedAt !== original.updatedAt || entry.threadHash !== original.threadHash
+      || entry.receiptOnly !== original.receiptOnly || (original.requiresReconciliation && !entry.requiresReconciliation)
+      || !isDeepStrictEqual(entry.spentInputs, original.spentInputs)
+      || !isDeepStrictEqual(entry.clientContinuation, original.clientContinuation)
+      || !isDeepStrictEqual(entry.toolCheckpoint, original.toolCheckpoint)
+      || (original.reconciliationProof && !isDeepStrictEqual(entry.reconciliationProof, original.reconciliationProof))) {
+      fail("COLD_START_OPERATION_PROOF_LOST");
+    }
+  }
+  return restored;
+}
+
+function readJson(target, maximum = 65536, observe) {
   checkedRuntimePath(target, { existing: true });
   if (fs.statSync(target).size > maximum) fail("COLD_START_STATE_TOO_LARGE");
   const bytes = fs.readFileSync(target);
   if (bytes.length > maximum) fail("COLD_START_STATE_TOO_LARGE");
+  observe?.(bytes);
   try { return JSON.parse(bytes.toString("utf8")); }
   catch { fail("COLD_START_INVALID_STATE"); }
 }
@@ -168,7 +195,45 @@ function checkOldWorker(marker, markerPath, inspect, recoverPreviousBoot = () =>
   fail("COLD_START_PROCESS_STATE_UNKNOWN", { ...details, reason: "legacy_process_identity_unavailable" });
 }
 
-export function acquireInnerColdStart({ stateRoot, ownerId, nativeSourceId, sessionId }) {
+function checkPreparedWorker(marker, session) {
+  const details = { pid: marker.pid, workerId: marker.workerId, sessionId: marker.sessionId };
+  if (marker.phase !== "prepared" || marker.pid !== null || marker.processIdentity != null
+    || live(session.pid) !== false) fail("COLD_START_WORKER_START_UNRESOLVED", details);
+  const observed = process.platform === "win32" ? inspectWindowsProcesses() : null;
+  const startedAt = Date.parse(observed?.samplingStartedAt);
+  const sampledAt = Date.parse(observed?.sampledAt);
+  const now = Date.now();
+  if (!observed || ![observed.samplingStartedAt, observed.sampledAt].every(validBirth)
+    || startedAt > sampledAt || now < sampledAt || now - startedAt > 15000) {
+    fail("COLD_START_PROCESS_STATE_UNKNOWN", { ...details, reason: "prepared_process_snapshot_unavailable" });
+  }
+  for (const record of observed.processes.values()) {
+    const command = workerCommand(record.CommandLine);
+    const nodeProcess = /^node(?:\.exe)?$/iu.test(record.Name ?? "");
+    if ((command === "worker" || nodeProcess) && (!Number.isSafeInteger(record.ParentProcessId)
+      || record.ParentProcessId < 0)) {
+      fail("COLD_START_PROCESS_STATE_UNKNOWN", { ...details, reason: "prepared_parent_identity_unavailable" });
+    }
+    if (record.ParentProcessId !== session.pid) continue;
+    if (command === "worker") fail("COLD_START_OLD_WORKER_ALIVE", {
+      ...details, observedPid: record.ProcessId, reason: "prepared_orphan_runner_present" });
+    if (nodeProcess || typeof record.Name !== "string" || !record.Name.trim()) {
+      fail("COLD_START_PROCESS_STATE_UNKNOWN", {
+        ...details, observedPid: record.ProcessId, reason: "prepared_orphan_identity_unavailable" });
+    }
+  }
+  if (live(session.pid) !== false) fail("COLD_START_WORKER_START_UNRESOLVED", details);
+}
+
+function isVerifiedReceiptCopy(source, copy) {
+  if (!source || !copy || source.receiptOnly !== true || source.reason !== "client_continuation_consumed"
+    || source.phase !== "unresolved" || source.acceptance !== "accepted" || !source.spentInputs?.length
+    || source.toolCheckpoint || source.requiresReconciliation || source.continuation || source.clientContinuation) return false;
+  return isDeepStrictEqual(copy, { phase: source.phase, acceptance: source.acceptance, reason: "previous_proxy_interrupted",
+    updatedAt: source.updatedAt, threadHash: source.threadHash });
+}
+
+export function acquireInnerColdStart({ stateRoot, ownerId, nativeSourceId, sessionId }, verifiedReceiptCopy) {
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u.test(sessionId ?? "")
     || ![ownerId, nativeSourceId].every(value => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/u.test(value))) {
     fail("COLD_START_IDENTITY_INVALID");
@@ -265,8 +330,21 @@ export function acquireInnerColdStart({ stateRoot, ownerId, nativeSourceId, sess
       }
     }
     const merged = new Map();
+    const mergeEntry = (key, entry) => {
+      if (!entry.threadHash) fail("COLD_START_OPERATION_UNBOUND");
+      const previous = merged.get(key);
+      if (previous && previous.threadHash !== entry.threadHash) fail("COLD_START_OPERATION_CONFLICT");
+      if (previous?.reconciliationProof && entry.reconciliationProof
+        && !isDeepStrictEqual(previous.reconciliationProof, entry.reconciliationProof)) fail("COLD_START_OPERATION_CONFLICT");
+      merged.set(key, mergeRecoveredOperation(previous, entry));
+      if (merged.size > 2048) fail("COLD_START_LEDGER_CAPACITY");
+    };
+    let originalReceipt;
+    let projectedReceipt;
+    let projectedEntry;
     const ignoredWorkerPids = [];
     let recoveredWorkers = 0;
+    let recoveredPreparedWorkers = 0;
     for (const child of children) {
       const target = path.join(root, child.name);
       if (!workerPattern.test(child.name) && !(child.isDirectory() && fs.existsSync(path.join(target, operationFile)))) continue;
@@ -277,33 +355,55 @@ export function acquireInnerColdStart({ stateRoot, ownerId, nativeSourceId, sess
       if (!matches(marker) || marker.kind !== "worker" || marker.workerId !== child.name
         || !sessions.has(marker.sessionId) || !child.name.startsWith(`${marker.sessionId}-worker-`)) fail("COLD_START_WORKER_OWNER_MISMATCH");
       if (marker.sessionId === sessionId) continue;
-      if (marker.phase !== "started") fail("COLD_START_WORKER_START_UNRESOLVED");
+      const prepared = marker.phase === "prepared";
+      const previousSession = sessions.get(marker.sessionId);
+      if (prepared) {
+        track(markerPath, undefined, marker);
+        track(sessionPaths.get(marker.sessionId), undefined, previousSession);
+        const closedPath = `${sessionPaths.get(marker.sessionId)}.closed`;
+        if (fs.existsSync(closedPath)) track(closedPath);
+        checkPreparedWorker(marker, previousSession);
+      } else if (marker.phase !== "started") fail("COLD_START_WORKER_START_UNRESOLVED");
       const recoverPreviousBoot = () => provePreviousBoot(sessionPaths.get(marker.sessionId), sessions.get(marker.sessionId).processIdentity)
         && provePreviousBoot(markerPath, marker.processIdentity);
       const closingSession = recoveredSessions.find(session => session.record.sessionId === marker.sessionId);
-      if (closingSession?.previousBoot && !recoverPreviousBoot()) fail("COLD_START_PROCESS_STATE_UNKNOWN", {
+      if (!prepared && closingSession?.previousBoot && !recoverPreviousBoot()) fail("COLD_START_PROCESS_STATE_UNKNOWN", {
         pid: marker.pid, workerId: marker.workerId, sessionId: marker.sessionId, reason: "worker_boot_identity_unavailable" });
-      const ignored = checkOldWorker(marker, markerPath, inspect, recoverPreviousBoot);
+      const ignored = prepared ? null : checkOldWorker(marker, markerPath, inspect, recoverPreviousBoot);
       if (ignored) ignoredWorkerPids.push(ignored);
       const statePath = path.join(target, operationFile);
       if (!fs.existsSync(statePath)) fail("COLD_START_LEDGER_MISSING");
-      const originalState = readJson(statePath, 2 * 1024 * 1024);
-      if (closingSession || ignored?.reason === "previous_system_boot") {
+      const reference = verifiedReceiptCopy?.original?.workerId === marker.workerId ? verifiedReceiptCopy.original
+        : verifiedReceiptCopy?.projection?.workerId === marker.workerId ? verifiedReceiptCopy.projection : null;
+      let verified = false;
+      const originalState = readJson(statePath, 2 * 1024 * 1024, reference ? bytes => {
+        verified = crypto.createHash("sha256").update(bytes).digest("hex") === reference.sha256;
+      } : undefined);
+      if (prepared || closingSession || ignored?.reason === "previous_system_boot") {
         track(markerPath, undefined, marker);
         track(statePath, 2 * 1024 * 1024, originalState);
-        workerChecks.push({ marker, markerPath, previousBoot: bootFiles.has(markerPath) });
+        workerChecks.push({ marker, markerPath, previousBoot: bootFiles.has(markerPath),
+          ...(prepared ? { preparedSession: previousSession } : {}) });
       }
-      const restored = createModelOperationLedger({ state: originalState }).snapshot();
+      const restored = coldLedgerSnapshot(originalState);
       for (const [key, entry] of restored.entries) {
-        if (!entry.threadHash) fail("COLD_START_OPERATION_UNBOUND");
-        const previous = merged.get(key);
-        if (previous && previous.threadHash !== entry.threadHash) fail("COLD_START_OPERATION_CONFLICT");
-        merged.set(key, mergeRecoveredOperation(previous, entry));
-        if (merged.size > 2048) fail("COLD_START_LEDGER_CAPACITY");
+        if (verified && key === verifiedReceiptCopy.key) {
+          const raw = originalState.entries.find(([id]) => id === key)[1];
+          if (reference === verifiedReceiptCopy.projection) {
+            projectedReceipt = raw;
+            projectedEntry = entry;
+            continue;
+          }
+          originalReceipt = raw;
+        }
+        mergeEntry(key, entry);
       }
       recoveredWorkers += 1;
+      if (prepared) recoveredPreparedWorkers += 1;
     }
-    const recovered = createModelOperationLedger({ state: { schemaVersion: 1, entries: [...merged] } }).snapshot();
+    const verifiedDuplicate = isVerifiedReceiptCopy(originalReceipt, projectedReceipt);
+    if (projectedEntry && !verifiedDuplicate) mergeEntry(verifiedReceiptCopy.key, projectedEntry);
+    const recovered = coldLedgerSnapshot({ schemaVersion: 1, entries: [...merged] });
     let finalSnapshot;
     if (bootFiles.size) {
       finalSnapshot = inspectWindowsProcesses();
@@ -313,8 +413,9 @@ export function acquireInnerColdStart({ stateRoot, ownerId, nativeSourceId, sess
         }
       }
     }
-    for (const { marker, markerPath, previousBoot: endedBeforeBoot } of workerChecks) {
-      checkOldWorker(marker, markerPath, () => (finalSnapshot ??= inspectWindowsProcesses())?.processes,
+    for (const { marker, markerPath, previousBoot: endedBeforeBoot, preparedSession } of workerChecks) {
+      if (preparedSession) checkPreparedWorker(marker, preparedSession);
+      else checkOldWorker(marker, markerPath, () => (finalSnapshot ??= inspectWindowsProcesses())?.processes,
         () => endedBeforeBoot && !finalSnapshot?.processes.has(marker.pid));
     }
     if (recoveryFiles.size && discovery !== discovered(fs.readdirSync(root, { withFileTypes: true }))) fail("COLD_START_DISCOVERY_CHANGED");
@@ -340,7 +441,8 @@ export function acquireInnerColdStart({ stateRoot, ownerId, nativeSourceId, sess
         } } : {}) });
     }
     return {
-      status: { recoveredWorkers, protectedOperations: recovered.entries.length, sessionId, ignoredWorkerPids },
+      status: { recoveredWorkers, recoveredPreparedWorkers, protectedOperations: recovered.entries.length, sessionId, ignoredWorkerPids,
+        ...(verifiedDuplicate ? { verifiedReceiptCopies: 1 } : {}) },
       seed(workerRoot, workerId) {
         if (released || path.dirname(workerRoot) !== root || !workerId.startsWith(`${sessionId}-worker-`)) fail("COLD_START_SEED_TARGET_INVALID");
         checkedRuntimePath(workerRoot);

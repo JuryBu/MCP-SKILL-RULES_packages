@@ -471,6 +471,13 @@ export function createCodexCommunicationControl(options = {}) {
     return written;
   }
 
+  async function commitRecord(record) {
+    const written = await ledger.commit(record);
+    indexVisibility(ledger.get(record.delivery_id));
+    if (written) visibilityRevision = Object.freeze({});
+    return written;
+  }
+
   function readVisibilityRevision(threadId) {
     if (closed || !ledger.writable) return null;
     for (const record of ledger.values()) {
@@ -592,14 +599,14 @@ export function createCodexCommunicationControl(options = {}) {
       attempt_count: (existing?.attempt_count ?? 0) + 1,
       created_at: existing?.created_at ?? timestamp(), updated_at: timestamp(), evidence: evidence(false),
     };
-    if (!putRecord(record)) return publicRecord(ledger.get(payload.delivery_id));
+    if (!await commitRecord(record)) return publicRecord(ledger.get(payload.delivery_id));
     let mutation;
     let mutationReady = false;
     const beforeMutation = metadata => {
-      mutation ??= Promise.resolve().then(() => {
+      mutation ??= Promise.resolve().then(async () => {
         const identity = METHODS.has(metadata?.injection_method) && (metadata.turn_id === null || identifier(metadata.turn_id))
           ? { injection_method: metadata.injection_method, turn_id: metadata.turn_id } : {};
-        if (!putRecord({ ...record, ...identity, status: "dispatching", updated_at: timestamp() })) throw failure(503, "ledger_write_failed");
+        if (!await commitRecord({ ...record, ...identity, status: "dispatching", updated_at: timestamp() })) throw failure(503, "ledger_write_failed");
         mutationReady = true;
       });
       return mutation;
@@ -631,7 +638,7 @@ export function createCodexCommunicationControl(options = {}) {
       updated_at: timestamp(), evidence: evidence(outcome === "accepted"),
     };
     if (result?.error || !valid) completed.error = { code: identifier(result?.error?.code) ? result.error.code : "transport_contract_violation" };
-    if (ledger.writable) putRecord(completed);
+    if (ledger.writable) await commitRecord(completed);
     return publicRecord(ledger.get(payload.delivery_id));
   }
 

@@ -171,7 +171,7 @@ export function createStreamRecovery(requestId, { trackClientDelivery = false } 
     }
   }
 
-  function finish(notice, terminalEvent, { omitNotice = false } = {}) {
+  function finish(notice, terminalEvent, { omitNotice = false, onNotice } = {}) {
     const events = [];
     ensureCreated(events);
     retainTerminalMessages(events, terminalEvent);
@@ -197,6 +197,7 @@ export function createStreamRecovery(requestId, { trackClientDelivery = false } 
       nextEvent(events, { type: "response.output_item.added", output_index: outputIndex, item: { ...message, status: "in_progress", content: [] } });
       nextEvent(events, { type: "response.output_text.delta", output_index: outputIndex, item_id: message.id, content_index: 0, delta: notice });
       nextEvent(events, { type: "response.output_item.done", output_index: outputIndex, item: message });
+      onNotice?.(message);
       output.push(message);
     }
     nextEvent(events, { type: "response.completed", response: { id: responseId, status: "completed", output } });

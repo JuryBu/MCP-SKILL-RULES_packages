@@ -17,6 +17,7 @@ import { classifyModelFailure, isKnownIncompleteResponse, modelRecoveryAction } 
 import { attachNativeResponsesRelay, createNativeWsRetryGate, nativeResponseMetadataHeader,
   installNativeResponseSocketGuard } from "./native-responses-ws-bridge.mjs";
 import { createInnerInternalMemoryRouter } from "./inner-internal-memory-router.mjs";
+import { InternalMemoryResultUnknown, endUnknownMemoryRequest } from "./internal-memory-request-authority.mjs";
 import { createManagedEventObserver } from "./inner-managed-events.mjs";
 import { createRootAdmissionState, isInterruptedResponse, rootAdmissionProtocolSupported } from "./root-admission-state.mjs";
 import { createRequestBodyOwner, createRequestBufferBudget, jsonRequestChunks } from "./request-body-buffer.mjs";
@@ -528,7 +529,9 @@ export function createInnerProxyCoordinatorImplementation(shared) {
     const requestId = `coordinator-${++shared.requestSequence}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(shared.bindDispatch("handleControlTimeout", requestId, method), 10_000);
-      pending.set(requestId, { worker, method, startedAt: Date.now(), resolve, reject, timer });
+      const memoryGrant = method === "authorizeInternalMemory" && typeof params.grant?.operationId === "string"
+        ? { operationHash: digest(params.grant.operationId).slice(0, 16), sequence: params.grant.sequence } : null;
+      pending.set(requestId, { worker, method, startedAt: Date.now(), resolve, reject, timer, memoryGrant });
       worker.child.send({ channel: HANDOFF_CHANNEL, requestId, method, ...params,
         instanceToken: worker.ready.instanceToken, capability, ownerId }, shared.bindDispatch("handleControlSendError", requestId));
     });
@@ -775,6 +778,10 @@ export function createInnerProxyCoordinatorImplementation(shared) {
     clearTimeout(awaiting.timer);
     pending.delete(message.requestId);
     if (message.ok === true) awaiting.resolve(message.result);
+    else if (message.ok === false && awaiting.memoryGrant && message.error?.code === "INTERNAL_MEMORY_OPERATION_UNRESOLVED"
+      && message.error.diagnostics?.failedField === "operationId" && message.error.diagnostics.reason === "result_unknown"
+      && message.error.diagnostics.operationHash === awaiting.memoryGrant.operationHash
+      && message.error.diagnostics.sequence === awaiting.memoryGrant.sequence) awaiting.reject(new InternalMemoryResultUnknown());
     else awaiting.reject(Object.assign(new Error(message.error?.code ?? "COORDINATOR_CONTROL_FAILED"), { code: message.error?.code }));
   }
 
@@ -1957,8 +1964,13 @@ export function createInnerProxyCoordinatorImplementation(shared) {
       }
       rootAdmissions.end(rootAttempt);
       if (routed || !ownershipClosed) rootBody?.owner.releaseUnused();
-      if (!response.headersSent) response.writeHead(503);
-      response.end("COORDINATOR_REQUEST_NOT_ACCEPTED");
+      if (error instanceof InternalMemoryResultUnknown && !response.headersSent && !response.destroyed) {
+        request.resume();
+        endUnknownMemoryRequest(response);
+      } else {
+        if (!response.headersSent) response.writeHead(503);
+        response.end("COORDINATOR_REQUEST_NOT_ACCEPTED");
+      }
       const diagnostics = rejectionErrors.get(error) ?? rejectionDetails(metadata, state, decisionPoint, "request_failed");
       const recent = { at: new Date().toISOString(), ...diagnostics, pathSha256: digest(requestPath) };
       const code = error.code ?? "COORDINATOR_REQUEST_NOT_ACCEPTED";

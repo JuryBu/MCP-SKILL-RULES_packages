@@ -39,17 +39,36 @@ export function createCodexCommunicationLedger({ ledgerPath, validateRecord, rec
   const filename = path.resolve(ledgerPath);
   const lockPath = `${filename}.lock`;
   const records = new Map();
+  const encoded = new WeakMap();
+  const pending = new Map();
+  let scheduled;
   let lockContent;
   let lockDescriptor;
   let lockWritten = false;
   let faulted = false;
+
+  function snapshot() {
+    const parts = [Buffer.from('{"version":1,"deliveries":[')];
+    const comma = Buffer.from(",");
+    for (const record of records.values()) {
+      if (parts.length > 1) parts.push(comma);
+      let bytes = encoded.get(record);
+      if (!bytes) {
+        bytes = Buffer.from(JSON.stringify(record));
+        encoded.set(record, bytes);
+      }
+      parts.push(bytes);
+    }
+    parts.push(Buffer.from("]}"));
+    return Buffer.concat(parts);
+  }
 
   function persist() {
     const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`;
     let descriptor;
     try {
       descriptor = fs.openSync(temporary, "wx", 0o600);
-      fs.writeFileSync(descriptor, JSON.stringify({ version: 1, deliveries: [...records.values()] }), "utf8");
+      fs.writeFileSync(descriptor, snapshot());
       fs.fsyncSync(descriptor);
       fs.closeSync(descriptor);
       descriptor = undefined;
@@ -61,7 +80,48 @@ export function createCodexCommunicationLedger({ ledgerPath, validateRecord, rec
     }
   }
 
+  function writeBatch(batch) {
+    if (faulted || lockDescriptor === undefined) throw ledgerError("ledger_unavailable");
+    for (const record of batch) {
+      encoded.delete(record);
+      records.set(record.delivery_id, record);
+    }
+    try {
+      persist();
+      return true;
+    } catch {
+      faulted = true;
+      for (const record of batch) records.set(record.delivery_id, uncertainRecord(record, "ledger_write_failed"));
+      try { persist(); } catch {}
+      return false;
+    }
+  }
+
+  function flush() {
+    if (!pending.size) return;
+    clearImmediate(scheduled);
+    scheduled = undefined;
+    const group = Array.from(pending.values());
+    pending.clear();
+    try {
+      const written = writeBatch(group.map(entry => entry.record));
+      for (const entry of group) entry.resolve(written);
+    } catch (error) {
+      for (const entry of group) entry.reject(error);
+    }
+  }
+
+  function commit(record) {
+    if (pending.has(record.delivery_id)) flush();
+    if (faulted || lockDescriptor === undefined) return Promise.reject(ledgerError("ledger_unavailable"));
+    return new Promise((resolve, reject) => {
+      pending.set(record.delivery_id, { record, resolve, reject });
+      scheduled ??= setImmediate(flush);
+    });
+  }
+
   function close() {
+    flush();
     if (lockDescriptor === undefined) return;
     try {
       const held = fs.fstatSync(lockDescriptor, { bigint: true });
@@ -133,21 +193,16 @@ export function createCodexCommunicationLedger({ ledgerPath, validateRecord, rec
   return {
     open,
     close,
-    get: deliveryId => records.get(deliveryId),
+    get(deliveryId) {
+      if (pending.has(deliveryId)) flush();
+      return records.get(deliveryId);
+    },
     values: () => records.values(),
     get writable() { return !faulted && lockDescriptor !== undefined; },
+    commit,
     put(record) {
-      if (faulted || lockDescriptor === undefined) throw ledgerError("ledger_unavailable");
-      records.set(record.delivery_id, record);
-      try {
-        persist();
-        return true;
-      } catch {
-        faulted = true;
-        records.set(record.delivery_id, uncertainRecord(record, "ledger_write_failed"));
-        try { persist(); } catch {}
-        return false;
-      }
+      flush();
+      return writeBatch([record]);
     },
   };
 }

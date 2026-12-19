@@ -63,6 +63,43 @@ export function deliveredClientContinuationProof(item) {
   return deliveredReasoning.get(item) ?? (item?.type === "message" ? clientContinuationItem(item) : null);
 }
 
+export const resultFields = ["type", "call_id", "output", "id", "metadata", "internal_chat_message_metadata_passthrough"];
+const clockFields = ["type", "role", "content", "id", "metadata", "internal_chat_message_metadata_passthrough"];
+
+export function validEnvelope(item, fields = resultFields) {
+  return item && Object.keys(item).every(field => fields.includes(field)) && (item.id === undefined || typeof item.id === "string")
+    && ["metadata", "internal_chat_message_metadata_passthrough"].every(field => item[field] == null
+      || typeof item[field] === "object" && !Array.isArray(item[field]));
+}
+
+export function isContinuationClock(item) {
+  if (item?.type !== "message" || item.role !== "developer" || !Array.isArray(item.content) || item.content.length !== 1
+    || !validEnvelope(item, clockFields)) return false;
+  const meta = item.internal_chat_message_metadata_passthrough?.content_item_metadata;
+  if (meta !== undefined && (!Array.isArray(meta) || meta.length !== 1 || meta[0]?.provenance?.type !== "tool"
+    || meta[0].provenance.namespace !== "clock")) return false;
+  const part = item.content[0];
+  return part?.type === "input_text" && Object.keys(part).length === 2 && typeof part.text === "string"
+    && /^<current_time_reminder>(?:\r?\n)?It is \d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d UTC\.(?:\r?\n)?<\/current_time_reminder>$/u.test(part.text);
+}
+
+export function toolResultVerifier(witness) {
+  const receipts = witness.inputProof.completedTools.slice(-witness.toolCount);
+  const expected = new Map(receipts.map(tool => [tool.callIdHash, tool.outputType]));
+  let clock = false;
+  return {
+    accept(record) {
+      if (record.clock && !clock) {
+        clock = true;
+        return true;
+      }
+      const result = record.outputReceipt;
+      return Boolean(result?.valid && expected.get(result.callIdHash) === result.type && expected.delete(result.callIdHash));
+    },
+    complete() { return expected.size === 0; },
+  };
+}
+
 function abortIfNeeded(signal) {
   if (signal?.aborted) throw signal.reason ?? Object.assign(new Error("Request aborted"), { code: "ABORT_ERR" });
 }
@@ -81,12 +118,27 @@ export function sourceInputProof(payload) {
   return payload && typeof payload === "object" ? registered.get(payload) ?? null : null;
 }
 
-export async function createSourceInputProof({ model, previousResponseId, inputIsIncremental = typeof previousResponseId === "string", records, compactionHash = null, signal }) {
+export function allowsLocalToolHandoff(payload) {
+  const proof = sourceInputProof(payload);
+  if (proof?.externalEffects || proof?.localDescriptor === null) return false;
+  const request = proof?.localDescriptor ?? payload;
+  const local = tool => ["function", "custom"].includes(tool?.type);
+  const onlyLocal = tools => Array.isArray(tools) && tools.every(tool => local(tool)
+    || tool?.type === "namespace" && Array.isArray(tool.tools) && tool.tools.every(local));
+  return request?.store !== true && request?.background !== true && request?.conversation == null && request?.prompt == null
+    && (request.tools === undefined || onlyLocal(request.tools))
+    && (!Array.isArray(request.input) || request.input.every(item => item?.type !== "mcp_approval_response"
+      && item?.type !== "item_reference" && (item?.type !== "additional_tools" || onlyLocal(item.tools))));
+}
+
+export async function createSourceInputProof({ model, previousResponseId, inputIsIncremental = typeof previousResponseId === "string",
+  records, compactionHash = null, externalEffects = false, signal }) {
   if (typeof records !== "function") throw new TypeError("A repeatable input record iterator is required");
   const versionOne = digestList();
   const versionTwo = digestList();
   const tailOne = [];
   const tailTwo = [];
+  let toolIndex;
   let length = 0;
   for await (const record of records()) {
     abortIfNeeded(signal);
@@ -95,6 +147,8 @@ export async function createSourceInputProof({ model, previousResponseId, inputI
     }
     versionOne.add(record.hashV1);
     versionTwo.add(record.hashV2);
+    if (record.unresolvedEffects || record.additionalTools && toolIndex !== undefined) externalEffects = true;
+    if (record.additionalTools) toolIndex = record.index;
     tailOne.push(record.hashV1);
     tailTwo.push(record.hashV2);
     if (tailOne.length > 4) tailOne.shift();
@@ -156,17 +210,22 @@ export async function createSourceInputProof({ model, previousResponseId, inputI
   async function checkClientContinuation(witness) {
     const { inputProof, items } = witness;
     const comparison = witness.rebuiltInput ?? inputProof.inputComparison;
-    if (inputIsIncremental || previousResponseId != null || length !== comparison.inputLength + items.length) return false;
+    const baseLength = comparison.inputLength + items.length + (witness.toolCount ?? 0);
+    if (inputIsIncremental || previousResponseId != null
+      || length !== baseLength && !(witness.toolCount && length === baseLength + 1)) return false;
     const prefixHash = await inputHash(0, comparison.inputLength, 2);
     if (prefixHash !== comparison.inputHash && (!comparison.clientHash || prefixHash !== comparison.clientHash)) return false;
+    const verifier = witness.toolCount ? toolResultVerifier(witness) : null;
     let offset = 0;
     for await (const record of records({ start: comparison.inputLength, clientContinuation: true })) {
       abortIfNeeded(signal);
-      if (record.index !== comparison.inputLength + offset || offset >= items.length
-        || !matchesClientContinuationItem(items[offset], record.clientContinuation)) return false;
+      if (record.index !== comparison.inputLength + offset) return false;
+      const expected = items[offset];
+      if (!expected ? !verifier?.accept(record) : expected.tool
+        ? expected.hash !== record.hashV2 : !matchesClientContinuationItem(expected, record.clientContinuation)) return false;
       offset += 1;
     }
-    return offset === items.length;
+    return offset === length - comparison.inputLength && (!verifier || verifier.complete());
   }
 
   async function checkContinuation(entry, valid) {
@@ -198,6 +257,21 @@ export async function createSourceInputProof({ model, previousResponseId, inputI
 
   async function checkCheckpoint(checkpoint) {
     if (modelHash !== checkpoint?.modelHash) return false;
+    if (checkpoint.pendingCount !== undefined) {
+      if (externalEffects || !checkpoint.pendingCount) return false;
+      const delta = previousResponseId != null || inputIsIncremental;
+      if (delta ? typeof previousResponseId !== "string" || hashText("response:" + previousResponseId) !== checkpoint.responseHash
+        || length < checkpoint.pendingCount || length > checkpoint.pendingCount + 1
+        : !await includesReceipts(checkpoint.tools)) return false;
+      const start = Math.max(0, length - checkpoint.pendingCount - 1);
+      const verifier = toolResultVerifier({ inputProof: { completedTools: checkpoint.tools }, toolCount: checkpoint.pendingCount });
+      for await (const record of records({ start })) {
+        abortIfNeeded(signal);
+        if (record.index < start || !delta && record.index === start && !record.clock && !record.outputReceipt) continue;
+        if (!verifier.accept(record)) return false;
+      }
+      return verifier.complete();
+    }
     if (typeof checkpoint.responseId === "string" && previousResponseId === checkpoint.responseId) return true;
     if (await includesReceipts(checkpoint.tools)) return true;
     const compact = checkpoint.compaction;
@@ -207,7 +281,7 @@ export async function createSourceInputProof({ model, previousResponseId, inputI
   }
 
   return {
-    model, length, modelHash, inputHash: hashTwo, compactionHash,
+    model, length, modelHash, inputHash: hashTwo, compactionHash, externalEffects, toolIndex,
     continuationState() { return continuation ? structuredClone(continuation) : null; },
     register(payload) {
       if (!payload || typeof payload !== "object") throw new TypeError("A source payload handle is required");

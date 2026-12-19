@@ -55,13 +55,17 @@ async function fixture(context, mode) {
     if (incoming.method === "initialize") reply({});
     else if (incoming.method === "thread/resume") reply({ thread: { id: threadId, status: { type: mode === "busy" ? "active" : "idle" },
       turns: mode === "busy" ? [{ id: turnId, status: "inProgress" }] : [] } });
-    else if (incoming.method === "thread/turns/list") reply({ data: [{ id: turnId, status: "completed" }], nextCursor: null });
+    else if (incoming.method === "thread/turns/list") reply({
+      data: [{ id: turnId, status: mode.startsWith("observed") ? "inProgress" : "completed" }], nextCursor: null });
     else if (incoming.method === "thread/items/list") reply({ data: [
       { turnId, item: { id: "fixture-reply", type: "agentMessage", text: "  completed reply\n" } },
       { turnId, item: { id: "fixture-private", type: "reasoning", text: "not returned" } },
     ], nextCursor: null });
     else if (incoming.method === "turn/start") reply({ turn: { id: turnId, status: "inProgress" } });
-    else if (incoming.method === "turn/steer") reply({ turnId });
+    else if (incoming.method === "turn/steer") {
+      if (mode === "observed-lost") socket.terminate();
+      else reply({ turnId });
+    }
   }));
   const proxy = createCodexAppServerProxy({ upstreamUrl: `ws://127.0.0.1:${upstream.address().port}`,
     downstreamPort: await freePort(), controlPort: await freePort(), controlToken: adminToken,
@@ -80,8 +84,40 @@ async function fixture(context, mode) {
   const initialized = once(desktop, "message");
   desktop.send(JSON.stringify({ id: "fixture-init", method: "initialize", params: {} }));
   await initialized;
-  return { ...paths, proxy, requests, endpoint: `http://127.0.0.1:${proxy.controlPort}` };
+  return { ...paths, proxy, desktop, upstream, requests, endpoint: `http://127.0.0.1:${proxy.controlPort}` };
 }
+
+test("HTTP deliveries to a known Desktop turn avoid resume and never resend after a lost steer receipt", { timeout: 20000 }, async context => {
+  for (const mode of ["observed", "observed-lost"]) await context.test(mode, async child => {
+    const state = await fixture(child, mode);
+    const attach = async () => (await request(state.endpoint, "/v1/communication/control", "POST",
+      { config_path: state.configPath })).body.endpoint;
+    const endpoint = await attach();
+    const seen = once(state.desktop, "message");
+    const client = [...state.upstream.clients][0];
+    client.send(JSON.stringify({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } }));
+    assert.equal(JSON.parse((await seen)[0]).method, "turn/started");
+    const body = { delivery_id: "live-busy", message_id: "fixture-known-busy", binding_generation: 1,
+      origin: { kind: "agent", host: "antigravity", conversation_id: "fixture-agent" },
+      target: { host: "codex", conversation_id: threadId }, text: "fixture",
+      delivery_policy: "next_model_boundary", message_visibility: "hidden" };
+    const send = async address => (await request(address, "/v1/communication/deliveries", "POST", body, communicationToken)).body.delivery;
+    const [first, duplicate] = await Promise.all([send(endpoint), send(endpoint)]);
+    assert.equal(first.outcome, mode === "observed" ? "accepted" : "unknown");
+    assert.deepEqual(first, duplicate);
+    assert.equal(first.injection_method, "turn/steer");
+    assert.equal(first.turn_id, turnId);
+    assert.equal(first.message_visibility, "hidden");
+    const sent = state.requests.find(packet => packet.method === "turn/steer");
+    assert.equal(sent.params.expectedTurnId, turnId);
+    assert.equal((await request(state.endpoint, "/v1/communication/control", "DELETE")).body.enabled, false);
+    const stored = JSON.parse(fs.readFileSync(state.ledgerPath, "utf8"));
+    assert.equal(stored.deliveries.length, 1);
+    assert.equal(stored.deliveries[0].outcome, first.outcome);
+    assert.deepEqual(await send(await attach()), first);
+    assert.deepEqual(state.requests.map(packet => packet.method), ["initialize", "thread/turns/list", "turn/steer"]);
+  });
+});
 
 test("HTTP control attaches separately and uses the real existing proxy WebSocket for scoped delivery and replies", { timeout: 20000 }, async context => {
   for (const mode of ["idle", "busy"]) await context.test(mode, async child => {

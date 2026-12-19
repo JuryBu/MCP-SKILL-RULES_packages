@@ -23,11 +23,34 @@ const failure = (code, status = 403) => Object.assign(new Error(`${code}: Intern
   code, statusCode: status, httpStatus: status, localRequestFailure: true, errorType: "internal_memory_request_rejected",
 });
 const reject = (code, status) => { throw failure(code, status); };
+const memoryResultUnknownMessage = "这一步的执行结果还无法确认，已停止自动重试，避免重复执行。";
+
+export class InternalMemoryResultUnknown extends Error {
+  constructor(transportFailure) {
+    super(memoryResultUnknownMessage);
+    this.code = "INTERNAL_MEMORY_OPERATION_UNRESOLVED";
+    this.clientCode = "memory_result_unknown";
+    if (transportFailure?.closeCode === 1008) {
+      this.clientCode = "memory_connection_policy";
+      this.message = "上游按连接策略关闭了会话，执行结果仍待核实，已停止自动重试。";
+    } else if ([1002, 1003, 1007, 1009].includes(transportFailure?.closeCode)
+      || /^WS_ERR_/u.test(transportFailure?.wsErrorCode ?? "")) {
+      this.clientCode = "memory_connection_protocol";
+      this.message = "连接因协议限制关闭，执行结果仍待核实，已停止自动重试。";
+    }
+  }
+}
+
+export function endUnknownMemoryRequest(response) {
+  response.writeHead(400, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", connection: "close" });
+  response.end(memoryResultUnknownMessage);
+}
+
 const diagnosticFields = new Set(["grant", "operationId", "nativeGeneration", "nativePid", "connectionToken", "sequence", "kind",
   "nativeTurnId", "nativeThreadId", "expiresAt", "payloadSha256", "requestPath", "metadata", "capacity"]);
 const diagnosticTypes = new Set(["undefined", "null", "array", "object", "string", "number", "boolean", "bigint", "symbol", "function"]);
 const diagnosticReasons = new Set(["object", "text", "positive_safe_integer", "digest", "kind", "nullable_text", "safe_integer",
-  "expired", "ttl_exceeded", "nullable_digest", "validation_refused"]);
+  "expired", "ttl_exceeded", "nullable_digest", "validation_refused", "result_unknown"]);
 const claimDiagnosticFields = new Set(["descriptor", "generate", "kind", "requestPath", "nativeThreadId", "nativeTurnId",
   "metadata", "payloadSha256", "connectionToken", "socketId", "permit", "operationId"]);
 const claimDiagnosticReasons = new Set(["descriptor_missing", "prewarm_not_generation", "kind_mismatch", "path_mismatch",
@@ -445,7 +468,10 @@ export function createInternalMemoryRequestAuthority(options = {}) {
       if ([...operations.values()].some(value => value.operationId !== input.operationId && value.identitySha256 === identitySha256)) {
         refuse("INTERNAL_MEMORY_OPERATION_ALIAS", "operationId", "validation_refused", 409);
       }
-      if (operation && unresolved(operation)) refuse("INTERNAL_MEMORY_OPERATION_UNRESOLVED", "operationId", "validation_refused", 409);
+      if (operation && unresolved(operation)) {
+        const inFlight = operation.steps.some(step => step.state === "SENDING");
+        refuse("INTERNAL_MEMORY_OPERATION_UNRESOLVED", "operationId", inFlight ? "validation_refused" : "result_unknown", 409);
+      }
       if (input.kind === "compaction" && (!operation || !operation.steps.some(step => step.kind === "consolidate"
         && ["SENDING", "UNKNOWN", "COMPLETED", "RETRYABLE"].includes(step.state)))) {
         refuse("INTERNAL_MEMORY_CONSOLIDATION_REQUIRED", "kind");

@@ -1,0 +1,360 @@
+import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import http from "node:http";
+import test from "node:test";
+import { WebSocket, WebSocketServer } from "ws";
+import { createCodexModelStreamProxy } from "../src/codex-model-stream-proxy.mjs";
+import { createIncrementalResponsesTransport } from "../src/incremental-responses-transport.mjs";
+import { attachNativeResponsesRelay } from "../src/native-responses-ws-bridge.mjs";
+
+const metadata = { thread_id: "handoff-thread", turn_id: "handoff-turn", request_kind: "turn" };
+const original = {
+  type: "response.create", model: "offline-fixture", store: false,
+  input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "Return the fixture results." }] }],
+  client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) },
+};
+const reasoning = {
+  type: "reasoning", id: "rs_original", status: "completed",
+  summary: [{ type: "summary_text", text: "Collect the fixture results." }],
+};
+const message = {
+  type: "message", role: "assistant", id: "msg_original", status: "completed",
+  content: [{ type: "output_text", text: "Checking the fixture.", annotations: [] }],
+};
+const functionCall = {
+  type: "function_call", id: "fc_original", call_id: "call_function", name: "fixture_lookup",
+  arguments: '{"value":5}', status: "completed",
+};
+const customCall = {
+  type: "custom_tool_call", id: "ctc_original", call_id: "call_custom", name: "fixture_parse",
+  input: "fixture record", status: "completed",
+};
+const hostedCall = { type: "mcp_call", id: "mcp_fixture", name: "fixture_remote", server_label: "fixture",
+  arguments: "{}", output: "fixture only", status: "completed" };
+const shellCall = { type: "local_shell_call", id: "lsc_fixture", call_id: "call_shell", status: "completed",
+  action: { type: "exec", command: ["fixture-not-executed"] } };
+const nextCall = { ...functionCall, id: "fc_next", call_id: "call_next", arguments: '{"value":9}' };
+const answer = { ...message, id: "msg_final", content: [{ type: "output_text", text: "Fixture complete.", annotations: [] }] };
+const timeReminder = { type: "message", role: "developer", content: [{ type: "input_text",
+  text: "<current_time_reminder>\nIt is 2026-12-17 16:58:44 UTC.\n</current_time_reminder>" }] };
+const terminalTypes = new Set(["response.completed", "response.failed", "response.incomplete", "error"]);
+
+function toolResult(item) {
+  return { type: item.type + "_output", call_id: item.call_id, output: "result for " + item.call_id };
+}
+
+function publishItem(send, item, outputIndex, beforeDone) {
+  const pending = { ...item, status: "in_progress" };
+  if (item.type === "reasoning") pending.summary = [];
+  if (item.type === "message") pending.content = [];
+  if (item.type === "function_call") pending.arguments = "";
+  if (item.type === "custom_tool_call") pending.input = "";
+  send({ type: "response.output_item.added", output_index: outputIndex, item: pending });
+  const position = { item_id: item.id, output_index: outputIndex };
+  if (item.type === "message") send({ type: "response.output_text.delta", ...position,
+    content_index: 0, delta: item.content[0].text });
+  if (item.type === "function_call") send({ type: "response.function_call_arguments.delta", ...position, delta: item.arguments });
+  if (item.type === "custom_tool_call") send({ type: "response.custom_tool_call_input.delta", ...position, delta: item.input });
+  beforeDone?.();
+  send({ type: "response.output_item.done", output_index: outputIndex, item });
+}
+
+async function startFixture(context, initialItems, { partial = false, relay = false, hidden = false, operationState } = {}) {
+  const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  const incoming = [], interrupts = [], peers = [], activity = [];
+  const transport = createIncrementalResponsesTransport({ responseTimeoutMs: 3000 });
+  let proxy, saved, outer, bridge;
+  context.after(async () => {
+    for (const peer of peers) peer.terminate();
+    if (bridge) await bridge.close();
+    if (outer) await new Promise(resolve => outer.close(resolve));
+    for (const socket of upstream.clients) socket.terminate();
+    await proxy?.stop();
+    await new Promise(resolve => upstream.close(resolve));
+    assert.equal(proxy?.status().activeRequests ?? 0, 0);
+    assert.equal(transport.status().retainedBytes, 0);
+  });
+  upstream.on("connection", socket => {
+    socket.on("error", () => {});
+    socket.on("message", bytes => {
+      const packet = JSON.parse(bytes.toString());
+      if (packet.type === "response.interrupt") {
+        interrupts.push(packet);
+        socket.terminate();
+        return;
+      }
+      const id = "resp_fixture_" + (incoming.length + 1);
+      incoming.push({ packet, socket });
+      let sequence = 0;
+      const send = frame => socket.send(JSON.stringify({ response_id: id, ...frame, sequence_number: sequence++ }));
+      send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+      const items = incoming.length === 1 ? initialItems : incoming.length === 2 ? [nextCall] : [answer];
+      const publishPartial = () => {
+        const item = { ...customCall, input: "", status: "in_progress" };
+        const outputIndex = items.length;
+        send({ type: "response.output_item.added", output_index: outputIndex, item });
+        send({ type: "response.custom_tool_call_input.delta", output_index: outputIndex, item_id: item.id, delta: "partial" });
+      };
+      items.forEach((item, index) => publishItem(send, item, index,
+        incoming.length === 1 && partial && item === functionCall ? publishPartial : undefined));
+      if (incoming.length === 1) {
+        if (hidden) publishPartial();
+        send({ type: "response.in_progress", response: { id, status: "in_progress", output: [] } });
+      } else send({ type: "response.completed", response: { id, status: "completed", output: items } });
+    });
+  });
+  await once(upstream, "listening");
+  const origin = "127.0.0.1:" + upstream.address().port;
+  proxy = createCodexModelStreamProxy({
+    host: "127.0.0.1", port: 0, upstreamOrigin: "http://" + origin,
+    incrementalTransport: transport, incrementalUpstreamUrl: "ws://" + origin + "/v1/responses",
+    nativeWebSocketEnabled: true, managedRecovery: true, managedRetryBaseMs: 10, operationState,
+    onEvent: event => activity.push(event),
+    onOperationStateChange: state => { saved = structuredClone(state); },
+  });
+  const address = await proxy.start();
+  let port = address.port;
+  if (relay) {
+    outer = http.createServer();
+    bridge = attachNativeResponsesRelay({
+      server: outer, onEvent: event => activity.push(event),
+      acquire: async () => ({ url: "ws://127.0.0.1:" + address.port + "/v1/responses", release() {} }),
+    });
+    outer.listen(0, "127.0.0.1");
+    await once(outer, "listening");
+    port = outer.address().port;
+  }
+  return {
+    incoming, interrupts, activity, snapshot: () => saved,
+    async connect() {
+      const socket = new WebSocket("ws://127.0.0.1:" + port + "/v1/responses");
+      peers.push(socket);
+      const changes = new EventEmitter();
+      const peer = { socket, frames: [], closeCode: null, send: packet => socket.send(JSON.stringify(packet)) };
+      socket.on("error", () => {});
+      socket.on("message", bytes => { peer.frames.push(JSON.parse(bytes.toString())); changes.emit("update"); });
+      socket.on("close", code => { peer.closeCode = code; changes.emit("update"); });
+      peer.wait = async (read, label) => {
+        const signal = AbortSignal.timeout(4000);
+        for (;;) {
+          const value = read();
+          if (value != null) return value;
+          assert.equal(peer.closeCode, null, label + ": peer closed before the expected event");
+          await once(changes, "update", { signal });
+        }
+      };
+      peer.terminal = (offset = 0) => peer.wait(
+        () => peer.frames.slice(offset).find(frame => terminalTypes.has(frame.type)), "terminal response");
+      await once(socket, "open", { signal: AbortSignal.timeout(4000) });
+      return peer;
+    },
+  };
+}
+
+async function assertBlocked(fixture, payload, label) {
+  const count = fixture.incoming.length;
+  const eventOffset = fixture.activity.length;
+  const peer = await fixture.connect();
+  peer.send(payload);
+  await peer.wait(() => peer.frames.find(frame => terminalTypes.has(frame.type)) ?? peer.closeCode, label);
+  assert.equal(fixture.incoming.length, count, label + ": rejected input must not reach upstream");
+  assert.ok(fixture.activity.slice(eventOffset).some(event => event.code === "MODEL_OPERATION_REPLAY_BLOCKED"),
+    label + ": expected an explicit replay refusal");
+  assert.ok(peer.frames.every(frame => !frame.item?.call_id), label + ": no executable item may be reissued");
+  peer.socket.close(1000);
+  await peer.wait(() => peer.closeCode, label + ": release rejected peer");
+}
+
+for (const { closeCode, calls, withReminder, relay = false, hidden = false } of [
+  { closeCode: 1006, calls: [functionCall], withReminder: false },
+  { closeCode: 1012, calls: [functionCall, customCall], withReminder: true },
+  { closeCode: 1006, calls: [functionCall], withReminder: true, relay: true, hidden: true },
+]) test("WS " + closeCode + (relay ? " via relay" : "") + " hands off completed calls and continues with real tool output", { timeout: 12000 }, async context => {
+  const initialItems = [reasoning, message, ...calls];
+  const fixture = await startFixture(context, initialItems, { relay, hidden });
+  const first = await fixture.connect();
+  first.send(original);
+  await first.wait(() => first.frames.find(frame => frame.type === "response.output_item.done"
+    && frame.item?.id === calls.at(-1).id), "complete original call");
+  assert.equal(fixture.incoming.length, 1);
+  assert.equal(fixture.snapshot().entries[0][1].continuation.tools.length, calls.length, "call receipts persisted before disconnect");
+  const interruptedSocket = fixture.incoming[0].socket;
+  if (closeCode === 1006) interruptedSocket.terminate();
+  else interruptedSocket.close(1012);
+
+  const handoff = await first.terminal();
+  assert.equal(handoff.type, "response.completed");
+  assert.equal(handoff.response.id, first.frames.find(frame => frame.type === "response.created").response.id);
+  assert.equal(handoff.response.status, "completed");
+  assert.equal(handoff.response.error ?? null, null);
+  assert.deepEqual(handoff.response.output, initialItems, "terminal should contain only the original delivered items");
+  assert.equal(await first.wait(() => first.closeCode, "normal handoff close"), 1000);
+  if (relay) assert.equal(fixture.activity.some(event => event.type === "native_ws_relay_failed"), false);
+  if (hidden) assert.equal(first.frames.some(frame => frame.item?.id === customCall.id || frame.item_id === customCall.id), false);
+  assert.deepEqual(first.frames.filter(frame => frame.type === "response.output_item.done").map(frame => frame.item), initialItems);
+  assert.deepEqual(first.frames.filter(frame => frame.type === "response.output_text.delta").map(frame => frame.delta),
+    [message.content[0].text]);
+  assert.deepEqual(first.frames.filter(frame => terminalTypes.has(frame.type)), [handoff]);
+  assert.equal(fixture.incoming.length, 1, "interrupted generation was not retried upstream");
+
+  const results = calls.map(toolResult).reverse();
+  const prefix = [...original.input, ...handoff.response.output];
+  const resumed = { ...original, input: [...prefix, ...results,
+    ...(withReminder ? [timeReminder] : [])] };
+  if (calls.length > 1) {
+    for (const [label, invalid] of [
+      ["original request", original],
+      ["result-only delta for the interrupted response", { ...original, previous_response_id: handoff.response.id, input: results }],
+      ["missing second result", { ...original, input: [...prefix, results[0]] }],
+      ["duplicate result in the full input", { ...original, input: [...prefix, ...results, results[0]] }],
+      ["wrong result call_id", { ...original, input: [...prefix, { ...results[0], call_id: "call_unrelated" }, results[1]] }],
+      ["wrong result type", { ...original, input: [...prefix, { ...results[0], type: "function_call_output" }, results[1]] }],
+      ["missing original input prefix", { ...original, input: [...initialItems, ...results] }],
+      ["substituted delivered call", { ...original, input: [...prefix.slice(0, -1), { ...customCall, input: "substitution" }, ...results] }],
+      ["unfinished item not in the delivered history", { ...original, input: [...prefix, ...results,
+        { ...nextCall, arguments: "{", status: "in_progress" }] }],
+      ["invalid time reminder", { ...original, input: [...prefix, ...results, { ...timeReminder,
+        content: [{ type: "input_text", text: timeReminder.content[0].text.replace("16:58:44", "26:58:44") }] }] }],
+    ]) await assertBlocked(fixture, invalid, label);
+  }
+  const fresh = await fixture.connect();
+  fresh.send(resumed);
+  const response = await fresh.terminal();
+  assert.equal(response.type, "response.completed");
+  assert.deepEqual(response.response.output, [nextCall]);
+  assert.deepEqual(fresh.frames.filter(frame => frame.type === "response.output_item.done").map(frame => frame.item), [nextCall]);
+  assert.equal(fixture.incoming.length, 2);
+  assert.notEqual(fixture.incoming[1].socket, interruptedSocket);
+  assert.equal(fixture.incoming[1].packet.previous_response_id, undefined);
+  assert.deepEqual(fixture.incoming[1].packet.input, resumed.input);
+
+  const offset = fresh.frames.length;
+  const nextResult = toolResult(nextCall);
+  fresh.send({ ...original, previous_response_id: response.response.id, input: [nextResult] });
+  const final = await fresh.terminal(offset);
+  assert.equal(final.type, "response.completed");
+  assert.deepEqual(final.response.output, [answer]);
+  assert.equal(fixture.incoming.length, 3);
+  assert.equal(fixture.incoming[2].socket, fixture.incoming[1].socket);
+  assert.equal(fixture.incoming[2].packet.previous_response_id, "resp_fixture_2");
+  assert.deepEqual(fixture.incoming[2].packet.input, [nextResult]);
+  await assertBlocked(fixture, resumed, "consumed continuation on another peer");
+  if (withReminder) await assertBlocked(fixture, { ...original, input: [...prefix, ...calls.map(toolResult)] },
+    "consumed continuation with reordered results and no clock item");
+});
+
+test("WS -> HTTP -> WS recovery after worker restart retains both tool receipts", { timeout: 15000 }, async context => {
+  const first = await startFixture(context, [reasoning, message, functionCall], { relay: true });
+  const peer = await first.connect();
+  peer.send(original);
+  await peer.wait(() => peer.frames.find(frame => frame.item?.status === "completed"
+    && frame.item.id === functionCall.id), "original tool");
+  first.incoming[0].socket.terminate();
+  const stop = await peer.terminal();
+  assert.equal(await peer.wait(() => peer.closeCode, "handoff"), 1000);
+  const input = [...original.input, ...stop.response.output, toolResult(functionCall), timeReminder];
+  const packets = [];
+  const upstream = http.createServer((request, response) => {
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", chunk => { body += chunk; });
+    request.once("end", () => {
+      packets.push(JSON.parse(body));
+      const responseId = "resp_http";
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const send = event => response.write("event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
+      send({ type: "response.created", sequence_number: 0, response: { id: responseId, status: "in_progress", output: [] } });
+      send({ type: "response.output_item.done", sequence_number: 1, response_id: responseId, output_index: 0, item: customCall });
+      response.end();
+    });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  let snapshot;
+  const second = createCodexModelStreamProxy({ port: 0, managedRecovery: true, managedRetryBaseMs: 10,
+    upstreamOrigin: "http://127.0.0.1:" + upstream.address().port, operationState: first.snapshot(),
+    onOperationStateChange: state => { snapshot = structuredClone(state); } });
+  const address = await second.start();
+  context.after(async () => {
+    await second.stop();
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
+  });
+  const post = body => fetch("http://127.0.0.1:" + address.port + "/v1/responses", {
+    method: "POST", headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify(metadata) },
+    body: JSON.stringify({ model: original.model, stream: true, store: false,
+      tools: [{ type: "custom", name: customCall.name }], input: body }), signal: AbortSignal.timeout(4000),
+  }).then(response => response.text());
+  assert.match(await post(input), /proxy_local_tool_handoff/u);
+  assert.deepEqual(packets.map(packet => packet.input), [input]);
+  assert.equal(snapshot.entries[0][1].clientContinuation.inputProof.completedTools.length, 2);
+  const third = await startFixture(context, [nextCall], { operationState: snapshot });
+  await assertBlocked(third, { ...original, input }, "old consumed WS packet");
+  const client = await third.connect();
+  client.send({ ...original, input: [...input, customCall, toolResult(customCall)] });
+  await client.wait(() => client.frames.find(frame => frame.item?.status === "completed"
+    && frame.item.id === nextCall.id), "new tool after HTTP");
+  assert.equal(third.incoming.length, 1);
+  assert.equal(third.snapshot().entries[0][1].continuation.completedTools.length, 2);
+  third.incoming[0].socket.terminate();
+  await client.terminal();
+  assert.equal(await client.wait(() => client.closeCode, "second WS handoff"), 1000);
+});
+
+for (const samePeer of [true, false]) test("one protected notice with clock, same peer=" + samePeer,
+  { timeout: 10000 }, async context => {
+    const initial = [reasoning, message, functionCall];
+    const fixture = await startFixture(context, initial);
+    const first = await fixture.connect();
+    first.send({ ...original, store: true });
+    await first.wait(() => first.frames.find(frame => frame.type === "response.in_progress"), "tool delivered");
+    fixture.incoming[0].socket.terminate();
+    const stop = await first.terminal();
+    assert.ok(first.frames.some(frame => frame.delta?.includes("仍待核实")));
+    const output = toolResult(functionCall);
+    const second = samePeer ? first : await fixture.connect();
+    const offset = second.frames.length;
+    second.send(samePeer ? { ...original, store: true, previous_response_id: stop.response.id, input: [output, timeReminder] }
+      : { ...original, store: true, input: [...original.input, ...initial, output, timeReminder] });
+    await second.terminal(offset);
+    assert.equal(fixture.incoming.length, 1);
+    assert.equal(fixture.snapshot().entries[0][1].requiresReconciliation, true);
+    assert.ok(!second.frames.slice(offset).some(frame => frame.type === "response.output_text.delta"));
+    const unrelated = await fixture.connect();
+    unrelated.send({ ...original, input: [...original.input, ...initial, output, { role: "user", content: "unrelated" }] });
+    await unrelated.terminal();
+    assert.ok(unrelated.frames.some(frame => frame.type === "response.output_text.delta"));
+    assert.equal(fixture.incoming.length, 1);
+  });
+
+for (const { label, extraItems = [], partial = false, options = {}, interrupt = false } of [
+  { label: "hosted execution", extraItems: [hostedCall] },
+  { label: "local shell", extraItems: [shellCall] },
+  { label: "a published but unfinished parallel call", partial: true },
+  { label: "a stored response", options: { store: true } },
+  { label: "an approved remote request", options: { input: [...original.input,
+    { type: "mcp_approval_response", approval_request_id: "approval", approve: true }] } },
+  { label: "a remote capability before its first event", options: { tools: [{ type: "mcp", server_label: "remote" }] } },
+  { label: "an explicit client interrupt", interrupt: true },
+]) test("WS 1006 protects a completed local call in the presence of " + label, { timeout: 10000 }, async context => {
+  const fixture = await startFixture(context, [reasoning, message, functionCall, ...extraItems], { partial });
+  const first = await fixture.connect();
+  first.send({ ...original, ...options });
+  await first.wait(() => first.frames.find(frame => frame.type === "response.in_progress"), "upstream progress after all fixtures");
+  const delivered = first.frames.filter(frame => frame.type === "response.output_item.done").map(frame => frame.item);
+  assert.ok(delivered.some(item => item.id === functionCall.id), "the supported local call was fully delivered");
+  assert.ok(!delivered.some(item => item.id === customCall.id), "unfinished call was never published as complete");
+  if (partial) assert.ok(first.frames.some(frame => frame.type === "response.custom_tool_call_input.delta"
+    && frame.item_id === customCall.id), "interleaving exposed partial parameters before disconnect");
+  if (interrupt) first.send({ type: "response.interrupt", mode: "discard_partial_items",
+    response_id: first.frames.find(frame => frame.type === "response.created").response.id });
+  else fixture.incoming[0].socket.terminate();
+  const stop = await first.wait(() => first.frames.find(frame => terminalTypes.has(frame.type)) ?? first.closeCode, label);
+  if (interrupt) assert.deepEqual(fixture.interrupts.map(packet => packet.response_id), ["resp_fixture_1"]);
+  assert.ok(stop.type !== "response.completed" || !stop.response.output.some(item => item.call_id === functionCall.call_id),
+    "protected stop must not solicit tool continuation");
+  assert.equal(fixture.incoming.length, 1);
+  first.socket.close(1000);
+  await first.wait(() => first.closeCode, "release stopped peer");
+  await assertBlocked(fixture, { ...original, input: [...original.input, ...delivered, toolResult(functionCall)] }, label);
+});

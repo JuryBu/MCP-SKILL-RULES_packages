@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import net from "node:net";
+import { createPublishedFileMirror } from "./atomic-file.mjs";
 import { createCodexAppServerProxy } from "./codex-app-server-proxy.mjs";
 import { parseArguments, runCodexAppServerProxyService, waitForLaunchPublication } from "./codex-app-server-proxy-runner.mjs";
 import { createInnerProxyCoordinator, recordNativeWsRelayFailure, recordNativeRootPeerFailure } from "./inner-proxy-coordinator.mjs";
@@ -208,6 +209,9 @@ export function createManagedInnerProxySessionImplementation(shared) {
     };
     return coordinatorOptions.getExpectedNativeIdentity;
   };
+  const mirror = runtimeProfile && createPublishedFileMirror(runtimeProfile.managedStatePath, error => {
+    onEvent({ type: "managed_state_mirror_failed", code: error.code ?? error.message });
+  });
   const publish = state => {
     configureNativeIdentity();
     if (!runtimeProfile) return;
@@ -219,15 +223,17 @@ export function createManagedInnerProxySessionImplementation(shared) {
       && current.nativeHealthy && !shared.selectionRecoveryError
       && current.workers.some(worker => worker.workerId === current.defaultWorkerId && worker.alive);
     try {
-      fs.writeFileSync(temporary, JSON.stringify({ schemaVersion: 1, state: state === "running" && !healthy ? "degraded" : state,
+      const serialized = JSON.stringify({ schemaVersion: 1, state: state === "running" && !healthy ? "degraded" : state,
         healthy, livenessAt: new Date().toISOString(), ownerId: configuration.ownerId,
         nativeSourceId: configuration.nativeSourceId, pid: process.pid, instanceToken: options.instanceToken,
         front: { pid: process.pid, host: "127.0.0.1", port: shared.innerEndpoint?.port ?? null, listening: current.running },
         innerEndpoint: shared.innerEndpoint, nativeSource: source, stopFilePath: options.stopFilePath, outerResult: shared.outerResult,
         error: shared.cleanupError, selectionRecoveryError: shared.selectionRecoveryError ?? null,
         coordinator: current, controlRevision: shared.controlRevision, controlBusy: shared.controlBusy,
-        controlOperations: [...shared.controlOperations.values()] }), { flag: "wx" });
+        controlOperations: [...shared.controlOperations.values()] });
+      fs.writeFileSync(temporary, serialized, { flag: "wx" });
       fs.renameSync(temporary, statePath);
+      mirror(serialized);
     } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
   };
   function refreshPublishedStatus() {

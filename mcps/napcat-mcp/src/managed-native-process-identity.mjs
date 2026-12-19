@@ -11,6 +11,11 @@ class ManagedNativeIdentityError extends Error {
 
 const fail = code => { throw new ManagedNativeIdentityError(code); };
 const validPid = value => Number.isInteger(value) && value > 0 && value <= 0xffffffff;
+const queryRetries = new WeakMap();
+
+export function retryManagedIdentityQuery(failure, allowInspection) {
+  return queryRetries.get(failure)?.(allowInspection);
+}
 
 function executable(value) {
   if (typeof value !== "string" || !value || value.length > 32767 || value.trim() !== value) return null;
@@ -109,7 +114,12 @@ export function createManagedNativeIdentitySupplier({ getServiceState, readIdent
           })), attempt.controller.signal);
         } catch (error) {
           if (attempt.controller.signal.aborted) fail("ABORTED");
-          fail("MANAGED_NATIVE_IDENTITY_QUERY_FAILED");
+          const failure = new ManagedNativeIdentityError("MANAGED_NATIVE_IDENTITY_QUERY_FAILED");
+          if (error?.code === "INSPECTION_TIMEOUT" || error?.code === "INSPECTION_FAILED") {
+            const generation = entry.generation;
+            queryRetries.set(failure, allowInspection => resolveIdentity(undefined, generation, allowInspection));
+          }
+          throw failure;
         }
         if (attempt.controller.signal.aborted) fail("ABORTED");
         assertCurrent(pinned);
@@ -123,11 +133,12 @@ export function createManagedNativeIdentitySupplier({ getServiceState, readIdent
     return attempt;
   }
 
-  const getExpectedIdentity = async function ({ signal } = {}) {
+  async function resolveIdentity(signal, generation, allowInspection = true) {
     if (signal != null && !(signal instanceof AbortSignal)) fail("INVALID_SIGNAL");
     if (signal?.aborted) fail("ABORTED");
     const pinned = pinCurrent();
     let entry = children.get(pinned.child);
+    if (generation && entry?.generation !== generation) fail("MANAGED_NATIVE_CHANGED");
     if (!entry) {
       entry = { pin: pinned, generation: randomUUID(), identity: null, pending: null };
       children.set(pinned.child, entry);
@@ -136,6 +147,7 @@ export function createManagedNativeIdentitySupplier({ getServiceState, readIdent
     let identity;
     if (entry.identity) identity = await withAbort(Promise.resolve(entry.identity), signal);
     else {
+      if (!entry.pending && !allowInspection) return null;
       const attempt = entry.pending ?? initialize(entry);
       attempt.waiters += 1;
       try { identity = await withAbort(attempt.promise, signal); }
@@ -147,7 +159,8 @@ export function createManagedNativeIdentitySupplier({ getServiceState, readIdent
     if (signal?.aborted) fail("ABORTED");
     assertCurrent(pinned);
     return Object.freeze({ ...identity, generation: entry.generation });
-  };
+  }
+  const getExpectedIdentity = ({ signal } = {}) => resolveIdentity(signal);
   Object.defineProperty(getExpectedIdentity, "isCurrent", { value: expected => {
     try {
       if (!expected || typeof expected !== "object") return false;

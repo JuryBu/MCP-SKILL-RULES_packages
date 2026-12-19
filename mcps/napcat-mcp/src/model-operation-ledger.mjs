@@ -1,16 +1,18 @@
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
-import { clientContinuationItem, deliveredClientContinuationProof,
+import { allowsLocalToolHandoff, clientContinuationItem, deliveredClientContinuationProof, isContinuationClock, toolResultVerifier, validEnvelope,
   matchesClientContinuationItem, sourceInputProof } from "./source-input-proof.mjs";
-import { evaluateStopOrReconciliationBoundary } from "./model-stop-boundary.mjs";
+import { evaluateStopOrReconciliationBoundary, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 
 export const PRESENTED_SAFETY_REPLAY = Symbol("presented-safety-replay");
 export const CONSUMED_CONTINUATION = Symbol("consumed-continuation");
+export const PRESENTED_TOOL_NOTICE = Symbol("presented-tool-notice");
 
 const validReason = value => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/u.test(value);
 const clone = value => JSON.parse(JSON.stringify(value));
 const operationHash = key => crypto.createHash("sha256").update(key).digest("hex");
+const toolChain = operationHash("client-tool-handoff:v1");
 const validHash = value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 const maxContinuationTools = 1024;
 const maxClientContinuationItems = 1024;
@@ -40,7 +42,19 @@ function withConsumedInput(previous, continuation) {
   const completed = continuation?.inputComparison?.inputHash;
   if (!completed) throw clientContinuationError("unknown");
   return combineSpentInputs(previous.spentInputs, [continuationDigest(witness), witness.inputProof.inputComparison.inputHash,
-    witness.rebuiltInput?.inputHash, witness.rebuiltInput?.clientHash, completed].filter(Boolean));
+    witness.rebuiltInput?.inputHash, witness.rebuiltInput?.clientHash, witness.responseHash,
+    witness.toolCount ? toolChain : null, completed].filter(Boolean));
+}
+
+function validToolCheckpoint(checkpoint) {
+  return checkpoint && validHash(checkpoint.modelHash)
+    && (checkpoint.responseHash === null || validHash(checkpoint.responseHash))
+    && Number.isSafeInteger(checkpoint.pendingCount) && checkpoint.pendingCount >= 0
+    && Array.isArray(checkpoint.tools) && checkpoint.tools.length > 0 && checkpoint.tools.length <= maxContinuationTools
+    && checkpoint.pendingCount <= checkpoint.tools.length
+    && checkpoint.tools.every(tool => validHash(tool?.callIdHash) && validHash(tool.callHash)
+      && ["function_call_output", "custom_tool_call_output"].includes(tool.outputType))
+    && new Set(checkpoint.tools.map(tool => tool.callIdHash)).size === checkpoint.tools.length;
 }
 
 export function mergeRecoveredOperation(previous, incoming) {
@@ -54,6 +68,7 @@ export function mergeRecoveredOperation(previous, incoming) {
   const priorReceipt = consumed(previous, incoming);
   const nextReceipt = consumed(incoming, previous);
   const conflicting = priorReceipt === nextReceipt && (priorReceipt || previous.receiptOnly !== incoming.receiptOnly
+    || !isDeepStrictEqual(previous.toolCheckpoint, incoming.toolCheckpoint)
     || !isDeepStrictEqual(previous.clientContinuation, incoming.clientContinuation)
     || !isDeepStrictEqual(previous.continuation, incoming.continuation));
   const { requiresReconciliation } = evaluateStopOrReconciliationBoundary({
@@ -66,6 +81,7 @@ export function mergeRecoveredOperation(previous, incoming) {
   if (requiresReconciliation) {
     merged.requiresReconciliation = requiresReconciliation;
     delete merged.receiptOnly;
+    delete merged.toolCheckpoint;
     delete merged.continuation;
     delete merged.clientContinuation;
     const proof = [previous.reconciliationProof, incoming.reconciliationProof, continuationProof(previous), continuationProof(incoming)]
@@ -129,15 +145,28 @@ function validClientContinuation(value) {
         && (value.rebuiltInput.clientHash === undefined || validHash(value.rebuiltInput.clientHash))
       : value.rebuiltInput === undefined)
     && Array.isArray(value.items) && value.items.length > 0 && value.items.length <= maxClientContinuationItems
-    && value.items.every(item => validHash(item?.hash) && (item.idHash === null || validHash(item.idHash)));
+    && value.items.every(item => validHash(item?.hash) && (item.idHash === null || validHash(item.idHash)))
+    && (value.toolCount === undefined ? !value.items.some(item => item.tool !== undefined) && value.responseHash === undefined
+      : Number.isSafeInteger(value.toolCount) && value.toolCount > 0 && validHash(value.responseHash)
+        && value.items.filter(item => item.tool === true).length === value.toolCount
+        && new Set(value.inputProof.completedTools.slice(-value.toolCount).map(tool => tool.callIdHash)).size === value.toolCount);
 }
 
-function createClientContinuation(inputProof, deliveredItems, fullInput) {
+function createClientContinuation(inputProof, deliveredItems, fullInput, responseId) {
   const comparison = inputProof?.inputComparison;
+  const tools = inputProof?.tools ?? [];
   if (!comparison || !Array.isArray(deliveredItems) || !deliveredItems.length || deliveredItems.length > maxClientContinuationItems
-    || !deliveredItems.some(item => item?.type === "message")) return null;
-  const items = Array.from(deliveredItems, deliveredClientContinuationProof);
-  if (items.some(item => !item)) return null;
+    || !(tools.length ? typeof responseId === "string" && responseId : deliveredItems.some(item => item?.type === "message"))) return null;
+  let recorded = 0;
+  const items = Array.from(deliveredItems, item => {
+    if (!tools.length) return deliveredClientContinuationProof(item);
+    const receipt = toolReceipt(item);
+    if (!receipt) return clientContinuationItem(item, { delivered: true });
+    if (!isDeepStrictEqual(receipt, tools[recorded++]) || typeof item.id !== "string" || !item.id
+      || item.status !== undefined && item.status !== "completed") return null;
+    return { tool: true, hash: itemHash(item), idHash: null };
+  });
+  if (items.some(item => !item) || recorded !== tools.length) return null;
   let rebuiltInput;
   if (inputProof.inputIsIncremental) {
     if (!Array.isArray(fullInput) || fullInput.length < comparison.inputLength) return null;
@@ -157,10 +186,38 @@ function createClientContinuation(inputProof, deliveredItems, fullInput) {
     if (projected) rebuiltInput.clientHash = itemListHash(hashes);
   }
   const witness = { version: 1, inputProof, items, ...(rebuiltInput ? { rebuiltInput } : {}) };
+  if (tools.length) {
+    witness.toolCount = tools.length;
+    witness.responseHash = operationHash("response:" + responseId);
+    witness.inputProof = { ...inputProof, completedTools: [...inputProof.completedTools, ...tools], tools: [] };
+  }
   return validClientContinuation(witness) ? witness : null;
 }
 
+function toolOutputsMatch(witness, input, start) {
+  if (input.length - start < witness.toolCount || input.length - start > witness.toolCount + 1) return false;
+  const verifier = toolResultVerifier(witness);
+  for (let index = start; index < input.length; index++) {
+    const item = input[index];
+    if (isContinuationClock(item)) {
+      if (!verifier.accept({ clock: true })) return false;
+    } else if (typeof item?.call_id !== "string" || !Object.hasOwn(item, "output")
+      || !validEnvelope(item) || !verifier.accept({ outputReceipt: {
+        type: item.type, callIdHash: operationHash(item.call_id), valid: typeof item.output === "string" || Array.isArray(item.output),
+      } })) return false;
+  }
+  return verifier.complete();
+}
+
+function externalEffects(payload) {
+  return sourceInputProof(payload)?.externalEffects || requestMayRunExternalEffects(payload);
+}
+
 function canContinue(entry, payload) {
+  return !(entry?.clientContinuation?.toolCount && !allowsLocalToolHandoff(payload)) && matchesContinuation(entry, payload);
+}
+
+function matchesContinuation(entry, payload) {
   const source = sourceInputProof(payload);
   if (source) return source.canContinue(entry);
   const proof = continuationProof(entry);
@@ -169,10 +226,13 @@ function canContinue(entry, payload) {
   if (entry.clientContinuation) {
     const witness = entry.clientContinuation;
     const comparison = witness.rebuiltInput ?? proof.inputComparison;
-    if (payload.previous_response_id != null || payload.input.length !== comparison.inputLength + witness.items.length) return false;
+    const end = comparison.inputLength + witness.items.length;
+    if (payload.previous_response_id != null || (witness.toolCount
+      ? !toolOutputsMatch(witness, payload.input, end) : payload.input.length !== end)) return false;
     const prefixHash = itemListHash(payload.input.slice(0, comparison.inputLength).map(item => itemHash(item)));
     return (prefixHash === comparison.inputHash || prefixHash === comparison.clientHash)
-      && witness.items.every((item, offset) => matchesClientContinuationItem(item,
+      && witness.items.every((item, offset) => item.tool ? item.hash === itemHash(payload.input[comparison.inputLength + offset])
+        : matchesClientContinuationItem(item,
         clientContinuationItem(payload.input[comparison.inputLength + offset])));
   }
   const comparison = proof.inputComparison ?? proof;
@@ -238,9 +298,20 @@ function compactionHash(input) {
 }
 
 function checkpointAccepts(checkpoint, payload) {
+  if (checkpoint.pendingCount !== undefined && !allowsLocalToolHandoff(payload)) return false;
   const source = sourceInputProof(payload);
   if (source) return source.checkpointAccepts(checkpoint);
   if (typeof payload?.model !== "string" || operationHash(payload.model) !== checkpoint.modelHash) return false;
+  if (checkpoint.pendingCount !== undefined) {
+    if (!checkpoint.pendingCount || !Array.isArray(payload.input) || externalEffects(payload)) return false;
+    const witness = { inputProof: { completedTools: checkpoint.tools }, toolCount: checkpoint.pendingCount };
+    if (payload.previous_response_id != null) return typeof payload.previous_response_id === "string"
+      && operationHash("response:" + payload.previous_response_id) === checkpoint.responseHash
+      && toolOutputsMatch(witness, payload.input, 0);
+    const suffix = payload.input.length - checkpoint.pendingCount;
+    return suffix > 0 && (toolOutputsMatch(witness, payload.input, suffix)
+      || toolOutputsMatch(witness, payload.input, suffix - 1)) && includesToolResults(checkpoint.tools, payload);
+  }
   if (typeof checkpoint.responseId === "string" && payload.previous_response_id === checkpoint.responseId) return true;
   if (includesToolResults(checkpoint.tools, payload)) return true;
   return validCompaction(checkpoint.compaction, checkpoint.tools)
@@ -261,17 +332,30 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
   const entryExpired = (entry, currentNow) => {
     if (!entry || entry.phase !== "unresolved" || !Number.isSafeInteger(entry.updatedAt)) return false;
     if (!isClockComparable(entry.updatedAt, currentNow)) return false;
-    const hasTools = Boolean(entry.continuation?.tools?.length || entry.reconciliationProof?.tools?.length);
+    const hasTools = Boolean(entry.continuation?.tools?.length || entry.reconciliationProof?.tools?.length
+      || entry.clientContinuation?.toolCount || entry.toolCheckpoint?.pendingCount > 0);
     const ttl = hasTools ? effectiveUnresolvedToolTtlMs : effectiveUnresolvedTtlMs;
     return Number.isFinite(ttl) && currentNow - entry.updatedAt > ttl;
   };
   const entries = new Map();
   const pending = hash => entries.has(hash) && !entries.get(hash).receiptOnly;
   const completed = new Map();
+  const checkpointFor = hash => entries.get(hash)?.toolCheckpoint ?? completed.get(hash);
+  const reservations = new WeakMap();
   let dirtyFromReadPrune = false;
   const compactionTickets = new WeakMap();
   const requestGeneration = Symbol("model-operation-request-generation");
   const presentedSafetyNotices = new WeakMap();
+  const presentedToolNotices = new WeakMap();
+  const alreadyPresented = (entry, payload) => {
+    const notices = presentedToolNotices.get(entry?.[requestGeneration]);
+    return Boolean(entry?.requiresReconciliation && notices?.some(notice =>
+      (notice.externalEffects || !externalEffects(payload)) && (matchesContinuation(notice, payload)
+        || typeof payload?.previous_response_id === "string" && Array.isArray(payload.input)
+          && typeof payload.model === "string" && operationHash(payload.model) === notice.clientContinuation.inputProof.modelHash
+          && operationHash("response:" + payload.previous_response_id) === notice.clientContinuation.responseHash
+          && toolOutputsMatch(notice.clientContinuation, payload.input, 0))));
+  };
   const snapshot = () => ({ schemaVersion: 1, entries: [...entries].map(([key, entry]) => [key, clone(entry)]) });
   const pruneExpired = (persist = false) => {
     const currentNow = now();
@@ -312,6 +396,8 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
           || entry.spentInputs.length > maxSpentInputs || !entry.spentInputs.every(validHash))
         || entry.receiptOnly !== undefined && (entry.receiptOnly !== true || !entry.spentInputs
           || entry.phase !== "unresolved" || entry.continuation || entry.clientContinuation || entry.requiresReconciliation)
+        || entry.toolCheckpoint !== undefined && (!entry.receiptOnly || !entry.spentInputs?.includes(toolChain)
+          || !validToolCheckpoint(entry.toolCheckpoint))
         || entry.continuation !== undefined && !validContinuation(entry.continuation)
         || entry.clientContinuation !== undefined && (entry.phase !== "unresolved" || entry.continuation !== undefined
           || entry.requiresReconciliation === true || !validClientContinuation(entry.clientContinuation))
@@ -320,12 +406,17 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
           && (entry.requiresReconciliation !== true || !validContinuation(entry.reconciliationProof))) {
         throw new Error("INVALID_MODEL_OPERATION_STATE");
       }
+      const interruptedClaim = entry.phase === "submitting" && entry.spentInputs?.includes(toolChain);
+      const { requiresReconciliation } = evaluateStopOrReconciliationBoundary({
+        existingProtection: entry.requiresReconciliation === true, unresolvedSubmission: interruptedClaim === true });
       const normalized = { phase: "unresolved", acceptance: entry.acceptance,
-        reason: "previous_proxy_interrupted", updatedAt: entry.updatedAt,
+        reason: entry.receiptOnly && entry.reason === "client_continuation_consumed" ? entry.reason : "previous_proxy_interrupted",
+        updatedAt: entry.updatedAt,
         ...(entry.spentInputs ? { spentInputs: [...entry.spentInputs] } : {}),
         ...(entry.receiptOnly ? { receiptOnly: true } : {}),
+        ...(entry.toolCheckpoint ? { toolCheckpoint: clone(entry.toolCheckpoint) } : {}),
         ...(entry.threadHash ? { threadHash: entry.threadHash } : {}),
-        ...(entry.requiresReconciliation === true ? { requiresReconciliation: entry.requiresReconciliation,
+        ...(requiresReconciliation ? { requiresReconciliation,
           ...(entry.reconciliationProof || entry.continuation
             ? { reconciliationProof: clone(entry.reconciliationProof ?? entry.continuation) } : {}) }
           : entry.clientContinuation ? { clientContinuation: clone(entry.clientContinuation) }
@@ -370,12 +461,18 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       pruneExpired(false);
       return canContinue(entries.get(operationHash(key)), payload);
     },
+    hasPresentedToolNotice(key, payload) {
+      return alreadyPresented(entries.get(operationHash(key)), payload);
+    },
     async prepareSource(key, payload, turnKey = null) {
       const source = sourceInputProof(payload);
       if (!source) return;
       const hash = operationHash(key);
       const entry = entries.get(hash);
-      await source.prepare({ entry, checkpoint: completed.get(hash), entryValid: validContinuation(continuationProof(entry)) });
+      await source.prepare({ entry, checkpoint: checkpointFor(hash), entryValid: validContinuation(continuationProof(entry)) });
+      for (const notice of presentedToolNotices.get(entry?.[requestGeneration]) ?? []) {
+        await source.prepare({ entry: notice, entryValid: true });
+      }
       if (turnKey && turnKey !== key) await source.prepare({ checkpoint: completed.get(operationHash(turnKey)) });
     },
     begin(key, payload, replayNoticeScope) {
@@ -397,19 +494,23 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         if (previous && !previous.receiptOnly && !canContinue(previous, payload)) {
           const error = Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED" });
           const notice = presentedSafetyNotices.get(previous[requestGeneration]);
+          if (alreadyPresented(previous, payload)) {
+            Object.defineProperty(error, PRESENTED_TOOL_NOTICE, { value: true });
+          }
           if (notice && previous.phase === "unresolved" && previous.reason === notice.reason
             && notice.scope === replayNoticeScope) {
             Object.defineProperty(error, PRESENTED_SAFETY_REPLAY, { value: true });
           }
           throw error;
         }
-        const checkpoint = completed.get(hash);
+        const checkpoint = checkpointFor(hash);
         if ((!previous || previous.receiptOnly) && checkpoint && !checkpointAccepts(checkpoint, payload)) {
           throw Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED" });
         }
         if (!previous && entries.size >= maxEntries) throw Object.assign(new Error("MODEL_OPERATION_LEDGER_FULL"), { code: "MODEL_OPERATION_LEDGER_FULL" });
         const continuation = continuationState(payload);
-        if (previous?.spentInputs && (!continuation || previous.spentInputs.includes(continuation.inputComparison.inputHash))) {
+        if (previous?.spentInputs && (!continuation || previous.spentInputs.includes(continuation.inputComparison.inputHash)
+          || previous.receiptOnly && previous.spentInputs.includes(toolChain) && !previous.toolCheckpoint)) {
           throw Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED",
             [CONSUMED_CONTINUATION]: Boolean(continuation && previous.receiptOnly) });
         }
@@ -424,6 +525,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
           continuation.completedTools = clone(checkpoint.tools);
           if (checkpoint.compaction) continuation.compaction = clone(checkpoint.compaction);
         }
+        if (previous?.clientContinuation?.toolCount || previous?.toolCheckpoint) reservations.set(generation, previous);
         entries.set(hash, { [requestGeneration]: generation, phase: "submitting", acceptance: "unknown", reason: "request_submitting", updatedAt: currentNow,
           ...withConsumedInput(previous, continuation),
           threadHash: operationHash(key.split("\u0000")[0]), ...(continuation ? { continuation } : {}) });
@@ -437,12 +539,23 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         try { onExpired?.(expiredRemoved.map(([k, entry]) => ({ key: k, reason: "ttl_expired", updatedAt: entry.updatedAt,
           threadHash: entry.threadHash ?? null, requiresReconciliation: entry.requiresReconciliation === true }))); } catch {}
       }
-      if (replayNoticeScope) return reason => {
+      const presentation = reason => {
         const entry = entries.get(hash);
-        if (entry?.[requestGeneration] === generation && entry.phase === "unresolved" && entry.reason === reason) {
+        if (replayNoticeScope && entry?.[requestGeneration] === generation && entry.phase === "unresolved" && entry.reason === reason) {
           presentedSafetyNotices.set(generation, { reason, scope: replayNoticeScope });
         }
       };
+      presentation.toolNotice = ({ items, fullInput, responseId, requestEffects, noticeItem }) => {
+        const entry = entries.get(hash);
+        if (entry?.[requestGeneration] !== generation || !entry.requiresReconciliation || !entry.reconciliationProof) return;
+        const proof = entry.reconciliationProof;
+        if (!proof.tools.length) return;
+        const variants = noticeItem ? [items, [...items, noticeItem]] : [items];
+        const notices = variants.map(output => createClientContinuation(proof, output, fullInput, responseId))
+          .filter(Boolean).map(clientContinuation => ({ phase: "unresolved", clientContinuation, externalEffects: requestEffects === true }));
+        if (notices.length) presentedToolNotices.set(generation, notices);
+      };
+      return presentation;
     },
     captureCompaction(turnKey, requestKey, payload) {
       if (typeof turnKey !== "string" || typeof requestKey !== "string"
@@ -512,14 +625,32 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       const hash = operationHash(key);
       const acceptance = outcome.policy?.acceptance ?? "unknown";
       const currentEntry = entries.get(hash);
-      const hasClientContinuation = outcome.clientContinuationItems !== undefined;
+      const handoff = outcome.toolHandoff;
+      const hasClientContinuation = outcome.clientContinuationItems !== undefined || handoff !== undefined;
       if (!currentEntry || currentEntry.receiptOnly || outcome.localRejection && currentEntry.phase !== "submitting"
         || currentEntry.clientContinuation && outcome.requiresReconciliation !== true) {
         if (hasClientContinuation) throw clientContinuationError(acceptance);
         return;
       }
       const hasRecordedTools = Boolean(outcome.deliveredExecutableToolDone || currentEntry?.continuation?.tools?.length);
+      const reserved = reservations.get(currentEntry[requestGeneration]);
+      if (reserved && currentEntry.phase === "submitting" && outcome.kind === "failed" && acceptance === "not_sent"
+        && !hasRecordedTools && !hasClientContinuation && !outcome.requiresReconciliation && !currentEntry.requiresReconciliation
+        && !outcome.userRequested && !outcome.cancelled && !outcome.localRejection
+        && (outcome.policy?.category === undefined || outcome.policy.category === "temporary")) {
+        entries.set(hash, reserved);
+        try { save(); } catch (error) { entries.set(hash, currentEntry); throw error; }
+        return;
+      }
       let witness = null;
+      if (handoff && currentEntry.phase === "submitting" && outcome.kind === "failed" && !currentEntry.requiresReconciliation
+        && outcome.requiresReconciliation === true && currentEntry.continuation?.tools?.length && !outcome.localRejection
+        && outcome.clientContinuationItems === undefined && ["accepted", "unknown"].includes(acceptance)
+        && (outcome.policy?.category === undefined || ["temporary", "acceptance_unknown"].includes(outcome.policy.category))
+        && outcome.policy?.terminalOutcome !== "failed_no_output") {
+        try { witness = createClientContinuation(currentEntry.continuation, handoff.items, handoff.fullInput, handoff.responseId); }
+        catch {}
+      }
       if (hasClientContinuation && currentEntry.phase === "submitting" && outcome.kind === "failed"
         && !currentEntry.requiresReconciliation && !outcome.requiresReconciliation && !hasRecordedTools && !outcome.localRejection
         && ["accepted", "unknown"].includes(acceptance)
@@ -532,7 +663,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         || (["temporary", "acceptance_unknown"].includes(outcome.policy?.category) && !hasRecordedTools);
       const { requiresReconciliation } = evaluateStopOrReconciliationBoundary({
         completed: outcome.kind === "completed" && !hasClientContinuation,
-        existingProtection: currentEntry.requiresReconciliation === true || outcome.requiresReconciliation === true
+        existingProtection: currentEntry.requiresReconciliation === true || outcome.requiresReconciliation === true && !witness?.toolCount
           || hasClientContinuation && !witness,
       });
       if (!witness && !requiresReconciliation && (outcome.localRejection || outcome.kind === "completed" || ["rejected", "not_sent"].includes(acceptance)
@@ -542,8 +673,17 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         const purged = [];
         const currentNow = now();
         if (previous.spentInputs) {
+          let toolCheckpoint;
+          if (previous.spentInputs.includes(toolChain) && previous.continuation) {
+            const pending = outcome.kind === "completed" ? previous.continuation.tools : [];
+            toolCheckpoint = { modelHash: previous.continuation.modelHash,
+              tools: [...previous.continuation.completedTools, ...pending], pendingCount: pending.length,
+              responseHash: typeof outcome.responseId === "string" && outcome.responseId ? operationHash("response:" + outcome.responseId) : null };
+            if (!validToolCheckpoint(toolCheckpoint)) throw clientContinuationError(acceptance);
+          }
           entries.set(hash, { phase: "unresolved", acceptance: "accepted", reason: "client_continuation_consumed",
-            updatedAt: currentNow, threadHash: previous.threadHash, receiptOnly: true, spentInputs: previous.spentInputs });
+            updatedAt: currentNow, threadHash: previous.threadHash, receiptOnly: true, spentInputs: previous.spentInputs,
+            ...(toolCheckpoint ? { toolCheckpoint } : {}) });
         } else entries.delete(hash);
         for (const [otherKey, other] of entries) {
           if (entryExpired(other, currentNow)) {
@@ -595,7 +735,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
           const { requiresReconciliation: uncommittedProof } = evaluateStopOrReconciliationBoundary({ unresolvedSubmission: true });
           delete unresolved.clientContinuation;
           unresolved.requiresReconciliation = uncommittedProof;
-          unresolved.reconciliationProof = clone(witness.inputProof);
+          unresolved.reconciliationProof = clone(previous.continuation ?? witness.inputProof);
         }
         error.requestAccepted = acceptance;
         throw error;

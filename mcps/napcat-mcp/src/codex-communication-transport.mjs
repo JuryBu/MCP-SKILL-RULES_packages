@@ -218,7 +218,7 @@ function projectVisibilityMessage(message, stable, request, projectItem) {
     return projected === shown.items ? shown : { ...shown, items: projected };
   }
   if (["item/started", "item/completed"].includes(message.method) && !Object.hasOwn(message, "id")) {
-    const projected = projectItem(message.params?.item, stable.params?.item, message.params?.threadId, message.params?.turnId);
+    const projected = projectItem(message.params?.item, stable.params?.item, message.params?.threadId, message.params?.turnId, true);
     return projected ? (projected === stable.params?.item ? stable : { ...stable, params: { ...stable.params, item: projected } }) : null;
   }
   if (["turn/started", "turn/completed"].includes(message.method) && !Object.hasOwn(message, "id")) {
@@ -367,7 +367,7 @@ function visibilityNamespace(proxy) {
     return pair;
   }
 
-  function projectItem(original, shown, threadId, turnId, owner) {
+  function projectItem(original, shown, threadId, turnId, owner, liveEvent) {
     if (!shown || original?.type !== "userMessage" || !identifier(original.id) || !identifier(threadId) || !identifier(turnId)
       || original.content?.length !== 1 || original.content[0]?.type !== "text" || typeof original.content[0].text !== "string"
       || original.content[0].text_elements?.length) return shown;
@@ -393,6 +393,16 @@ function visibilityNamespace(proxy) {
     pair.display.observeUpstream(message);
     const suppressed = pair.wake.shouldSuppress(message);
     const result = pair.display.project(message, message, suppressed);
+    if (liveEvent && entry.injectionMethod === "turn/steer" && original.clientId === entry.clientId
+      && entry.turnId === turnId && entry.itemKey === null) {
+      const itemKey = JSON.stringify([threadId, turnId, original.id]);
+      if (!itemIndex.has(itemKey)) {
+        try {
+          const existing = source?.lookup({ itemKey, threadId, turnId });
+          if (!existing || existing.delivery_id === entry.deliveryId) return null;
+        } catch {}
+      }
+    }
     return result ? shown : null;
   }
 
@@ -430,7 +440,7 @@ function visibilityNamespace(proxy) {
       project(message, stable, suppressed) {
         const projected = base.project(message, stable, suppressed);
         const result = projectVisibilityMessage(message, projected, context?.message === message ? context.request : null,
-          (original, shown, threadId, turnId) => projectItem(original, shown, threadId, turnId, owner));
+          (original, shown, threadId, turnId, liveEvent) => projectItem(original, shown, threadId, turnId, owner, liveEvent));
         context = null;
         return result;
       },
@@ -702,6 +712,89 @@ function continuation(method, value, threadId, turnId, turnCursor = null) {
     ...(method === "thread/items/list" ? { turn_cursor: turnCursor } : {}) };
 }
 
+function observedActiveTurn(proxy, threadId) {
+  const ready = proxy._liveReadyClients();
+  if (ready.length !== 1 || typeof proxy._livePendingNativeUnsubscribe !== "function") return null;
+  const client = ready[0];
+  if (!client.upstream || client.initializedUpstream !== client.upstream || client.closed
+    || !client.nativeTurnBoundaries?.size || client.nativeUnsubscribedThreads?.has(threadId)
+    || proxy._livePendingNativeUnsubscribe(client, threadId)) return null;
+  let turnId = null;
+  for (const boundary of client.nativeTurnBoundaries.values()) {
+    if (boundary.threadId !== threadId || !boundary.active) continue;
+    if (turnId || boundary.terminal || boundary.superseded || !identifier(boundary.turnId)) return null;
+    turnId = boundary.turnId;
+  }
+  return turnId ? { client, upstream: client.upstream, generation: client.metadataUpstreamGeneration, turnId } : null;
+}
+
+function assertActiveTurn(proxy, threadId, expected, turnId) {
+  const current = observedActiveTurn(proxy, threadId);
+  if (!current || current.client !== expected.client || current.upstream !== expected.upstream
+    || current.generation !== expected.generation || current.turnId !== expected.turnId || turnId !== expected.turnId) {
+    throw failure("ACTIVE_TURN_IDENTITY_MISMATCH", "The observed subscription or turn changed before delivery");
+  }
+}
+
+async function latestActiveTurn(proxy, client, threadId) {
+  const latest = historyPage(await proxy._liveInjectRequest(client, "thread/turns/list", {
+    threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+  }, { threadId }), threadId);
+  if (latest.data.length > 1) throw failure("ACTIVE_TURN_IDENTITY_MISMATCH", "Latest-turn lookup returned multiple turns");
+  const turnId = activeTurnId(latest.data, threadId);
+  if (!turnId) throw failure("ACTIVE_TURN_REQUIRED", "The busy thread has no exact active turn id for steering");
+  return turnId;
+}
+
+async function inspectDeliveryTarget(proxy, threadId) {
+  const observed = observedActiveTurn(proxy, threadId);
+  if (observed) {
+    const turnId = await latestActiveTurn(proxy, observed.client, threadId);
+    assertActiveTurn(proxy, threadId, observed, turnId);
+    return { client: observed.client, state: "busy", turnId, observed };
+  }
+  const connections = new Map(proxy._liveReadyClients().map(client =>
+    [client, { upstream: client.upstream, generation: client.metadataUpstreamGeneration }]));
+  const subscription = await proxy.subscribeThread(threadId);
+  if (subscription?.threadId !== threadId || !Array.isArray(subscription.readyClients)
+    || !subscription.readyClients.length || !Array.isArray(subscription.results)
+    || subscription.results.length !== subscription.readyClients.length) {
+    throw failure("INVALID_THREAD_SUBSCRIPTION", "The thread subscription has no matching Desktop result");
+  }
+  const states = subscription.results.map(summary => resumeState(summary, threadId));
+  if (new Set(states.map(state => state.state)).size > 1
+    || new Set(states.map(state => state.turnId).filter(Boolean)).size > 1) {
+    throw failure("THREAD_STATE_MISMATCH", "Desktop subscriptions disagree about thread state");
+  }
+  const live = proxy._liveReadyClients();
+  const index = subscription.readyClients.findIndex(client => live.includes(client));
+  if (index < 0) throw failure("NO_DESKTOP_CLIENT", "No subscribed Desktop connection is ready");
+  const client = subscription.readyClients[index];
+  const connection = connections.get(client);
+  if (!connection) throw failure("NO_DESKTOP_CLIENT", "The Desktop connection changed while subscribing");
+  return { client, connection, ...states[index] };
+}
+
+function assertDeliveryTarget(proxy, threadId, target, turnId, pendingDelivery) {
+  const { client, observed, connection } = target;
+  if (observed) assertActiveTurn(proxy, threadId, observed, turnId);
+  else if (client.upstream !== connection.upstream || client.metadataUpstreamGeneration !== connection.generation
+    || client.nativeUnsubscribedThreads?.has(threadId) || proxy._livePendingNativeUnsubscribe?.(client, threadId)) {
+    throw failure("NO_DESKTOP_CLIENT", "The Desktop subscription changed before delivery");
+  }
+  for (const peer of proxy._liveReadyClients()) {
+    if (target.state === "idle" && proxy._liveNativeSubscriptionRequired?.(peer, threadId, pendingDelivery)) {
+      throw failure("ACTIVE_TURN_IDENTITY_MISMATCH", "The idle thread has a turn or start in flight");
+    }
+    for (const boundary of peer.nativeTurnBoundaries?.values() ?? []) {
+      if (boundary.threadId !== threadId) continue;
+      if (boundary.active ? boundary.turnId !== turnId : boundary.turnId === turnId && (boundary.terminal || boundary.superseded)) {
+        throw failure("ACTIVE_TURN_IDENTITY_MISMATCH", "The turn changed before delivery");
+      }
+    }
+  }
+}
+
 export function createCodexCommunicationTransport(proxy) {
   for (const method of ["subscribeThread", "_liveReadyClients", "_liveMaintenanceStatus", "_liveInjectRequest"]) {
     if (typeof proxy?.[method] !== "function") throw new TypeError(`proxy.${method} is required`);
@@ -748,44 +841,32 @@ export function createCodexCommunicationTransport(proxy) {
       const body = externalInput(input);
       clientUserMessageId = `communication-${createHash("sha256").update(input.delivery_id, "utf8").digest("hex")}`;
       writable();
-      const subscription = await proxy.subscribeThread(result.thread_id);
-      if (subscription?.threadId !== result.thread_id || !Array.isArray(subscription.readyClients)
-        || !subscription.readyClients.length || !Array.isArray(subscription.results)
-        || subscription.results.length !== subscription.readyClients.length) {
-        throw failure("INVALID_THREAD_SUBSCRIPTION", "The thread subscription has no matching Desktop result");
-      }
-      const states = subscription.results.map(summary => resumeState(summary, result.thread_id));
-      if (new Set(states.map(state => state.state)).size > 1
-        || new Set(states.map(state => state.turnId).filter(Boolean)).size > 1) {
-        throw failure("THREAD_STATE_MISMATCH", "Desktop subscriptions disagree about thread state");
-      }
-      const live = proxy._liveReadyClients();
-      const index = subscription.readyClients.findIndex(client => live.includes(client));
-      if (index < 0) throw failure("NO_DESKTOP_CLIENT", "No subscribed Desktop connection is ready");
-      const client = subscription.readyClients[index];
-      const state = states[index];
-      result.turn_id = state.turnId;
+      const target = await inspectDeliveryTarget(proxy, result.thread_id);
+      const { client, state, turnId: activeId } = target;
+      result.turn_id = activeId;
       writable(client);
-      if (state.state === "busy" && input.delivery_policy === "when_idle") return { ...result, outcome: "busy" };
-      if (state.state === "busy" && !result.turn_id) {
-        const latest = historyPage(await proxy._liveInjectRequest(client, "thread/turns/list", {
-          threadId: result.thread_id, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
-        }, { threadId: result.thread_id }), result.thread_id);
-        if (latest.data.length > 1) throw failure("ACTIVE_TURN_IDENTITY_MISMATCH", "Latest-turn lookup returned multiple turns");
-        result.turn_id = activeTurnId(latest.data, result.thread_id);
-        if (!result.turn_id) throw failure("ACTIVE_TURN_REQUIRED", "The busy thread has no exact active turn id for steering");
-      }
-      result.injection_method = state.state === "busy" ? "turn/steer" : "turn/start";
+      if (state === "busy" && input.delivery_policy === "when_idle") return { ...result, outcome: "busy" };
+      if (state === "busy" && !result.turn_id) result.turn_id = await latestActiveTurn(proxy, client, result.thread_id);
+      result.injection_method = state === "busy" ? "turn/steer" : "turn/start";
       const params = { threadId: result.thread_id, input: [{ type: "text", text: body }], clientUserMessageId,
         ...(result.injection_method === "turn/steer" ? { expectedTurnId: result.turn_id } : {}) };
       visibility = preparedVisibility();
       space = visibility.register(input, body, result.injection_method, result.turn_id, clientUserMessageId, { onVisibilityBound });
       writable(client);
       await beforeMutation({ injection_method: result.injection_method, turn_id: result.turn_id });
-      writable(client);
+      const beforeSocketWrite = pendingDelivery => {
+        try {
+          writable(client);
+          assertDeliveryTarget(proxy, result.thread_id, target, result.turn_id, pendingDelivery);
+        } catch (error) {
+          mutationAttempted = false;
+          throw error;
+        }
+      };
+      beforeSocketWrite();
       mutationAttempted = true;
       const response = await proxy._liveInjectRequest(client, result.injection_method, params,
-        { mutating: true, threadId: result.thread_id });
+        { mutating: true, threadId: result.thread_id, beforeSocketWrite });
       const turnId = receiptTurnId(response, result.thread_id);
       if (result.injection_method === "turn/steer" && turnId !== result.turn_id) {
         throw failure("TURN_RECEIPT_IDENTITY_MISMATCH", "The steer receipt names a different turn");

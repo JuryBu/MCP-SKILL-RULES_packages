@@ -83,7 +83,8 @@ test("human QQ reply uses the original idle start and exact busy steer with opaq
     assert.equal(call.params.expectedTurnId, mode === "busy" ? turnId : undefined);
     assert.deepEqual(Object.keys(call.params).sort(), mode === "busy"
       ? ["clientUserMessageId", "expectedTurnId", "input", "threadId"] : ["clientUserMessageId", "input", "threadId"]);
-    assert.deepEqual(call.options, { mutating: true, threadId });
+    assert.equal(typeof call.options.beforeSocketWrite, "function");
+    assert.deepEqual(call.options, { mutating: true, threadId, beforeSocketWrite: call.options.beforeSocketWrite });
     assert.equal(call.params.input[0].text, `【主人QQ回复，经可信交流核心转交】\n\n${value.text}\n\n消息 ID：${value.message_id}`);
     assert.equal(call.params.clientUserMessageId, `communication-${createHash("sha256").update(value.delivery_id).digest("hex")}`);
     assert.deepEqual(value, original);
@@ -178,7 +179,8 @@ test("idle dispatch waits for persistence and keeps source, whitespace, determin
     assert.equal(persisted, true);
     assert.equal(call.method, "turn/start");
     assert.deepEqual(Object.keys(call.params).sort(), ["clientUserMessageId", "input", "threadId"]);
-    assert.deepEqual(call.options, { mutating: true, threadId });
+    assert.equal(typeof call.options.beforeSocketWrite, "function");
+    assert.deepEqual(call.options, { mutating: true, threadId, beforeSocketWrite: call.options.beforeSocketWrite });
     assert.equal(call.params.input[0].text, `【外部代理协作，来源：codex】\n\n${value.text}\n\n消息 ID：${value.message_id}`);
     assert.equal(call.params.input.length, 1);
     assert.equal(call.params.input[0].type, "text");
@@ -602,6 +604,107 @@ test("isolated real proxy and WebSockets use existing Desktop injection for star
   });
 });
 
+test("an observed live turn steers over the same socket without repeating thread/resume", async context => {
+  const state = await websocketFixture(context, "busy", true);
+  const client = state.proxy._liveReadyClients()[0];
+  const socket = [...state.upstream.clients][0];
+  socket.send(JSON.stringify({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } }));
+  await waitFor(() => state.messages.some(message => message.method === "turn/started"));
+  const result = await state.transport.inspectAndDispatch(input({ message_visibility: "hidden" }), { beforeMutation: state.beforeMutation });
+  assert.equal(result.outcome, "accepted");
+  assert.deepEqual(state.requests.slice(1).map(request => request.method), ["thread/turns/list", "turn/steer"]);
+  assert.equal(state.requests[2].params.expectedTurnId, turnId);
+  assert.equal(state.messages.some(message => message.params?.item?.type === "userMessage"), false);
+  const busy = await state.transport.inspectAndDispatch(input({ delivery_id: "wait", delivery_policy: "when_idle" }),
+    { beforeMutation: () => assert.fail("busy must not mutate") });
+  assert.equal(busy.outcome, "busy");
+  assert.equal(state.requests.filter(request => request.method === "turn/steer").length, 1);
+  assert.equal(state.proxy._liveReadyClients()[0], client);
+});
+
+test("a resumed delivery cannot start or steer after its turn or socket changed during persistence", async context => {
+  for (const change of ["newTurn", "completed", "generation", "upstream"]) await context.test(change, async () => {
+    const state = fake({ thread: change === "newTurn" ? {} : { status: "active", turns: [{ id: turnId, status: "inProgress" }] } });
+    state.client.upstream = {};
+    state.client.metadataUpstreamGeneration = "first";
+    const delivery = await state.transport.inspectAndDispatch(input({
+      delivery_policy: change === "newTurn" ? "when_idle" : "next_model_boundary",
+    }), { beforeMutation: async () => {
+      if (change === "upstream") state.client.upstream = {};
+      else if (change === "generation") state.client.metadataUpstreamGeneration = "second";
+      else state.client.nativeTurnBoundaries = new Map([["latest", { threadId, turnId,
+        active: change === "newTurn", terminal: change === "completed" }]]);
+    } });
+    assert.equal(delivery.outcome, "failed_before_send");
+    assert.equal(delivery.request_sent, false);
+    assert.equal(state.calls.length, 0);
+  });
+});
+
+test("a new turn arriving inside the asynchronous start check prevents the actual WebSocket write", async context => {
+  const state = await websocketFixture(context);
+  const socket = [...state.upstream.clients][0];
+  let checked = false;
+  state.proxy._liveRecoverBeforeTurn = async () => {
+    socket.send(JSON.stringify({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } }));
+    await waitFor(() => state.messages.some(message => message.method === "turn/started"));
+    checked = true;
+  };
+  const result = await state.transport.inspectAndDispatch(input({ delivery_policy: "when_idle" }),
+    { beforeMutation: state.beforeMutation });
+  assert.equal(checked, true);
+  assert.equal(result.outcome, "failed_before_send");
+  assert.equal(result.request_sent, false);
+  assert.deepEqual(state.requests.map(packet => packet.method), ["initialize", "thread/resume"]);
+  assert.equal(state.proxy._liveReadyClients()[0].injected.size, 0);
+});
+
+test("an in-flight Desktop start without a notification wins over a pending communication start", async context => {
+  const state = await websocketFixture(context);
+  const client = state.proxy._liveReadyClients()[0];
+  state.proxy._liveRecoverBeforeTurn = async () => {
+    client.desktopRequestIds.set("fixture-start", { method: "turn/start", threadId, written: false });
+  };
+  try {
+    const result = await state.transport.inspectAndDispatch(input(), { beforeMutation: state.beforeMutation });
+    assert.equal(result.request_sent, false);
+    assert.equal(result.outcome, "failed_before_send");
+    assert.deepEqual(state.requests.map(packet => packet.method), ["initialize", "thread/resume"]);
+  } finally { client.desktopRequestIds.delete("fixture-start"); }
+});
+
+test("live turn shortcuts require a current subscription and an unchanged, exact turn", async context => {
+  for (const scenario of ["stale", "reconnected", "pending", "unsubscribed", "multiple", "wrongThread", "ended", "changedBeforeSend"]) {
+    await context.test(scenario, async () => {
+      const state = fake({ thread: { status: "active", turns: [{ id: turnId, status: "inProgress" }] },
+        inject: call => {
+          if (call.method === "thread/turns/list") {
+            if (scenario === "reconnected") state.client.upstream = {};
+            return { data: [{ id: scenario === "stale" ? "old" : turnId,
+              threadId: scenario === "wrongThread" ? "other" : threadId,
+              status: scenario === "ended" ? "completed" : "inProgress" }], nextCursor: null };
+          }
+          return { turnId };
+        } });
+      const client = state.client;
+      client.upstream = client.initializedUpstream = {};
+      client.nativeTurnBoundaries = new Map([[JSON.stringify([threadId, turnId]), { threadId, turnId, active: true }]]);
+      client.nativeUnsubscribedThreads = new Set(scenario === "unsubscribed" ? [threadId] : []);
+      if (scenario === "multiple") state.live.push({ initialized: true, upstreamReady: true,
+        wakeVisibility: state.proxy.wakeVisibility.createView(), displayPolicy: state.proxy.displayPolicy.createView() });
+      state.proxy._livePendingNativeUnsubscribe = () => scenario === "pending";
+      const result = await state.transport.inspectAndDispatch(input(), { beforeMutation: async () => {
+        if (scenario === "changedBeforeSend") client.nativeTurnBoundaries.clear();
+      } });
+      const fallback = ["unsubscribed", "pending", "multiple"].includes(scenario);
+      assert.equal(state.subscriptions.length, fallback ? 1 : 0);
+      assert.equal(state.calls.filter(call => call.method === "turn/steer").length, scenario === "multiple" ? 1 : 0);
+      assert.equal(state.calls.some(call => call.method === "turn/start"), false);
+      assert.equal(result.request_sent, scenario === "multiple");
+    });
+  }
+});
+
 test("real proxy injection reports written timeout/disconnect as unknown and standard RPC rejection as not accepted", { timeout: 12000 }, async context => {
   for (const mode of ["timeout", "disconnect", "reject"]) await context.test(mode, async child => {
     const state = await websocketFixture(child, mode);
@@ -769,6 +872,27 @@ test("real renderer emits agent and human samples with exactly the complete mess
     samples.push({ kind: value.origin.kind, message_id: value.message_id, original_text: value.text, rendered_text: rendered });
   }
   if (process.env.COMMUNICATION_RENDERER_SAMPLES) fs.writeFileSync(process.env.COMMUNICATION_RENDERER_SAMPLES, JSON.stringify(samples, null, 2), "utf8");
+});
+
+test("a binding failure conceals the exact tagged inline event only, never an opening or a matching human copy", async () => {
+  for (const busy of [true, false]) {
+    const state = fake({ thread: busy ? { status: "active", turns: [{ id: turnId, status: "inProgress" }] } : {} });
+    const result = await state.transport.inspectAndDispatch(input({ message_visibility: "hidden" }),
+      { beforeMutation: async () => {}, onVisibilityBound: () => false });
+    assert.equal(result.outcome, "accepted");
+    const call = state.calls[0];
+    assert.equal(projectItem(state.client, call, "tagged") === null, busy);
+    assert.ok(projectItem(state.client, call, "human", { clientId: "human" }));
+    assert.ok(projectItem(state.client, call, "missing-tag", { clientId: null }));
+    assert.ok(projectItem(state.client, call, "changed", { content: [{ type: "text", text: "another message" }] }));
+  }
+});
+
+test("a failed binding respects a persistent item belonging to a different delivery", async () => {
+  const state = fake({ thread: { status: "active", turns: [{ id: turnId, status: "inProgress" }] } });
+  state.transport.setVisibilitySource({ lookup: ({ itemKey }) => itemKey ? { delivery_id: "other" } : null, onBound: () => false });
+  await state.transport.inspectAndDispatch(input({ message_visibility: "hidden" }), { beforeMutation: async () => {} });
+  assert.ok(projectItem(state.client, state.calls[0], "other-owner"));
 });
 
 test("live tagged hidden keeps its exact persisted item hidden after null-client thread/read in the same and a new view", async () => {

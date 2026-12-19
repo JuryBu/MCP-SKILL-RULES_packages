@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { verifiedMirrorBytes } from "./atomic-file.mjs";
 import { windowsPowerShellEnvironment } from "./windows-powershell-environment.mjs";
 import { checkedRuntimePath, readInnerRuntimeProfile, withinRuntimeRoot, approvedInnerCandidate,
-  innerCandidateRegistryPath, INNER_RUNTIME_STATE_MAX_BYTES } from "./inner-runtime-profile.mjs";
+  innerCandidateRegistryPath, readInnerCandidateRegistry, INNER_RUNTIME_STATE_MAX_BYTES } from "./inner-runtime-profile.mjs";
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const digest = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -31,18 +32,30 @@ const validWorkerId = value => {
 function settledActivation(coordinator, interrupted = false) {
   const activation = coordinator?.activation;
   if (activation == null) return true;
+  const interruptedRollback = interrupted && activation.active === false
+    && coordinator.defaultWorkerId === activation.targetWorkerId
+    && Object.keys(activation).sort().join(",") === "activationId,active,deferredThreadIds,sourceWorkerId,targetWorkerId"
+    && Array.isArray(activation.deferredThreadIds) && activation.deferredThreadIds.length > 0
+    && Array.isArray(coordinator.threads)
+    && new Set(coordinator.threads.map(thread => thread.threadId)).size === coordinator.threads.length
+    && coordinator.threads.every(thread => typeof thread.threadId === "string" && thread.threadId.length > 0
+      && (thread.pendingActivationId == null
+        ? [activation.sourceWorkerId, activation.targetWorkerId].includes(thread.workerId)
+        : thread.workerId === activation.sourceWorkerId));
   return typeof activation.active === "boolean" && uuid(activation.activationId)
     && validWorkerId(activation.sourceWorkerId) && validWorkerId(activation.targetWorkerId)
     && activation.sourceWorkerId !== activation.targetWorkerId
-    && coordinator.defaultWorkerId === (activation.active ? activation.targetWorkerId : activation.sourceWorkerId)
+    && (activation.active
+      ? coordinator.defaultWorkerId === activation.targetWorkerId
+      : [activation.sourceWorkerId, activation.targetWorkerId].includes(coordinator.defaultWorkerId))
     && Array.isArray(activation.deferredThreadIds) && (interrupted
       ? new Set(activation.deferredThreadIds).size === activation.deferredThreadIds.length
         && activation.deferredThreadIds.every(threadId => coordinator.threads?.some(thread =>
           thread.threadId === threadId && thread.pendingActivationId === activation.activationId))
       : activation.deferredThreadIds.length === 0)
-    && recoverableRequestCount(coordinator.activeHttp, interrupted) && coordinator.pendingControl === 0
+    && recoverableRequestCount(coordinator.activeHttp, interrupted) && recoverableRequestCount(coordinator.pendingControl, interrupted)
     && Array.isArray(coordinator.threads) && coordinator.threads.every(thread => (interrupted || thread.phase === "terminal")
-      && recoverableRequestCount(thread.activeHttp, interrupted) && (thread.pendingActivationId == null || (interrupted && activation.active
+      && recoverableRequestCount(thread.activeHttp, interrupted) && (thread.pendingActivationId == null || (interrupted && (activation.active || interruptedRollback)
         && thread.pendingActivationId === activation.activationId && activation.deferredThreadIds.includes(thread.threadId)))
       && thread.activationError == null)
     && [activation.sourceWorkerId, activation.targetWorkerId].every(workerId =>
@@ -91,6 +104,46 @@ const json = entry => {
 };
 const publicRecord = ({ content, ...identity }) => identity;
 
+function readManagedSnapshot(original, mirror) {
+  if (!mirror) return json(original);
+  const content = verifiedMirrorBytes(original.path, mirror.content);
+  if (!content) fail("STARTUP_RECOVERY_MANAGED_MIRROR_MISMATCH");
+  return json({ content });
+}
+
+function completedManualWorkerExit(profile, outer, worker, runtime) {
+  if (worker.alive !== false) return null;
+  const directory = checkedRuntimePath(path.join(profile.checkpointRoot, "manual-worker-exit-receipts"));
+  if (!fs.existsSync(directory)) return null;
+  checkedRuntimePath(directory, { directory: true });
+  const filenames = fs.readdirSync(directory).filter(name => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/iu.test(name)).sort();
+  for (const filename of filenames) {
+    const entry = record(path.join(directory, filename), 65536);
+    const receipt = json(entry);
+    if (receipt?.schemaVersion !== 1 || `${receipt.commandId}.json` !== filename
+      || receipt.instanceId !== outer.instanceToken || receipt.sessionId !== worker.workerId.replace(/-worker-[0-9]+$/u, "")
+      || receipt.workerId !== worker.workerId || receipt.pid !== worker.pid || receipt.instanceToken !== runtime.instanceToken
+      || receipt.state !== "exited" || receipt.alive !== false || receipt.cleanupState !== "complete"
+      || receipt.dataPolicy !== "preserve_history_checkpoints_and_ledgers" || receipt.automaticRestart !== false
+      || (receipt.preparationCleanupPending !== undefined && (!Array.isArray(receipt.preparationCleanupPending) || receipt.preparationCleanupPending.length))
+      || !["graceful", "force"].includes(receipt.mode) || !["running", "stopped"].includes(runtime.status)) continue;
+    const outcome = receipt.outcome;
+    if (!outcome || !(outcome.exitCode === null || Number.isSafeInteger(outcome.exitCode))
+      || !(outcome.signalCode === null || (typeof outcome.signalCode === "string" && outcome.signalCode.length > 0))
+      || (outcome.exitCode === null && outcome.signalCode === null)
+      || outcome.exitCode !== worker.exitCode || outcome.signalCode !== worker.signalCode) continue;
+    const requestedAt = Date.parse(receipt.requestedAt);
+    const finishedAt = Date.parse(receipt.finishedAt);
+    const startedAt = Date.parse(runtime.startedAt);
+    const confirmation = `${receipt.mode === "force" ? "FORCE EXIT" : "EXIT"} ${receipt.instanceId} ${receipt.sessionId} ${receipt.workerId} ${receipt.pid}`;
+    if (![requestedAt, finishedAt, startedAt].every(Number.isFinite) || requestedAt < startedAt || finishedAt < requestedAt
+      || receipt.fingerprint !== digest(JSON.stringify({ instanceId: receipt.instanceId, sessionId: receipt.sessionId,
+        workerId: receipt.workerId, pid: receipt.pid, mode: receipt.mode, confirmation }))) continue;
+    return entry;
+  }
+  return null;
+}
+
 export function inspectStartupRecoveryHost() {
   if (process.platform !== "win32") fail("STARTUP_RECOVERY_WINDOWS_INVENTORY_REQUIRED");
   const child = windowsPowerShellEnvironment();
@@ -118,8 +171,12 @@ function requireAbsent(plan, observed) {
       const serialized = typeof raw === "string" && /^\/Date\((\d+)(?:[+-]\d+)?\)\/$/u.exec(raw);
       const createdAt = serialized ? Number(serialized[1]) : Date.parse(raw);
       const command = String(processInfo.CommandLine ?? "").toLowerCase();
-      if (plan.pids.includes(processInfo.ProcessId) && createdAt > plan.snapshotAt + 2000 && command
-        && !plan.processPaths.some(target => command.includes(target.toLowerCase()))) reused.set(processInfo.ProcessId, createdAt);
+      const name = String(processInfo.Name ?? "");
+      const foreign = command
+        ? !plan.processPaths.some(target => command.includes(target.toLowerCase()))
+        : name !== "" && !/^(?:node|codex)(?:\.exe)?$/iu.test(name);
+      if (plan.pids.includes(processInfo.ProcessId) && createdAt > plan.snapshotAt + 2000 && foreign)
+        reused.set(processInfo.ProcessId, createdAt);
     }
   }
   for (const processInfo of observed.processes) {
@@ -176,7 +233,13 @@ export function planInnerStartupRecovery(input, inspectHost = inspectStartupReco
   const managedEntry = read(profile.managedStatePath, preserveHistory ? INNER_RUNTIME_STATE_MAX_BYTES : 65536);
   const lockEntry = read(profile.outerPaths.lockPath, 65536);
   const outer = json(outerEntry);
-  const managed = json(managedEntry);
+  let managedMirror;
+  if (managedEntry.bytes > 0 && managedEntry.content.every(byte => byte === 0)) {
+    const backup = managedEntry.path + ".mirror-v1";
+    if (!interrupted || !fs.existsSync(backup)) fail("STARTUP_RECOVERY_MANAGED_RUNTIME_ALL_NUL");
+    managedMirror = read(backup, INNER_RUNTIME_STATE_MAX_BYTES + 128);
+  }
+  const managed = readManagedSnapshot(managedEntry, managedMirror);
   const lease = json(lockEntry);
   if (outer.schemaVersion !== 1 || managed.schemaVersion !== 1 || !uuid(outer.instanceToken)
     || managed.ownerId !== profile.ownerId || managed.nativeSourceId !== profile.nativeSourceId
@@ -188,13 +251,14 @@ export function planInnerStartupRecovery(input, inspectHost = inspectStartupReco
   }
   if (!(preserveHistory ? ["running", "restarting", "degraded", "stopped", "waiting_for_desktop"] : ["running", "stopped"]).includes(outer.state)
     || (outer.state === "waiting_for_desktop" && (outer.waitingForDesktop !== true || outer.appServerPid !== null))
-    || !(preserveHistory ? ["running", "closed"] : ["running"]).includes(managed.state) || (!preserveHistory && managed.healthy !== true)
+    || !(preserveHistory ? ["running", "closed", "degraded"] : ["running"]).includes(managed.state) || (!preserveHistory && managed.healthy !== true)
     || managed.controlBusy !== false || !settledControlOperations(managed, preserveHistory)
     || !managed.nativeSource || !Number.isSafeInteger(managed.nativeSource.delivered) || managed.nativeSource.delivered < 0
     || (!preserveHistory && (managed.nativeSource.healthy !== true || managed.nativeSource.delivered !== 0))
     || managed.coordinator?.transactionActive !== false || managed.coordinator.workerMaintenance !== false
     || !(preserveHistory ? settledActivation(managed.coordinator, interrupted) : managed.coordinator.activation == null)
-    || (interrupted && (!recoverableRequestCount(managed.coordinator.activeHttp, true) || managed.coordinator.pendingControl !== 0))
+    || !recoverableRequestCount(managed.coordinator.pendingControl, interrupted)
+    || (interrupted && !recoverableRequestCount(managed.coordinator.activeHttp, true))
     || !Array.isArray(managed.coordinator.threads)
     || (!preserveHistory && managed.coordinator.threads.length)
     || managed.coordinator.threads.some(thread => !["active", "terminal"].includes(thread.phase)
@@ -233,12 +297,24 @@ export function planInnerStartupRecovery(input, inspectHost = inspectStartupReco
   const processPaths = [profile.outerPaths.runtimeStatePath, input.profilePath, profile.checkpointRoot,
     path.join(profile.installationRoot, "src", "codex-app-server-proxy-runner.mjs"), profile.initial.runnerPath];
   const registryPath = innerCandidateRegistryPath(profile);
-  if (fs.existsSync(registryPath)) read(registryPath, 65536);
-  const sources = [profile.initial, ...(profile.approvedCandidates ?? []).map(candidate => approvedInnerCandidate(profile, candidate.id))];
+  let registrySources = [];
+  if (fs.existsSync(registryPath)) {
+    read(registryPath, 65536);
+    const registry = readInnerCandidateRegistry(profile);
+    registrySources = (registry?.candidates ?? []).map(candidate =>
+      approvedInnerCandidate({ ...profile, approvedCandidates: registry.candidates }, candidate.id));
+  }
+  const sources = [profile.initial, ...(profile.approvedCandidates ?? []).map(candidate => approvedInnerCandidate(profile, candidate.id)),
+    ...registrySources];
   const verifiedSources = new Set();
   const workerIds = new Set();
   for (const worker of managed.coordinator.workers) {
-    const source = sources.find(candidate => Object.entries(candidate.expectedHashes).every(([name, hash]) => worker.sourceHashes?.[name] === hash));
+    let source = sources.find(candidate => worker.sourceHashes != null
+      && Object.entries(candidate.expectedHashes).every(([name, hash]) => worker.sourceHashes[name] === hash));
+    if (!source && typeof worker.candidateApprovalId === "string") {
+      const approved = sources.find(candidate => candidate.id === worker.candidateApprovalId);
+      if (approved && typeof worker.sourceRunnerPath === "string" && samePath(worker.sourceRunnerPath, approved.runnerPath)) source = approved;
+    }
     if (!validPid(worker.pid) || !validWorkerId(worker.workerId) || workerIds.has(worker.workerId) || !source) {
       fail("STARTUP_RECOVERY_WORKER_IDENTITY_UNKNOWN");
     }
@@ -256,25 +332,50 @@ export function planInnerStartupRecovery(input, inspectHost = inspectStartupReco
     }
     pids.push(worker.pid);
     const workerRoot = checkedRuntimePath(path.join(profile.stateRoot, worker.workerId), { directory: true });
-    const runtime = json(read(path.join(workerRoot, "codex-model-stream-proxy-runtime.json"), 65536));
-    const workerLease = json(read(path.join(workerRoot, "codex-model-stream-proxy.lock.json"), 65536));
-    if (runtime.pid !== worker.pid || !uuid(runtime.instanceToken) || workerLease.pid !== worker.pid
-      || workerLease.instanceToken !== runtime.instanceToken || workerLease.startedAt !== runtime.startedAt
+    const runtimePath = path.join(workerRoot, "codex-model-stream-proxy-runtime.json");
+    if (worker.ready === false && worker.sourceHashes == null && !fs.existsSync(runtimePath)) {
+      processPaths.push(workerRoot);
+      continue;
+    }
+    const runtime = json(read(runtimePath, 65536));
+    if (runtime.pid !== worker.pid || !uuid(runtime.instanceToken)
       || runtime.upstreamOrigin !== profile.upstreamOrigin || !recoverableRequestCount(runtime.activeRequests, interrupted)
       || !Number.isSafeInteger(runtime.counters?.total) || runtime.counters.total < 0
       || (!preserveHistory && runtime.counters.total !== 0)) {
       fail("STARTUP_RECOVERY_WORKER_IDLE_OR_IDENTITY_UNKNOWN");
     }
+    const manualExit = preserveHistory ? completedManualWorkerExit(profile, outer, worker, runtime) : null;
+    if (manualExit) {
+      originals.push(manualExit);
+      const owner = json(read(path.join(workerRoot, ".inner-worker-owner.json"), 65536));
+      if (owner.schemaVersion !== 1 || owner.kind !== "worker" || owner.ownerId !== profile.ownerId
+        || owner.nativeSourceId !== profile.nativeSourceId || owner.sessionId !== worker.workerId.replace(/-worker-[0-9]+$/u, "")
+        || owner.workerId !== worker.workerId || owner.pid !== worker.pid) fail("STARTUP_RECOVERY_MANUAL_EXIT_IDENTITY_MISMATCH");
+    }
+    const workerLeasePath = path.join(workerRoot, "codex-model-stream-proxy.lock.json");
+    if (!manualExit || fs.existsSync(workerLeasePath)) {
+      const workerLease = json(read(workerLeasePath, 65536));
+      if (workerLease.pid !== worker.pid || workerLease.instanceToken !== runtime.instanceToken || workerLease.startedAt !== runtime.startedAt) {
+        fail("STARTUP_RECOVERY_WORKER_IDLE_OR_IDENTITY_UNKNOWN");
+      }
+    }
     let endpoint;
     try { endpoint = new URL(runtime.endpoint); } catch { fail("STARTUP_RECOVERY_WORKER_ENDPOINT_UNKNOWN"); }
-    if (endpoint.protocol !== "http:" || endpoint.hostname !== "127.0.0.1" || !Number(endpoint.port)) fail("STARTUP_RECOVERY_WORKER_ENDPOINT_UNKNOWN");
-    ports.push(Number(endpoint.port));
+    if (endpoint.protocol !== "http:" || endpoint.hostname !== "127.0.0.1"
+      || (!Number(endpoint.port) && !(manualExit && endpoint.port === "0"))) fail("STARTUP_RECOVERY_WORKER_ENDPOINT_UNKNOWN");
+    if (Number(endpoint.port)) ports.push(Number(endpoint.port));
     const log = read(path.join(workerRoot, "codex-model-stream-proxy.jsonl"), preserveHistory ? 67108864 : undefined);
     const events = log.content.toString("utf8").trim().split(/\r?\n/u).map(line => {
       try { return JSON.parse(line); } catch { fail("STARTUP_RECOVERY_WORKER_LOG_UNKNOWN"); }
     });
     if (!events.length || (!preserveHistory && events.some(event => !["runner_started", "runner_shutdown_started", "runner_stopped"].includes(event.type)))) {
       fail("STARTUP_RECOVERY_WORKER_CALL_HISTORY_UNRESOLVED");
+    }
+    if (manualExit) for (const event of events.filter(event => event.type === "runner_started" && event.pid === worker.pid)) {
+      let startedEndpoint;
+      try { startedEndpoint = new URL(event.endpoint); } catch { fail("STARTUP_RECOVERY_WORKER_ENDPOINT_UNKNOWN"); }
+      if (startedEndpoint.protocol !== "http:" || startedEndpoint.hostname !== "127.0.0.1" || !Number(startedEndpoint.port)) fail("STARTUP_RECOVERY_WORKER_ENDPOINT_UNKNOWN");
+      ports.push(Number(startedEndpoint.port));
     }
     processPaths.push(workerRoot);
   }
@@ -288,6 +389,7 @@ export function planInnerStartupRecovery(input, inspectHost = inspectStartupReco
     instanceToken: outer.instanceToken, checkpointRoot: profile.checkpointRoot,
     pids: [...new Set(pids)], ports: [...new Set(ports)], processPaths, originals: originals.map(publicRecord),
     runtimeStatePath: outerEntry.path, managedStatePath: managedEntry.path, lockPath: lockEntry.path,
+    ...(managedMirror && { managedMirrorPath: managedMirror.path }),
     ...(interrupted ? { allowInterruptedSnapshot: true,
       snapshotAt: Math.max(Date.parse(outer.livenessAt), Date.parse(managed.livenessAt)) } : {}),
     ...(preserveHistory ? { historyPolicy: "preserve", preservedHistory: {
@@ -334,7 +436,9 @@ export function applyInnerStartupRecovery(input, expectedPlan, inspectHost = ins
     requireAbsent(fresh, inspectHost());
     const replacements = [fresh.runtimeStatePath, fresh.managedStatePath].map(target => {
       const original = originals.find(entry => entry.path === target);
-      const previous = json(original);
+      const previous = target === fresh.managedStatePath && fresh.managedMirrorPath
+        ? readManagedSnapshot(original, originals.find(entry => entry.path === fresh.managedMirrorPath))
+        : json(original);
       const terminal = target === fresh.runtimeStatePath
         ? { ...previous, state: "stopped", appServerPid: null, automationEnabled: false }
         : { ...previous, state: "closed", healthy: false };

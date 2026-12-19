@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { createStreamRecovery } from "./codex-stream-recovery.mjs";
+import { retryManagedIdentityQuery } from "./managed-native-process-identity.mjs";
 import { rootSourcePayload, isRootInputProjection, combineRootInputs, retainRootInput, releaseRootInput,
   rootInputBytes, projectRootSourcePayload, rootHasInputArray, rootHasCompactionTrigger } from "./source-root-admission.mjs";
 
@@ -9,6 +10,7 @@ export const isInterruptedResponse = (event, responseId) => event?.type === "res
   && event.response?.status === "incomplete" && event.response?.incomplete_details?.reason === "interrupted"
   && Array.isArray(event.response.output) && !event.error && !event.response.error;
 const rootResponsePrefix = "resp_proxy_root_";
+const maxTurnIdentityRechecks = 2;
 const ordinary = (metadata, payload, requestPath, headers = {}) => (metadata?.request_kind === undefined || metadata.request_kind === "turn")
   && ["/v1/responses", "/backend-api/codex/responses"].includes(String(requestPath).split("?")[0])
   && payload?.generate !== false && rootHasInputArray(payload) && !Object.hasOwn(payload, "compaction_trigger")
@@ -138,6 +140,41 @@ export function createRootAdmissionState({ getThread, getNativeIdentity, isNativ
     Promise.resolve(operation).then(value => finish(null, value), error => finish(error));
     check();
   });
+  const pinIdentity = (record, task, previousError) => {
+    record.pinError = null;
+    record.identityTask = task.then(pin => {
+      if (!pin && previousError) throw previousError;
+      if (!isNativeIdentityCurrent(pin)) throw failure("ROOT_NATIVE_IDENTITY_UNVERIFIED");
+      record.pin = pin;
+      sweepAnchors();
+      return pin;
+    }).catch(error => { record.pinError = error; throw error; });
+    record.identityTask.catch(() => {});
+  };
+  const awaitIdentity = async (record, job) => {
+    for (let remaining = maxTurnIdentityRechecks; ; remaining--) {
+      const pending = record.identityTask;
+      try {
+        await wait(pending, job);
+        break;
+      } catch (error) {
+        if (!remaining || !record.fresh || record.egress || record.claim || job.ended || current(job) !== record) throw error;
+        if (record.identityTask !== pending) continue;
+        if (record.pinError !== error || record.pin) throw error;
+        const inspect = record.rechecks < maxTurnIdentityRechecks;
+        const retry = retryManagedIdentityQuery(error, inspect);
+        if (!retry) throw error;
+        if (inspect) record.rechecks++;
+        pinIdentity(record, retry, error);
+        if (!inspect) {
+          await wait(record.identityTask, job);
+          break;
+        }
+      }
+    }
+    if (current(job) !== record || job.ended) throw failure("ROOT_ADMISSION_CANCELLED");
+    if (!record.pin || !isNativeIdentityCurrent(record.pin)) throw failure("ROOT_NATIVE_IDENTITY_UNVERIFIED");
+  };
   const payloadInput = (job, payload) => {
     if (!payload.previous_response_id) {
       retainAnchors(job, [...anchors].filter(([, anchor]) => anchor.threadId === job.metadata.thread_id
@@ -202,14 +239,8 @@ export function createRootAdmissionState({ getThread, getNativeIdentity, isNativ
         return;
       }
       const record = { state, start, turnId: state.turnId, fresh: ["native_notification", "turn_start_rpc"].includes(origin),
-        nativeIdentityEnabled: hasNativeIdentity(), pin: null, pinError: null, egress: false, claim: null };
-      record.identityTask = Promise.resolve().then(() => suppliedIdentity ?? getNativeIdentity()).then(pin => {
-        if (!isNativeIdentityCurrent(pin)) throw failure("ROOT_NATIVE_IDENTITY_UNVERIFIED");
-        record.pin = pin;
-        sweepAnchors();
-        return pin;
-      }).catch(error => { record.pinError = error; throw error; });
-      record.identityTask.catch(() => {});
+        nativeIdentityEnabled: hasNativeIdentity(), pin: null, pinError: null, rechecks: 0, egress: false, claim: null };
+      pinIdentity(record, Promise.resolve().then(() => suppliedIdentity ?? getNativeIdentity()));
       records.set(state.threadId, record);
       for (const [threadId, retained] of records) {
         if (records.size <= maxRecords) break;
@@ -249,8 +280,7 @@ export function createRootAdmissionState({ getThread, getNativeIdentity, isNativ
     async ready(job) {
       const record = job && current(job);
       if (!record?.nativeIdentityEnabled) return;
-      await wait(record.identityTask, job);
-      if (!record.pin || !isNativeIdentityCurrent(record.pin)) throw failure("ROOT_NATIVE_IDENTITY_UNVERIFIED");
+      await awaitIdentity(record, job);
     },
     notifyWaiting(job) {
       if (job && Date.now() - (job.lastProgressAt ?? 0) >= 1000) {
@@ -284,13 +314,13 @@ export function createRootAdmissionState({ getThread, getNativeIdentity, isNativ
         && !anchors.has(payload.previous_response_id)) {
         if (!payload.previous_response_id && [...anchors.values()].some(anchor => anchor.threadId === job.metadata.thread_id)) {
           const currentRecord = current(job);
-          if (currentRecord) { await wait(currentRecord.identityTask, job); payloadInput(job, payload); }
+          if (currentRecord) { await awaitIdentity(currentRecord, job); payloadInput(job, payload); }
         }
         return payload;
       }
       const record = current(job);
       if (!record) throw failure("ROOT_LOCAL_ANCHOR_UNVERIFIED");
-      await wait(record.identityTask, job);
+      await awaitIdentity(record, job);
       const input = payloadInput(job, payload);
       if (!input) throw failure("ROOT_LOCAL_ANCHOR_UNVERIFIED");
       if (isRootInputProjection(input)) return projectRootSourcePayload(payload, input);

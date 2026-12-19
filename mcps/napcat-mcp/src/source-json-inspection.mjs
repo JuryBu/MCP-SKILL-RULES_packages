@@ -8,6 +8,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { RequestInspectionError } from "./request-body-inspector.mjs";
+import { isContinuationClock, resultFields } from "./source-input-proof.mjs";
 
 const WINDOW = 32 * 1024;
 const PREFIX_UNITS = 64;
@@ -926,11 +927,21 @@ export class JsonDocument {
       const record = { index: node.index, hashV1, hashV2, isUser: node.type === "object" && this.smallField(node, "role") === "user"
           && (!this.field(node, "type") || type === "message"),
         isReasoning: type === "reasoning" && completed, isAssistantText: false };
+      if (type === "additional_tools") record.additionalTools = true;
+      if (type === "mcp_approval_response" || type === "item_reference") record.unresolvedEffects = true;
       if (["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"].includes(type)) {
         const callId = this.field(node, "call_id");
         if (callId?.type === "string") {
           const callIdHash = await this.stringHash(callId);
-          if (type.endsWith("_output")) record.outputReceipt = { type, callIdHash, hasOutput: this.field(node, "output") !== null };
+          if (type.endsWith("_output")) {
+            const output = this.field(node, "output");
+            record.outputReceipt = { type, callIdHash, hasOutput: output !== null,
+              valid: completed && (output?.type === "string" || output?.type === "array")
+                && resultFields.filter(field => this.field(node, field)).length === node.count
+                && (!this.field(node, "id") || this.field(node, "id").type === "string")
+                && ["metadata", "internal_chat_message_metadata_passthrough"].every(field =>
+                  [undefined, "object", "null"].includes(this.field(node, field)?.type)) };
+          }
           else {
             const name = this.field(node, "name"), content = this.field(node, type === "function_call" ? "arguments" : "input");
             if (this.stringNonempty(callId) && this.stringNonempty(name) && content?.type === "string") {
@@ -943,6 +954,9 @@ export class JsonDocument {
             }
           }
         }
+      }
+      if (type === "message" && node.end - node.start <= 4096 && this.smallField(node, "role") === "developer") {
+        record.clock = isContinuationClock(this.getSmall(node, { maxBytes: 4096 }));
       }
       if (type === "message" && completed && this.smallField(node, "role") === "assistant") {
         const content = this.field(node, "content");

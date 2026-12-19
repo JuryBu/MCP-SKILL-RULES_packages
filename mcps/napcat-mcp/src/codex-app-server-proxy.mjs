@@ -17,6 +17,7 @@ import { createCodexDisplayPolicyManager, createCodexDisplayPolicyControl } from
 import { createCodexRequestMetadata } from "./codex-request-metadata.mjs";
 import { matchesHistoryDisplayRepair, createHistoryDisplayRepairView, desktopHistoryReadBudget } from "./codex-history-display-repair.mjs";
 import { manualWorkerExitControl } from "./manual-worker-exit-control.mjs";
+import { InternalMemoryResultUnknown } from "./internal-memory-request-authority.mjs";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 const FIRST_INJECTED_REQUEST_ID = -1_000_000_000;
@@ -113,12 +114,96 @@ function parseJsonMessage(data, maximumBytes = DEFAULT_MAX_JSON_PARSE_BYTES, byt
   }
 }
 
+const localRejection = /\bCOORDINATOR_REQUEST_NOT_ACCEPTED\b|The local WebSocket connection must be re-established\b|unexpected status 503[^\r\n]{0,1024}\b(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/(?:v1\/|backend-api\/codex\/)?responses\b/iu;
+
+function coordinatorNoticePath(message) {
+  if (!message || Object.hasOwn(message, "id")) return null;
+  if (message.method === "warning") return "params";
+  if (message.method === "error" && message.params?.willRetry === true) return "params.error";
+  if (message.method === "turn/completed" && message.params?.turn?.status === "failed") return "params.turn.error";
+  return null;
+}
+
+const memoryStopNotices = new Map([undefined, 1008, 1002].map(closeCode => {
+  const failure = new InternalMemoryResultUnknown({ closeCode });
+  return [failure.clientCode, failure.message];
+}));
+
+function coordinatorDisplayError(error, path, localDetail = false) {
+  if (!isObject(error)) return null;
+  if (path === "params.turn.error" && typeof error.message === "string" && error.message.length <= 1024
+    && error.message.includes("memory_")) {
+    const frame = parseJsonMessage(error.message);
+    const notice = memoryStopNotices.get(frame?.error?.code);
+    if (notice && frame.type === "error" && frame.status === 400 && frame.error.type === "invalid_request_error"
+      && frame.error.message === notice) return { ...error, message: notice, additionalDetails: null };
+  }
+  if (!localDetail && ![error.message, error.additionalDetails].some(text =>
+    typeof text === "string" && localRejection.test(text))) return null;
+  if (path === "params") {
+    if (typeof error.message !== "string" || !error.message.startsWith("Falling back from WebSockets to HTTPS transport")) return null;
+    return { ...error, message: "本机长连接暂时接不上，正在改用 HTTP 继续。",
+      ...(Object.hasOwn(error, "additionalDetails") ? { additionalDetails: null } : {}) };
+  }
+  const retrying = path === "params.error";
+  const progress = retrying && typeof error.message === "string"
+    ? error.message.match(/^Reconnecting(?:\.{3}|…) \d+\/\d+\b/u)?.[0] : undefined;
+  const message = retrying ? progress || "本机暂未接入，正在重连。" : "本机模型服务未能接入本次请求，已有内容已保留。";
+  return { ...error, message, additionalDetails: null };
+}
+
+function projectLocalCoordinatorError(message) {
+  const path = coordinatorNoticePath(message);
+  if (!path) return message;
+  const { params } = message;
+  const displayError = coordinatorDisplayError(path === "params" ? params
+    : path === "params.error" ? params.error : params.turn.error, path);
+  if (!displayError) return message;
+  if (path === "params") return { ...message, params: displayError };
+  return path === "params.error"
+    ? { ...message, params: { ...params, error: displayError } }
+    : { ...message, params: { ...params, turn: { ...params.turn, error: displayError } } };
+}
+
+function projectLargeCoordinatorError({ bytes, message, displayFields }, original) {
+  const path = displayFields && coordinatorNoticePath(message);
+  if (!path) return original;
+  const fields = [];
+  const error = {};
+  let localDetail = false;
+  for (const key of ["message", "additionalDetails"]) {
+    const range = displayFields.get(path + "." + key);
+    if (!range || bytes[range.start] !== 34) continue;
+    const value = bytes.subarray(range.start, range.end);
+    if (value.length <= MAX_RPC_ENVELOPE_VALUE_BYTES) error[key] = JSON.parse(value.toString("utf8"));
+    else {
+      error[key] = value.subarray(1, 4097).toString("utf8");
+      localDetail ||= value.includes("COORDINATOR_REQUEST_NOT_ACCEPTED")
+        || value.includes("The local WebSocket connection must be re-established");
+    }
+    fields.push({ key, ...range });
+  }
+  const display = coordinatorDisplayError(error, path, localDetail);
+  if (!display) return original;
+  for (const { key, start, end } of fields) {
+    let value = Buffer.from(JSON.stringify(display[key]));
+    if (value.length > end - start && key === "message") {
+      value = Buffer.from(JSON.stringify(path === "params.error" ? "正在重连" : "本机接入失败"));
+    }
+    if (value.length > end - start) continue;
+    value.copy(bytes, start);
+    bytes.fill(32, start + value.length, end);
+  }
+  return bytes;
+}
+
 function scanRpcEnvelope(data, maximumBytes, pendingReplyLimit) {
   const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
   const fields = new Map();
   const envelopeFields = new Set(["id", "method", "result", "error", "params"]);
   const identityFields = new Map();
-  const identityParents = new Set(["params", "params.turn", "result", "result.turn", "error"]);
+  const identityParents = new Set(["params", "params.turn", "result", "result.turn", "error", "params.error", "params.turn.error"]);
+  let displayFields;
   const identityPaths = new Set([
     "params.threadId", "params.turnId", "params.willRetry", "params.turn.id", "params.turn.threadId", "params.turn.status",
     "result.threadId", "result.turnId", "result.turn.id", "result.turn.threadId", "result.turn.status",
@@ -187,8 +272,10 @@ function scanRpcEnvelope(data, maximumBytes, pendingReplyLimit) {
         if (initial === 123) {
           const keyStart = offset;
           stringEnd();
-          if (identityParents.has(parentPath)) {
-            childPath = `${parentPath}.${decode({ start: keyStart, end: offset }, 1024)}`;
+          if (identityParents.has(parentPath) && (offset - keyStart <= 1024
+            || parentPath !== "params.error" && parentPath !== "params.turn.error")) {
+            const key = decode({ start: keyStart, end: offset }, 1024);
+            if (!key.includes(".")) childPath = parentPath + "." + key;
           }
           whitespace();
           if (bytes[offset++] !== 58) invalid();
@@ -196,6 +283,12 @@ function scanRpcEnvelope(data, maximumBytes, pendingReplyLimit) {
         whitespace();
         const start = offset;
         valueEnd(depth + 1, identityParents.has(childPath) ? childPath : null);
+        if (childPath && (parentPath === "params" || parentPath === "params.error" || parentPath === "params.turn.error")
+          && (childPath.endsWith(".message") || childPath.endsWith(".additionalDetails"))) {
+          displayFields ??= new Map();
+          if (displayFields.has(childPath)) invalid();
+          displayFields.set(childPath, { start, end: offset });
+        }
         if (identityPaths.has(childPath)) {
           if (identityFields.has(childPath)) invalid();
           identityFields.set(childPath, { start, end: offset });
@@ -298,7 +391,7 @@ function scanRpcEnvelope(data, maximumBytes, pendingReplyLimit) {
     }
     target[segments.at(-1)] = decode(range);
   }
-  return { bytes, fields, message };
+  return { bytes, fields, message, displayFields };
 }
 
 function rewriteRpcId(envelope, idJson) {
@@ -1277,12 +1370,12 @@ export class CodexAppServerProxy {
     }
   }
 
-  _liveNativeSubscriptionRequired(client, threadId) {
+  _liveNativeSubscriptionRequired(client, threadId, pendingDelivery = null) {
     if (typeof threadId !== "string" || !threadId) return false;
     return [...(client.nativeTurnBoundaries?.values() ?? [])].some(boundary =>
       boundary.threadId === threadId && boundary.active)
       || [...client.desktopRequestIds.values(), ...client.injected.values()].some(tracking =>
-        tracking.threadId === threadId && NATIVE_TURN_START_METHODS.has(tracking.method));
+        tracking !== pendingDelivery && tracking.threadId === threadId && NATIVE_TURN_START_METHODS.has(tracking.method));
   }
 
   _liveRejectNativeUnsubscribe(client, observation) {
@@ -1503,10 +1596,13 @@ export class CodexAppServerProxy {
         turnHash: hashIdentity(rpcMessage.params.turnId) });
       return;
     }
-    const projected = this.outerRuntime.upstream(client, message ?? rpcMessage, { projectionMessage: message });
+    const projected = projectLocalCoordinatorError(
+      this.outerRuntime.upstream(client, message ?? rpcMessage, { projectionMessage: message }),
+    );
     if (!projected && message) return;
     if (client.downstream.readyState === this.WebSocketImpl.OPEN) {
-      const payload = projected !== message ? JSON.stringify(projected) : data;
+      const payload = projected !== message ? JSON.stringify(projected)
+        : message ? data : projectLargeCoordinatorError(envelope, data);
       this._liveSendOrClose(client, client.downstream, payload, isBinary, "upstream_to_downstream", desktopResponse);
     }
   }
@@ -1879,6 +1975,8 @@ export class CodexAppServerProxy {
           rejectPending(new CodexAppServerProxyError("UPSTREAM_NOT_OPEN", "App Server 连接已关闭"));
           return;
         }
+        try { options.beforeSocketWrite?.(pending); }
+        catch (error) { rejectPending(error); return; }
         try {
           this.outerRuntime.injectedRequest(client, { id, method, params }, options.outerEntry);
           const request = { jsonrpc: "2.0", id, method, params };

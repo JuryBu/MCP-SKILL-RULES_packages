@@ -8,7 +8,6 @@ import { createRequestInspector, RequestInspectionError } from "./request-body-i
 import { collectRequestBody, createRequestBodyOwner, createRequestBufferBudget } from "./request-body-buffer.mjs";
 import { prepareRequestBodySource, createSourceHttpRequestBody } from "./request-body-preparation.mjs";
 import { createSourceRequestBodyOwner } from "./request-body-source.mjs";
-import { sourceInputProof } from "./source-input-proof.mjs";
 import { createWebSocketCapacityMemory } from "./websocket-capacity-memory.mjs";
 import { createRequestObservation } from "./model-observation-hooks.mjs";
 import { correlationQuality, hashIdentity } from "./observability-utils.mjs";
@@ -27,11 +26,13 @@ import { createCompactionResultCheck, evaluateStopOrReconciliationBoundary, genu
   modelEventCommitsClientOutput, modelResponseEffect,
   requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 import { createModelOperationLedger } from "./model-operation-ledger.mjs";
+import { allowsLocalToolHandoff, deliveredClientContinuationItem, sourceInputProof } from "./source-input-proof.mjs";
 import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
 import { attachNativeResponsesBridge } from "./native-responses-ws-bridge.mjs";
 import { hasRequestCompactionTrigger, isCompactionProgressEvent } from "./incremental-responses-transport.mjs";
 import { createInternalMemoryRequestAuthority, classifyInternalMemoryPrewarmRequest, classifyInternalMemoryRequest, takeInternalMemoryConnectionHeader,
-  INTERNAL_MEMORY_CONNECTION_HEADER, internalMemoryClaimRejectionDiagnostics, internalMemoryPayloadSha256FromDocument } from "./internal-memory-request-authority.mjs";
+  INTERNAL_MEMORY_CONNECTION_HEADER, internalMemoryClaimRejectionDiagnostics, internalMemoryPayloadSha256FromDocument,
+  endUnknownMemoryRequest } from "./internal-memory-request-authority.mjs";
 export { classifyInternalMemoryRequest, internalMemoryPayloadSha256 } from "./internal-memory-request-authority.mjs";
 
 const DEFAULT_FIRST_PROGRESS_TIMEOUT_MS = 40_000;
@@ -362,6 +363,178 @@ function hasOnlyLocalHttpTools(payload) {
       localTool(tool) || tool?.type === "namespace" && Array.isArray(tool.tools) && tool.tools.every(localTool)));
 }
 
+function httpToolHandoffDeclarations(request) {
+  if (!allowsLocalToolHandoff(request) || request.previous_response_id != null) return null;
+  const payload = sourceInputProof(request)?.localDescriptor ?? request;
+  if (!hasOnlyLocalHttpTools(payload) || !Array.isArray(payload.input) || !payload.input.length
+    || payload.conversation != null || payload.prompt != null
+    || payload.input.some(item => ["mcp_approval_response", "item_reference"].includes(item?.type))) return null;
+  const choice = payload.tool_choice;
+  if (choice != null && !["auto", "required"].includes(choice) && !["function", "custom"].includes(choice?.type)) return null;
+  const embedded = payload.input.filter(item => item?.type === "additional_tools");
+  if (embedded.length && (embedded.length !== 1 || embedded[0].role !== "developer"
+    || !Array.isArray(embedded[0].tools) || !embedded[0].tools.length
+    || !hasOnlyLocalHttpTools({ store: false, tools: embedded[0].tools }))) return null;
+  const declarations = (payload.tools ?? embedded[0]?.tools ?? []).flatMap(tool => tool.type === "namespace"
+    ? tool.tools.map(nested => ({ ...nested, namespace: tool.name })) : [tool]);
+  if (!declarations.length || declarations.some(tool => !["function", "custom"].includes(tool.type)
+    || typeof tool.name !== "string" || !tool.name)) return null;
+  return { declarations, embedded: !payload.tools && embedded.length === 1 };
+}
+
+function createHttpToolHandoff({ declarations, embedded }, maxBytes) {
+  const items = new Map();
+  const ids = new Set();
+  const callIds = new Set();
+  const delivered = [];
+  let valid = true;
+  let responseId;
+  let pendingBytes = 0;
+  let receivedBytes = 0;
+  let frameCount = 0;
+  let unfinished = 0;
+  let sequence = -1;
+  let deliveredTools = 0;
+  const disable = () => { valid = false; };
+  const localTool = item => ["function_call", "custom_tool_call"].includes(item?.type);
+  const payloadMatches = item => typeof item.name === "string" && item.name.length > 0 && (declarations.some(tool =>
+    tool.type === (item.type === "function_call" ? "function" : "custom")
+    && tool.name === item.name && (tool.namespace ?? "") === (item.namespace ?? ""))
+    || embedded && item.type === "function_call" && !item.namespace && declarations.some(tool =>
+      tool.namespace === "functions" && tool.name === "exec" && tool.type === "custom"));
+  const validText = part => part?.type === "output_text" && typeof part.text === "string";
+  const validItem = (item, done) => {
+    if (item?.refusal != null) return false;
+    if (item?.type === "message") return item.role === "assistant" && Array.isArray(item.content) && item.content.every(validText);
+    if (item?.type === "reasoning") return (item.encrypted_content == null || typeof item.encrypted_content === "string")
+      && (item.summary == null || Array.isArray(item.summary)
+        && item.summary.every(part => part?.type === "summary_text" && typeof part.text === "string"))
+      && (item.content == null || Array.isArray(item.content)
+        && item.content.every(part => ["reasoning_text", "text"].includes(part?.type) && typeof part.text === "string"));
+    if (!localTool(item) || !payloadMatches(item) || typeof item.call_id !== "string" || !item.call_id
+      || item.call_id.length > 256 || item.output != null || item.content != null) return false;
+    const input = item.type === "function_call" ? item.arguments : item.input;
+    if (!done) return input === undefined || typeof input === "string";
+    if (typeof input !== "string") return false;
+    if (item.type === "custom_tool_call") return true;
+    try {
+      const args = JSON.parse(input);
+      return args !== null && typeof args === "object" && !Array.isArray(args);
+    } catch { return false; }
+  };
+  return {
+    addBytes(bytes) { if (valid) pendingBytes += bytes; },
+    observe(event, wire, effect, compactionProgress) {
+      if (!valid) return;
+      const bytes = Buffer.byteLength(wire);
+      pendingBytes -= bytes;
+      receivedBytes += bytes;
+      if (receivedBytes > maxBytes || ++frameCount > HTTP_LOCAL_TOOL_STAGING_FRAMES || wire.includes("\uFFFD")
+        || !/\r?\n\r?\n$/u.test(wire) || effect?.invalidFrame || effect?.opaqueControl || effect?.hostedExecution
+        || compactionProgress || isReadOnlyModelToolProgress(event) || event?.error || event?.response?.error
+        || event?.refusal != null || /^response\.refusal\./u.test(event?.type ?? "")) return disable();
+      if (!event) {
+        if (!/^(?::[^\r\n]*\r?\n|\r?\n)+$/u.test(wire)) disable();
+        return;
+      }
+      const wireType = /^event:[ \t]*([^\r\n]+?)[ \t]*\r?$/mu.exec(wire)?.[1];
+      if (wireType && wireType !== event.type) return disable();
+      if (event.sequence_number !== undefined) {
+        if (!Number.isSafeInteger(event.sequence_number) || event.sequence_number <= sequence
+          || event.sequence_number === Number.MAX_SAFE_INTEGER) return disable();
+        sequence = event.sequence_number;
+      }
+      const { type, item, output_index: index } = event;
+      const eventResponseId = event.response?.id ?? event.response_id;
+      if (type === "response.created" || isIndependentKeepalive(event)) {
+        if (!emptyCapacityEnvelope(event) || event.response?.incomplete_details != null
+          || event.response?.status != null && !["queued", "in_progress"].includes(event.response.status)) return disable();
+        if (type === "response.created") {
+          if (responseId || typeof event.response?.id !== "string" || !event.response.id
+            || event.response.id.length > 256) return disable();
+          responseId = event.response.id;
+        }
+        if (eventResponseId != null && eventResponseId !== responseId) disable();
+        return;
+      }
+      if (!responseId || eventResponseId != null && eventResponseId !== responseId
+        || event.response != null || event.output != null || event.tool_calls != null
+        || !Number.isSafeInteger(index) || index < 0 || index > 65535) return disable();
+      const bound = items.get(index);
+      const done = type === "response.output_item.done";
+      if (done || type === "response.output_item.added") {
+        if (!validItem(item, done) || event.part != null || event.delta != null || event.content != null
+          || typeof item.id !== "string" || !item.id || item.id.length > 256
+          || event.item_id !== undefined && event.item_id !== item.id
+          || (done ? item.status !== undefined && item.status !== "completed"
+            : item.status !== undefined && !["queued", "in_progress"].includes(item.status))
+          || bound && (!done || bound.done || bound.id !== item.id || bound.type !== item.type
+            || bound.callId !== item.call_id || bound.name !== item.name || bound.namespace !== item.namespace)
+          || !bound && (ids.has(item.id) || item.call_id !== undefined && callIds.has(item.call_id))) return disable();
+        const toolInput = item.type === "function_call" ? item.arguments : item.type === "custom_tool_call" ? item.input : undefined;
+        if (done && bound && toolInput !== undefined && (bound.finalInput !== undefined && toolInput !== bound.finalInput
+          || !toolInput.startsWith(bound.inputParts.join("")))) return disable();
+        if (!bound) {
+          ids.add(item.id);
+          if (item.call_id !== undefined) callIds.add(item.call_id);
+          items.set(index, { id: item.id, type: item.type, callId: item.call_id, name: item.name,
+            namespace: item.namespace, done, inputParts: toolInput ? [toolInput] : [] });
+          if (!done) unfinished += 1;
+        } else {
+          bound.done = true;
+          unfinished -= 1;
+        }
+        return;
+      }
+      if (!bound || bound.done || event.item_id !== bound.id || item != null) return disable();
+      if (bound.type === "reasoning" && isNativeReasoningProgressEvent(event)) return;
+      if (bound.type === "message" && (/^response\.output_text\.(?:delta|done|annotation\.added)$/u.test(type)
+        || ["response.content_part.added", "response.content_part.done"].includes(type) && validText(event.part))) return;
+      if (bound.type === "function_call" && /^response\.function_call_arguments\.(?:delta|done)$/u.test(type)
+        || bound.type === "custom_tool_call" && /^response\.custom_tool_call_input\.(?:delta|done)$/u.test(type)) {
+        if (event.call_id !== undefined && event.call_id !== bound.callId || event.name !== undefined && event.name !== bound.name
+          || bound.finalInput !== undefined) return disable();
+        if (type.endsWith(".delta") && typeof event.delta === "string") {
+          bound.inputParts.push(event.delta);
+          return;
+        }
+        const input = bound.type === "function_call" ? event.arguments : event.input;
+        if (type.endsWith(".done") && typeof input === "string" && input.startsWith(bound.inputParts.join(""))) {
+          bound.finalInput = input;
+          return;
+        }
+      }
+      disable();
+    },
+    canPublish(event) {
+      return valid && !!responseId && localTool(event.item) && (!unfinished
+        || [...items.values()].every(item => item.done || localTool(item)));
+    },
+    published() { return valid && deliveredTools ? { items: delivered, responseId } : null; },
+    canHold(event) {
+      if (!valid || !responseId || !unfinished || !delivered.some(item => item.type === "message" || localTool(item))) return false;
+      const bound = items.get(event?.output_index);
+      return bound && !bound.done && localTool(bound)
+        && (event.type === "response.output_item.added"
+          || /^response\.(?:function_call_arguments|custom_tool_call_input)\.(?:delta|done)$/u.test(event.type));
+    },
+    markDelivered(event, recorded) {
+      if (!valid || event?.type !== "response.output_item.done") return;
+      if (localTool(event.item)) {
+        if (recorded !== true) return disable();
+        deliveredTools += 1;
+      }
+      delivered.push(event.item);
+    },
+    receipt(hidden) {
+      if (!valid || !responseId || pendingBytes !== 0 || delivered.length + unfinished !== items.size
+        || !deliveredTools && (!unfinished || !delivered.some(item => item.type === "message"))
+        || unfinished !== hidden.size || [...hidden].some(index => !localTool(items.get(index)) || items.get(index).done)) return null;
+      return { items: delivered, responseId, terminalSequence: sequence + 1, textOnly: deliveredTools === 0 };
+    },
+  };
+}
+
 function createHttpLocalToolStaging(maxBytes) {
   const items = new Map();
   const ids = new Set();
@@ -684,6 +857,10 @@ function executeTurnAttempt(options) {
     let stagedStart = [];
     let stagedStartBytes = 0;
     let localToolStaging = null;
+    let httpToolHandoff = null;
+    const withheld = [];
+    const hiddenTools = new Set();
+    let handoffToolPublished = false;
     let emptyCapacityPrelude = options.coordinatedCapacityRetry === true;
     let sawHostedTool = false;
     let sawNonLocalSideEffect = false;
@@ -805,6 +982,14 @@ function executeTurnAttempt(options) {
          && !waitingForDrain && !deliveredResponseCreated && !visibleOutputWritten && !sawExecutableToolDone
          && !sawCompaction && !sawNonLocalSideEffect && !directHttpDeliveryUnresolved
          && policy.acceptance === "accepted" && policy.category === "temporary" && policy.retryable;
+      const handoff = httpToolHandoff && (handoffToolPublished || hiddenTools.size) && directHttp && advertisedResponsesSse && upstreamStatusCode === 200
+        && outcome.kind === "retryable_failure" && (outcome.reason === "STREAM_ENDED_WITHOUT_COMPLETION" && upstreamEnded
+          || outcome.reason === "ECONNRESET" && outcome.origin === "upstream_transport")
+        && policy.acceptance === "accepted" && policy.category === "temporary"
+        && !localRejection && !terminalFailure && !upstreamFailure && !sawCompaction && !sawNonLocalSideEffect
+        && !requestState.cancelled && !downstream.destroyed && !downstream.writableEnded && !waitingForDrain
+        && !holdingToolDone && deliveredResponseCreated && (deliveredExecutableToolDone || !sawExecutableToolDone)
+        ? httpToolHandoff.receipt(hiddenTools) : null;
        resolve({ ...outcome, phase, endCause, policy, httpStatus: upstreamStatusCode,
          ...(!upstreamClient && upstreamResponse && !terminalFailure && QUIET_HTTP_REJECTION_STATUSES.has(upstreamStatusCode)
            ? { observedHttpRejectionStatus: upstreamStatusCode } : {}),
@@ -816,6 +1001,7 @@ function executeTurnAttempt(options) {
         transportReconciliationRequired: upstream.recoveryReconciliationRequired === true || directHttpDeliveryUnresolved,
         transportAcceptance: rawAcceptance,
         failureDiagnostics: diagnostics,
+        httpToolHandoff: handoff, handoffToolPublished,
          stagedLocalToolReset,
          observedLocalToolForStaging: Boolean(localToolStaging && (sawLocalTool || localToolStaging.stagedTool)),
         elapsedMs: Date.now() - startedAt, uploadAllowanceMs, firstProgressDelayMs: waitBudget?.firstProgressDelayMs() ?? null,
@@ -922,13 +1108,25 @@ function executeTurnAttempt(options) {
       }, timeoutMs);
       timer.unref?.();
     };
-    const writeFrame = (wire, deliveredEvent = parseSseFrame(wire).event) => {
+    const writeFrame = (wire, deliveredEvent = parseSseFrame(wire).event, publishHandoffTool = false) => {
       if (adaptiveDeadlineExpired()) return false;
       if (downstream.destroyed || downstream.writableEnded) {
         cancelDownstream();
         return false;
       }
-      if (deliveredEvent?.type === "response.output_item.done") options.onToolDone?.(deliveredEvent.item);
+      let recorded;
+      if (deliveredEvent?.type === "response.output_item.done") {
+        if (publishHandoffTool) {
+          try {
+            recorded = options.onToolDone?.(deliveredEvent.item);
+            if (recorded !== true) throw new Error("The tool delivery has no persisted receipt");
+          } catch (error) {
+            finish({ kind: "failed", reason: error?.code ?? "MODEL_OPERATION_HTTP_TOOL_RECORD_FAILED",
+              httpToolRecordFailed: true, upstreamHeaders });
+            return false;
+          }
+        } else recorded = options.onToolDone?.(deliveredEvent.item);
+      }
       ensureSseHead(downstream, upstreamHeaders);
       if (!downstream.write(wire) && !waitingForDrain) {
         waitingForDrain = true;
@@ -944,6 +1142,12 @@ function executeTurnAttempt(options) {
       }
       if (sawCompaction && compactionOutputWasDelivered(deliveredEvent)) deliveredCompactionOutput = true;
       if (isExecutableToolDone(deliveredEvent)) deliveredExecutableToolDone = true;
+      if (publishHandoffTool) {
+        handoffToolPublished = true;
+        requestState.httpHandoffToolPublished = true;
+      }
+      httpToolHandoff?.markDelivered(deliveredEvent, recorded);
+      if (publishHandoffTool) requestState.publishedNotice = httpToolHandoff.published();
       if (modelEventCommitsClientOutput(deliveredEvent)) {
         visibleOutputWritten = true;
         upstream.noteOutputPublished?.();
@@ -951,7 +1155,7 @@ function executeTurnAttempt(options) {
       requestState.recovery.markDelivered(deliveredEvent);
       return true;
     };
-    const writeWire = wire => {
+    const writeWire = (wire, publishHandoffTool = false) => {
       const event = parseSseFrame(wire).event;
       if (stagedStart.length && (event?.response || event?.response_id || isResponsesProtocolType(event?.type ?? "")
         || localToolStaging?.stagedTool && !localToolStaging.open)) {
@@ -963,7 +1167,7 @@ function executeTurnAttempt(options) {
           if (!writeFrame(entry.wire, entry.event)) return false;
         }
       }
-      return writeFrame(wire, event);
+      return writeFrame(wire, event, publishHandoffTool);
     };
     const holdToolWire = (wire) => {
       heldBytes += Buffer.byteLength(wire, "utf8");
@@ -1134,6 +1338,11 @@ function executeTurnAttempt(options) {
       if (options.stageLocalHttpTools && statusCode === 200 && advertisedResponsesSse) {
         localToolStaging = createHttpLocalToolStaging(Math.min(maxBufferedResponseBytes, HTTP_LOCAL_TOOL_STAGING_BYTES));
       }
+      if (options.httpHandoffDeclarations && statusCode === 200 && /^text\/event-stream(?:\s*;|\s*$)/u.test(contentType)
+        && (!response.headers["content-encoding"] || response.headers["content-encoding"] === "identity")) {
+        httpToolHandoff = createHttpToolHandoff(options.httpHandoffDeclarations,
+          Math.min(maxBufferedResponseBytes, HTTP_LOCAL_TOOL_STAGING_BYTES));
+      }
       onEvent({
         type: "upstream_response_started",
         statusCode,
@@ -1175,6 +1384,7 @@ function executeTurnAttempt(options) {
       if (advertisedResponsesSse) options.onSseReady?.();
       parser = createSseFrameParser((wire, frame) => {
         if (adaptiveDeadlineExpired()) return;
+        if (handoffToolPublished && !/\r?\n\r?\n$/u.test(wire)) return abortWith("SSE_INVALID_RESPONSE_EVENT");
         frames += 1;
         const parsed = parseSseFrame(frame);
         const event = parsed.event;
@@ -1182,6 +1392,7 @@ function executeTurnAttempt(options) {
         const compactionProgress = isCompactionProgressEvent(event);
         const boundInterruptFailure = event && upstream.isBoundInterruptFailure?.(event) === true;
         const effect = event ? modelResponseEffect(event, { compactionProgress, control: boundInterruptFailure, establishedResponseId }) : null;
+        httpToolHandoff?.observe(event, wire, effect, compactionProgress);
         if (effect?.hostedExecution) sawNonLocalSideEffect = sawHostedTool = true;
         const stageLocalTool = localToolStaging?.observe(event, wire, { effect, compactionProgress,
           responseId: establishedResponseId, bufferedBytes: stagedStartBytes, bufferedFrames: stagedStart.length, now: Date.now() });
@@ -1194,6 +1405,15 @@ function executeTurnAttempt(options) {
           return abortWith("SSE_INVALID_RESPONSE_EVENT");
         }
         if (effect?.opaqueControl) return;
+        const withholdTool = !holdingToolDone && httpToolHandoff?.canHold(event);
+        if (!withholdTool && withheld.length && !isIndependentKeepalive(event)) {
+          hiddenTools.clear();
+          for (const prior of withheld) {
+            requestState.recovery.observe(prior.event);
+            if (!writeFrame(prior.wire, prior.event)) return;
+          }
+          withheld.length = 0;
+        }
         const nestedResponseId = event?.response?.id;
         const topResponseId = event?.response_id;
         if (nestedResponseId !== undefined && topResponseId !== undefined && nestedResponseId !== topResponseId
@@ -1230,7 +1450,7 @@ function executeTurnAttempt(options) {
           stagedStartBytes += Buffer.byteLength(wire);
           if (stagedStartBytes > maxBufferedResponseBytes) return abortWith("SSE_FRAME_LIMIT");
           stagedStart.push({ wire, event });
-        } else if (!stageLocalTool) requestState.recovery.observe(event);
+        } else if (!stageLocalTool && !withholdTool) requestState.recovery.observe(event);
         const contextControlFunction = event?.item?.type === "function_call" && CONTEXT_CONTROL_FUNCTION_NAMES.has(event.item.name);
         const preparationWasActive = preparation.active();
         preparation.observe(event, now);
@@ -1329,8 +1549,18 @@ function executeTurnAttempt(options) {
           holdToolWire(wire);
           return;
         }
+        if (withholdTool) {
+          hiddenTools.add(event.output_index);
+          withheld.push({ event, wire });
+          return;
+        }
         if (isExecutableToolDone(event)) {
           sawExecutableToolDone = true;
+          if (httpToolHandoff?.canPublish(event)) {
+            armTimer(progressIdleTimeoutMs, "PROGRESS_IDLE_TIMEOUT");
+            writeWire(wire, true);
+            return;
+          }
           holdingToolDone = true;
           armTimer(progressIdleTimeoutMs, "PROGRESS_IDLE_TIMEOUT");
           holdToolWire(wire);
@@ -1376,6 +1606,7 @@ function executeTurnAttempt(options) {
       response.on("data", (chunk) => {
         currentChunkAt = Date.now();
         localToolStaging?.addBytes(chunk.length);
+        httpToolHandoff?.addBytes(chunk.length);
         if (!advertisedResponsesSse && frames === 0 && rawBodyBeforeProtocolBytes <= 1024 * 1024) {
           rawBodyBeforeProtocol.push(chunk);
           rawBodyBeforeProtocolBytes += chunk.length;
@@ -1924,18 +2155,12 @@ export function createCodexModelStreamProxy(options = {}) {
       requestStarted = true;
       let outcome;
       const compactionRequest = context.kind === "compaction";
-      if (compactionRequest && compactionTransport(targetUrl, inspected, request.headers) !== "sampling_sse") {
+      const buffered = compactionRequest && compactionTransport(targetUrl, inspected, request.headers) !== "sampling_sse";
+      if (buffered) {
         outcome = await executeBufferedCompactionAttempt({ requestBody, headers: request.headers, method: request.method, targetUrl,
           requestEffectsPossible: true,
           beforeUpstreamRequest: flushRecoveryPending,
           timeoutMs: compactionAttemptTimeoutMs, maxBufferedResponseBytes, requestState: state, onEvent: emit });
-        settle(outcome);
-        if (!state.cancelled && outcome.kind === "completed") {
-          writeHeadOnce(response, outcome.statusCode ?? 502, outcome.statusMessage, outcome.headers ?? {});
-          response.end(outcome.body ?? Buffer.alloc(0));
-        } else if (!state.cancelled) internalFailure(response, { code: outcome.policy?.acceptance === "rejected"
-          ? "INTERNAL_MEMORY_UPSTREAM_REJECTED" : "INTERNAL_MEMORY_UPSTREAM_UNRESOLVED",
-        statusCode: outcome.statusCode >= 400 ? outcome.statusCode : 502 });
       } else {
         outcome = await executeTurnAttempt({ requestBody, downstream: response, headers: request.headers, method: request.method, targetUrl,
           beforeUpstreamRequest: flushRecoveryPending,
@@ -1945,12 +2170,22 @@ export function createCodexModelStreamProxy(options = {}) {
           uploadAllowanceMs: requestUploadAllowanceMs(requestBody.bytes, uploadAllowanceMsPerMiB, maxUploadAllowanceMs),
           uploadAllowanceMsPerMiB, maxUploadAllowanceMs, compactionRequest, upstreamIdleTimeoutMs, adaptiveStreamMinSpanMs,
           finalAttempt: true, maxBufferedResponseBytes, onEvent: emit, requestState: state, nativeAttempt: 1 });
-        settle(outcome);
-        if (!state.cancelled && !response.destroyed && !response.writableEnded) {
-          if (outcome.kind === "completed") response.end();
-          else internalFailure(response, { code: outcome.policy?.acceptance === "rejected"
+      }
+      const receipt = settle(outcome);
+      if (!state.cancelled && !response.destroyed && !response.writableEnded) {
+        const status = buffered ? outcome.statusCode : outcome.httpStatus;
+        const lostResponse = buffered ? !outcome.failure && status == null
+          : outcome.origin === "upstream_transport" || outcome.reason === "STREAM_ENDED_WITHOUT_COMPLETION";
+        if (outcome.kind === "completed") {
+          if (buffered) writeHeadOnce(response, status ?? 502, outcome.statusMessage, outcome.headers ?? {});
+          response.end(buffered ? outcome.body ?? Buffer.alloc(0) : undefined);
+        } else if (receipt?.state === "UNKNOWN" && !response.headersSent && outcome.kind === "retryable_failure"
+          && lostResponse && !(status >= 400) && outcome.policy?.acceptance !== "rejected") {
+          endUnknownMemoryRequest(response);
+        } else {
+          internalFailure(response, { code: outcome.policy?.acceptance === "rejected"
             ? "INTERNAL_MEMORY_UPSTREAM_REJECTED" : "INTERNAL_MEMORY_UPSTREAM_UNRESOLVED",
-          statusCode: outcome.httpStatus >= 400 ? outcome.httpStatus : 502 });
+            statusCode: status >= 400 ? status : 502 });
         }
       }
       if (outcome.kind === "completed") { counters.completed += 1; counters.actualCompletions += 1; }
@@ -2137,15 +2372,16 @@ export function createCodexModelStreamProxy(options = {}) {
     const finishTerminalFailure = (notice, eventType, details = {}, headers = {}) => {
       stopResponseKeepalive();
       observation?.ended("failed");
-      const omitNotice = QUIET_HTTP_REJECTION_STATUSES.has(details.quietHttpRejectionStatus);
-      const hardFailure = evaluateStopOrReconciliationBoundary({ requiresRealCompaction:
-        identity.requestKind === "compaction" || requestState.compactionObserved || details.hardFailure }).terminalPresentation === "non_success";
+      const omitNotice = details.noticeAlreadyDelivered === true || QUIET_HTTP_REJECTION_STATUSES.has(details.quietHttpRejectionStatus);
+      const compactionFailure = identity.requestKind === "compaction" || requestState.compactionObserved;
+      const hardFailure = evaluateStopOrReconciliationBoundary({
+        requiresRealCompaction: compactionFailure || details.hardFailure }).terminalPresentation === "non_success";
       const canCountEmptyIdle = !hardFailure && identity.requestKind === "turn" && Boolean(key)
         && !["safety_policy", "safety", "local_state"].includes(details.category);
       const emptyIdleCount = canCountEmptyIdle && !hasBusinessProgress(identity) ? recordEmptyIdleTurn(identity) : 0;
       const repeatedEmptyIdle = emptyIdleCount >= 3;
       const baseCode = repeatedEmptyIdle ? "proxy_repeated_empty_idle" : details.code ?? details.reason ?? "proxy_request_failed";
-      const code = hardFailure && !/compaction/iu.test(baseCode)
+      const code = compactionFailure && !/compaction/iu.test(baseCode)
         ? `proxy_compaction_${baseCode}` : baseCode;
       const message = !omitNotice && repeatedEmptyIdle && details.code !== code && details.reason !== code
         ? `${notice}\n连续三个回合没有模型文本或已完成的工具工作，本回合已停止自动继续。` : notice;
@@ -2153,8 +2389,13 @@ export function createCodexModelStreamProxy(options = {}) {
       if (key && !details.localRejection) waitTerminals.set(key, { notice: omitNotice ? undefined : message, reason: code,
         category: details.category, acceptance: details.acceptance, credentialIdentity, hardFailure, updatedAt: Date.now(),
         ...(omitNotice ? { quietHttpRejectionStatus: details.quietHttpRejectionStatus } : {}) });
+      const reportedTools = requestState.publishedNotice;
+      const rememberNotice = !hardFailure && !omitNotice && eventType === "request_acceptance_unresolved"
+        && reportedTools && requestState.presentation?.toolNotice;
+      const onNotice = rememberNotice ? noticeItem => response.once("finish",
+        () => rememberNotice({ ...reportedTools, noticeItem })) : undefined;
       response.end(hardFailure ? requestState.recovery.fail(code, message)
-        : requestState.recovery.finish(message, requestState.terminalFailureEvent, { omitNotice }));
+        : requestState.recovery.finish(message, requestState.terminalFailureEvent, { omitNotice, onNotice }));
       if (hardFailure) counters.failed += 1;
       else {
         counters.syntheticCompletions += 1;
@@ -2472,6 +2713,7 @@ export function createCodexModelStreamProxy(options = {}) {
           return;
         }
         finishTerminalFailure(notice, "request_acceptance_unresolved", {
+          noticeAlreadyDelivered: operationLedger.hasPresentedToolNotice(key, inspected.payload),
           code, reason: protectedOperation.reason, acceptance: protectedOperation.acceptance, category: "acceptance_unknown",
         });
         return;
@@ -2642,6 +2884,9 @@ export function createCodexModelStreamProxy(options = {}) {
         && Boolean(key) && ordinaryGeneratingRequest;
       const stageLocalHttpTools = managedRecovery && Boolean(key) && ordinaryGeneratingRequest && !prior?.replayUnsafe
         && !requestEffectsPossible && !prepared.sourceBased && hasOnlyLocalHttpTools(inspected.payload);
+      const httpHandoffDeclarations = managedRecovery && key && ordinaryGeneratingRequest && !prior?.replayUnsafe
+        && !requestEffectsPossible && operationLedger && typeof options.onOperationStateChange === "function"
+        ? httpToolHandoffDeclarations(inspected.payload) : null;
       const fullCapacityPayload = ordinaryGeneratingRequest && inspected.payload?.previous_response_id == null
         && !requestEffectsPossible ? inspected.payload : null;
       const capacityBlocked = !prepared.sourceBased && fullCapacityPayload && await websocketCapacity.blocked(identity.threadId, fullCapacityPayload,
@@ -2654,7 +2899,8 @@ export function createCodexModelStreamProxy(options = {}) {
         if (key) await operationLedger?.prepareSource(key, inspected.payload, attemptKey({ ...identity, requestKind: "turn" }));
         if (retriedStagedLocalTool && (requestState.cancelled || response.destroyed || response.writableEnded)) return;
         flushRecoveryPending();
-        if (key) operationLedger?.begin(key, inspected.payload);
+        requestState.publishedNotice = null;
+        if (key) requestState.presentation = operationLedger?.begin(key, inspected.payload);
         const compactionTicket = key
           ? operationLedger?.captureCompaction(attemptKey({ ...identity, requestKind: "turn" }), key, inspected.payload) : null;
         let compactionTerminal = null;
@@ -2683,7 +2929,7 @@ export function createCodexModelStreamProxy(options = {}) {
         recordUpstreamAttemptStarted(serverAttempt, attemptNumber, transport);
         outcome = await executeTurnAttempt({
         beforeUpstreamRequest: flushRecoveryPending,
-        onToolDone: item => { if (key) operationLedger?.recordTool(key, item); },
+        onToolDone: item => key ? operationLedger?.recordTool(key, item) : undefined,
         requestBody,
         requestEffectsPossible,
         downstream: response,
@@ -2719,6 +2965,7 @@ export function createCodexModelStreamProxy(options = {}) {
         deferEmptyResponseStart: managedRecovery && !requestEffectsPossible && inspected.payload?.generate !== false,
         coordinatedCapacityRetry,
         stageLocalHttpTools: stageLocalHttpTools && !upstreamClient,
+        httpHandoffDeclarations: upstreamClient ? null : httpHandoffDeclarations,
         observation,
         nativeAttempt: attemptNumber,
         upstreamClient,
@@ -2730,6 +2977,58 @@ export function createCodexModelStreamProxy(options = {}) {
         }
         if (!compactionRequest && !outcome.sawCompaction) chainWaitState = mergeRequestWaitState(chainWaitState, outcome);
         recordUpstreamAttemptFinished(outcome, { serverAttempt, nativeAttempt: attemptNumber, transport });
+        const handoff = outcome.httpToolHandoff;
+        const canSendHandoff = handoff && !draining && !requestState.cancelled && !response.destroyed && !response.writableEnded;
+        if (key && operationLedger && (canSendHandoff || outcome.httpToolRecordFailed)) {
+          const { requiresReconciliation } = evaluateStopOrReconciliationBoundary({
+            executableToolDelivered: outcome.deliveredExecutableToolDone, unresolvedSubmission: outcome.httpToolRecordFailed });
+          let failureCode;
+          if (canSendHandoff) {
+            const { items, responseId } = handoff;
+            try {
+              operationLedger.settle(key, { kind: "failed", requiresReconciliation,
+                policy: { ...outcome.policy, acceptance: "accepted", retryable: false },
+                ...(handoff.textOnly ? { clientContinuationItems: items.map(item => item.type === "reasoning"
+                  ? deliveredClientContinuationItem(item) : item) } : { toolHandoff: { items, responseId } }) });
+            } catch (error) { failureCode = error?.code ?? "MODEL_OPERATION_HTTP_HANDOFF_FAILED"; }
+            if (!failureCode && (draining || requestState.cancelled || response.destroyed || response.writableEnded)) {
+              failureCode = "MODEL_OPERATION_HTTP_HANDOFF_CANCELLED";
+            }
+            if (!failureCode) {
+              stopResponseKeepalive();
+              attempts.delete(key);
+              recordBusinessProgress(identity);
+              observation?.ended("failed");
+              counters.failed += 1;
+              recoveryState({ phase: "failed", reason: outcome.reason, acceptance: "accepted",
+                willRetry: false, canContinueHttp: false, toolHandoff: true });
+              emit({ type: handoff.textOnly ? "http_text_handoff" : "http_tool_handoff", reason: outcome.reason, transport: "http", requiresReconciliation,
+                items: items.length, replayed: false });
+              if (handoff.textOnly) {
+                response.end(sseFrame({ type: "response.failed", sequence_number: handoff.terminalSequence,
+                  response: { id: responseId, status: "failed", output: [],
+                    error: { type: "server_error", code: "server_error", message: "Continue from delivered text." } } }));
+                return;
+              }
+              response.end(sseFrame({ type: "response.completed", sequence_number: handoff.terminalSequence,
+                proxy_local_tool_handoff: true, response: { id: responseId, status: "completed", output: items } }));
+              return;
+            }
+          } else failureCode = outcome.reason;
+          const preserve = () => operationLedger.settle(key, { kind: "failed", acceptance: true, requiresReconciliation,
+            policy: { acceptance: "accepted", reasonCode: failureCode } });
+          pendingRecoverySettlements.set(key, preserve);
+          try { preserve(); pendingRecoverySettlements.delete(key); }
+          catch (error) { emit({ type: "recovery_state_persistence_failed", ...recoveryPersistenceDiagnostics(error) }); }
+          if (!requestState.cancelled && !response.destroyed && !response.writableEnded) {
+            recoveryState({ phase: "failed", reason: failureCode, category: "local_state", acceptance: "accepted",
+              willRetry: false, canContinueHttp: false });
+            finishTerminalFailure("工具交接未能安全保存，已停止自动接续，请核对已收到的工具结果。",
+              "http_tool_handoff_blocked", { code: failureCode, category: "local_state", acceptance: "accepted", hardFailure: true },
+              outcome.upstreamHeaders);
+          }
+          return;
+        }
         const replayWithoutOutput = !outcome.deliveredExecutableToolDone && !outcome.sawHostedTool
           && !outcome.sawNonLocalSideEffect && !outcome.visibleOutputWritten && !outcome.deliveredCompactionOutput;
         const transportOperation = upstreamClient ? incrementalTransport?.getOperation?.(requestId) : null;
@@ -2982,6 +3281,8 @@ export function createCodexModelStreamProxy(options = {}) {
           category: policy.category, willRetry: false, canContinueHttp: false });
         finishTerminalFailure(notice, unresolved ? "request_acceptance_unresolved" : "model_terminal_failure", {
           category: policy.category, code: policy.reasonCode, reason: outcome.reason, acceptance: policy.acceptance,
+          hardFailure: outcome.handoffToolPublished && !(unresolved && outcome.sawNonLocalSideEffect
+            && requestState.publishedNotice && !outcome.failure && !outcome.sawCompaction),
            ...(quietHttpRejectionStatus ? { quietHttpRejectionStatus } : {}),
         }, outcome.upstreamHeaders);
         return;
@@ -3194,7 +3495,15 @@ export function createCodexModelStreamProxy(options = {}) {
         recoveryState({ phase: "failed", reason: error.code, acceptance, category: "local_state",
           willRetry: false, canContinueHttp: false });
         finishTerminalFailure(notice, "operation_state_terminal_failure", { code: error.code,
-          category: "local_state", acceptance });
+          category: "local_state", acceptance, hardFailure: requestState.httpHandoffToolPublished });
+        return;
+      }
+      if (requestState.httpHandoffToolPublished) {
+        if (!response.destroyed && !response.writableEnded) {
+          finishTerminalFailure("已有工具交付记录，本轮未自动重发，请核对结果后继续。",
+            "http_tool_handoff_blocked", { code: "MODEL_OPERATION_HTTP_HANDOFF_FAILED",
+              category: "local_state", acceptance: "accepted", hardFailure: true });
+        }
         return;
       }
       if (error instanceof RequestInspectionError || error.localRequestFailure) {
@@ -3477,7 +3786,8 @@ export function createCodexModelStreamProxy(options = {}) {
         const recordSafetyNoticePresentation = operationLedger?.begin(key, payload, replayNoticeScope);
         const compactionTicket = operationLedger?.captureCompaction(attemptKey({ ...identity, requestKind: "turn" }), key, payload);
         nativeActive.set(operationId, { threadId: identity.threadId, turnId: identity.turnId });
-        return { key, lease, operationId, compactionTicket, recordSafetyNoticePresentation };
+        return { key, lease, operationId, compactionTicket, recordSafetyNoticePresentation,
+          durableToolReceipts: typeof options.onOperationStateChange === "function" };
         } catch (error) {
           if (!admissionLease) lease.release();
           if (nativeRequestValidation && error && typeof error === "object") {
@@ -3497,7 +3807,7 @@ export function createCodexModelStreamProxy(options = {}) {
         return false;
       },
       onRequestEnd: ({ context, kind, error, event, deliveredExecutableToolDone, progressObserved, requestStarted, httpOutcome,
-        requiresReconciliation, reconciliationAcceptance, clientContinuationItems, clientContinuationInput }) => {
+        requiresReconciliation, reconciliationAcceptance, clientContinuationItems, clientContinuationInput, toolHandoff }) => {
         if (!context) return;
         try {
         if (!context.key && !context.internalMemory) return;
@@ -3509,7 +3819,7 @@ export function createCodexModelStreamProxy(options = {}) {
           ...(context.internalMemory ? { requestAccepted: error?.requestAccepted } : {}),
           progressObserved, toolDelivered: deliveredExecutableToolDone, wsCloseCode: error?.closeCode,
         });
-        if (context.internalMemory) internalMemory.settle(context.internalMemory, { kind, policy,
+        if (context.internalMemory) return internalMemory.settle(context.internalMemory, { kind, policy,
           progressObserved: Boolean(progressObserved || httpOutcome?.progressObserved),
           requestStarted,
           deliveredExecutableToolDone: Boolean(deliveredExecutableToolDone || httpOutcome?.deliveredExecutableToolDone),
@@ -3524,7 +3834,7 @@ export function createCodexModelStreamProxy(options = {}) {
            const outcome = { kind: kind === "interrupted" && !retainUnresolved ? "completed" : kind,
             policy: retainUnresolved ? { ...policy, acceptance: reconciliationAcceptance, retryable: false } : policy,
             requiresReconciliation: retainUnresolved, deliveredExecutableToolDone, responseId: event?.response?.id,
-            clientContinuationItems, clientContinuationInput };
+            clientContinuationItems, clientContinuationInput, toolHandoff };
           if (context.compactionTicket) {
             if (operationLedger?.settleCompaction(context.compactionTicket, context.key, outcome, event)) {
               nativeEvent({ type: "compaction_continuity_recorded", operationId: context.operationId });

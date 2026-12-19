@@ -4,6 +4,7 @@ import { collectBodySource, createSourceRequestBodyOwner } from "./request-body-
 import { createRequestBodyOwner } from "./request-body-buffer.mjs";
 import { prepareLocalNoticeHttpBody } from "./local-notice-normalization.mjs";
 import { createSourceInputProof } from "./source-input-proof.mjs";
+import { requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 
 const COLLECTION_WORKSPACE_BYTES = 2 * 1024 * 1024;
 const SOURCE_WORKSPACE_BYTES = 8 * 1024 * 1024;
@@ -68,6 +69,38 @@ async function collectRequestSource(request, options) {
   try { return await collectBodySource(input, options); }
   catch (error) { if (!request.destroyed) request.resume(); throw error; }
   finally { request.unpipe(input); request.off("error", onError); request.off("aborted", onAborted); }
+}
+
+function localToolDescriptor(document, proof) {
+  if (!proof.length || proof.externalEffects || document.getNode(["conversation"]) || document.getNode(["prompt"])) return null;
+  let budget = 1024;
+  const compact = (location, nested = false) => {
+    const node = document.getNode(location);
+    if (!node) return undefined;
+    if (node.type !== "array" || node.count > budget) return null;
+    budget -= node.count;
+    const projected = [];
+    for (let index = 0; index < node.count; index++) {
+      const tool = document.getNode([...location, index]);
+      if (tool?.type !== "object") return null;
+      const name = document.smallField(tool, "name", 256);
+      const type = document.smallField(tool, "type", 96);
+      if (typeof name !== "string" || !name) return null;
+      if (!nested && type === "namespace") projected.push({ type, name, tools: compact([...location, index, "tools"], true) });
+      else if (type === "function" || type === "custom") projected.push({ type, name });
+      else return null;
+    }
+    return projected;
+  };
+  const input = [{}];
+  if (proof.toolIndex !== undefined) {
+    const extra = document.getNode(["input", proof.toolIndex]);
+    input.push({ type: "additional_tools", role: document.smallField(extra, "role"), tools: compact(["input", proof.toolIndex, "tools"]) });
+  }
+  const tools = compact(["tools"]);
+  const choice = document.getNode(["tool_choice"]);
+  return { store: document.getNode(["store"])?.type === "false" ? false : undefined, tools,
+    tool_choice: choice && choice.end - choice.start <= 1024 ? document.getSmall(choice) : choice ? "unsupported" : undefined, input };
 }
 
 function controlPayload(document, inspected) {
@@ -172,8 +205,10 @@ export async function prepareRequestBodySource(request, { lease, inspector, cont
     const inspected = await inspectSource();
     const payload = controlPayload(document, inspected);
     const proof = await createSourceInputProof({ model: inspected.model, previousResponseId: payload.previous_response_id,
+      externalEffects: requestMayRunExternalEffects(payload, { sourceDocument: document }),
       inputIsIncremental: document.getNode(["previous_response_id"])?.type === "string",
       records: options => document.inputRecords(options), compactionHash: await document.compactionHash(), signal });
+    proof.localDescriptor = localToolDescriptor(document, proof);
     proof.register(payload);
     inspected.payload = payload;
     inspected.sourceDocument = document;

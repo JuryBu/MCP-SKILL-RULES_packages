@@ -6,6 +6,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { renameReplaceSync } from "./atomic-file.mjs";
+import { createBoundedJsonlWriter } from "./bounded-jsonl-log.mjs";
 import { windowsPowerShellEnvironment } from "./windows-powershell-environment.mjs";
 import { createManagedEventObserver } from "./inner-managed-events.mjs";
 import { createProxyServiceCodeRuntime } from "./proxy-service-code-runtime.mjs";
@@ -147,10 +148,113 @@ function readJsonObject(filePath, fsImpl = fs) {
   }
 }
 
+const PROXY_LOG_MAX_BYTES = 4 * 1024 * 1024;
+const PROXY_LOG_UNAVAILABLE_CODES = new Set([
+  "EACCES", "EBUSY", "EDQUOT", "EIO", "EMFILE", "ENAMETOOLONG", "ENFILE", "ENOENT", "ENOTDIR", "EPERM", "EROFS",
+  "INSTANCE_LOCK_LOST", "PROXY_LOG_ARCHIVE_PATH_UNAVAILABLE", "PROXY_LOG_NOT_PLAIN_FILE",
+]);
+
+function proxyLogSize(filePath, fsImpl) {
+  try {
+    const stat = fsImpl.lstatSync(filePath);
+    if (!stat.isFile()) throw operationError("PROXY_LOG_NOT_PLAIN_FILE", "Proxy log is not a regular file");
+    return stat.size;
+  } catch (error) {
+    if (error?.code === "ENOENT") return 0;
+    throw error;
+  }
+}
+
+function archiveProxyLog(filePath, fsImpl, now) {
+  if (!proxyLogSize(filePath, fsImpl)) return;
+  const stamp = new Date(now()).toISOString().replace(/[:.]/g, "-");
+  const prefix = path.toNamespacedPath(path.join(path.dirname(filePath), `proxy-log-archive-${stamp}-`));
+  let archive;
+  try {
+    archive = fsImpl.mkdtempSync(prefix);
+    renameReplaceSync(filePath, path.join(archive, path.basename(filePath)), {
+      renameSync: (source, destination) => fsImpl.renameSync(source, destination),
+      maximumAttempts: 2,
+    });
+  } catch (error) {
+    if (archive) {
+      try { fsImpl.rmdirSync(archive); } catch {}
+    }
+    if (error?.code === "ENOENT") {
+      throw Object.assign(new Error("Proxy log archive path is unavailable", { cause: error }),
+        { code: "PROXY_LOG_ARCHIVE_PATH_UNAVAILABLE" });
+    }
+    throw error;
+  }
+}
+
+export function createProxyLogWriter({ filePath, fsImpl = fs, now = () => new Date(), maxBytes = PROXY_LOG_MAX_BYTES }) {
+  const resolved = path.resolve(filePath);
+  const writer = createBoundedJsonlWriter({
+    filePath: resolved, now, maxBytes, maxFiles: 1,
+    fsImpl: {
+      mkdirSync: (...args) => fsImpl.mkdirSync(...args),
+      statSync: (...args) => fsImpl.statSync(...args),
+      appendFileSync: (...args) => fsImpl.appendFileSync(...args),
+      rmSync: target => archiveProxyLog(target, fsImpl, now),
+    },
+  });
+  let checkTail = true;
+  return {
+    append(value) {
+      try {
+        if (checkTail) {
+          const size = proxyLogSize(resolved, fsImpl);
+          if (size && size <= maxBytes) {
+            const descriptor = fsImpl.openSync(resolved, "r");
+            const tail = Buffer.alloc(1);
+            let hasLineEnding;
+            try { hasLineEnding = fsImpl.readSync(descriptor, tail, 0, 1, size - 1) === 1 && tail[0] === 0x0a; }
+            finally { fsImpl.closeSync(descriptor); }
+            if (!hasLineEnding) archiveProxyLog(resolved, fsImpl, now);
+          }
+        }
+        writer.append(value);
+        checkTail = false;
+      } catch (error) {
+        checkTail = true;
+        throw error;
+      }
+    },
+  };
+}
+
 function appendJsonLine(filePath, value, fsImpl = fs) {
-  if (!filePath) return;
-  fsImpl.mkdirSync(path.dirname(filePath), { recursive: true });
-  fsImpl.appendFileSync(filePath, `${JSON.stringify(value)}\n`, "utf8");
+  if (filePath) createProxyLogWriter({ filePath, fsImpl }).append(value);
+}
+
+function bindServiceLog(state) {
+  const { options, lock, fsImpl, now } = state;
+  const writer = options.logPath ? createProxyLogWriter({ filePath: options.logPath, fsImpl, now }) : null;
+  let pendingFailure = null;
+  let reportScheduled = false;
+  return (_filePath, value) => {
+    if (!writer) return;
+    try {
+      if (!lock.isOwner()) throw operationError("INSTANCE_LOCK_LOST", "Proxy log writer no longer owns the instance lock");
+      writer.append(value);
+      pendingFailure = null;
+    } catch (error) {
+      if (!PROXY_LOG_UNAVAILABLE_CODES.has(error?.code)) {
+        pendingFailure = null;
+        throw error;
+      }
+      pendingFailure = error;
+      if (reportScheduled) return;
+      reportScheduled = true;
+      queueMicrotask(() => {
+        reportScheduled = false;
+        const failure = pendingFailure;
+        pendingFailure = null;
+        if (failure) state.dispatch("recordDiagnosticStorageFailure", failure, "diagnostic_log");
+      });
+    }
+  };
 }
 
 function processAlive(pid) {
@@ -918,6 +1022,7 @@ export async function runCodexAppServerProxyService(options = {}) {
   const diagnosticStorageFailures = new Set();
   const serviceRuntimeState = { options, fsImpl, now, pid, lock, diagnosticStorageFailures, bundleRefreshState,
     controlToken, createdChildPids, excludedUpstreamPorts, startupDeadlineAt, diagnosticStorageWarningAt: 0, dependencies: {} };
+  serviceRuntimeState.dependencies.appendJsonLine = bindServiceLog(serviceRuntimeState);
   Object.defineProperties(serviceRuntimeState, {
     currentExecutableRevision: { get: () => currentExecutableRevision, set: value => { currentExecutableRevision = value; } },
     currentExecutable: { get: () => currentExecutable, set: value => { currentExecutable = value; } },
