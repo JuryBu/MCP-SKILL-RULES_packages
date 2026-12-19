@@ -103,8 +103,11 @@ import {
   PageGeneratingBusyError,
   partitionUploadFilesByType,
   PlatformTaskLimitError,
+  PROMPT_EDITOR_EXCLUDE_SELECTOR,
+  PROMPT_EDITOR_TIER_SELECTORS,
   resolveRequestedGeminiModel,
   selectFileUploadPlan,
+  selectPreferredPromptEditor,
   SlotPausedError,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   verifyLexicalMcpMentionEntity,
@@ -7679,4 +7682,441 @@ test('Island 2026 通用共享信息提示（要允许 Gemini 共享信息来完
   });
   assert.equal(thirdPartyTitleCls.canAutoApprove, false);
   assert.equal(thirdPartyTitleCls.reason, 'title_or_container_not_superswarm_mcp');
+});
+
+test('Canvas 三节点排序与主输入框严格分档定位正反例（排除代码编辑器/Canvas 正文/侧边栏）', async () => {
+  // 1) 静态结构红线：每一档均为无逗号单选择器，全部带 Canvas/代码编辑器/侧边栏排除，Island prompt-input 与 Angular rich-textarea 分列前二
+  assert.ok(Array.isArray(PROMPT_EDITOR_TIER_SELECTORS) && PROMPT_EDITOR_TIER_SELECTORS.length >= 8);
+  assert.ok(PROMPT_EDITOR_TIER_SELECTORS[0].includes('[data-test-id="prompt-input"]'));
+  assert.ok(PROMPT_EDITOR_TIER_SELECTORS[1].includes('rich-textarea div[contenteditable="true"]'));
+  for (const sel of PROMPT_EDITOR_TIER_SELECTORS) {
+    assert.equal(sel.includes(','), false, `分档选择器严禁含逗号拼接防止 .first() 按 DOM 顺序误抓: ${sel}`);
+    assert.ok(sel.includes(PROMPT_EDITOR_EXCLUDE_SELECTOR), `缺少统一排除子句: ${sel}`);
+    assert.ok(sel.includes('canvas'), `缺少 Canvas 排除: ${sel}`);
+    assert.ok(sel.includes('代码编辑器'), `缺少中文代码编辑器排除: ${sel}`);
+    assert.ok(sel.includes('code editor'), `缺少英文 Code editor 排除: ${sel}`);
+    assert.ok(sel.includes('bard-sidenav'), `缺少侧边栏排除: ${sel}`);
+  }
+
+  // 2) 正例：精确复现 gemini-3 task_e69cd4b3 真实 DOM 排序（domOrder=0 代码编辑器, domOrder=1 Canvas 编辑器, domOrder=2 prompt-input）
+  const realThreeNodes = [
+    {
+      domOrder: 0,
+      tag: 'textarea',
+      visible: true,
+      role: null,
+      ariaLabel: '代码编辑器',
+      dataTestId: null,
+      contenteditable: null,
+      inForm: false,
+      inInputContainer: false,
+      inRichTextarea: false,
+      inSidenav: false,
+      inCanvasPanel: false,
+    },
+    {
+      domOrder: 1,
+      tag: 'div',
+      visible: true,
+      role: 'textbox',
+      ariaLabel: 'Canvas 编辑器',
+      dataTestId: null,
+      contenteditable: 'true',
+      inForm: false,
+      inInputContainer: false,
+      inRichTextarea: false,
+      inSidenav: false,
+      inCanvasPanel: false,
+    },
+    {
+      domOrder: 2,
+      tag: 'div',
+      visible: true,
+      role: 'textbox',
+      ariaLabel: '接着提问',
+      dataTestId: 'prompt-input',
+      contenteditable: 'true',
+      inForm: true,
+      inInputContainer: false,
+      inRichTextarea: false,
+      inSidenav: false,
+      inCanvasPanel: false,
+    },
+  ];
+  const pickedIsland = selectPreferredPromptEditor(realThreeNodes);
+  assert.ok(pickedIsland);
+  assert.equal(pickedIsland.domOrder, 2);
+  assert.equal(pickedIsland.dataTestId, 'prompt-input');
+
+  // 3) 正例：即便去掉 data-test-id="prompt-input"，第 3 档 form 内 textbox 与排除规则仍必须选中 domOrder=2 而非 Canvas 编辑器
+  const withoutTestId = realThreeNodes.map((n) => (n.domOrder === 2 ? { ...n, dataTestId: null } : n));
+  const pickedFormFallback = selectPreferredPromptEditor(withoutTestId);
+  assert.ok(pickedFormFallback);
+  assert.equal(pickedFormFallback.domOrder, 2);
+
+  // 4) 正例：老 Angular rich-textarea 与 DOM 前置 Canvas/代码编辑器并存时必选 rich-textarea
+  const angularWithCanvas = [
+    { ...realThreeNodes[0], ariaLabel: 'Code Editor' },
+    { ...realThreeNodes[1], ariaLabel: 'Canvas Editor' },
+    {
+      domOrder: 2,
+      tag: 'div',
+      visible: true,
+      role: 'textbox',
+      ariaLabel: '在这里输入提示',
+      dataTestId: null,
+      contenteditable: 'true',
+      inRichTextarea: true,
+      inInputContainer: true,
+    },
+  ];
+  const pickedAngular = selectPreferredPromptEditor(angularWithCanvas);
+  assert.ok(pickedAngular);
+  assert.equal(pickedAngular.domOrder, 2);
+  assert.equal(pickedAngular.inRichTextarea, true);
+
+  // 5) 必红反例：页面仅有代码编辑器 / Canvas 正文 / 繁体代碼編輯器 / Canvas 子面板 / 侧边栏文本框时必须返回 null（绝不误写入 Canvas）
+  const onlyNonComposerNodes = [
+    realThreeNodes[0],
+    realThreeNodes[1],
+    { tag: 'textarea', visible: true, ariaLabel: '代碼編輯器' },
+    { tag: 'textarea', visible: true, ariaLabel: 'Python Code Editor' },
+    { tag: 'div', visible: true, role: 'textbox', contenteditable: 'true', ariaLabel: '编辑文档', inCanvasPanel: true },
+    {
+      tag: 'div',
+      visible: true,
+      role: 'textbox',
+      contenteditable: 'true',
+      ariaLabel: '正文',
+      ancestorAriaLabels: ['Canvas 面板'],
+    },
+    { tag: 'div', visible: true, role: 'textbox', contenteditable: 'true', ariaLabel: '搜索对话', inSidenav: true },
+  ];
+  assert.equal(selectPreferredPromptEditor(onlyNonComposerNodes), null);
+
+  // 6) PlaywrightGeminiAdapter._locatePromptEditor 真实分档优先级验证：
+  //    低档 textarea 与高档 prompt-input 同时可见时，必须先命中第 1 档 prompt-input 并立即返回，不走低档
+  const adapter = new GeminiDriver({ config: {}, chromePool: {} })._getAdapter();
+  const queriedSelectors = [];
+  const promptInputSel = `${PROMPT_EDITOR_TIER_SELECTORS[0]}:visible`;
+  const lowTierTextareaSel = `${PROMPT_EDITOR_TIER_SELECTORS[PROMPT_EDITOR_TIER_SELECTORS.length - 1]}:visible`;
+  const mockPage = {
+    locator(sel) {
+      queriedSelectors.push(sel);
+      return {
+        first() {
+          return {
+            __sel: sel,
+            async isVisible() {
+              return sel === promptInputSel || sel === lowTierTextareaSel;
+            },
+          };
+        },
+      };
+    },
+    async waitForTimeout() {},
+  };
+  const located = await adapter._locatePromptEditor(mockPage, { timeoutMs: 200 });
+  assert.ok(located);
+  assert.equal(located.__sel, promptInputSel);
+  assert.deepEqual(queriedSelectors, [promptInputSel], '第 1 档命中后应立即返回，绝不继续扫低档');
+});
+
+test('发送按钮前置预检在 beforeClickSend 前阻断双路径并兼容轻量 mock 适配器（永不触发 POST_PERMIT_ERROR 冻槽）', async () => {
+  // 1) PlaywrightGeminiAdapter.ensureSendButtonReady：先清遮罩、对可见但 disabled 按钮放行、无按钮抛预发送错
+  const realAdapter = new GeminiDriver({ config: {}, chromePool: {} })._getAdapter();
+  let dismissCalls = 0;
+  let locateTimeoutSeen = null;
+  realAdapter._dismissBlockingOverlayBackdrop = async () => {
+    dismissCalls += 1;
+  };
+  realAdapter._locateSendButton = async (_page, opts) => {
+    locateTimeoutSeen = opts?.timeoutMs;
+    // 模拟附件上传中可见但尚未 enabled 的发送按钮：预检只核可见，应放行
+    return {
+      isVisible: async () => true,
+      isEnabled: async () => false,
+    };
+  };
+  assert.equal(await realAdapter.ensureSendButtonReady({}, { timeoutMs: 3500 }), true);
+  assert.equal(dismissCalls, 1);
+  assert.equal(locateTimeoutSeen, 3500);
+
+  realAdapter._locateSendButton = async () => null;
+  await assert.rejects(
+    () => realAdapter.ensureSendButtonReady({}, { timeoutMs: 50 }),
+    /发送前预检失败：未在输入区找到可见的发送按钮/,
+  );
+
+  // 2) executeDispatch 路径：ensureSendButtonReady 抛错时必须阻断在 beforeClickSend 之前（0 次 permit、0 次 clickSend、自动关页）
+  let closedPages = 0;
+  let beforeClickSendCalls = 0;
+  let clickSendCalls = 0;
+  const fakeChromePool = {
+    async ensureSlotBrowser(slotId) {
+      return { slotId, cdpPort: 19239, browser: {} };
+    },
+    pauseSlot() {},
+  };
+  const driverPrecheckFail = new GeminiDriver({
+    chromePool: fakeChromePool,
+    config: { geminiBaseUrl: 'https://gemini.google.com/app' },
+    pageAdapter: {
+      async openPage() {
+        return { page: { url: () => 'https://gemini.google.com/app/chat-precheck', isClosed: () => false }, browser: {} };
+      },
+      async closePage() {
+        closedPages += 1;
+      },
+      async inspectPage() {
+        return { url: 'https://gemini.google.com/app/chat-precheck', title: 'Gemini', bodyText: '', hasComposer: true };
+      },
+      async fillPrompt() {
+        return { attempted: false, reattached: false, reason: 'not_needed' };
+      },
+      async ensureSendButtonReady() {
+        throw new Error('发送前预检失败：未在输入区找到可见的发送按钮');
+      },
+      async clickSend() {
+        clickSendCalls += 1;
+        return { chatUrl: 'https://gemini.google.com/app/chat-precheck' };
+      },
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      driverPrecheckFail.executeDispatch({
+        taskId: 'task_precheck_block_dispatch',
+        slotId: 'gemini-3',
+        leaseGeneration: 1,
+        messageSeq: 4,
+        actionKind: ACTION_KINDS.FOLLOW_UP,
+        chatUrl: 'https://gemini.google.com/app/chat-precheck',
+        prompt: '继续完成任务',
+        beforeClickSend: async () => {
+          beforeClickSendCalls += 1;
+          return { permitGranted: true };
+        },
+      }),
+    /发送前预检失败/,
+  );
+  assert.equal(beforeClickSendCalls, 0, '预检失败时严禁调用 beforeClickSend 申请不可逆发送许可');
+  assert.equal(clickSendCalls, 0, '预检失败时严禁调用 clickSend');
+  assert.equal(closedPages, 1, 'executeDispatch 预检失败后必须安全关闭临时页');
+  assert.equal(driverPrecheckFail.activePages.size, 0);
+
+  // 3) sendSteerOnActivePage 路径：同样在 beforeClickSend 前阻断，且保留活跃页不被误删
+  let steerBeforeCalls = 0;
+  let steerClickCalls = 0;
+  driverPrecheckFail.activePages.set('task_steer_precheck', {
+    slotId: 'gemini-3',
+    cdpPort: 19239,
+    chatUrl: 'https://gemini.google.com/app/chat-steer',
+    page: { url: () => 'https://gemini.google.com/app/chat-steer', isClosed: () => false },
+    browser: {},
+  });
+  await assert.rejects(
+    () =>
+      driverPrecheckFail.sendSteerOnActivePage({
+        taskId: 'task_steer_precheck',
+        messageSeq: 2,
+        prompt: '续聊测试',
+        beforeClickSend: async () => {
+          steerBeforeCalls += 1;
+          return { permitGranted: true };
+        },
+      }),
+    /发送前预检失败/,
+  );
+  assert.equal(steerBeforeCalls, 0, 'sendSteerOnActivePage 预检失败时严禁调用 beforeClickSend');
+  assert.equal(steerClickCalls, 0);
+  assert.equal(driverPrecheckFail.activePages.has('task_steer_precheck'), true);
+
+  // 4) 向后兼容：仅 mock fillPrompt + clickSend 的轻量测试适配器（无 ensureSendButtonReady / _locateSendButton）仍正常通过双路径
+  let compatPermitCalls = 0;
+  let compatClickCalls = 0;
+  const driverCompat = new GeminiDriver({
+    chromePool: fakeChromePool,
+    config: { geminiBaseUrl: 'https://gemini.google.com/app' },
+    pageAdapter: {
+      async openPage() {
+        let closed = false;
+        return {
+          page: {
+            url: () => 'https://gemini.google.com/app/chat-compat',
+            isClosed: () => closed,
+            close: async () => {
+              closed = true;
+            },
+          },
+          browser: {},
+        };
+      },
+      async closePage() {},
+      async inspectPage() {
+        return { url: 'https://gemini.google.com/app/chat-compat', title: 'Gemini', bodyText: '', hasComposer: true };
+      },
+      async fillPrompt() {},
+      async clickSend() {
+        compatClickCalls += 1;
+        return { chatUrl: 'https://gemini.google.com/app/chat-compat' };
+      },
+    },
+  });
+  const compatRes = await driverCompat.executeDispatch({
+    taskId: 'task_compat_mock',
+    slotId: 'gemini-3',
+    leaseGeneration: 1,
+    messageSeq: 1,
+    actionKind: ACTION_KINDS.FOLLOW_UP,
+    chatUrl: 'https://gemini.google.com/app/chat-compat',
+    prompt: '兼容测试',
+    beforeClickSend: async () => {
+      compatPermitCalls += 1;
+      return { permitGranted: true };
+    },
+  });
+  assert.equal(compatRes.sent, true);
+  assert.equal(compatPermitCalls, 1);
+  assert.equal(compatClickCalls, 1);
+  const compatSteer = await driverCompat.sendSteerOnActivePage({
+    taskId: 'task_compat_mock',
+    messageSeq: 2,
+    prompt: '兼容续聊',
+    beforeClickSend: async () => {
+      compatPermitCalls += 1;
+      return { permitGranted: true };
+    },
+  });
+  assert.equal(compatSteer.sent, true);
+  assert.equal(compatPermitCalls, 2);
+  assert.equal(compatClickCalls, 2);
+  await driverCompat.closeAllPages();
+
+  // 5) RunnerEngine 端到端验证：预检失败走普通 DISPATCH_ERROR（dispatch_failed / not_sent），不调 beginSend、不进 reconcile_unknown、不冻锁整槽
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-precheck-engine-'));
+  try {
+    const cfg = {
+      runnerId: 'runner-test-precheck',
+      geminiBaseUrl: 'https://gemini.google.com/app',
+      dataRoot: tmpDir,
+      paths: {
+        dataRoot: tmpDir,
+        profilesRoot: path.join(tmpDir, 'profiles'),
+        attachmentsRoot: path.join(tmpDir, 'attachments'),
+        eventsRoot: path.join(tmpDir, 'events'),
+        eventLogPath: path.join(tmpDir, 'events', 'runner-events.jsonl'),
+        ledgerPath: path.join(tmpDir, 'runner-ledger.json'),
+      },
+      slots: [
+        { slotId: 'gemini-3', cdpPort: 19239, keepWarm: false, profileDir: path.join(tmpDir, 'profiles', 'gemini-3') },
+      ],
+    };
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    let beginSendCalls = 0;
+    let enginePrecheckCalls = 0;
+    const progressReports = [];
+    const jobLauncher = { launch: async () => ({ pid: 1, kill: async () => {} }) };
+    const stubPool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    stubPool.ensureSlotBrowser = async (slotId) => ({ slotId, cdpPort: 19239, browser: {} });
+    const driverForEngine = new GeminiDriver({
+      config: cfg,
+      chromePool: stubPool,
+      pageAdapter: {
+        async openPage() {
+          return { page: { url: () => 'https://gemini.google.com/app/chat-precheck', isClosed: () => false }, browser: {} };
+        },
+        async closePage() {},
+        async inspectPage() {
+          return { url: 'https://gemini.google.com/app/chat-precheck', title: 'Gemini', bodyText: '', hasComposer: true };
+        },
+        async fillPrompt() {
+          return { attempted: false, reattached: false, reason: 'not_needed' };
+        },
+        async ensureSendButtonReady() {
+          enginePrecheckCalls += 1;
+          throw new Error('发送前预检失败：未在输入区找到可见的发送按钮');
+        },
+        async clickSend() {
+          throw new Error('should not clickSend');
+        },
+      },
+    });
+    const engine = new RunnerEngine({
+      config: cfg,
+      ledger,
+      chromePool: stubPool,
+      driver: driverForEngine,
+      eventLogger,
+      memoryGuard: new MemoryGuard({
+        minAvailableMb: 512,
+        criticalAvailableMb: 256,
+        sampleFn: () => ({ total_mb: 16384, available_mb: 8192, used_percent: 50 }),
+      }),
+      gateway: {
+        async beginSend() {
+          beginSendCalls += 1;
+          return { permit_granted: true };
+        },
+        async reportProgress(payload) {
+          progressReports.push(payload);
+          return { ok: true };
+        },
+        async sendHeartbeat() {
+          return { ok: true };
+        },
+      },
+    });
+    engine.sessionGen = 7;
+    engine.earlyCloseVerified = true;
+    // 预置已发送过的 seq=0 账本记录以便 follow_up 通过 chat_url 校验
+    ledger.recordIntent({
+      taskId: 'task_engine_precheck_no_lock',
+      slotId: 'gemini-3',
+      slotFenceGen: 1,
+      leaseGeneration: 1,
+      messageSeq: 0,
+      opId: 'op_init_0',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+    });
+    ledger.markBeginSendPermitted({
+      taskId: 'task_engine_precheck_no_lock',
+      leaseGeneration: 1,
+      messageSeq: 0,
+    });
+    ledger.markPromptSent({
+      taskId: 'task_engine_precheck_no_lock',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      chatUrl: 'https://gemini.google.com/app/chat-precheck',
+    });
+
+    await engine.handleLease({
+      task_id: 'task_engine_precheck_no_lock',
+      slot_id: 'gemini-3',
+      slot_fence_gen: 1,
+      lease_generation: 1,
+      message_seq: 4,
+      op_id: 'steer_precheck_4',
+      action_kind: ACTION_KINDS.FOLLOW_UP,
+      prompt: '继续提交产物',
+      fallback_files: [],
+    });
+
+    assert.equal(enginePrecheckCalls, 1, '引擎主路径必须真实执行 ensureSendButtonReady 预检');
+    assert.equal(beginSendCalls, 0, '引擎收到预检失败时绝不能调用 gateway.beginSend');
+    assert.ok(progressReports.length >= 1, '应通过 reportProgress 上报预发送失败');
+    assert.equal(progressReports[progressReports.length - 1].phase, PROGRESS_PHASES.DISPATCH_FAILED);
+    assert.equal(progressReports[progressReports.length - 1].reasonCode, 'DISPATCH_ERROR');
+    assert.equal(stubPool.getSlot('gemini-3')?.state, SLOT_STATES.READY, '预检失败不得冻锁整槽，必须保持 ready');
+    assert.notEqual(
+      ledger.getTask('task_engine_precheck_no_lock')?.status,
+      'reconcile_unknown',
+      '预检失败不得把账本标为 reconcile_unknown',
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

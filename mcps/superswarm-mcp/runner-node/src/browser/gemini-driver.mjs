@@ -255,6 +255,101 @@ export function findSuperswarmMcpMentionCandidate(
 }
 
 /**
+ * 主对话输入框排除规则与严格分档优先级（单一真源）：
+ * - 彻底排除侧边栏（bard-sidenav / side-navigation-content / nav / aside / .gem-nav-list-item）；
+ * - 彻底排除 Canvas 正文编辑器、代码编辑器及编辑器面板子树（aria-label 含 Canvas / 代码编辑器 / 代碼編輯器 / Code editor，
+ *   以及 [data-test-id*="canvas"] / immersive-editor / code-editor / .monaco-editor / .cm-editor），
+ *   防止 Canvas 打开时 textarea[aria-label="代码编辑器"] 或 div[role="textbox"][aria-label="Canvas 编辑器"]
+ *   因 DOM 排位靠前抢占输入或污染 clickSend 防双投判空。
+ */
+export const PROMPT_EDITOR_NON_COMPOSER_ARIA_PATTERN = /(?:canvas|代码编辑器|代碼編輯器|code\s*editor)/i;
+
+export const PROMPT_EDITOR_EXCLUDE_SELECTOR =
+  ':not(bard-sidenav *):not(side-navigation-content *):not([data-test-id*="sidenav"] *):not(nav *):not(aside *):not(.gem-nav-list-item *)' +
+  ':not([aria-label*="canvas" i]):not([aria-label*="canvas" i] *)' +
+  ':not([aria-label*="代码编辑器"]):not([aria-label*="代码编辑器"] *)' +
+  ':not([aria-label*="代碼編輯器"]):not([aria-label*="代碼編輯器"] *)' +
+  ':not([aria-label*="code editor" i]):not([aria-label*="code editor" i] *)' +
+  ':not([data-test-id*="canvas" i]):not([data-test-id*="canvas" i] *)' +
+  ':not(immersive-editor *):not(code-editor *):not(.monaco-editor *):not(.cm-editor *)';
+
+/**
+ * 严格分档单选择器列表（每一项均为无逗号的单选择器，可直接安全追加 :visible）：
+ * ① Island 2026 专属 prompt-input -> ② 老 Angular rich-textarea -> ③ form / input-container / .input-area-container 内编辑器 -> ④ 非侧栏非 Canvas 兜底。
+ */
+export const PROMPT_EDITOR_TIER_SELECTORS = Object.freeze([
+  `div[contenteditable="true"][data-test-id="prompt-input"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `rich-textarea div[contenteditable="true"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `form div[contenteditable="true"][role="textbox"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `input-container div[contenteditable="true"][role="textbox"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `.input-area-container div[contenteditable="true"][role="textbox"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `form div[contenteditable="true"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `input-container div[contenteditable="true"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `.input-area-container div[contenteditable="true"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `div[contenteditable="true"][role="textbox"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `div[contenteditable="true"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `form textarea[aria-label]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `input-container textarea[aria-label]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `.input-area-container textarea[aria-label]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+  `textarea[aria-label]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+]);
+
+/**
+ * 纯函数分档裁决主对话输入框候选节点（与 PROMPT_EDITOR_TIER_SELECTORS 保持同一严格分档与排除语义）：
+ * 排除不可见、侧边栏内、Canvas/代码编辑器及其面板子树，按 Island prompt-input > Angular rich-textarea >
+ * 输入容器内 contenteditable > 非侧栏非 Canvas 兜底选出唯一主对话输入框。
+ */
+export function selectPreferredPromptEditor(candidates = []) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const eligible = [];
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const item = candidates[idx];
+    if (!item || item.visible === false) continue;
+    if (item.inSidenav || item.inCanvasPanel) continue;
+    const ariaLabel = String(item.ariaLabel || '').trim();
+    if (ariaLabel && PROMPT_EDITOR_NON_COMPOSER_ARIA_PATTERN.test(ariaLabel)) continue;
+    const ancestorAriaLabels = Array.isArray(item.ancestorAriaLabels) ? item.ancestorAriaLabels : [];
+    if (ancestorAriaLabels.some((lbl) => lbl && PROMPT_EDITOR_NON_COMPOSER_ARIA_PATTERN.test(String(lbl)))) {
+      continue;
+    }
+    const dataTestId = String(item.dataTestId || '').trim().toLowerCase();
+    if (dataTestId.includes('canvas')) continue;
+
+    const tag = String(item.tag || '').toLowerCase();
+    const role = String(item.role || '').toLowerCase();
+    const isContentEditable =
+      item.contenteditable === true || String(item.contenteditable || '').toLowerCase() === 'true';
+    const inRichTextarea = Boolean(item.inRichTextarea);
+    const inComposerContainer = Boolean(item.inForm || item.inInputContainer);
+
+    let tier = 99;
+    if (isContentEditable && dataTestId === 'prompt-input') {
+      tier = 1;
+    } else if (isContentEditable && inRichTextarea) {
+      tier = 2;
+    } else if (isContentEditable && inComposerContainer && role === 'textbox') {
+      tier = 3;
+    } else if (isContentEditable && inComposerContainer) {
+      tier = 4;
+    } else if (isContentEditable && role === 'textbox') {
+      tier = 5;
+    } else if (isContentEditable) {
+      tier = 6;
+    } else if (tag === 'textarea' && ariaLabel && inComposerContainer) {
+      tier = 7;
+    } else if (tag === 'textarea' && ariaLabel) {
+      tier = 8;
+    } else {
+      continue;
+    }
+    eligible.push({ ...item, _tier: tier, _idx: idx });
+  }
+  if (eligible.length === 0) return null;
+  eligible.sort((a, b) => (a._tier - b._tier) || (a._idx - b._idx));
+  return eligible[0];
+}
+
+/**
  * 核实编辑器中已真实注入结构化 `@Superswarm Mcp` 实体节点：
  * - 兼容 Gemini 2026 Island Lexical：`<strong dir="auto" data-lexical-text="true">@Superswarm Mcp</strong>`；
  * - 兼容老 Angular Quill：`<span class="inline-chip" data-chip-raw-text="@Superswarm Mcp">` / `<span data-at-mention-chip="true" data-doc-chip-title="Superswarm Mcp">`；
@@ -1261,10 +1356,16 @@ class PlaywrightPageAdapter {
       page = await context.newPage();
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
       if (!skipComposerWait) {
-        // 等待 SPA 主编辑器或登录/验证特征首帧稳定，避免冷页面 800ms 尚未渲染完成
+        // 等待 SPA 主编辑器或登录/验证特征首帧稳定，避免冷页面 800ms 尚未渲染完成（排除侧边栏与 Canvas/代码编辑器）
         await page
           .waitForSelector(
-            'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], [data-test-id="bard-mode-menu-button"], input[type="email"]',
+            [
+              `div[contenteditable="true"][data-test-id="prompt-input"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+              `rich-textarea div[contenteditable="true"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+              `div[contenteditable="true"][role="textbox"]${PROMPT_EDITOR_EXCLUDE_SELECTOR}`,
+              '[data-test-id="bard-mode-menu-button"]',
+              'input[type="email"]',
+            ].join(', '),
             { timeout: 6000 },
           )
           .catch(() => {});
@@ -1284,7 +1385,7 @@ class PlaywrightPageAdapter {
     const url = typeof page.url === 'function' ? page.url() : '';
     const title = await page.title().catch(() => '');
     const details = await page
-      .evaluate(() => {
+      .evaluate((composerSelectors) => {
         const bodyText = document.body ? document.body.innerText || '' : '';
         const responseNodes = document.querySelectorAll(
           'model-response, section[data-test-id="model-response"], [data-test-id="model-response"], message-content, [data-response-id], [data-message-author-role="model"]',
@@ -1304,9 +1405,14 @@ class PlaywrightPageAdapter {
             errorBannerText = errorBannerText ? `${errorBannerText}\n${text}` : text;
           }
         }
-        const composer = document.querySelector(
-          'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea[aria-label], div[contenteditable="true"]',
-        );
+        let composer = null;
+        for (const sel of composerSelectors) {
+          const found = document.querySelector(sel);
+          if (found) {
+            composer = found;
+            break;
+          }
+        }
         const hasComposer = Boolean(composer);
         return {
           bodyText,
@@ -1314,7 +1420,7 @@ class PlaywrightPageAdapter {
           errorBannerText,
           hasComposer,
         };
-      })
+      }, PROMPT_EDITOR_TIER_SELECTORS)
       .catch(() => ({
         bodyText: '',
         hasResponse: false,
@@ -2978,23 +3084,37 @@ class PlaywrightPageAdapter {
     return { method: 'line_by_line_shift_enter' };
   }
 
+  /**
+   * 按严格分档优先级定位真实 Gemini 主对话输入框，绝不使用宽泛逗号选择器 .first()，
+   * 彻底杜绝 Canvas 代码编辑器（textarea[aria-label="代码编辑器"]）或 Canvas 正文编辑器
+   * （div[contenteditable="true"][role="textbox"][aria-label="Canvas 编辑器"]）因 DOM 顺序靠前抢占焦点。
+   */
+  async _locatePromptEditor(page, { timeoutMs = 10000 } = {}) {
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+    while (true) {
+      for (const selector of PROMPT_EDITOR_TIER_SELECTORS) {
+        const candidate = page.locator(`${selector}:visible`).first();
+        if (await candidate.isVisible().catch(() => false)) {
+          return candidate;
+        }
+      }
+      if (Date.now() >= deadline) {
+        break;
+      }
+      await page.waitForTimeout(150).catch(() => {});
+    }
+    return null;
+  }
+
   async fillPrompt(page, prompt, options = {}) {
     const text = String(prompt ?? '');
     const reattachSuperswarmMcp = Boolean(options?.reattachSuperswarmMcp);
-    const NOT_IN_SIDENAV = ':not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
-    const editor = page
-      .locator(
-        [
-          `rich-textarea div[contenteditable="true"]${NOT_IN_SIDENAV}`,
-          `div[contenteditable="true"][role="textbox"]${NOT_IN_SIDENAV}`,
-          `textarea[aria-label]${NOT_IN_SIDENAV}`,
-          `div[contenteditable="true"]${NOT_IN_SIDENAV}`,
-        ].join(', '),
-      )
-      .first();
 
     await this._dismissBlockingOverlayBackdrop(page);
-    await editor.waitFor({ state: 'visible', timeout: 10000 });
+    const editor = await this._locatePromptEditor(page, { timeoutMs: 10000 });
+    if (!editor) {
+      throw new Error('未在输入区找到可见的主对话输入框（已排除侧边栏、Canvas 及代码编辑器）');
+    }
     await this._focusPromptEditorSafely(page, editor);
     const tagName = await editor.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'div');
 
@@ -3116,6 +3236,21 @@ class PlaywrightPageAdapter {
     return null;
   }
 
+  /**
+   * 在不可逆 beforeClickSend() 门控之前预检真实输入区发送按钮是否可见：
+   * - 先清理可能异步浮出的遮罩/推广弹窗；
+   * - 仅核按钮可见（不强求 enabled，大附件上传解锁仍由 clickSend 内 5s 轮询负责）；
+   * - 超时未见发送按钮时在 begin_send 之前直接抛预发送错干净退回 not_sent，避免触发 POST_PERMIT_ERROR 冻锁整槽。
+   */
+  async ensureSendButtonReady(page, { timeoutMs = 3500 } = {}) {
+    await this._dismissBlockingOverlayBackdrop(page).catch(() => {});
+    const sendBtn = await this._locateSendButton(page, { timeoutMs });
+    if (!sendBtn) {
+      throw new Error('发送前预检失败：未在输入区找到可见的发送按钮（已排除侧边栏、菜单触发器及停止按钮）');
+    }
+    return true;
+  }
+
   async clickSend(page, { waitForUrlChange = true, skipOnboardingWait = false } = {}) {
     const previousUrl = page.url();
     // 点发送前主动清理可能异步浮出的推广广告弹窗或透明遮罩，防止刚过 begin_send 即被拦截
@@ -3152,13 +3287,33 @@ class PlaywrightPageAdapter {
         const isOverlayBlocked = /intercepts pointer events|cdk-overlay-backdrop|element is not clickable|timeout/i.test(errMsg);
         if (!isOverlayBlocked) break;
 
-        // 严守零双投红线：仅实核尚未发出（user-query 未增、输入框仍非空且页面未跳转）才清遮罩重试
+        // 严守零双投红线：仅实核尚未发出（user-query 未增、真实主输入框仍非空且页面未跳转）才清遮罩重试；
+        // 按严格分档定位可见主输入框，绝不误读 Canvas 编辑器正文导致把已发消息错判为未发而双投！
         const probe = await page
-          .evaluate(() => {
+          .evaluate((composerSelectors) => {
+            const isVis = (el) => {
+              if (!el || el.nodeType !== 1) return false;
+              let cur = el;
+              while (cur && cur.nodeType === 1) {
+                if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+                const st = window.getComputedStyle(cur);
+                if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                cur = cur.parentElement;
+              }
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            };
             const userQueries = document.querySelectorAll('user-query, [data-test-id="user-query"]').length;
-            const editor = document.querySelector(
-              'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea[aria-label], div[contenteditable="true"]',
-            );
+            let editor = null;
+            for (const sel of composerSelectors) {
+              for (const cand of document.querySelectorAll(sel)) {
+                if (isVis(cand)) {
+                  editor = cand;
+                  break;
+                }
+              }
+              if (editor) break;
+            }
             const raw = editor
               ? ('value' in editor && typeof editor.value === 'string' ? editor.value : (editor.innerText || editor.textContent || ''))
               : '';
@@ -3166,7 +3321,7 @@ class PlaywrightPageAdapter {
               userQueries,
               composerLen: String(raw).trim().length,
             };
-          })
+          }, PROMPT_EDITOR_TIER_SELECTORS)
           .catch(() => ({ userQueries: -1, composerLen: 0 }));
 
         const urlChanged = Boolean(page.url() && page.url() !== previousUrl);
@@ -3308,12 +3463,36 @@ class PlaywrightPageAdapter {
           await page.waitForTimeout(1500).catch(() => {});
           // 若点击「继续」后消息未自动发出且页面确认尚无已发 user-query，补点一次发送按钮（绝不制造双投）
           const needsResend = await page
-            .evaluate(() => {
-              const userQueries = document.querySelectorAll('user-query').length;
-              const composer = document.querySelector('rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
-              const compLen = composer ? (composer.innerText || '').trim().length : 0;
+            .evaluate((composerSelectors) => {
+              const isVis = (el) => {
+                if (!el || el.nodeType !== 1) return false;
+                let cur = el;
+                while (cur && cur.nodeType === 1) {
+                  if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+                  const st = window.getComputedStyle(cur);
+                  if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                  cur = cur.parentElement;
+                }
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const userQueries = document.querySelectorAll('user-query, [data-test-id="user-query"]').length;
+              let composer = null;
+              for (const sel of composerSelectors) {
+                for (const cand of document.querySelectorAll(sel)) {
+                  if (isVis(cand)) {
+                    composer = cand;
+                    break;
+                  }
+                }
+                if (composer) break;
+              }
+              const raw = composer
+                ? ('value' in composer && typeof composer.value === 'string' ? composer.value : (composer.innerText || composer.textContent || ''))
+                : '';
+              const compLen = String(raw).trim().length;
               return userQueries === 0 && compLen > 0;
-            })
+            }, PROMPT_EDITOR_TIER_SELECTORS)
             .catch(() => false);
           if (needsResend) {
             const retrySend = await this._locateSendButton(page, { timeoutMs: 1500 });
@@ -3951,7 +4130,7 @@ class PlaywrightPageAdapter {
     const cards = await this.inspectApprovalCards(page, { settleWaitMs: 0 });
     const evalCards = evaluateApprovalCards(cards);
     const domState = await page
-      .evaluate((cardSel) => {
+      .evaluate(({ cardSel, composerSelectors }) => {
         const isHiddenSelf = (el) => {
           if (!el || el.nodeType !== 1) return true;
           if (
@@ -3976,10 +4155,17 @@ class PlaywrightPageAdapter {
           return r.width > 0 && r.height > 0;
         };
 
-        const composerEl = document.querySelector(
-          'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea[aria-label], div[contenteditable="true"]',
-        );
-        const hasComposer = Boolean(composerEl && isVis(composerEl));
+        let composerEl = null;
+        for (const sel of composerSelectors) {
+          for (const cand of document.querySelectorAll(sel)) {
+            if (isVis(cand)) {
+              composerEl = cand;
+              break;
+            }
+          }
+          if (composerEl) break;
+        }
+        const hasComposer = Boolean(composerEl);
 
         const errRe = /(?:something went wrong|failed to send|message not sent|could(?:n't| not) send|conversation not found|chat not found|unable to load|unable to process|error sending|too many requests|rate limit|quota exceeded|network error|\b429\b|发送失败|消息未发送|无法加载对话|对话不存在|出了点问题|出错了|发生错误|请求过于频繁|达到.*上限|暂时无法处理|网络错误)/i;
         let hasErrorBanner = false;
@@ -4150,7 +4336,7 @@ class PlaywrightPageAdapter {
           modelResponseCount: topRespNodes.length,
           lastResponseTextLen,
         };
-      }, CONFIRMATION_CARD_SELECTOR)
+      }, { cardSel: CONFIRMATION_CARD_SELECTOR, composerSelectors: PROMPT_EDITOR_TIER_SELECTORS })
       .catch(() => ({
         hasComposer: false,
         hasErrorBanner: false,
@@ -4901,6 +5087,10 @@ export class GeminiDriver {
         await adapter.fillPrompt(page, prompt);
       }
 
+      // 在不可逆 begin_send 持久门控前预检输入区发送按钮是否可见（仅在适配器支持预检时执行，兼容轻量单测 mock）：
+      // 找不到可见发送按钮则在 permit 前干净退回 not_sent，绝不触发 POST_PERMIT_ERROR 冻锁整槽。
+      await this._ensureSendButtonReadyBeforePermit(adapter, page);
+
       // 点击发送前一瞬执行两阶段持久门控：主路径附带 DOM 核验后的 observedRuntime，被拒绝不点击发送并立即关闭临时页
       const permit = await beforeClickSend({ observedRuntime });
       if (!isPermitGranted(permit)) {
@@ -5096,6 +5286,9 @@ export class GeminiDriver {
       throw new Error('当前页面适配器未实现 fillPrompt');
     }
     await adapter.fillPrompt(entry.page, prompt);
+
+    // 在不可逆 begin_send 门控前预检输入区发送按钮可见性，缺失时以普通预发送错退回不冻槽
+    await this._ensureSendButtonReadyBeforePermit(adapter, entry.page);
 
     // 点击发送前一瞬执行门控：被拒绝不点击发送
     const permit = await beforeClickSend();
@@ -5717,5 +5910,25 @@ export class GeminiDriver {
       if (closed) closedCount += 1;
     }
     return closedCount;
+  }
+
+  /**
+   * 点击发送前门控前置预检：仅在适配器提供 ensureSendButtonReady 或 _locateSendButton 时执行，
+   * 不破坏仅 mock fillPrompt/clickSend 的轻量单测适配器；预检失败时于 beforeClickSend 前抛出普通预发送错误。
+   */
+  async _ensureSendButtonReadyBeforePermit(adapter, page) {
+    if (typeof adapter?.ensureSendButtonReady === 'function') {
+      await adapter.ensureSendButtonReady(page, { timeoutMs: 3500 });
+      return;
+    }
+    if (typeof adapter?._locateSendButton === 'function') {
+      if (typeof adapter._dismissBlockingOverlayBackdrop === 'function') {
+        await adapter._dismissBlockingOverlayBackdrop(page).catch(() => {});
+      }
+      const sendBtn = await adapter._locateSendButton(page, { timeoutMs: 3500 });
+      if (!sendBtn) {
+        throw new Error('发送前预检失败：未在输入区找到可见的发送按钮（已排除侧边栏、菜单触发器及停止按钮）');
+      }
+    }
   }
 }
