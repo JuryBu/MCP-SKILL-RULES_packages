@@ -243,7 +243,36 @@ Write-AtomicUtf8NoBom -Path $entryJsonPath -Content (($entryObj | ConvertTo-Json
 # 5. Trigger broker single-endpoint reload + strict process identity verification (auto-rollback on failure)
 $headers = @{ Authorization = "Bearer $token" }
 try {
-  $reload = Invoke-RestMethod -Uri "$BrokerUrl/__control/reload-backend" -Method Post -Headers $headers -ContentType "application/json" -Body '{"endpoint":"napcat","timeoutMs":20000}' -TimeoutSec 35
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $minimumWaitMs = 100L
+  while ($true) {
+    $remaining = 20000 - $clock.ElapsedMilliseconds
+    if ($remaining -le 0) { throw "NapCat reload stayed busy (HTTP 409)" }
+    $body = @{ endpoint = "napcat"; timeoutMs = $remaining } | ConvertTo-Json -Compress
+    try {
+      $reload = Invoke-RestMethod -Uri "$BrokerUrl/__control/reload-backend" -Method Post -Headers $headers -ContentType "application/json" -Body $body -TimeoutSec ([Math]::Ceiling($remaining / 1000) + 15)
+      break
+    } catch {
+      if (-not $_.Exception.PSObject.Properties["Response"] -or -not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 409) { throw }
+      $detail = if ($_.ErrorDetails) { $_.ErrorDetails.Message } else { $null }
+      if ([string]::IsNullOrWhiteSpace($detail) -and $_.Exception.Response -is [Net.HttpWebResponse]) {
+        $reader = [IO.StreamReader]::new($_.Exception.Response.GetResponseStream())
+        try { $detail = $reader.ReadToEnd() } finally { $reader.Dispose() }
+      }
+      $busy = $null
+      try { $busy = $detail | ConvertFrom-Json -ErrorAction Stop } catch {}
+      if (-not $busy -or $busy.endpoint -cne "napcat" -or $busy.code -notin @("HTTP_IN_FLIGHT_BUSY", "BACKEND_BUSY_BEFORE_CLOSE") -or
+          $busy.configCommitted -isnot [bool] -or $busy.configCommitted -or $busy.stdinClosed -isnot [bool] -or $busy.stdinClosed) {
+        throw "NapCat reload refused (HTTP 409)"
+      }
+      $hint = $busy.PSObject.Properties["retryAfterMs"]
+      $hintMs = if ($hint -and ($hint.Value -is [int] -or $hint.Value -is [long])) { [long]$hint.Value } else { 500L }
+      $delayMs = [Math]::Max($minimumWaitMs, $hintMs)
+      if ($delayMs -ge 20000 - $clock.ElapsedMilliseconds) { throw "NapCat reload stayed busy (HTTP 409)" }
+      Start-Sleep -Milliseconds $delayMs
+      $minimumWaitMs = [Math]::Min(2000L, 2L * $delayMs)
+    }
+  }
   $health = Invoke-RestMethod -Uri "$BrokerUrl/health?endpoint=napcat&deep=1" -Method Get -TimeoutSec 30
   if (-not $health.ok) {
     throw "Deep health check failed after switch: $($health | ConvertTo-Json -Compress)"

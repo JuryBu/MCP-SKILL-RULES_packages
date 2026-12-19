@@ -26,18 +26,51 @@ if ([string]::IsNullOrWhiteSpace($Token)) {
 
 $Before = Invoke-RestMethod -Method Get -Uri $BrokerHealthUrl -TimeoutSec 5
 $ControlUrl = ([uri]$BrokerHealthUrl).GetLeftPart([System.UriPartial]::Authority) + "/__control/reload-backend"
-$Body = @{ endpoint = $Endpoint; timeoutMs = $TimeoutSeconds * 1000 } | ConvertTo-Json -Compress
 $Result = $null
 $ControlFailure = $null
-try {
+$LegacyControlMissing = $false
+$StatusCode = 0
+$MinimumWaitMs = 100L
+$Clock = [Diagnostics.Stopwatch]::StartNew()
+while ($true) {
+  $Remaining = $TimeoutSeconds * 1000 - $Clock.ElapsedMilliseconds
+  if ($Remaining -le 0) { throw "Scoped backend reload time budget exhausted (HTTP $StatusCode); no recycle attempted." }
+  $Body = @{ endpoint = $Endpoint; timeoutMs = $Remaining } | ConvertTo-Json -Compress
   try {
-    $Result = Invoke-RestMethod -Method Post -Uri $ControlUrl -Headers @{ Authorization = "Bearer $Token" } -ContentType "application/json" -Body $Body -TimeoutSec ($TimeoutSeconds + 5)
+    $Result = Invoke-RestMethod -Method Post -Uri $ControlUrl -Headers @{ Authorization = "Bearer $Token" } -ContentType "application/json" -Body $Body -TimeoutSec ([Math]::Ceiling($Remaining / 1000) + 5)
+    break
   } catch {
-    if ([string]::IsNullOrWhiteSpace($LegacyToken) -or $LegacyToken -eq $Token) { throw }
-    $Result = Invoke-RestMethod -Method Post -Uri $ControlUrl -Headers @{ Authorization = "Bearer $LegacyToken" } -ContentType "application/json" -Body $Body -TimeoutSec ($TimeoutSeconds + 5)
+    $StatusCode = [int]$_.Exception.Response.StatusCode
+    $Detail = $_.ErrorDetails.Message
+    if ($StatusCode -in @(404, 409) -and [string]::IsNullOrWhiteSpace($Detail) -and $_.Exception.Response -is [Net.HttpWebResponse]) {
+      $Reader = [IO.StreamReader]::new($_.Exception.Response.GetResponseStream())
+      try { $Detail = $Reader.ReadToEnd() } finally { $Reader.Dispose() }
+    }
+    if ($StatusCode -eq 401 -and -not [string]::IsNullOrWhiteSpace($LegacyToken) -and $Token -cne $LegacyToken) {
+      $Token = $LegacyToken
+      continue
+    }
+    if ($StatusCode -eq 409) {
+      $Busy = $null
+      try { $Busy = $Detail | ConvertFrom-Json -ErrorAction Stop } catch {}
+      if ($Busy.endpoint -cne $Endpoint -or $Busy.code -notin @("HTTP_IN_FLIGHT_BUSY", "BACKEND_BUSY_BEFORE_CLOSE") -or
+          $Busy.configCommitted -isnot [bool] -or $Busy.configCommitted -or $Busy.stdinClosed -isnot [bool] -or $Busy.stdinClosed) {
+        throw "Scoped backend reload refused (HTTP 409); no recycle attempted."
+      }
+      $HintMs = if ($Busy.retryAfterMs -is [int] -or $Busy.retryAfterMs -is [long]) { [long]$Busy.retryAfterMs } else { 500L }
+      $DelayMs = [Math]::Max($MinimumWaitMs, $HintMs)
+      if ($DelayMs -ge $TimeoutSeconds * 1000 - $Clock.ElapsedMilliseconds) {
+        throw "Scoped backend reload stayed busy (HTTP 409); no recycle attempted."
+      }
+      Start-Sleep -Milliseconds $DelayMs
+      $MinimumWaitMs = [Math]::Min(2000L, 2L * $DelayMs)
+      continue
+    }
+    if ($StatusCode -ne 404 -or $Detail -match "control endpoint is disabled") { throw }
+    $LegacyControlMissing = $true
+    $ControlFailure = $_.Exception.Message
+    break
   }
-} catch {
-  $ControlFailure = $_.Exception.Message
 }
 $After = Invoke-RestMethod -Method Get -Uri $BrokerHealthUrl -TimeoutSec 5
 
@@ -59,7 +92,7 @@ if ($null -ne $Result -and $Result.ok -eq $true) {
   return
 }
 
-if (-not $AllowLegacyChildRecycle) {
+if (-not $AllowLegacyChildRecycle -or -not $LegacyControlMissing) {
   throw "Scoped backend reload control call failed: $ControlFailure"
 }
 $BrokerStatePath = if ($PrivateEnv.CODEX_MCP_BROKER_STATE) { [string]$PrivateEnv.CODEX_MCP_BROKER_STATE } else { Join-Path $BrokerRoot "broker-state.json" }
