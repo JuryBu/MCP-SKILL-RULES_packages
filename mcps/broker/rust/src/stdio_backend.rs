@@ -80,6 +80,8 @@ mod broker_job {
 pub struct DrainControlSpec {
     pub drain_method: String,
     pub resume_method: Option<String>,
+    pub strict: bool,
+    pub allow_legacy_node_fallback: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +90,8 @@ pub enum GracefulCloseOutcome {
     ExitedCleanly {
         pid: Option<u32>,
         generation: u64,
+        can_shutdown_ms: Option<u64>,
+        exit_wait_ms: u64,
     },
     BusyBeforeClose {
         pid: Option<u32>,
@@ -473,6 +477,8 @@ struct ActiveConnection {
     pid: Option<u32>,
     control_token: String,
     is_legacy_node_runtime: bool,
+    drain_control: Option<DrainControlSpec>,
+    drain_probe_unsupported: AtomicBool,
     endpoint_name: String,
     logger: Arc<BrokerLogger>,
     writer_tx: StdMutex<Option<mpsc::Sender<String>>>,
@@ -986,7 +992,11 @@ impl StdioBackendManager {
         cmd.envs(&spec.env);
         cmd.env("CODEX_MCP_BROKER", "1");
         cmd.env("CODEX_MCP_BROKER_PID", std::process::id().to_string());
-        cmd.env("MEMORY_STORE_BROKER_CONTROL_TOKEN", &control_token);
+        if self.name == "memory-store" {
+            cmd.env("MEMORY_STORE_BROKER_CONTROL_TOKEN", &control_token);
+        } else {
+            cmd.env_remove("MEMORY_STORE_BROKER_CONTROL_TOKEN");
+        }
         cmd.env("CODEX_MCP_BROKER_CONTROL_NONCE", &control_token);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1071,12 +1081,20 @@ impl StdioBackendManager {
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
 
         let is_legacy_node_runtime = is_confirmed_legacy_node_launch(&spec);
+        let drain_control = spec.drain_control.as_ref().map(|dc| DrainControlSpec {
+            drain_method: dc.method.clone(),
+            resume_method: dc.resume_method.clone(),
+            strict: dc.strict,
+            allow_legacy_node_fallback: dc.allow_legacy_node_fallback,
+        });
         let conn = Arc::new(ActiveConnection {
             id: conn_id,
             generation: AtomicU64::new(0),
             pid,
             control_token,
             is_legacy_node_runtime,
+            drain_control,
+            drain_probe_unsupported: AtomicBool::new(false),
             endpoint_name: self.name.clone(),
             logger: self.logger.clone(),
             writer_tx: StdMutex::new(Some(writer_tx)),
@@ -1695,6 +1713,192 @@ impl StdioBackendManager {
     ///    for real OS child process exit (`child_finished`).
     /// 4) If the child still has not exited within timeout after stdin EOF, keeps it tracked in `exiting`
     ///    so no second writer can be started and never auto-force-kills it.
+    async fn run_drain_probe(
+        &self,
+        conn: &ActiveConnection,
+        ctrl: &DrainControlSpec,
+        reason: &str,
+        probe_budget_ms: u64,
+        phase: &str,
+    ) -> Result<u64, GracefulCloseOutcome> {
+        let pid = conn.pid;
+        let generation = conn.generation.load(Ordering::SeqCst);
+        if !ctrl.strict && conn.drain_probe_unsupported.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let probe_start = tokio::time::Instant::now();
+        let probe_params = if ctrl.drain_method == "broker/canShutdown" {
+            json!({ "token": conn.control_token })
+        } else {
+            json!({
+                "reason": reason,
+                "drainTimeoutMs": probe_budget_ms,
+            })
+        };
+        match conn
+            .send_internal_rpc(&ctrl.drain_method, probe_params, probe_budget_ms.max(50))
+            .await
+        {
+            Ok(val) => {
+                let elapsed_ms = probe_start.elapsed().as_millis() as u64;
+                let can_shutdown = val
+                    .get("canShutdown")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !can_shutdown {
+                    let blocking_reasons = val
+                        .get("blockingReasons")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(String::from)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_else(|| vec!["canShutdownFalse".to_string()]);
+                    let owner_gen = val
+                        .get("ownerGeneration")
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                    if let Some(resume_method) = &ctrl.resume_method {
+                        let resume_params = match owner_gen {
+                            Some(g) => json!({ "expectedOwnerGeneration": g }),
+                            None => json!({}),
+                        };
+                        let _ = conn.send_internal_rpc(resume_method, resume_params, 2_000).await;
+                    }
+                    self.logger.log(
+                        "graceful reload refused before close (backend busy)",
+                        Some(json!({
+                            "endpoint": self.name,
+                            "phase": phase,
+                            "pid": pid,
+                            "generation": generation,
+                            "probeMs": elapsed_ms,
+                            "blockingReasons": blocking_reasons,
+                        })),
+                    );
+                    return Err(GracefulCloseOutcome::BusyBeforeClose {
+                        pid,
+                        generation,
+                        detail: format!(
+                            "backend {} refused graceful shutdown (canShutdown=false)",
+                            self.name
+                        ),
+                        blocking_reasons,
+                    });
+                }
+                Ok(elapsed_ms)
+            }
+            Err(BackendError::Rpc { code: -32601, .. }) => {
+                let elapsed_ms = probe_start.elapsed().as_millis() as u64;
+                let legacy_fallback_allowed = conn.is_legacy_node_runtime && ctrl.allow_legacy_node_fallback;
+                if legacy_fallback_allowed || !ctrl.strict {
+                    if !ctrl.strict {
+                        conn.drain_probe_unsupported.store(true, Ordering::Release);
+                    }
+                    self.logger.log(
+                        "drain probe unsupported (-32601); falling back to orderly stdin EOF",
+                        Some(json!({
+                            "endpoint": self.name,
+                            "phase": phase,
+                            "pid": pid,
+                            "generation": generation,
+                            "strict": ctrl.strict,
+                            "allowLegacyNodeFallback": ctrl.allow_legacy_node_fallback,
+                            "isLegacyNodeRuntime": conn.is_legacy_node_runtime,
+                            "probeMs": elapsed_ms,
+                        })),
+                    );
+                    Ok(elapsed_ms)
+                } else {
+                    self.logger.log(
+                        "graceful reload refused before close (-32601 on non-legacy runtime)",
+                        Some(json!({
+                            "endpoint": self.name,
+                            "phase": phase,
+                            "pid": pid,
+                            "generation": generation,
+                            "isLegacyNodeRuntime": false,
+                            "strict": true,
+                            "probeMs": elapsed_ms,
+                        })),
+                    );
+                    Err(GracefulCloseOutcome::BusyBeforeClose {
+                        pid,
+                        generation,
+                        detail: format!(
+                            "native or unknown {} runtime returned -32601 for {}; refusing cutover before stdin close",
+                            self.name, ctrl.drain_method
+                        ),
+                        blocking_reasons: vec!["drainProbeMethodNotFoundOrUnauthorizedOnNative".to_string()],
+                    })
+                }
+            }
+            Err(err) => {
+                let elapsed_ms = probe_start.elapsed().as_millis() as u64;
+                if let Some(resume_method) = &ctrl.resume_method {
+                    let _ = conn.send_internal_rpc(resume_method, json!({}), 1_500).await;
+                }
+                self.logger.log(
+                    "graceful reload refused before close (drain probe error)",
+                    Some(json!({
+                        "endpoint": self.name,
+                        "phase": phase,
+                        "pid": pid,
+                        "generation": generation,
+                        "probeMs": elapsed_ms,
+                        "error": err.to_string(),
+                    })),
+                );
+                Err(GracefulCloseOutcome::BusyBeforeClose {
+                    pid,
+                    generation,
+                    detail: format!("drain probe failed before stdin close: {}", err),
+                    blocking_reasons: vec!["drainProbeFailedOrTimedOut".to_string()],
+                })
+            }
+        }
+    }
+
+    /// Non-disruptive pre-gate probe: checks exiting state & `broker/canShutdown` BEFORE closing the HTTP intake gate.
+    pub async fn probe_can_shutdown_before_gate(
+        &self,
+        reason: &str,
+        timeout_ms: u64,
+        drain_control: Option<&DrainControlSpec>,
+    ) -> Result<Option<u64>, GracefulCloseOutcome> {
+        if let Some((pid, generation)) = self.exiting_identity() {
+            return Err(GracefulCloseOutcome::StillExiting { pid, generation });
+        }
+        let Ok(_connect_guard) = self.connect_lock.try_lock() else {
+            return Err(GracefulCloseOutcome::BusyBeforeClose {
+                pid: None,
+                generation: 0,
+                detail: format!(
+                    "backend {} is currently connecting; refusing reload before gate close",
+                    self.name
+                ),
+                blocking_reasons: vec!["backendConnectInProgress".to_string()],
+            });
+        };
+        if let Some((pid, generation)) = self.exiting_identity() {
+            return Err(GracefulCloseOutcome::StillExiting { pid, generation });
+        }
+        let Some(conn) = self.current_active() else {
+            return Ok(None);
+        };
+        let effective = drain_control.or(conn.drain_control.as_ref());
+        let Some(ctrl) = effective else {
+            return Ok(None);
+        };
+        let budget = (timeout_ms.clamp(200, 300_000) * 3 / 5).max(200);
+        let ms = self
+            .run_drain_probe(&conn, ctrl, reason, budget, "pre_gate")
+            .await?;
+        Ok(Some(ms))
+    }
+
     pub async fn graceful_close(
         &self,
         reason: &str,
@@ -1738,123 +1942,24 @@ impl StdioBackendManager {
         let generation = conn.generation.load(Ordering::SeqCst);
 
         // Step 1: Optional pre-close lossless drain probe (e.g., broker/canShutdown with token)
-        if let Some(ctrl) = drain_control {
+        let effective_drain = drain_control.or(conn.drain_control.as_ref());
+        let mut can_shutdown_ms: Option<u64> = None;
+        if let Some(ctrl) = effective_drain {
             let elapsed = start_instant.elapsed();
             let rem_ms = total_budget.saturating_sub(elapsed).as_millis() as u64;
-            let probe_budget_ms = (rem_ms * 3 / 5).max(150).min(rem_ms);
-            let probe_params = if ctrl.drain_method == "broker/canShutdown" {
-                json!({ "token": conn.control_token })
-            } else {
-                json!({
-                    "reason": reason,
-                    "drainTimeoutMs": probe_budget_ms,
-                })
-            };
-            match conn
-                .send_internal_rpc(&ctrl.drain_method, probe_params, probe_budget_ms.max(200))
+            let probe_budget_ms = (rem_ms * 3 / 5).max(50).min(rem_ms.saturating_sub(50).max(50));
+            match self
+                .run_drain_probe(&conn, ctrl, reason, probe_budget_ms, "post_gate")
                 .await
             {
-                Ok(val) => {
-                    let can_shutdown = val
-                        .get("canShutdown")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if !can_shutdown {
-                        let blocking_reasons = val
-                            .get("blockingReasons")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(String::from)
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_else(|| vec!["canShutdownFalse".to_string()]);
-                        let owner_gen = val
-                            .get("ownerGeneration")
-                            .and_then(Value::as_str)
-                            .map(String::from);
-                        // Resume original worker since we did NOT close stdin
-                        if let Some(resume_method) = &ctrl.resume_method {
-                            let resume_params = match owner_gen {
-                                Some(g) => json!({ "expectedOwnerGeneration": g }),
-                                None => json!({}),
-                            };
-                            let _ = conn.send_internal_rpc(resume_method, resume_params, 2_000).await;
-                        }
-                        self.logger.log(
-                            "graceful reload refused before close (backend busy)",
-                            Some(json!({
-                                "endpoint": self.name,
-                                "pid": pid,
-                                "generation": generation,
-                                "blockingReasons": blocking_reasons,
-                            })),
-                        );
-                        return GracefulCloseOutcome::BusyBeforeClose {
-                            pid,
-                            generation,
-                            detail: format!(
-                                "backend {} refused graceful shutdown (canShutdown=false)",
-                                self.name
-                            ),
-                            blocking_reasons,
-                        };
-                    }
-                }
-                Err(BackendError::Rpc { code: -32601, .. }) => {
-                    if conn.is_legacy_node_runtime {
-                        // Verified at spawn time as legacy default Node runtime (dist/index.js):
-                        // safe to fall back to orderly stdin EOF exit.
-                    } else {
-                        // Native or unknown runtime returning -32601 (e.g. unauthorized/missing token):
-                        // NEVER treat -32601 as legacy proof! Refuse cutover before closing stdin.
-                        self.logger.log(
-                            "graceful reload refused before close (-32601 on non-legacy runtime)",
-                            Some(json!({
-                                "endpoint": self.name,
-                                "pid": pid,
-                                "generation": generation,
-                                "isLegacyNodeRuntime": false,
-                            })),
-                        );
-                        return GracefulCloseOutcome::BusyBeforeClose {
-                            pid,
-                            generation,
-                            detail: format!(
-                                "native or unknown {} runtime returned -32601 for {}; refusing cutover before stdin close",
-                                self.name, ctrl.drain_method
-                            ),
-                            blocking_reasons: vec!["drainProbeMethodNotFoundOrUnauthorizedOnNative".to_string()],
-                        };
-                    }
-                }
-                Err(err) => {
-                    // Timeout or unknown error BEFORE closing stdin: refuse cutover, resume if possible, keep active intact!
-                    if let Some(resume_method) = &ctrl.resume_method {
-                        let _ = conn.send_internal_rpc(resume_method, json!({}), 1_500).await;
-                    }
-                    self.logger.log(
-                        "graceful reload refused before close (drain probe error)",
-                        Some(json!({
-                            "endpoint": self.name,
-                            "pid": pid,
-                            "generation": generation,
-                            "error": err.to_string(),
-                        })),
-                    );
-                    return GracefulCloseOutcome::BusyBeforeClose {
-                        pid,
-                        generation,
-                        detail: format!("drain probe failed before stdin close: {}", err),
-                        blocking_reasons: vec!["drainProbeFailedOrTimedOut".to_string()],
-                    };
-                }
+                Ok(ms) => can_shutdown_ms = Some(ms),
+                Err(outcome) => return outcome,
             }
         }
 
         // Step 2: Detach active into `exiting` slot and set graceful flags UNDER self.state lock
         // so no concurrent path can trigger signal_kill_child() / TerminateProcess or taskkill /F!
+        let exit_start = tokio::time::Instant::now();
         let detached = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let is_cur = s.active.as_ref().map(|a| a.id == conn.id).unwrap_or(false);
@@ -1916,11 +2021,11 @@ impl StdioBackendManager {
             });
         }
 
-        // Step 3: Wait for real OS process exit within remaining timeout budget
-        let wait_rem = total_budget.saturating_sub(start_instant.elapsed());
-        if !wait_rem.is_zero() {
-            wait_flag(&exiting_conn.child_finished, &exiting_conn.child_done, wait_rem).await;
-        }
+        // Step 3: Wait for real OS process exit within remaining timeout budget (guarantee minimum 50ms grace check)
+        let wait_rem = total_budget
+            .saturating_sub(start_instant.elapsed())
+            .max(Duration::from_millis(50));
+        wait_flag(&exiting_conn.child_finished, &exiting_conn.child_done, wait_rem).await;
 
         if exiting_conn.child_finished.load(Ordering::Acquire) {
             {
@@ -1929,6 +2034,7 @@ impl StdioBackendManager {
                     s.exiting = None;
                 }
             }
+            let exit_wait_ms = exit_start.elapsed().as_millis() as u64;
             self.logger.log(
                 "backend exited cleanly",
                 Some(json!({
@@ -1936,9 +2042,16 @@ impl StdioBackendManager {
                     "generation": generation,
                     "pid": pid,
                     "reason": reason,
+                    "canShutdownMs": can_shutdown_ms,
+                    "exitWaitMs": exit_wait_ms,
                 })),
             );
-            GracefulCloseOutcome::ExitedCleanly { pid, generation }
+            GracefulCloseOutcome::ExitedCleanly {
+                pid,
+                generation,
+                can_shutdown_ms,
+                exit_wait_ms,
+            }
         } else {
             // Do NOT force kill; keep `exiting` lock to prevent any second writer!
             self.logger.log(
@@ -1952,6 +2065,35 @@ impl StdioBackendManager {
             );
             GracefulCloseOutcome::TimedOutStillExiting { pid, generation }
         }
+    }
+
+    /// Safe idle recycle: closes ONLY `active` connection and NEVER touches an `exiting` graceful-shutdown process!
+    pub async fn close_active_if_idle(&self, reason: &str) -> bool {
+        let (epoch, active) = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.exiting.is_some() {
+                return false;
+            }
+            let Some(act) = s.active.take() else {
+                return false;
+            };
+            s.close_epoch = s.close_epoch.saturating_add(1);
+            (s.close_epoch, act)
+        };
+        self.close_tx.send_replace(epoch);
+        let generation = active.generation.load(Ordering::SeqCst);
+        let pid = active.pid;
+        active.shutdown_and_kill(&format!("idle close: {}", reason)).await;
+        self.logger.log(
+            "idle stdio backend closed",
+            Some(json!({
+                "endpoint": self.name,
+                "generation": generation,
+                "pid": pid,
+                "reason": reason,
+            })),
+        );
+        true
     }
 
     pub async fn close(&self, reason: &str) {
@@ -2181,6 +2323,7 @@ rl.on("line", (line) => {
                 cwd: std::env::temp_dir(),
                 env: HashMap::from([("STUB_CUSTOM_ENV".to_string(), "ok-42".to_string())]),
                 source_note: "unit-test".to_string(),
+                drain_control: None,
             })
         };
 
@@ -2384,6 +2527,7 @@ rl.on("line", (line) => {
                 cwd: std::env::temp_dir(),
                 env: HashMap::new(),
                 source_note: "crash-test".to_string(),
+                drain_control: None,
             })
         };
         let deadline = Utc::now().timestamp_millis() + 10_000;

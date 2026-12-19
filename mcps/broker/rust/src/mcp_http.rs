@@ -11,7 +11,7 @@ use crate::lifecycle::{
 };
 use crate::logging::{atomic_write_string_fast, BrokerLogger};
 use crate::stdio_backend::{
-    BackendError, BackendStatus, DrainControlSpec, GracefulCloseOutcome, StdioBackendManager,
+    BackendError, BackendStatus, GracefulCloseOutcome, StdioBackendManager,
 };
 use bytes::Bytes;
 use chrono::Utc;
@@ -47,6 +47,7 @@ pub enum EndpointBackend {
 #[derive(Debug, Default)]
 pub struct ReloadGate {
     pub reloading: bool,
+    pub probing: bool,
     pub in_flight: u64,
 }
 
@@ -180,9 +181,9 @@ impl EndpointRuntime {
             .map(|(_, at)| at.clone());
         let last_reload_at = self.last_reload_at.lock().unwrap().clone();
 
-        let (in_flight, reloading) = {
-            let g = self.gate.lock().unwrap();
-            (g.in_flight, g.reloading)
+        let (in_flight, reloading, probing) = {
+            let g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            (g.in_flight, g.reloading, g.probing)
         };
         let exiting = match &self.backend {
             EndpointBackend::Stdio(mgr) => mgr.exiting_identity().map(|(pid, gen)| {
@@ -203,6 +204,7 @@ impl EndpointRuntime {
             "activeToolCalls": self.active_tool_calls.load(Ordering::Relaxed),
             "inFlight": in_flight,
             "reloading": reloading,
+            "probing": probing,
             "exitingBackend": exiting,
             "reloadCount": self.reload_count.load(Ordering::Relaxed),
             "lastReloadAt": last_reload_at,
@@ -641,61 +643,310 @@ impl EndpointRuntime {
         &self,
         timeout_ms: u64,
         force: bool,
+        drain: bool,
     ) -> Result<Value, ReloadRejection> {
-        // 1. Atomically close intake gate for this endpoint only (other endpoints stay 100% live)
-        {
-            let mut g = self.gate.lock().unwrap();
-            if g.reloading {
+        let reload_start = tokio::time::Instant::now();
+        let clamped = timeout_ms.clamp(200, 300_000);
+        let deadline = reload_start + tokio::time::Duration::from_millis(clamped);
+        let mode = if force {
+            "force"
+        } else if drain {
+            "drain"
+        } else {
+            "if_idle"
+        };
+
+        struct ReloadGateGuard<'a> {
+            gate: &'a Mutex<ReloadGate>,
+            owns_probing: bool,
+            owns_reloading: bool,
+        }
+        impl ReloadGateGuard<'_> {
+            fn mark_reloading(&mut self) {
+                self.owns_reloading = true;
+            }
+            fn release_now(&mut self) {
+                if !self.owns_probing && !self.owns_reloading {
+                    return;
+                }
+                let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                if self.owns_reloading {
+                    g.reloading = false;
+                }
+                if self.owns_probing {
+                    g.probing = false;
+                }
+                self.owns_reloading = false;
+                self.owns_probing = false;
+            }
+        }
+        impl Drop for ReloadGateGuard<'_> {
+            fn drop(&mut self) {
+                self.release_now();
+            }
+        }
+
+        let in_flight_at_start: u64;
+        let mut gate_closed_instant: Option<tokio::time::Instant> = None;
+        let mut gate_closed_at: Option<String> = None;
+
+        // 1. Atomic admission under self.gate:
+        //    - Default maintenance (`!force && !drain`): NEVER close intake gate while HTTP requests are in flight!
+        //      Return 409 HTTP_IN_FLIGHT_BUSY immediately so normal traffic & deep=1 probes suffer 0ms interruption.
+        //    - Explicit `drain=true` or `force=true`: close intake gate immediately and drain/force-stop.
+        let mut guard = {
+            let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            if g.reloading || g.probing {
                 return Err(ReloadRejection {
                     status: StatusCode::CONFLICT,
                     payload: json!({
                         "ok": false,
                         "code": "RELOAD_ALREADY_IN_PROGRESS",
                         "error": format!("MCP backend {} is already reloading", self.name),
+                        "endpoint": self.name,
+                        "gateClosed": false,
                         "configCommitted": false,
                     }),
                 });
             }
-            g.reloading = true;
+            in_flight_at_start = g.in_flight;
+            if !force && !drain && g.in_flight > 0 {
+                let busy_count = g.in_flight;
+                drop(g);
+                self.logger.log(
+                    "reload refused before gate close (http in-flight)",
+                    Some(json!({
+                        "endpoint": self.name,
+                        "mode": mode,
+                        "inFlight": busy_count,
+                    })),
+                );
+                return Err(ReloadRejection {
+                    status: StatusCode::CONFLICT,
+                    payload: json!({
+                        "ok": false,
+                        "code": "HTTP_IN_FLIGHT_BUSY",
+                        "error": format!(
+                            "MCP backend {} has {} in-flight HTTP request(s); refusing reload without closing intake gate",
+                            self.name, busy_count
+                        ),
+                        "endpoint": self.name,
+                        "inFlight": busy_count,
+                        "gateClosed": false,
+                        "stdinClosed": false,
+                        "configCommitted": false,
+                        "retryAfterMs": 250,
+                        "backend": self.backend_status(),
+                    }),
+                });
+            }
+            g.probing = true;
+            let mut created = ReloadGateGuard {
+                gate: &self.gate,
+                owns_probing: true,
+                owns_reloading: false,
+            };
+            if force || drain {
+                g.reloading = true;
+                created.mark_reloading();
+                let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                gate_closed_instant = Some(tokio::time::Instant::now());
+                gate_closed_at = Some(now_iso);
+            }
+            created
+        };
+        if let Some(ref closed_at) = gate_closed_at {
+            self.logger.log(
+                "reload gate closed",
+                Some(json!({
+                    "endpoint": self.name,
+                    "mode": mode,
+                    "gateClosedAt": closed_at,
+                    "inFlightAtClose": in_flight_at_start,
+                })),
+            );
         }
 
-        struct ReloadGateGuard<'a>(&'a Mutex<ReloadGate>);
-        impl Drop for ReloadGateGuard<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut g) = self.0.lock() {
-                    g.reloading = false;
+        let mut pre_probe_ms: Option<u64> = None;
+        let mut drain_wait_ms: u64 = 0;
+
+        // 2. For default non-disruptive mode (`!force && !drain`):
+        //    Probe backend canShutdown BEFORE closing intake gate so background tasks also cause 0ms 503!
+        //    Then atomically verify `in_flight == 0` under the same lock to enter the brief cutover gate.
+        if !force && !drain {
+            if let EndpointBackend::Stdio(mgr) = &self.backend {
+                let rem_ms = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                match mgr
+                    .probe_can_shutdown_before_gate("scoped reload pre-check", rem_ms.max(200), None)
+                    .await
+                {
+                    Ok(ms) => {
+                        pre_probe_ms = ms;
+                    }
+                    Err(GracefulCloseOutcome::BusyBeforeClose {
+                        pid,
+                        generation,
+                        detail,
+                        blocking_reasons,
+                    }) => {
+                        return Err(ReloadRejection {
+                            status: StatusCode::CONFLICT,
+                            payload: json!({
+                                "ok": false,
+                                "code": "BACKEND_BUSY_BEFORE_CLOSE",
+                                "error": detail,
+                                "endpoint": self.name,
+                                "pid": pid,
+                                "generation": generation,
+                                "blockingReasons": blocking_reasons,
+                                "gateClosed": false,
+                                "stdinClosed": false,
+                                "configCommitted": false,
+                                "backend": self.backend_status(),
+                            }),
+                        });
+                    }
+                    Err(GracefulCloseOutcome::StillExiting { pid, generation }) => {
+                        return Err(ReloadRejection {
+                            status: StatusCode::CONFLICT,
+                            payload: json!({
+                                "ok": false,
+                                "code": "BACKEND_PREVIOUS_EXIT_STILL_RUNNING",
+                                "error": format!(
+                                    "Previous {} process (pid={:?}, generation={}) is still exiting; refusing reload and second writer",
+                                    self.name, pid, generation
+                                ),
+                                "endpoint": self.name,
+                                "exitingPid": pid,
+                                "generation": generation,
+                                "gateClosed": false,
+                                "forceKilled": false,
+                                "configCommitted": false,
+                                "backend": self.backend_status(),
+                            }),
+                        });
+                    }
+                    Err(
+                        GracefulCloseOutcome::AlreadyIdle
+                        | GracefulCloseOutcome::ExitedCleanly { .. }
+                        | GracefulCloseOutcome::TimedOutStillExiting { .. },
+                    ) => {
+                        guard.release_now();
+                        return Err(ReloadRejection {
+                            status: StatusCode::CONFLICT,
+                            payload: json!({
+                                "ok": false,
+                                "code": "BACKEND_BUSY_BEFORE_CLOSE",
+                                "error": format!("unexpected pre-gate outcome for {}", self.name),
+                                "endpoint": self.name,
+                                "gateClosed": false,
+                                "stdinClosed": false,
+                                "configCommitted": false,
+                                "backend": self.backend_status(),
+                            }),
+                        });
+                    }
                 }
             }
-        }
-        let _guard = ReloadGateGuard(&self.gate);
 
-        let clamped = timeout_ms.clamp(200, 300_000);
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(clamped);
-
-        // 2. Drain tracked HTTP requests (POST/DELETE); GET SSE does NOT increment in_flight
-        while tokio::time::Instant::now() < deadline {
-            if self.gate.lock().unwrap().in_flight == 0 {
-                break;
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
-        }
-        let remaining_in_flight = self.gate.lock().unwrap().in_flight;
-        if remaining_in_flight > 0 {
-            let cur = self.backend_status();
-            return Err(ReloadRejection {
-                status: StatusCode::CONFLICT,
-                payload: json!({
-                    "ok": false,
-                    "code": "HTTP_IN_FLIGHT_DRAIN_TIMEOUT",
-                    "error": format!(
-                        "Timed out waiting for {} in-flight {} request(s)",
-                        remaining_in_flight, self.name
-                    ),
+            let closed_at_now: String = {
+                let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                if g.in_flight > 0 {
+                    let busy_count = g.in_flight;
+                    drop(g);
+                    guard.release_now();
+                    self.logger.log(
+                        "reload refused before gate close (http arrived during pre-probe)",
+                        Some(json!({
+                            "endpoint": self.name,
+                            "mode": mode,
+                            "inFlight": busy_count,
+                            "preProbeMs": pre_probe_ms,
+                        })),
+                    );
+                    return Err(ReloadRejection {
+                        status: StatusCode::CONFLICT,
+                        payload: json!({
+                            "ok": false,
+                            "code": "HTTP_IN_FLIGHT_BUSY",
+                            "error": format!(
+                                "MCP backend {} accepted {} in-flight HTTP request(s) during pre-check; refusing reload without closing intake gate",
+                                self.name, busy_count
+                            ),
+                            "endpoint": self.name,
+                            "inFlight": busy_count,
+                            "gateClosed": false,
+                            "stdinClosed": false,
+                            "configCommitted": false,
+                            "retryAfterMs": 250,
+                            "backend": self.backend_status(),
+                        }),
+                    });
+                }
+                g.reloading = true;
+                guard.mark_reloading();
+                let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                gate_closed_instant = Some(tokio::time::Instant::now());
+                gate_closed_at = Some(now_iso.clone());
+                now_iso
+            };
+            self.logger.log(
+                "reload gate closed",
+                Some(json!({
                     "endpoint": self.name,
-                    "backend": cur,
-                    "configCommitted": false,
-                }),
-            });
+                    "mode": mode,
+                    "gateClosedAt": closed_at_now,
+                    "inFlightAtClose": 0,
+                    "preProbeMs": pre_probe_ms,
+                })),
+            );
+        } else if drain && !force {
+            // Explicit `drain=true`: drain tracked HTTP requests (POST/DELETE); GET SSE does NOT increment in_flight.
+            // Note: `force=true` bypasses HTTP drain wait so an emergency force-reload can still recover a hung backend!
+            let drain_start = tokio::time::Instant::now();
+            while tokio::time::Instant::now() < deadline {
+                if self.gate.lock().unwrap_or_else(|e| e.into_inner()).in_flight == 0 {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+            }
+            drain_wait_ms = drain_start.elapsed().as_millis() as u64;
+            let remaining_in_flight = self.gate.lock().unwrap_or_else(|e| e.into_inner()).in_flight;
+            if remaining_in_flight > 0 {
+                guard.release_now();
+                let gate_duration_ms = gate_closed_instant
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                self.logger.log(
+                    "reload failed (http drain timeout)",
+                    Some(json!({
+                        "endpoint": self.name,
+                        "mode": mode,
+                        "inFlightAtStart": in_flight_at_start,
+                        "remainingInFlight": remaining_in_flight,
+                        "drainWaitMs": drain_wait_ms,
+                        "gateDurationMs": gate_duration_ms,
+                    })),
+                );
+                let cur = self.backend_status();
+                return Err(ReloadRejection {
+                    status: StatusCode::CONFLICT,
+                    payload: json!({
+                        "ok": false,
+                        "code": "HTTP_IN_FLIGHT_DRAIN_TIMEOUT",
+                        "error": format!(
+                            "Timed out waiting for {} in-flight {} request(s)",
+                            remaining_in_flight, self.name
+                        ),
+                        "endpoint": self.name,
+                        "gateClosed": true,
+                        "backend": cur,
+                        "configCommitted": false,
+                    }),
+                });
+            }
         }
 
         let before = self.backend_status();
@@ -709,33 +960,33 @@ impl EndpointRuntime {
         // 4. Orderly graceful reload vs explicit abnormal force stop
         let mut exited_pid: Option<u32> = None;
         let mut exited_generation: Option<u64> = None;
+        let mut can_shutdown_ms: Option<u64> = None;
+        let mut exit_wait_ms: u64 = 0;
         match &self.backend {
             EndpointBackend::Stdio(mgr) => {
                 if force {
+                    let close_start = tokio::time::Instant::now();
                     mgr.close("forced scoped reload").await;
+                    exit_wait_ms = close_start.elapsed().as_millis() as u64;
                 } else {
                     let rem_ms = deadline
                         .saturating_duration_since(tokio::time::Instant::now())
                         .as_millis() as u64;
-                    let drain_spec = if self.name == "memory-store" {
-                        Some(DrainControlSpec {
-                            drain_method: "broker/canShutdown".to_string(),
-                            resume_method: None,
-                        })
-                    } else {
-                        None
-                    };
-                    match mgr
-                        .graceful_close("scoped reload", rem_ms.max(200), drain_spec.as_ref())
-                        .await
-                    {
+                    match mgr.graceful_close("scoped reload", rem_ms.max(200), None).await {
                         GracefulCloseOutcome::AlreadyIdle => {
                             // Backend was idle; safe to commit staged config below!
                         }
-                        GracefulCloseOutcome::ExitedCleanly { pid, generation } => {
+                        GracefulCloseOutcome::ExitedCleanly {
+                            pid,
+                            generation,
+                            can_shutdown_ms: cs_ms,
+                            exit_wait_ms: ew_ms,
+                        } => {
                             // Old process verified exited; safe to commit staged config below!
                             exited_pid = pid;
                             exited_generation = Some(generation);
+                            can_shutdown_ms = cs_ms;
+                            exit_wait_ms = ew_ms;
                         }
                         GracefulCloseOutcome::BusyBeforeClose {
                             pid,
@@ -743,6 +994,20 @@ impl EndpointRuntime {
                             detail,
                             blocking_reasons,
                         } => {
+                            guard.release_now();
+                            let gate_duration_ms = gate_closed_instant
+                                .map(|t| t.elapsed().as_millis() as u64)
+                                .unwrap_or(0);
+                            self.logger.log(
+                                "reload aborted during gate (backend busy)",
+                                Some(json!({
+                                    "endpoint": self.name,
+                                    "mode": mode,
+                                    "gateClosedAt": gate_closed_at,
+                                    "gateDurationMs": gate_duration_ms,
+                                    "blockingReasons": blocking_reasons,
+                                })),
+                            );
                             return Err(ReloadRejection {
                                 status: StatusCode::CONFLICT,
                                 payload: json!({
@@ -753,6 +1018,7 @@ impl EndpointRuntime {
                                     "pid": pid,
                                     "generation": generation,
                                     "blockingReasons": blocking_reasons,
+                                    "gateClosed": true,
                                     "stdinClosed": false,
                                     "configCommitted": false,
                                     "backend": self.backend_status(),
@@ -760,6 +1026,21 @@ impl EndpointRuntime {
                             });
                         }
                         GracefulCloseOutcome::TimedOutStillExiting { pid, generation } => {
+                            guard.release_now();
+                            let gate_duration_ms = gate_closed_instant
+                                .map(|t| t.elapsed().as_millis() as u64)
+                                .unwrap_or(0);
+                            self.logger.log(
+                                "reload exit timed out (preserving exiting identity)",
+                                Some(json!({
+                                    "endpoint": self.name,
+                                    "mode": mode,
+                                    "gateClosedAt": gate_closed_at,
+                                    "gateDurationMs": gate_duration_ms,
+                                    "exitingPid": pid,
+                                    "generation": generation,
+                                })),
+                            );
                             return Err(ReloadRejection {
                                 status: StatusCode::CONFLICT,
                                 payload: json!({
@@ -772,6 +1053,7 @@ impl EndpointRuntime {
                                     "endpoint": self.name,
                                     "exitingPid": pid,
                                     "generation": generation,
+                                    "gateClosed": true,
                                     "stdinClosed": true,
                                     "forceKilled": false,
                                     "configCommitted": false,
@@ -780,6 +1062,21 @@ impl EndpointRuntime {
                             });
                         }
                         GracefulCloseOutcome::StillExiting { pid, generation } => {
+                            guard.release_now();
+                            let gate_duration_ms = gate_closed_instant
+                                .map(|t| t.elapsed().as_millis() as u64)
+                                .unwrap_or(0);
+                            self.logger.log(
+                                "reload aborted during gate (previous exit still running)",
+                                Some(json!({
+                                    "endpoint": self.name,
+                                    "mode": mode,
+                                    "gateClosedAt": gate_closed_at,
+                                    "gateDurationMs": gate_duration_ms,
+                                    "exitingPid": pid,
+                                    "generation": generation,
+                                })),
+                            );
                             return Err(ReloadRejection {
                                 status: StatusCode::CONFLICT,
                                 payload: json!({
@@ -792,6 +1089,7 @@ impl EndpointRuntime {
                                     "endpoint": self.name,
                                     "exitingPid": pid,
                                     "generation": generation,
+                                    "gateClosed": true,
                                     "forceKilled": false,
                                     "configCommitted": false,
                                     "backend": self.backend_status(),
@@ -825,9 +1123,36 @@ impl EndpointRuntime {
         let count = self.reload_count.fetch_add(1, Ordering::Relaxed) + 1;
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         *self.last_reload_at.lock().unwrap() = Some(now_iso.clone());
+
+        // Release intake gate immediately after config commit, THEN measure gate duration & write log!
+        guard.release_now();
+        let gate_duration_ms = gate_closed_instant
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let total_ms = reload_start.elapsed().as_millis() as u64;
+
+        let timings = json!({
+            "mode": mode,
+            "inFlightAtStart": in_flight_at_start,
+            "gateClosedAt": gate_closed_at,
+            "preProbeMs": pre_probe_ms,
+            "drainWaitMs": drain_wait_ms,
+            "canShutdownMs": can_shutdown_ms,
+            "exitWaitMs": exit_wait_ms,
+            "gateDurationMs": gate_duration_ms,
+            "totalMs": total_ms,
+        });
         self.logger.log(
             "backend reloaded",
-            Some(json!({ "endpoint": self.name, "reloadCount": count, "before": before })),
+            Some(json!({
+                "endpoint": self.name,
+                "reloadCount": count,
+                "before": before,
+                "exitedPid": exited_pid,
+                "exitedGeneration": exited_generation,
+                "configCommitted": true,
+                "timings": timings,
+            })),
         );
 
         Ok(json!({
@@ -840,6 +1165,7 @@ impl EndpointRuntime {
             "configCommitted": true,
             "reloadCount": count,
             "reloadedAt": now_iso,
+            "timings": timings,
         }))
     }
 
@@ -885,20 +1211,40 @@ impl EndpointRuntime {
         if self.active_tool_calls.load(Ordering::Relaxed) > 0 {
             return;
         }
+        let EndpointBackend::Stdio(mgr) = &self.backend else {
+            return;
+        };
+        let Some(last_ms) = mgr.last_activity_ms() else {
+            return;
+        };
+        if now_ms - last_ms <= idle_ms || mgr.exiting_identity().is_some() {
+            return;
+        }
         {
-            let g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-            if g.reloading || g.in_flight > 0 {
+            let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            if g.reloading || g.probing || g.in_flight > 0 {
                 return;
             }
+            g.probing = true;
         }
-        if let EndpointBackend::Stdio(mgr) = &self.backend {
-            if let Some(last_ms) = mgr.last_activity_ms() {
-                if now_ms - last_ms > idle_ms {
+        struct IdleProbeGuard<'a>(&'a Mutex<ReloadGate>);
+        impl Drop for IdleProbeGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                g.probing = false;
+            }
+        }
+        let _idle_guard = IdleProbeGuard(&self.gate);
+        if self.active_tool_calls.load(Ordering::Relaxed) > 0 || mgr.exiting_identity().is_some() {
+            return;
+        }
+        if let Some(latest_ms) = mgr.last_activity_ms() {
+            if now_ms - latest_ms > idle_ms {
+                if mgr.close_active_if_idle("idle backend recycle").await {
                     self.logger.log(
                         "idle stdio backend recycled",
-                        Some(json!({ "endpoint": self.name, "idleMs": now_ms - last_ms })),
+                        Some(json!({ "endpoint": self.name, "idleMs": now_ms - latest_ms })),
                     );
-                    mgr.close("idle backend recycle").await;
                 }
             }
         }
@@ -1006,11 +1352,21 @@ pub async fn handle_mcp_request(
 
     // Single-lock atomic reload gate: eliminates TOCTOU race between reloading check and in_flight++
     {
-        let mut g = ep.gate.lock().unwrap();
+        let mut g = ep.gate.lock().unwrap_or_else(|e| e.into_inner());
         if g.reloading {
             return json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &json!({ "error": format!("MCP backend {} is reloading; retry this request.", ep.name) }),
+                &json!({
+                    "error": format!(
+                        "MCP backend {} is switching versions; request was not forwarded. Retry after retryAfterMs.",
+                        ep.name
+                    ),
+                    "code": "BACKEND_RELOADING",
+                    "endpoint": ep.name,
+                    "forwarded": false,
+                    "retryable": true,
+                    "retryAfterMs": 300,
+                }),
                 None,
             );
         }
@@ -1021,10 +1377,14 @@ pub async fn handle_mcp_request(
                         StatusCode::SERVICE_UNAVAILABLE,
                         &json!({
                             "error": format!(
-                                "Previous {} process (pid={:?}, generation={}) is still exiting; retry once it exits.",
+                                "Previous {} process (pid={:?}, generation={}) is still exiting; request was not forwarded. Retry after retryAfterMs.",
                                 ep.name, ex_pid, ex_gen
                             ),
                             "code": "BACKEND_EXITING",
+                            "endpoint": ep.name,
+                            "forwarded": false,
+                            "retryable": true,
+                            "retryAfterMs": 500,
                             "exitingPid": ex_pid,
                             "generation": ex_gen,
                         }),
@@ -1043,9 +1403,8 @@ pub async fn handle_mcp_request(
     impl Drop for InFlightGuard {
         fn drop(&mut self) {
             if self.active {
-                if let Ok(mut g) = self.ep.gate.lock() {
-                    g.in_flight = g.in_flight.saturating_sub(1);
-                }
+                let mut g = self.ep.gate.lock().unwrap_or_else(|e| e.into_inner());
+                g.in_flight = g.in_flight.saturating_sub(1);
             }
         }
     }

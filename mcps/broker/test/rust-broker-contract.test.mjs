@@ -271,6 +271,8 @@ test("codex-mcp-broker.exe end-to-end contract suite", async (t) => {
     "SANDBOX_MCP_ARGS_JSON",
     "CODEX_MCP_BROKER_CONFIG",
     "CODEX_MCP_BROKER_PRIVATE_ENV",
+    "MEMORY_STORE_BROKER_CONTROL_TOKEN",
+    "CODEX_MCP_BROKER_CONTROL_NONCE",
   ]) {
     delete childEnv[key];
   }
@@ -675,10 +677,14 @@ import readline from "node:readline";
 const TAG = ${JSON.stringify(tag)};
 const LEGACY = ${JSON.stringify(legacyNoProbe)};
 const EVENTS_PATH = ${JSON.stringify(eventsPath)};
-const EXPECTED_TOKEN = process.env.MEMORY_STORE_BROKER_CONTROL_TOKEN || "";
+const EXPECTED_TOKEN = process.env.CODEX_MCP_BROKER_CONTROL_NONCE || process.env.MEMORY_STORE_BROKER_CONTROL_TOKEN || "";
+const HAS_MEM_TOKEN = Boolean(process.env.MEMORY_STORE_BROKER_CONTROL_TOKEN);
 
 let bgBusy = false;
 let bgPendingIds = [];
+let bgBlockingReason = "backgroundSummaryWriteActive";
+let probeDelayMs = 0;
+let probeFailCode = null;
 let exitDelayMs = 0;
 let closeStdoutFirst = false;
 let flushMarkerPath = "";
@@ -720,8 +726,12 @@ rl.on("line", (line) => {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
       return;
     }
-    recordEvent({ event: "canShutdown_probe", busy: bgBusy });
-    send({
+    if (probeFailCode !== null) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: probeFailCode, message: "Simulated drain probe internal failure" } });
+      return;
+    }
+    recordEvent({ event: "canShutdown_probe", busy: bgBusy, delayMs: probeDelayMs });
+    const replyProbe = () => send({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
@@ -730,10 +740,15 @@ rl.on("line", (line) => {
         inFlight: bgBusy ? bgPendingIds.length : 0,
         ownerPid: process.pid,
         ownerGeneration: TAG,
-        blockingReasons: bgBusy ? ["backgroundSummaryWriteActive"] : [],
+        blockingReasons: bgBusy ? [bgBlockingReason] : [],
         pendingTaskIds: bgPendingIds,
       },
     });
+    if (probeDelayMs > 0) {
+      setTimeout(replyProbe, probeDelayMs);
+    } else {
+      replyProbe();
+    }
     return;
   }
   if (msg.method === "tools/call") {
@@ -741,6 +756,7 @@ rl.on("line", (line) => {
     if (args.op === "start_bg_write") {
       bgBusy = true;
       bgPendingIds = ["bg-write-1"];
+      if (args.blockingReason) bgBlockingReason = String(args.blockingReason);
       const dur = Number(args.durationMs || 500);
       const marker = String(args.markerPath || "");
       setTimeout(() => {
@@ -755,6 +771,16 @@ rl.on("line", (line) => {
       send({
         jsonrpc: "2.0", id: msg.id,
         result: { content: [{ type: "text", text: JSON.stringify({ ok: true, tag: TAG, pid: process.pid, acceptedBg: true }) }] }
+      });
+      return;
+    }
+    if (args.op === "configure_probe") {
+      probeDelayMs = Number(args.probeDelayMs || 0);
+      probeFailCode = args.probeFailCode === undefined ? null : args.probeFailCode;
+      if (args.blockingReason) bgBlockingReason = String(args.blockingReason);
+      send({
+        jsonrpc: "2.0", id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ ok: true, tag: TAG, pid: process.pid, probeDelayMs, probeFailCode }) }] }
       });
       return;
     }
@@ -787,6 +813,7 @@ rl.on("line", (line) => {
             tag: TAG,
             pid: process.pid,
             hasToken: EXPECTED_TOKEN.length > 10,
+            hasMemToken: HAS_MEM_TOKEN,
             busy: bgBusy,
           })
         }]
@@ -885,6 +912,8 @@ test("memory-store orderly graceful reload, non-kill drain, and race isolation s
     "MEMORY_STORE_MCP_ARGS_JSON",
     "CODEX_MCP_BROKER_CONFIG",
     "CODEX_MCP_BROKER_PRIVATE_ENV",
+    "MEMORY_STORE_BROKER_CONTROL_TOKEN",
+    "CODEX_MCP_BROKER_CONTROL_NONCE",
   ]) {
     delete childEnv[key];
   }
@@ -1078,10 +1107,13 @@ test("memory-store orderly graceful reload, non-kill drain, and race isolation s
     // Crucial: old PID MUST still be alive (NOT force-killed!)
     assert.ok(isPidAlive(pBefore.pid), "old v2 PID must NOT be force-killed on exit timeout");
 
-    // Crucial: new MCP request MUST return 503 BACKEND_EXITING and NOT spawn a second writer!
+    // Crucial: new MCP request MUST return 503 BACKEND_EXITING with forwarded=false and NOT spawn a second writer!
     const blockedReq = await memSess.call("tools/call", { name: "mem_op", arguments: {} });
     assert.equal(blockedReq.status, 503, `expected 503 while exiting: ${blockedReq.text}`);
     assert.equal(blockedReq.json.code, "BACKEND_EXITING");
+    assert.equal(blockedReq.json.forwarded, false);
+    assert.equal(blockedReq.json.retryable, true);
+    assert.ok(Number(blockedReq.json.retryAfterMs) > 0);
     assert.equal(blockedReq.json.exitingPid, pBefore.pid);
 
     // Crucial (Review-B P0-2): concurrent /health?endpoint=memory-store&deep=1 while exiting MUST NOT force-kill old PID!
@@ -1151,11 +1183,11 @@ test("memory-store orderly graceful reload, non-kill drain, and race isolation s
       memSess.call("tools/call", { name: "mem_op", arguments: { op: "slow_echo", sleepMs: 220, seq: 2 } }, 202),
     ];
 
-    // Wait slightly so slow requests are genuinely in flight, then race reload against new requests
+    // Wait slightly so slow requests are genuinely in flight, then race explicit drain=true reload against new requests
     await new Promise((r) => setTimeout(r, 40));
     const reloadPromise = httpReq(brokerPort, "POST", "/__control/reload-backend", {
       headers: { authorization: `Bearer ${controlToken}` },
-      body: { endpoint: "memory-store", timeoutMs: 4000 },
+      body: { endpoint: "memory-store", timeoutMs: 4000, drain: true },
     });
 
     const raceReqs = [];
@@ -1177,13 +1209,23 @@ test("memory-store orderly graceful reload, non-kill drain, and race isolation s
     assert.equal(relRes.status, 200, `raced reload must succeed cleanly: ${relRes.text}`);
     assert.equal(relRes.json.configCommitted, true);
 
-    // Every raced request must either be cleanly rejected with 503 (during reload gate) or cleanly answered with 200 (after reload), never a 500 or transport error!
+    // Every raced request must either be cleanly rejected with structured 503 BACKEND_RELOADING (during reload gate)
+    // or cleanly answered with 200 (after reload), never a 500 or transport error!
+    const got503 = [];
     for (const r of raceOutcomes) {
       assert.ok(
         r.status === 503 || (r.status === 200 && !r.json?.error),
         `raced request had unexpected error/leak: status=${r.status} body=${r.text}`,
       );
+      if (r.status === 503) {
+        got503.push(r);
+        assert.equal(r.json.code, "BACKEND_RELOADING", `503 missing BACKEND_RELOADING code: ${r.text}`);
+        assert.equal(r.json.forwarded, false, `503 must prove forwarded=false: ${r.text}`);
+        assert.equal(r.json.retryable, true);
+        assert.ok(Number(r.json.retryAfterMs) > 0);
+      }
     }
+    assert.ok(got503.length >= 1, "expected at least one raced request during explicit drain gate to receive structured 503");
 
     // Other endpoint must have zero interruptions
     assert.ok(seqResults.length >= 5, `expected >= 5 concurrent sequential-thinking calls, got ${seqResults.length}`);
@@ -1281,5 +1323,383 @@ test("memory-store orderly graceful reload, non-kill drain, and race isolation s
 
     await memSess.close();
     await seqSess.close();
+  });
+});
+
+test("zero-disruption default reload, pre-gate canShutdown, sandbox generalization, and stage logs", async (t) => {
+  assert.ok(fs.existsSync(exePath), `Rust broker binary missing at ${exePath}`);
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "rust-broker-zero-disrupt-"));
+  const memRoot = path.join(tempRoot, "memory-store");
+  const sandboxRoot = path.join(tempRoot, "sandbox");
+  const dataRoot = path.join(tempRoot, "data");
+  const brokerDir = path.join(tempRoot, "broker-home");
+  const eventsPath = path.join(tempRoot, "events.jsonl");
+  const brokerLogPath = path.join(dataRoot, "broker", "broker.log");
+  fs.mkdirSync(brokerDir, { recursive: true });
+  fs.writeFileSync(eventsPath, "", "utf8");
+
+  writeGracefulMemoryStub(path.join(memRoot, "releases", "v1", "mem.mjs"), {
+    tag: "mem-v1",
+    legacyNoProbe: false,
+    eventsPath,
+  });
+  fs.mkdirSync(memRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(memRoot, "memory-store-entry.json"),
+    JSON.stringify({ enabled: true, command: process.execPath, args: ["releases/v1/mem.mjs"] }),
+  );
+
+  // Sandbox variants: legacy-no-probe (-32601), smart-v1 (supports broker/canShutdown), smart-v2, strict-unauth (-32601)
+  writeGracefulMemoryStub(path.join(sandboxRoot, "dist", "index.js"), {
+    tag: "sandbox-legacy",
+    legacyNoProbe: true,
+    eventsPath,
+  });
+  writeGracefulMemoryStub(path.join(sandboxRoot, "releases", "smart-v1", "sb.mjs"), {
+    tag: "sandbox-smart-v1",
+    legacyNoProbe: false,
+    eventsPath,
+  });
+  writeGracefulMemoryStub(path.join(sandboxRoot, "releases", "smart-v2", "sb.mjs"), {
+    tag: "sandbox-smart-v2",
+    legacyNoProbe: false,
+    eventsPath,
+  });
+  writeGracefulMemoryStub(path.join(sandboxRoot, "releases", "unauth-v3", "sb.mjs"), {
+    tag: "sandbox-unauth-v3",
+    legacyNoProbe: true,
+    eventsPath,
+  });
+
+  const brokerPort = await reservePort();
+  const controlToken = "zero-disrupt-control-token-2026";
+  let stderr = "";
+  const childEnv = { ...process.env };
+  for (const key of [
+    "CODEX_MCP_BROKER_STATE",
+    "CODEX_MCP_BROKER_LOG",
+    "EXA_MCP_POOL_STATE_PATH",
+    "MEMORY_STORE_MCP_COMMAND",
+    "MEMORY_STORE_MCP_ARGS_JSON",
+    "SANDBOX_MCP_COMMAND",
+    "SANDBOX_MCP_ARGS_JSON",
+    "CODEX_MCP_BROKER_CONFIG",
+    "CODEX_MCP_BROKER_PRIVATE_ENV",
+    "MEMORY_STORE_BROKER_CONTROL_TOKEN",
+    "CODEX_MCP_BROKER_CONTROL_NONCE",
+  ]) {
+    delete childEnv[key];
+  }
+
+  const child = spawn(exePath, [], {
+    cwd: brokerDir,
+    env: {
+      ...childEnv,
+      CODEX_TOOLKIT_BROKER_ROOT: brokerDir,
+      CODEX_TOOLKIT_DATA_ROOT: dataRoot,
+      CODEX_MCP_BROKER_STATE: path.join(dataRoot, "broker", "broker-state.json"),
+      CODEX_MCP_BROKER_LOG: brokerLogPath,
+      EXA_MCP_POOL_STATE_PATH: path.join(dataRoot, "broker", "exa-key-pool-state.json"),
+      CODEX_TOOLKIT_NODE_EXE: process.execPath,
+      CODEX_MCP_BROKER_HOST: "127.0.0.1",
+      CODEX_MCP_BROKER_PORT: String(brokerPort),
+      CODEX_MCP_BROKER_CONTROL_TOKEN: controlToken,
+      CODEX_MCP_BROKER_REQUEST_TIMEOUT_MS: "5000",
+      MEMORY_STORE_MCP_ROOT: memRoot,
+      SANDBOX_MCP_ROOT: sandboxRoot,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill();
+      await Promise.race([
+        new Promise((r) => child.once("exit", r)),
+        new Promise((r) => setTimeout(r, 3000)),
+      ]);
+    }
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 80 });
+  });
+
+  await waitForHealth(brokerPort, child, () => stderr);
+  const memSess = await mcpSession(brokerPort, "/memory-store/mcp");
+  const sbSess = await mcpSession(brokerPort, "/sandbox/mcp");
+  const sbEntryPath = path.join(sandboxRoot, "sandbox-entry.json");
+
+  // 5h. Default maintenance (drain=false) with in-flight HTTP returns 409 HTTP_IN_FLIGHT_BUSY immediately without closing gate -> 0x 503 & deep=1 healthy!
+  await t.test("5h: default reload with in-flight HTTP returns 409 immediately without 503 or deferring deep=1", async () => {
+    const initCall = await memSess.call("tools/call", { name: "mem_op", arguments: {} });
+    const pOrig = JSON.parse(initCall.json.result.content[0].text);
+
+    const slow1 = memSess.call("tools/call", { name: "mem_op", arguments: { op: "slow_echo", sleepMs: 450, seq: 1 } }, 401);
+    const slow2 = memSess.call("tools/call", { name: "mem_op", arguments: { op: "slow_echo", sleepMs: 450, seq: 2 } }, 402);
+    await new Promise((r) => setTimeout(r, 50));
+
+    const t0 = Date.now();
+    const relBusy = await httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "memory-store", timeoutMs: 5000 },
+    });
+    const relMs = Date.now() - t0;
+
+    assert.equal(relBusy.status, 409, `default reload during in-flight must return 409: ${relBusy.text}`);
+    assert.equal(relBusy.json.code, "HTTP_IN_FLIGHT_BUSY");
+    assert.equal(relBusy.json.gateClosed, false);
+    assert.equal(relBusy.json.configCommitted, false);
+    assert.ok(relBusy.json.inFlight >= 1);
+    assert.ok(relMs < 250, `409 HTTP_IN_FLIGHT_BUSY must return immediately without draining, took ${relMs}ms`);
+
+    // Concurrent fresh business traffic + deep health probe MUST ALL get 200 OK with ZERO 503!
+    const [fresh1, fresh2, deepProbe] = await Promise.all([
+      memSess.call("tools/call", { name: "mem_op", arguments: { op: "slow_echo", sleepMs: 20, seq: 11 } }, 411),
+      memSess.call("tools/call", { name: "mem_op", arguments: { op: "slow_echo", sleepMs: 20, seq: 12 } }, 412),
+      httpReq(brokerPort, "GET", "/health?endpoint=memory-store&deep=1"),
+    ]);
+    assert.equal(fresh1.status, 200, `fresh1 got disrupted: ${fresh1.text}`);
+    assert.equal(fresh2.status, 200, `fresh2 got disrupted: ${fresh2.text}`);
+    assert.equal(deepProbe.status, 200);
+    assert.equal(deepProbe.json.healthy, true, `deep=1 was erroneously deferred: ${deepProbe.text}`);
+
+    const [s1, s2] = await Promise.all([slow1, slow2]);
+    assert.equal(s1.status, 200);
+    assert.equal(s2.status, 200);
+    assert.equal(JSON.parse(s1.json.result.content[0].text).pid, pOrig.pid);
+  });
+
+  // 5i. Background canShutdown=false pre-gate probe never closes intake gate -> concurrent business & deep=1 get 0x 503!
+  await t.test("5i: pre-gate canShutdown=false probe keeps intake gate open for concurrent traffic and deep=1", async () => {
+    await memSess.call("tools/call", { name: "mem_op", arguments: { op: "configure_probe", probeDelayMs: 180 } });
+    const bgMarker = path.join(tempRoot, "pre-gate-bg.json");
+    await memSess.call("tools/call", { name: "mem_op", arguments: { op: "start_bg_write", durationMs: 500, markerPath: bgMarker } });
+
+    const relPromise = httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "memory-store", timeoutMs: 4000 },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Fire concurrent traffic + deep=1 WHILE the 180ms pre-gate canShutdown probe is running!
+    const [midBiz, midDeep] = await Promise.all([
+      memSess.call("tools/call", { name: "mem_op", arguments: {} }, 421),
+      httpReq(brokerPort, "GET", "/health?endpoint=memory-store&deep=1"),
+    ]);
+    const relRes = await relPromise;
+
+    assert.equal(relRes.status, 409, `expected 409 BACKEND_BUSY_BEFORE_CLOSE: ${relRes.text}`);
+    assert.equal(relRes.json.code, "BACKEND_BUSY_BEFORE_CLOSE");
+    assert.equal(relRes.json.gateClosed, false, "pre-gate refusal must never close intake gate");
+    assert.equal(midBiz.status, 200, `business traffic during pre-gate probe must not see 503: ${midBiz.text}`);
+    assert.equal(midDeep.json.healthy, true, `deep=1 during pre-gate probe must stay healthy: ${midDeep.text}`);
+
+    await memSess.call("tools/call", { name: "mem_op", arguments: { op: "configure_probe", probeDelayMs: 0 } });
+    const dl = Date.now() + 2000;
+    while (!fs.existsSync(bgMarker) && Date.now() < dl) await new Promise((r) => setTimeout(r, 40));
+    assert.ok(fs.existsSync(bgMarker));
+  });
+
+  // 5h2 / 5i2 / 5i3 (Review-B P1-6):
+  // - New HTTP arriving DURING pre-gate probe -> second gate-lock catches HTTP_IN_FLIGHT_BUSY (gateClosed=false)
+  // - Background task starting DURING pre-gate probe (which returned canShutdown=true) -> post-gate probe catches BACKEND_BUSY_BEFORE_CLOSE (gateClosed=true, stdinClosed=false)
+  // - Concurrent second reload during probing -> 409 RELOAD_ALREADY_IN_PROGRESS
+  await t.test("5h2/5i2/5i3: pre-gate HTTP arrival, post-gate busy race, and concurrent double reload refusal", async () => {
+    // (a) HTTP arriving during pre-gate probe triggers second-lock 409 HTTP_IN_FLIGHT_BUSY + concurrent second reload gets 409 RELOAD_ALREADY_IN_PROGRESS
+    await memSess.call("tools/call", { name: "mem_op", arguments: { op: "configure_probe", probeDelayMs: 220 } });
+    const rel1Promise = httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "memory-store", timeoutMs: 4000 },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    const [relDup, slowDuringPre] = await Promise.all([
+      httpReq(brokerPort, "POST", "/__control/reload-backend", {
+        headers: { authorization: `Bearer ${controlToken}` },
+        body: { endpoint: "memory-store", timeoutMs: 4000 },
+      }),
+      memSess.call("tools/call", { name: "mem_op", arguments: { op: "slow_echo", sleepMs: 360, seq: 99 } }, 431),
+    ]);
+    const rel1 = await rel1Promise;
+    assert.equal(relDup.status, 409, `concurrent second reload must get 409: ${relDup.text}`);
+    assert.equal(relDup.json.code, "RELOAD_ALREADY_IN_PROGRESS");
+    assert.equal(rel1.status, 409, `HTTP arriving during pre-gate must trigger second-lock 409: ${rel1.text}`);
+    assert.equal(rel1.json.code, "HTTP_IN_FLIGHT_BUSY");
+    assert.equal(rel1.json.gateClosed, false);
+    assert.equal(slowDuringPre.status, 200);
+
+    // (b) Background task starts right AFTER pre-gate probe begins (while HTTP completes before pre-gate returns) -> post-gate probe blocks cutover!
+    const postGateBgMarker = path.join(tempRoot, "post-gate-bg.json");
+    const rel2Promise = httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "memory-store", timeoutMs: 4000 },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    // Start bg task quickly (HTTP returns immediately before 220ms pre-gate finishes; pre-gate had captured busy=false when invoked!)
+    const startBgRes = await memSess.call("tools/call", {
+      name: "mem_op",
+      arguments: { op: "start_bg_write", durationMs: 600, markerPath: postGateBgMarker },
+    }, 432);
+    assert.equal(startBgRes.status, 200);
+    const rel2 = await rel2Promise;
+    assert.equal(rel2.status, 409, `post-gate probe must block newly started bg task: ${rel2.text}`);
+    assert.equal(rel2.json.code, "BACKEND_BUSY_BEFORE_CLOSE");
+    assert.equal(rel2.json.stdinClosed, false);
+    assert.equal(rel2.json.configCommitted, false);
+
+    await memSess.call("tools/call", { name: "mem_op", arguments: { op: "configure_probe", probeDelayMs: 0 } });
+    const dl2 = Date.now() + 2000;
+    while (!fs.existsSync(postGateBgMarker) && Date.now() < dl2) await new Promise((r) => setTimeout(r, 40));
+    assert.ok(fs.existsSync(postGateBgMarker));
+  });
+
+  // 5j. Sandbox generalized broker/canShutdown: legacy -32601 falls back; smart canShutdown=false refuses 409; strict manifest -32601 refuses 409!
+  await t.test("5j: sandbox generalized broker/canShutdown opportunistic fallback, busy refusal, and strict manifest guard", async () => {
+    // (1) Legacy sandbox returns -32601 -> opportunistic fallback succeeds cleanly!
+    const rLegacy = await sbSess.call("tools/call", { name: "mem_op", arguments: {} });
+    const pLegacy = JSON.parse(rLegacy.json.result.content[0].text);
+    assert.equal(pLegacy.tag, "sandbox-legacy");
+
+    fs.writeFileSync(
+      sbEntryPath,
+      JSON.stringify({ enabled: true, command: process.execPath, args: ["releases/smart-v1/sb.mjs"] }),
+    );
+    const relToSmart = await httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "sandbox", timeoutMs: 4000 },
+    });
+    assert.equal(relToSmart.status, 200, `opportunistic sandbox reload from legacy -32601 must succeed: ${relToSmart.text}`);
+    assert.equal(relToSmart.json.configCommitted, true);
+    assert.equal(relToSmart.json.timings.mode, "if_idle");
+    assert.ok(typeof relToSmart.json.timings.gateDurationMs === "number");
+
+    // (2) Smart sandbox v1 starts background command -> broker/canShutdown=false -> 409 refusal, preserves PID, finishes work!
+    const rSmart1 = await sbSess.call("tools/call", { name: "mem_op", arguments: {} });
+    const pSmart1 = JSON.parse(rSmart1.json.result.content[0].text);
+    assert.equal(pSmart1.tag, "sandbox-smart-v1");
+    assert.equal(pSmart1.hasToken, true, "sandbox must receive CODEX_MCP_BROKER_CONTROL_NONCE");
+    assert.equal(pSmart1.hasMemToken, false, "sandbox must NOT receive MEMORY_STORE_BROKER_CONTROL_TOKEN");
+
+    const sbBgMarker = path.join(tempRoot, "sandbox-bg-done.json");
+    await sbSess.call("tools/call", {
+      name: "mem_op",
+      arguments: { op: "start_bg_write", durationMs: 450, markerPath: sbBgMarker, blockingReason: "sandboxBgExecActive" },
+    });
+
+    fs.writeFileSync(
+      sbEntryPath,
+      JSON.stringify({ enabled: true, command: process.execPath, args: ["releases/smart-v2/sb.mjs"] }),
+    );
+    const relSbBusy = await httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "sandbox", timeoutMs: 3000 },
+    });
+    assert.equal(relSbBusy.status, 409, `smart sandbox busy must refuse reload: ${relSbBusy.text}`);
+    assert.equal(relSbBusy.json.code, "BACKEND_BUSY_BEFORE_CLOSE");
+    assert.equal(relSbBusy.json.gateClosed, false);
+    assert.equal(relSbBusy.json.stdinClosed, false);
+    assert.ok(relSbBusy.json.blockingReasons.includes("sandboxBgExecActive"));
+    assert.ok(isPidAlive(pSmart1.pid), "smart sandbox PID must survive busy refusal");
+
+    const dl = Date.now() + 2000;
+    while (!fs.existsSync(sbBgMarker) && Date.now() < dl) await new Promise((r) => setTimeout(r, 40));
+    assert.ok(fs.existsSync(sbBgMarker));
+
+    // Once background command finishes, reload to smart-v2 succeeds cleanly!
+    const relToSmart2 = await httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "sandbox", timeoutMs: 4000 },
+    });
+    assert.equal(relToSmart2.status, 200, `sandbox reload after bg done must succeed: ${relToSmart2.text}`);
+    const rSmart2 = await sbSess.call("tools/call", { name: "mem_op", arguments: {} });
+    assert.equal(JSON.parse(rSmart2.json.result.content[0].text).tag, "sandbox-smart-v2");
+
+    // (3) Manifest with canShutdown=true upgrades sandbox to strict:
+    //     Even if the NEXT manifest disables manifest / sets canShutdown=false, the running old process FROZE strict=true and MUST refuse -32601!
+    fs.writeFileSync(
+      sbEntryPath,
+      JSON.stringify({ enabled: true, command: process.execPath, args: ["releases/unauth-v3/sb.mjs"], canShutdown: true }),
+    );
+    const relToUnauth = await httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "sandbox", timeoutMs: 4000 },
+    });
+    assert.equal(relToUnauth.status, 200);
+    const rUnauth = await sbSess.call("tools/call", { name: "mem_op", arguments: {} });
+    const pUnauth = JSON.parse(rUnauth.json.result.content[0].text);
+    assert.equal(pUnauth.tag, "sandbox-unauth-v3");
+
+    fs.writeFileSync(
+      sbEntryPath,
+      JSON.stringify({ enabled: false, command: process.execPath, args: ["releases/smart-v2/sb.mjs"], canShutdown: false }),
+    );
+    const relStrictBlocked = await httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "sandbox", timeoutMs: 3000 },
+    });
+    assert.equal(relStrictBlocked.status, 409, `frozen strict sandbox process returning -32601 must refuse 409 even when next manifest disables canShutdown: ${relStrictBlocked.text}`);
+    assert.equal(relStrictBlocked.json.code, "BACKEND_BUSY_BEFORE_CLOSE");
+    assert.equal(relStrictBlocked.json.gateClosed, false);
+    assert.ok(isPidAlive(pUnauth.pid));
+
+    // (4) Force back to smart-v2 and verify non--32601 RPC error (-32603) on opportunistic sandbox is strictly fail-closed 409!
+    fs.writeFileSync(
+      sbEntryPath,
+      JSON.stringify({ enabled: true, command: process.execPath, args: ["releases/smart-v2/sb.mjs"] }),
+    );
+    const relForceBack = await httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "sandbox", timeoutMs: 4000, force: true },
+    });
+    assert.equal(relForceBack.status, 200);
+    await sbSess.call("tools/call", { name: "mem_op", arguments: { op: "configure_probe", probeFailCode: -32603 } });
+    const relRpcErr = await httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "sandbox", timeoutMs: 3000 },
+    });
+    assert.equal(relRpcErr.status, 409, `non--32601 error on opportunistic sandbox must fail-closed 409: ${relRpcErr.text}`);
+    assert.equal(relRpcErr.json.code, "BACKEND_BUSY_BEFORE_CLOSE");
+    assert.equal(relRpcErr.json.gateClosed, false);
+    await sbSess.call("tools/call", { name: "mem_op", arguments: { op: "configure_probe", probeFailCode: null } });
+
+    // (5) Control API rejects invalid parameter types (e.g. drain="true") with 400 instead of silently swallowing
+    const badType = await httpReq(brokerPort, "POST", "/__control/reload-backend", {
+      headers: { authorization: `Bearer ${controlToken}` },
+      body: { endpoint: "sandbox", drain: "true" },
+    });
+    assert.equal(badType.status, 400, `non-boolean drain must return 400: ${badType.text}`);
+  });
+
+  // 5k. Broker log JSONL structurally validates gate open/close boundaries and per-stage reload timings
+  await t.test("5k: broker.log records reload gate open/close boundaries and stage timings", async () => {
+    const entries = fs
+      .readFileSync(brokerLogPath, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    assert.ok(
+      entries.some((e) => e.message === "reload refused before gate close (http in-flight)" && (e.details?.inFlight ?? 0) >= 1),
+      "log missing structured in-flight refusal",
+    );
+    assert.ok(
+      entries.some((e) => e.message === "reload refused before gate close (http arrived during pre-probe)" && (e.details?.inFlight ?? 0) >= 1),
+      "log missing structured pre-probe HTTP arrival refusal",
+    );
+    assert.ok(
+      entries.some((e) => e.message === "reload gate closed" && typeof e.details?.gateClosedAt === "string" && e.details?.inFlightAtClose === 0),
+      "log missing structured reload gate closed",
+    );
+    const reloaded = entries.filter((e) => e.message === "backend reloaded" && e.details?.timings);
+    assert.ok(reloaded.length >= 2, `expected >= 2 backend reloaded entries with timings, got ${reloaded.length}`);
+    for (const r of reloaded) {
+      const tms = r.details.timings;
+      assert.equal(r.details.configCommitted, true);
+      assert.equal(typeof tms.gateDurationMs, "number");
+      assert.equal(typeof tms.exitWaitMs, "number");
+      assert.equal(typeof tms.totalMs, "number");
+      assert.ok(tms.totalMs >= tms.gateDurationMs, `totalMs < gateDurationMs in ${JSON.stringify(tms)}`);
+    }
+
+    await memSess.close();
+    await sbSess.close();
   });
 });

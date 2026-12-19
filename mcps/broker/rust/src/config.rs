@@ -17,6 +17,14 @@ pub enum EndpointKind {
     BuiltinSequentialThinking,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainControlConfig {
+    pub method: String,
+    pub resume_method: Option<String>,
+    pub strict: bool,
+    pub allow_legacy_node_fallback: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct StdioLaunchSpec {
     pub command: String,
@@ -24,6 +32,7 @@ pub struct StdioLaunchSpec {
     pub cwd: PathBuf,
     pub env: HashMap<String, String>,
     pub source_note: String,
+    pub drain_control: Option<DrainControlConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +81,15 @@ pub struct BrokerConfig {
 }
 
 #[derive(Debug, Deserialize)]
+struct NativeDrainControlManifest {
+    method: Option<String>,
+    #[serde(default, rename = "resumeMethod")]
+    resume_method: Option<String>,
+    #[serde(default)]
+    strict: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 struct NativeEntryManifest {
     #[serde(default = "default_enabled_true")]
     enabled: bool,
@@ -81,6 +99,10 @@ struct NativeEntryManifest {
     cwd: Option<String>,
     #[serde(default)]
     env: HashMap<String, String>,
+    #[serde(default, rename = "canShutdown")]
+    can_shutdown: Option<bool>,
+    #[serde(default, rename = "drainControl")]
+    drain_control: Option<NativeDrainControlManifest>,
 }
 
 fn default_enabled_true() -> bool {
@@ -340,6 +362,137 @@ fn resolve_npx_cmd(node_exe: &str) -> String {
 ///    - `enabled: false` => graceful fallback to default entrypoint
 ///    - `enabled: true` with invalid JSON or missing command file => fail-closed error!
 /// 3) Default endpoint launch spec.
+fn default_drain_control_for_endpoint(endpoint_name: &str) -> Option<DrainControlConfig> {
+    match endpoint_name {
+        "memory-store" => Some(DrainControlConfig {
+            method: "broker/canShutdown".to_string(),
+            resume_method: None,
+            strict: true,
+            allow_legacy_node_fallback: true,
+        }),
+        "sandbox" => Some(DrainControlConfig {
+            method: "broker/canShutdown".to_string(),
+            resume_method: None,
+            strict: false,
+            allow_legacy_node_fallback: true,
+        }),
+        _ => None,
+    }
+}
+
+fn resolve_drain_control(
+    endpoint_name: &str,
+    env_map: &HashMap<String, String>,
+    private_env: &HashMap<String, String>,
+    manifest_can_shutdown: Option<bool>,
+    manifest_drain_control: Option<&NativeDrainControlManifest>,
+) -> Option<DrainControlConfig> {
+    let mut resolved = default_drain_control_for_endpoint(endpoint_name);
+    let is_memory_store = endpoint_name == "memory-store";
+
+    if let Some(flag) = manifest_can_shutdown {
+        if flag {
+            resolved = Some(DrainControlConfig {
+                method: "broker/canShutdown".to_string(),
+                resume_method: None,
+                strict: true,
+                allow_legacy_node_fallback: is_memory_store,
+            });
+        } else if !is_memory_store {
+            resolved = None;
+        }
+    }
+
+    if let Some(dc) = manifest_drain_control {
+        if let Some(method) = dc.method.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let resume_method = dc
+                .resume_method
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let strict = if is_memory_store {
+                true
+            } else {
+                dc.strict.unwrap_or(true)
+            };
+            resolved = Some(DrainControlConfig {
+                method: if is_memory_store {
+                    "broker/canShutdown".to_string()
+                } else {
+                    method.to_string()
+                },
+                resume_method,
+                strict,
+                allow_legacy_node_fallback: if is_memory_store { true } else { !strict },
+            });
+        }
+    }
+
+    let prefix = endpoint_env_prefix(endpoint_name);
+    let can_shutdown_keys = [
+        format!("CODEX_MCP_BROKER_{}_CAN_SHUTDOWN", prefix),
+        format!("{}_MCP_CAN_SHUTDOWN", prefix),
+    ];
+    for key in &can_shutdown_keys {
+        if let Some(raw) = private_env.get(key).or_else(|| env_map.get(key)) {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "strict" | "required" => {
+                    resolved = Some(DrainControlConfig {
+                        method: "broker/canShutdown".to_string(),
+                        resume_method: None,
+                        strict: true,
+                        allow_legacy_node_fallback: false,
+                    });
+                    break;
+                }
+                "1" | "true" | "opportunistic" | "auto" => {
+                    resolved = Some(DrainControlConfig {
+                        method: "broker/canShutdown".to_string(),
+                        resume_method: None,
+                        strict: is_memory_store,
+                        allow_legacy_node_fallback: true,
+                    });
+                    break;
+                }
+                "0" | "false" | "off" | "none" => {
+                    if !is_memory_store {
+                        resolved = None;
+                    }
+                    break;
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    let method_key = format!("CODEX_MCP_BROKER_{}_DRAIN_CONTROL_METHOD", prefix);
+    if !is_memory_store {
+        if let Some(method) = private_env
+            .get(&method_key)
+            .or_else(|| env_map.get(&method_key))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let strict = resolved.as_ref().map(|r| r.strict).unwrap_or(true);
+            let resume_method = resolved.as_ref().and_then(|r| r.resume_method.clone());
+            let allow_legacy_node_fallback = resolved
+                .as_ref()
+                .map(|r| r.allow_legacy_node_fallback)
+                .unwrap_or(!strict);
+            resolved = Some(DrainControlConfig {
+                method: method.to_string(),
+                resume_method,
+                strict,
+                allow_legacy_node_fallback,
+            });
+        }
+    }
+
+    resolved
+}
+
 pub fn resolve_stdio_launch_spec(
     cfg: &EndpointConfig,
     env_map: &HashMap<String, String>,
@@ -383,6 +536,7 @@ pub fn resolve_stdio_launch_spec(
             cwd: cfg.default_cwd.clone(),
             env: merged_env,
             source_note: format!("env:{}", cmd_key),
+            drain_control: resolve_drain_control(&cfg.name, env_map, private_env, None, None),
         });
     }
 
@@ -452,12 +606,20 @@ pub fn resolve_stdio_launch_spec(
         for (k, v) in &cfg.protected_env {
             merged_env.insert(k.clone(), v.clone());
         }
+        let drain_control = resolve_drain_control(
+            &cfg.name,
+            env_map,
+            private_env,
+            manifest.can_shutdown,
+            manifest.drain_control.as_ref(),
+        );
         return Ok(StdioLaunchSpec {
             command: resolved_cmd,
             args: manifest.args,
             cwd,
             env: merged_env,
             source_note: format!("manifest:{}", manifest_path.display()),
+            drain_control,
         });
     }
 
@@ -474,6 +636,7 @@ pub fn resolve_stdio_launch_spec(
         cwd: cfg.default_cwd.clone(),
         env: merged_env,
         source_note: "default".to_string(),
+        drain_control: resolve_drain_control(&cfg.name, env_map, private_env, None, None),
     })
 }
 
@@ -1341,6 +1504,78 @@ mod tests {
         .unwrap();
         let s3 = resolve_stdio_launch_spec(&cfg, &empty, &empty).unwrap();
         assert_eq!(PathBuf::from(&s3.command), fake_exe);
+        assert_eq!(
+            s3.drain_control,
+            Some(DrainControlConfig {
+                method: "broker/canShutdown".into(),
+                resume_method: None,
+                strict: false,
+                allow_legacy_node_fallback: true,
+            })
+        );
+
+        // Manifest canShutdown=true upgrades sandbox to strict drain control
+        fs::write(
+            &manifest,
+            r#"{"enabled":true,"command":"releases/v1/bin/sandbox-mcp.exe","canShutdown":true}"#,
+        )
+        .unwrap();
+        let s4 = resolve_stdio_launch_spec(&cfg, &empty, &empty).unwrap();
+        assert_eq!(
+            s4.drain_control,
+            Some(DrainControlConfig {
+                method: "broker/canShutdown".into(),
+                resume_method: None,
+                strict: true,
+                allow_legacy_node_fallback: false,
+            })
+        );
+
+        // Manifest canShutdown=false disables opportunistic drain control for non-memory-store endpoints
+        fs::write(
+            &manifest,
+            r#"{"enabled":true,"command":"releases/v1/bin/sandbox-mcp.exe","canShutdown":false}"#,
+        )
+        .unwrap();
+        let s5 = resolve_stdio_launch_spec(&cfg, &empty, &empty).unwrap();
+        assert_eq!(s5.drain_control, None);
+
+        // Env fallback skips empty/invalid primary key and respects explicit strict even on default Node launch
+        let env_strict = HashMap::from([
+            ("CODEX_MCP_BROKER_SANDBOX_CAN_SHUTDOWN".into(), "invalid_val".into()),
+            ("SANDBOX_MCP_CAN_SHUTDOWN".into(), "strict".into()),
+        ]);
+        fs::write(&manifest, r#"{"enabled":false,"command":"missing.exe"}"#).unwrap();
+        let s_env = resolve_stdio_launch_spec(&cfg, &env_strict, &empty).unwrap();
+        assert_eq!(
+            s_env.drain_control,
+            Some(DrainControlConfig {
+                method: "broker/canShutdown".into(),
+                resume_method: None,
+                strict: true,
+                allow_legacy_node_fallback: false,
+            })
+        );
+
+        // memory-store stays strict and locked to broker/canShutdown even if manifest sets canShutdown=false or drainControl.strict=false!
+        let mut mem_cfg = cfg.clone();
+        mem_cfg.name = "memory-store".into();
+        let mem_manifest = dir.join("memory-store-entry.json");
+        fs::write(
+            &mem_manifest,
+            r#"{"enabled":true,"command":"releases/v1/bin/sandbox-mcp.exe","canShutdown":false,"drainControl":{"method":"evil/noop","strict":false}}"#,
+        )
+        .unwrap();
+        let s_mem = resolve_stdio_launch_spec(&mem_cfg, &empty, &empty).unwrap();
+        assert_eq!(
+            s_mem.drain_control,
+            Some(DrainControlConfig {
+                method: "broker/canShutdown".into(),
+                resume_method: None,
+                strict: true,
+                allow_legacy_node_fallback: true,
+            })
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

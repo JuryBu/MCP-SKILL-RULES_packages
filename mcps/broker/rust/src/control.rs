@@ -209,16 +209,47 @@ pub async fn handle_reload_backend(
         }
     };
 
-    let timeout_ms = input
-        .get("timeoutMs")
-        .and_then(Value::as_u64)
-        .unwrap_or(30_000);
-    let force = input
-        .get("force")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let timeout_ms = match input.get("timeoutMs") {
+        None | Some(Value::Null) => 30_000,
+        Some(v) => match v.as_u64() {
+            Some(ms) => ms,
+            None => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": "timeoutMs must be a non-negative integer" }),
+                    None,
+                );
+            }
+        },
+    };
+    let force = match input.get("force") {
+        None | Some(Value::Null) => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": "force must be a boolean" }),
+                    None,
+                );
+            }
+        },
+    };
+    let drain = match input.get("drain") {
+        None | Some(Value::Null) => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": "drain must be a boolean" }),
+                    None,
+                );
+            }
+        },
+    };
 
-    match ep.reload_backend(timeout_ms, force).await {
+    match ep.reload_backend(timeout_ms, force, drain).await {
         Ok(mut res) => {
             write_broker_state(config, endpoints, logger);
             if let Some(obj) = res.as_object_mut() {

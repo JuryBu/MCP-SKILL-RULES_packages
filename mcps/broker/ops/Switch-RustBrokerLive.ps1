@@ -96,11 +96,49 @@ function Wait-TcpPortFree {
     throw "Port 127.0.0.1:$Port did not become continuously free within $TimeoutSeconds seconds."
 }
 
+function Get-TargetBrokerAncestor {
+    param([string]$Dir)
+    $targetExe = [System.IO.Path]::GetFullPath((Join-Path $Dir "codex-mcp-broker.exe"))
+    $targetMjs = [System.IO.Path]::GetFullPath((Join-Path $Dir "broker.mjs"))
+    $procMap = @{}
+    foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        $procMap[[int]$p.ProcessId] = $p
+    }
+    $curPid = [int]$PID
+    $visited = @{}
+    for ($depth = 0; $depth -lt 32; $depth++) {
+        if (-not $procMap.ContainsKey($curPid) -or $visited.ContainsKey($curPid)) { break }
+        $visited[$curPid] = $true
+        $proc = $procMap[$curPid]
+        if ($depth -gt 0) {
+            $exe = [string]$proc.ExecutablePath
+            $cmd = [string]$proc.CommandLine
+            if (-not [string]::IsNullOrWhiteSpace($exe)) {
+                try {
+                    if (([System.IO.Path]::GetFullPath($exe)).Equals($targetExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        return [pscustomobject]@{ pid = $curPid; name = [string]$proc.Name; matched = $targetExe }
+                    }
+                } catch {}
+            }
+            if (([string]$proc.Name).Equals("node.exe", [System.StringComparison]::OrdinalIgnoreCase) -and
+                -not [string]::IsNullOrWhiteSpace($cmd) -and
+                $cmd.IndexOf($targetMjs, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                return [pscustomobject]@{ pid = $curPid; name = [string]$proc.Name; matched = $targetMjs }
+            }
+        }
+        $parentPid = [int]$proc.ParentProcessId
+        if ($parentPid -le 0 -or $parentPid -eq $curPid) { break }
+        $curPid = $parentPid
+    }
+    return $null
+}
+
 $RustExeSource = [System.IO.Path]::GetFullPath($RustExeSource)
 $StartSrc = Join-Path $RepoInstallDir "Start-CodexMcpBroker.ps1"
 $StopSrc = Join-Path $RepoInstallDir "Stop-CodexMcpBroker.ps1"
 $StatusSrc = Join-Path $RepoInstallDir "Status-CodexMcpBroker.ps1"
 $brokerPort = Resolve-BrokerPort -Dir $BrokerDir
+$ancestorHit = Get-TargetBrokerAncestor -Dir $BrokerDir
 
 foreach ($req in @($RustExeSource, $StartSrc, $StopSrc, $StatusSrc)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
@@ -119,6 +157,8 @@ if ($DryRun) {
         dryRun = $true
         isFlatLayout = $isFlatLayout
         brokerPort = $brokerPort
+        insideTargetBrokerTree = ($null -ne $ancestorHit)
+        targetBrokerAncestor = $ancestorHit
         rustExeSource = $RustExeSource
         rustExeSha256 = Get-Sha256Hex $RustExeSource
         rustExeBytes = (Get-Item -LiteralPath $RustExeSource).Length
@@ -130,6 +170,10 @@ if ($DryRun) {
         statusScriptSha256 = Get-Sha256Hex $StatusSrc
     } | ConvertTo-Json -Depth 5
     return
+}
+
+if ($null -ne $ancestorHit) {
+    throw "REFUSED_SELF_TERMINATION: Current process (PID $PID) is inside target broker process tree (ancestor PID $($ancestorHit.pid) $($ancestorHit.name) -> $($ancestorHit.matched)). Run Switch-RustBrokerLive.ps1 from a detached Windows Scheduled Task or standalone shell outside the target broker."
 }
 
 # 1. Cold backup existing files (both BrokerDir and LifecycleDir) + generate hardened independent rollback script
