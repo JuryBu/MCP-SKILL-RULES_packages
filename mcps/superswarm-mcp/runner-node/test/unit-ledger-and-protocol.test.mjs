@@ -7174,3 +7174,89 @@ test('V2.2.4 端到端集成：register 能力协商、双读兼容与 4_hydroge
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('downloadFallbackAttachments 使用真实 EventLogger 记录重试成功与下载失败，绝不因误调 info/warn 抛 TypeError 吞原错', async () => {
+  const tmpRoot = makeTempDir('superswarm-unit-att-log-');
+  try {
+    const logger = new EventLogger({ filePath: path.join(tmpRoot, 'events', 'runner-events.jsonl') });
+    assert.equal(typeof logger.info, 'undefined', '真实 EventLogger 仅提供 emit，不含 info');
+    assert.equal(typeof logger.warn, 'undefined', '真实 EventLogger 仅提供 emit，不含 warn');
+
+    const cfg = {
+      runner: { runnerId: 'runner-att-test' },
+      paths: { attachmentsCacheDir: path.join(tmpRoot, 'attachments') },
+      slots: [],
+    };
+    const fakeLedger = { getEntry: () => null };
+    const fakePool = {};
+    const fakeDriver = {};
+
+    // 1) 重试后下载成功（downloadAttempts > 1）：绝不抛 TypeError，正常返回文件路径并落盘 info 审计
+    let retriedDest = null;
+    const engineOk = new RunnerEngine({
+      config: cfg,
+      gateway: {
+        downloadAttachment: async ({ destDir, attachment }) => {
+          retriedDest = path.join(destDir, `${attachment.file_id}.png`);
+          return { destPath: retriedDest, downloadAttempts: 2, totalBytes: 4096 };
+        },
+      },
+      ledger: fakeLedger,
+      chromePool: fakePool,
+      driver: fakeDriver,
+      eventLogger: logger,
+    });
+    const okPaths = await engineOk.downloadFallbackAttachments({
+      taskId: 'task_att_retry_ok_01',
+      leaseGeneration: 1,
+      attachments: [{ file_id: 'file_img_01' }],
+    });
+    assert.deepEqual(okPaths, [retriedDest]);
+
+    // 2) 重试耗尽仍失败：原样透传真实错误（不被 TypeError 掩盖），并落盘 warn 审计
+    const upstreamErr = new Error('upstream reset after 3 tries');
+    upstreamErr.code = 'ECONNRESET';
+    upstreamErr.statusCode = 502;
+    upstreamErr.downloadAttempts = 3;
+    const engineFail = new RunnerEngine({
+      config: cfg,
+      gateway: {
+        downloadAttachment: async () => {
+          throw upstreamErr;
+        },
+      },
+      ledger: fakeLedger,
+      chromePool: fakePool,
+      driver: fakeDriver,
+      eventLogger: logger,
+    });
+    await assert.rejects(
+      () => engineFail.downloadFallbackAttachments({
+        taskId: 'task_att_fail_02',
+        leaseGeneration: 2,
+        attachments: [{ file_id: 'file_img_02' }],
+      }),
+      (err) => err === upstreamErr && err.code === 'ECONNRESET' && err.statusCode === 502,
+    );
+
+    const recent = logger.readRecent(10);
+    const retryEvt = recent.find((e) => e.event_type === 'attachment_download_retried');
+    assert.ok(retryEvt, '应写入 attachment_download_retried 审计事件');
+    assert.equal(retryEvt.severity, 'info');
+    assert.equal(retryEvt.details.task_id, 'task_att_retry_ok_01');
+    assert.equal(retryEvt.details.file_id, 'file_img_01');
+    assert.equal(retryEvt.details.download_attempts, 2);
+    assert.equal(retryEvt.details.total_bytes, 4096);
+
+    const failEvt = recent.find((e) => e.event_type === 'attachment_download_failed');
+    assert.ok(failEvt, '应写入 attachment_download_failed 审计事件');
+    assert.equal(failEvt.severity, 'warn');
+    assert.equal(failEvt.details.task_id, 'task_att_fail_02');
+    assert.equal(failEvt.details.file_id, 'file_img_02');
+    assert.equal(failEvt.details.download_attempts, 3);
+    assert.equal(failEvt.details.error_code, 'ECONNRESET');
+    assert.equal(failEvt.details.status_code, 502);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

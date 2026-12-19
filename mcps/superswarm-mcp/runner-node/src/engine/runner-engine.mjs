@@ -2685,24 +2685,32 @@ export class RunnerEngine {
           destDir: safeDir,
         });
         if (Number(dl?.downloadAttempts) > 1) {
-          this.eventLogger?.info('attachment_download_retried', {
-            task_id: taskId,
-            lease_generation: leaseGeneration,
-            file_id: fileId,
-            download_attempts: Number(dl.downloadAttempts),
-            total_bytes: Number(dl.totalBytes) || 0,
-          });
+          this.eventLogger?.emit(
+            'attachment_download_retried',
+            {
+              task_id: taskId,
+              lease_generation: leaseGeneration,
+              file_id: fileId,
+              download_attempts: Number(dl.downloadAttempts),
+              total_bytes: Number(dl.totalBytes) || 0,
+            },
+            'info',
+          );
         }
         paths.push(dl.destPath);
       } catch (err) {
-        this.eventLogger?.warn('attachment_download_failed', {
-          task_id: taskId,
-          lease_generation: leaseGeneration,
-          file_id: fileId,
-          download_attempts: Number(err?.downloadAttempts) || 1,
-          error_code: err?.code || null,
-          status_code: Number.isInteger(err?.statusCode) ? err.statusCode : null,
-        });
+        this.eventLogger?.emit(
+          'attachment_download_failed',
+          {
+            task_id: taskId,
+            lease_generation: leaseGeneration,
+            file_id: fileId,
+            download_attempts: Number(err?.downloadAttempts) || 1,
+            error_code: err?.code || null,
+            status_code: Number.isInteger(err?.statusCode) ? err.statusCode : null,
+          },
+          'warn',
+        );
         throw err;
       }
     }
