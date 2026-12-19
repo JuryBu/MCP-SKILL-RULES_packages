@@ -26,6 +26,7 @@ async fn fixture() -> Result<(tempfile::TempDir, App)> {
         let mut account = tx.require("acct:isolated")?;
         account["consecutive_unclaimed"] = json!(1);
         account["last_assigned_seq"] = json!(9);
+        account["stride_pass"] = json!(40_000);
         tx.put("acct:isolated", &account)?;
         tx.put("counter:assignment_seq", &json!(9))
     })?;
@@ -47,6 +48,11 @@ fn assert_clean(app: &App) -> Result<()> {
     app.read(|tx| {
         let account = tx.require("acct:isolated")?;
         assert_eq!(account["last_assigned_seq"], 9);
+        if account["cooldown_until"].as_u64().unwrap_or_default() > now() {
+            assert!(account.get("stride_pass").is_none());
+        } else {
+            assert_eq!(account["stride_pass"], 40_000);
+        }
         assert_eq!(account["consecutive_unclaimed"], 1);
         assert_eq!(tx.require("counter:assignment_seq")?, 9);
         for prefix in ["usage:", "notice-log:", "notice-due:", "notice:"] {

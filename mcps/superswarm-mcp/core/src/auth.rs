@@ -21,10 +21,55 @@ pub fn router() -> Router<App> {
     web::router()
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AccessFailure {
+    MissingCredential,
+    InvalidCredential,
+    UnknownCredential,
+    AccessExpired,
+    AccessRevoked,
+    GrantExpired,
+    GrantRevoked,
+    GrantUnavailable,
+    AccountUnavailable,
+    InternalError,
+}
+
+impl AccessFailure {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::MissingCredential => "missing_credential",
+            Self::InvalidCredential => "invalid_credential",
+            Self::UnknownCredential => "unknown_credential",
+            Self::AccessExpired => "access_expired",
+            Self::AccessRevoked => "access_revoked",
+            Self::GrantExpired => "grant_expired",
+            Self::GrantRevoked => "grant_revoked",
+            Self::GrantUnavailable => "grant_unavailable",
+            Self::AccountUnavailable => "account_unavailable",
+            Self::InternalError => "internal_error",
+        }
+    }
+}
+
+impl std::fmt::Display for AccessFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("UNAUTHORIZED")
+    }
+}
+
+impl std::error::Error for AccessFailure {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TokenFailure {
+    pub(crate) reason: &'static str,
+    pub(crate) error: &'static str,
+}
+
 pub fn authenticate(app: &App, raw: &str) -> Result<Value> {
     ensure!(
         !raw.is_empty() && raw.len() <= 4096 && raw.bytes().all(|byte| byte.is_ascii_graphic()),
-        "UNAUTHORIZED"
+        AccessFailure::InvalidCredential
     );
     let digest = sha(raw);
     app.read(|tx| {
@@ -33,20 +78,23 @@ pub fn authenticate(app: &App, raw: &str) -> Result<Value> {
             return authorized_account(tx, &principal, Some(&scopes));
         }
         let Some(credential) = tx.get(&format!("static:{digest}"))? else {
-            bail!("UNAUTHORIZED");
+            bail!(AccessFailure::UnknownCredential);
         };
         ensure!(
             credential
                 .get("enabled")
                 .is_none_or(|field| field.as_bool() == Some(true))
-                && credential.get("revoked_at").is_none_or(Value::is_null)
-                && credential
-                    .get("expires_at")
-                    .is_none_or(|field| field.as_u64().is_some_and(|expiry| expiry > timestamp)),
-            "UNAUTHORIZED"
+                && credential.get("revoked_at").is_none_or(Value::is_null),
+            AccessFailure::AccessRevoked
+        );
+        ensure!(
+            credential
+                .get("expires_at")
+                .is_none_or(|field| field.as_u64().is_some_and(|expiry| expiry > timestamp)),
+            AccessFailure::AccessExpired
         );
         let Some(principal) = credential["principal_id"].as_str() else {
-            bail!("UNAUTHORIZED");
+            bail!(AccessFailure::AccountUnavailable);
         };
         let restriction = credential.get("scopes").map(json_scopes).transpose()?;
         authorized_account(tx, principal, restriction.as_deref())
@@ -88,12 +136,12 @@ fn account(tx: &Tx<'_>, principal_id: &str) -> Result<Option<(Value, Vec<String>
 
 fn authorized_account(tx: &Tx<'_>, principal_id: &str, limit: Option<&[String]>) -> Result<Value> {
     let Some((mut account, mut scopes)) = account(tx, principal_id)? else {
-        bail!("UNAUTHORIZED");
+        bail!(AccessFailure::AccountUnavailable);
     };
     if let Some(limit) = limit {
         scopes.retain(|scope| limit.contains(scope));
     }
-    ensure!(!scopes.is_empty(), "UNAUTHORIZED");
+    ensure!(!scopes.is_empty(), AccessFailure::AccountUnavailable);
     account["scopes"] = json!(scopes);
     Ok(account)
 }
@@ -142,7 +190,7 @@ fn put_record<Record: Serialize>(tx: &mut Tx<'_>, key: &str, value: &Record) -> 
 type Outcome<Output> = std::result::Result<Output, Failure>;
 type Fields = BTreeMap<String, String>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
     InvalidRequest,
     InvalidClientMetadata,
@@ -151,6 +199,10 @@ enum Failure {
     InvalidScope,
     InvalidTarget,
     InvalidGrant,
+    RefreshRace,
+    RefreshReplay,
+    RefreshExpired,
+    RefreshRevoked,
     UnauthorizedClient,
     UnsupportedGrantType,
     UnsupportedResponseType,

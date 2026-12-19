@@ -70,7 +70,8 @@ pub(crate) fn redistribute(app: &App, tx: &mut Tx<'_>, tasks: &mut [Value]) -> R
         .unwrap_or_default();
     for task in waiting {
         let model = text(task, "model")?.to_owned();
-        let Ok(mut target) = pool.choose(&[("gemini_web", model)], 1, task["effort"].as_str())
+        let Ok((mut target, cohort)) =
+            pool.choose(&[("gemini_web", model)], 1, task["effort"].as_str())
         else {
             continue;
         };
@@ -91,7 +92,7 @@ pub(crate) fn redistribute(app: &App, tx: &mut Tx<'_>, tasks: &mut [Value]) -> R
         tx.put(ASSIGNMENT_COUNTER, &json!(assigned))?;
         revise(task)?;
         tx.save_task(task)?;
-        pool.record_assignment(task);
+        pool.record_assignment(tx, task, cohort)?;
     }
     Ok(())
 }

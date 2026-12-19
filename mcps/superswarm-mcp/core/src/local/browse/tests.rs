@@ -275,7 +275,15 @@ async fn recent_worker_returns_surface_safe_final_hints_without_changing_status(
             json!("PARTIAL_DELIVERY"),
             false,
             "WORKER_BLOCKED",
-            "已读取输入，正在核对结果",
+            "执行方遇到阻塞，已退回，未提交文件。",
+        ),
+        (
+            6,
+            json!("WORKER_REFUSED"),
+            json!("EFFORT_UNSUPPORTED"),
+            false,
+            "WORKER_REFUSED",
+            "执行方退单：执行端不支持所选推理强度。未提交文件。",
         ),
         (
             5,

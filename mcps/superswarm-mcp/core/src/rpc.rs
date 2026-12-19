@@ -16,6 +16,11 @@ pub fn scope(principal: &Value, requested: &str) -> bool {
 fn description(code: &str) -> (&'static str, &'static str, bool) {
     match code {
         "NO_FREE_SLOTS" => ("可用位置已占满", "等已有任务交卷后再发新任务。", true),
+        "RUNNER_CAPABILITY_MISSING" => (
+            "在线执行器不支持所选模型或对话思考等级",
+            "查看 pool_status 中执行器的 capabilities，核对版本和账号绑定后再派单。",
+            false,
+        ),
         "COLLECT_WAIT_BUSY" => (
             "本机同时等待交卷的查询已满",
             "用 wait_seconds=0 查看当前状态，或稍后按原任务号查询，无需重新派单。",
@@ -173,6 +178,8 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
             | "slot_id"
             | "soft_cap"
             | "hard_cap"
+            | "weight"
+            | "priority"
             | "cursor"
             | "artifact_cursor"
             | "status_filter"
@@ -206,6 +213,8 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
             | "max_dim"
     );
     let suggested = match (code.as_str(), field) {
+        ("INVALID_ARGUMENT", "weight") if !remote => "weight 须为 1 到 100 的整数。",
+        ("INVALID_ARGUMENT", "priority") if !remote => "priority 须为整数，数值越小越优先。",
         ("INVALID_ARGUMENT", "expected_base_sha256") => {
             "仅新建文件时可省略 expected_base_sha256 或传 null。修改已有文件请先读回并核对原文，再传原文件的 64 位十六进制 SHA-256。"
         }

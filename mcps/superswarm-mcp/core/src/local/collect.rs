@@ -538,6 +538,12 @@ fn progress_summary(task: &Value) -> Option<&str> {
         .or_else(|| task["progress_summary"].as_str())
 }
 
+fn cancelled_release_reason(task: &Value) -> Option<&str> {
+    (phase(task) == "cancelled")
+        .then(|| task["release_reason"].as_str())
+        .flatten()
+}
+
 pub(super) fn progress_preview(task: &Value, at: u64) -> Option<&str> {
     if phase(task) == "unknown_needs_reconcile"
         && let Some(hint) = task["blocked_hint"].as_str()
@@ -701,7 +707,7 @@ pub(super) fn mark_best(app: &App, args: &Value) -> Result<Value> {
                 continue;
             };
             ensure!(
-                entry["target_root"].is_null() || entry["target_root"] == "outbox",
+                entry.get("target_root").is_none_or(|root| root == "outbox"),
                 "ARTIFACT_NOT_IMMUTABLE 最佳版本须指向不可变交付产物"
             );
             ensure!(

@@ -31,6 +31,9 @@ fn extend_cooldown(account: &mut Value, until: u64) -> bool {
         return false;
     }
     account["cooldown_until"] = json!(until);
+    if let Some(fields) = account.as_object_mut() {
+        fields.remove("stride_pass");
+    }
     true
 }
 

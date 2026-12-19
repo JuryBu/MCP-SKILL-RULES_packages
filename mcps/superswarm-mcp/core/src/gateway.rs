@@ -27,6 +27,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+mod auth_audit;
 mod diagnostics;
 mod panel;
 mod stdio;
@@ -191,8 +192,9 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.strip_prefix("Bearer "))
 }
 
-fn unauthorized(app: &App, headers: &HeaderMap) -> Response {
+fn unauthorized(app: &App, headers: &HeaderMap, failure: auth::AccessFailure) -> Response {
     let mut response = StatusCode::UNAUTHORIZED.into_response();
+    response.extensions_mut().insert(failure);
     let urls = app.ingress().unwrap_or_default();
     let host = headers
         .get(header::HOST)
@@ -230,8 +232,23 @@ async fn mcp(
         .strip_prefix("/mcp/")
         .or_else(|| bearer(headers))
         .or_else(|| headers.get("x-api-key")?.to_str().ok());
-    let Some(principal) = credential.and_then(|value| auth::authenticate(&app, value).ok()) else {
-        return unauthorized(&app, headers);
+    let authentication = match credential {
+        Some(value) => auth::authenticate(&app, value).map_err(|error| {
+            error
+                .downcast_ref::<auth::AccessFailure>()
+                .copied()
+                .unwrap_or(auth::AccessFailure::InternalError)
+        }),
+        None if headers.contains_key(header::AUTHORIZATION)
+            || headers.contains_key("x-api-key") =>
+        {
+            Err(auth::AccessFailure::InvalidCredential)
+        }
+        None => Err(auth::AccessFailure::MissingCredential),
+    };
+    let principal = match authentication {
+        Ok(principal) => principal,
+        Err(failure) => return unauthorized(&app, headers, failure),
     };
     if !limits.admitted(&principal) {
         return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response();
@@ -291,6 +308,7 @@ pub fn public(app: App) -> Router {
         .merge(auth::router())
         .merge(runner::router())
         .layer(middleware::from_fn_with_state(app.clone(), envelope))
+        .layer(middleware::from_fn(auth_audit::observe))
         .with_state(app);
     if env::var("SUPERSWARM_RPC_DIAGNOSTICS").as_deref() == Ok("1") {
         router.layer(middleware::from_fn(diagnostics::observe))

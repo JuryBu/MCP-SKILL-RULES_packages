@@ -21,7 +21,9 @@ pub(crate) fn historical(raw: &str) -> Option<&'static str> {
 }
 
 fn key(raw: &str) -> String {
-    raw.trim().replace([' ', '_', '-'], "").to_ascii_lowercase()
+    raw.trim()
+        .replace([' ', '_', '-', '.'], "")
+        .to_ascii_lowercase()
 }
 
 pub(crate) fn retired(raw: &str) -> bool {
@@ -84,12 +86,21 @@ mod tests {
         }
         assert_eq!(historical("4_hydrogen"), Some("4_hydrogen"));
         assert_eq!(wire_model("helium", false), None);
-        for raw in ["4_hydrogen", "Hydrogen", "4-Hydrogen"] {
+        for raw in ["4_hydrogen", "Hydrogen", "4-Hydrogen", "4.Hydrogen"] {
             assert!(retired(raw));
             assert_eq!(resolve(raw), None);
         }
         for raw in ["4_helium", "neon extra", "4_carbon\u{200b}"] {
             assert_eq!(resolve(raw), None);
         }
+    }
+
+    #[test]
+    fn dotted_aliases_resolve_without_widening_model_access() {
+        assert_eq!(resolve(" 4.Carbon "), Some("carbon"));
+        assert_eq!(resolve("4.Neon"), Some("neon"));
+        assert!(allowed(&json!({"models":["4.Carbon", "4.Neon"]}), "carbon"));
+        assert!(!allowed(&json!({"models":["4.Hydrogen"]}), "helium"));
+        assert_eq!(resolve("4.Helium"), None);
     }
 }

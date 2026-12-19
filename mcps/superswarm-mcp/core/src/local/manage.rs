@@ -162,6 +162,7 @@ fn add_account(app: &App, args: &Value) -> Result<Value> {
     let queue = required_id(args, "queue")?;
     let scopes = scopes(args)?;
     let (soft, hard) = caps::initial_caps(&app.config, args, provider)?;
+    let (weight, priority) = caps::initial_scheduling(args)?;
     let models = models(args, provider)?;
     let enabled = flag(args, "enabled", true)?;
     let static_token = optional_text(args, "static_token", 512)?;
@@ -174,15 +175,24 @@ fn add_account(app: &App, args: &Value) -> Result<Value> {
     }
     app.write(|tx| {
         let key = format!("acct:{id}");
-        ensure!(tx.get(&key)?.is_none(), "ACCOUNT_EXISTS 此槽位已登记，请使用状态或容量操作");
+        ensure!(
+            tx.get(&key)?.is_none(),
+            "ACCOUNT_EXISTS 此槽位已登记，请使用状态或容量操作"
+        );
         if let Some(raw) = static_token {
             let key = format!("static:{}", sha(raw));
-            ensure!(tx.get(&key)?.is_none(), "STATIC_TOKEN_CONFLICT 静态令牌已绑定");
+            ensure!(
+                tx.get(&key)?.is_none(),
+                "STATIC_TOKEN_CONFLICT 静态令牌已绑定"
+            );
             tx.put(&key, &json!({ "principal_id": id }))?;
         }
         let mut record = json!({ "principal_id": id, "provider": provider, "queue": queue,
-            "enabled": enabled, "scopes": scopes, "soft_cap": soft, "hard_cap": hard, "cooldown_until": 0 });
-        if let Some(models) = models { record["models"] = json!(models); }
+            "enabled": enabled, "scopes": scopes, "soft_cap": soft, "hard_cap": hard,
+            "weight": weight, "priority": priority, "cooldown_until": 0 });
+        if let Some(models) = models {
+            record["models"] = json!(models);
+        }
         tx.put(&key, &record)?;
         tx.ensure_slot_alias(provider, id)?;
         if let Some(models) = record["models"].as_array_mut() {
@@ -254,6 +264,9 @@ fn account_scopes(app: &App, args: &Value) -> Result<Value> {
                 }
             }
             record["scopes"] = json!(requested);
+            if caps::has_work_scope(&previous) != requested.contains(&"work") {
+                caps::reset_stride(&mut record);
+            }
             tx.put(&format!("acct:{id}"), &record)?;
         }
         Ok(json!({"ok":true,"principal_id":id,"previous_scopes":previous,"scopes":requested}))
@@ -284,6 +297,9 @@ fn account_state(app: &App, args: &Value) -> Result<Value> {
     );
     app.write(|tx| {
         let mut account = account(tx, id)?;
+        let time = now();
+        let was_open = caps::schedule_open(&account, time);
+        let mut cooldown_transition = false;
         if let Some(state @ ("enabled" | "disabled")) = state {
             let enabled = state == "enabled";
             ensure!(!has_enabled || flag(args, "enabled", enabled)? == enabled, "INVALID_ARGUMENT 启用状态冲突");
@@ -292,17 +308,24 @@ fn account_state(app: &App, args: &Value) -> Result<Value> {
             account["enabled"] = json!(flag(args, "enabled", false)?);
         }
         if has_until || has_seconds {
-            let time = now();
             let until = if has_until { uint(args, "cooldown_until", 0, 0, u64::MAX)? } else {
                 let seconds = uint(args, "cooldown_seconds", 0, 0, 7 * 24 * 3_600)?;
                 if seconds == 0 { 0 } else { time.saturating_add(seconds * 1_000) }
             };
             ensure!(state != Some("cooldown") || until > time, "INVALID_ARGUMENT 冷却结束时间须晚于当前时间");
+            let previous_until = account["cooldown_until"].as_u64().unwrap_or_default();
             account["cooldown_until"] = json!(until);
-            crate::lifecycle::reset_unclaimed(&mut account, time);
-            if let Some(fields) = account.as_object_mut() {
-                fields.remove("cooldown_reason");
+            if until != previous_until {
+                cooldown_transition = (previous_until <= time && until > time)
+                    || (previous_until != 0 && until <= time);
+                crate::lifecycle::reset_unclaimed(&mut account, time);
+                if let Some(fields) = account.as_object_mut() {
+                    fields.remove("cooldown_reason");
+                }
             }
+        }
+        if cooldown_transition || (!was_open && caps::schedule_open(&account, time)) {
+            caps::reset_stride(&mut account);
         }
         tx.put(&format!("acct:{id}"), &account)?;
         Ok(json!({ "ok": true, "principal_id": id, "enabled": account["enabled"], "cooldown_until": account["cooldown_until"] }))

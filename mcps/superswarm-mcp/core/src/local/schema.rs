@@ -79,13 +79,14 @@ fn worker() -> Value {
 }
 
 fn manage() -> Value {
-    object(
+    let id = json!({"$ref":"#/$defs/id"});
+    let mut schema = object(
         json!({
             "action": { "type": "string", "enum": ["list_accounts", "add_account", "set_account_state",
                 "set_account_scopes", "set_account_models", "set_slot_caps", "issue_oauth_otp", "list_runners", "pair_runner", "set_ingress", "probe_health",
                 "export_usage", "mark_iteration_best"] },
-            "principal_id": identifier(), "slot_id": {"$ref":"#/properties/principal_id"},
-            "principal_ids": {"$ref":"#/properties/slots"}, "queue": identifier(),
+            "principal_id": id, "slot_id": {"$ref":"#/properties/principal_id"},
+            "principal_ids": {"$ref":"#/properties/slots"}, "queue": id,
             "provider": { "type": "string", "enum": ["dot", "gemini_web"] },
             "enabled": { "type": "boolean" },
             "state": { "type": "string", "enum": ["enabled", "disabled", "cooldown"] },
@@ -94,19 +95,23 @@ fn manage() -> Value {
             "static_token": { "type": "string", "minLength": 32, "maxLength": 512, "writeOnly": true },
             "soft_cap": { "type": "integer", "minimum": 0, "maximum": 64 },
             "hard_cap": {"$ref":"#/properties/soft_cap"},
-            "cooldown_until": { "type": "integer", "minimum": 0, "description": "结束时间，Unix 毫秒。" },
+            "weight": { "type": "integer", "minimum": 1, "maximum": 100, "default": 1 },
+            "priority": { "type": "integer", "default": 0 },
+            "cooldown_until": { "type": "integer", "minimum": 0, "description": "Unix 毫秒。" },
             "cooldown_seconds": { "type": "integer", "minimum": 0, "maximum": 604800 },
-            "runner_id": identifier(),
+            "runner_id": id,
             "machine_role": { "type": "string", "enum": ["training", "dev_fallback"] },
-            "slots": list(identifier(), 1, 20), "rotate": boolean(false),
+            "slots": list(id.clone(), 1, 20), "rotate": boolean(false),
             "logical_ingress_urls": list(json!({ "type": "string", "format": "uri" }), 0, 8),
-            "iteration_group_id": identifier(), "task_id": identifier(),
-            "artifact_id": identifier(), "reason": string(512),
-            "cursor": integer(1000000, 0), "after": identifier(), "since": { "type": "integer", "minimum": 0 },
+            "iteration_group_id": id, "task_id": id,
+            "artifact_id": id, "reason": string(512),
+            "cursor": integer(1000000, 0), "after": id, "since": { "type": "integer", "minimum": 0 },
             "limit": { "type": "integer", "minimum": 1, "maximum": 32 },
         }),
         &["action"],
-    )
+    );
+    schema["$defs"] = json!({"id": identifier()});
+    schema
 }
 
 pub(super) fn tools() -> Value {
@@ -187,7 +192,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "pool_manage",
-            "单号 principal_id 或批量 principal_ids/slots。限额填 soft_cap 或 hard_cap，换模型填 models。",
+            "单号 principal_id，批量 principal_ids/slots。调限额、模型和分流；priority 小值优先。",
             manage(),
             false,
             true
@@ -258,6 +263,34 @@ mod tests {
                 Some(&manage["properties"][target])
             );
         }
+        for field in [
+            "principal_id",
+            "queue",
+            "runner_id",
+            "iteration_group_id",
+            "task_id",
+            "artifact_id",
+            "after",
+        ] {
+            let reference = manage["properties"][field]["$ref"].as_str().unwrap();
+            assert_eq!(
+                manage.pointer(reference.strip_prefix('#').unwrap()),
+                Some(&super::identifier())
+            );
+        }
+        assert_eq!(
+            manage["properties"]["slots"]["items"],
+            manage["properties"]["principal_id"]
+        );
+        assert_eq!(
+            manage["properties"]["weight"],
+            serde_json::json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 1})
+        );
+        assert_eq!(
+            manage["properties"]["priority"],
+            serde_json::json!({"type": "integer", "default": 0})
+        );
+        assert_eq!(manage["required"], serde_json::json!(["action"]));
         assert_eq!(
             view["enum"],
             serde_json::json!(["compact", "summary", "tail", "full"])

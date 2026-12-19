@@ -1,4 +1,4 @@
-use super::{Failure, Fields, Outcome, clients, grants};
+use super::{Failure, Fields, Outcome, TokenFailure, clients, grants};
 use crate::{App, Tx, now, sha};
 use anyhow::Result;
 use axum::{
@@ -277,6 +277,10 @@ fn basic_credentials(headers: &HeaderMap) -> Outcome<Option<(String, String)>> {
 }
 
 fn error(failure: Failure) -> Response {
+    error_response(failure).0
+}
+
+fn error_response(failure: Failure) -> (Response, &'static str) {
     let (status, code, description) = match failure {
         Failure::InvalidRequest => (
             StatusCode::BAD_REQUEST,
@@ -308,7 +312,11 @@ fn error(failure: Failure) -> Response {
             "invalid_target",
             "请求的资源地址不匹配。",
         ),
-        Failure::InvalidGrant => (
+        Failure::InvalidGrant
+        | Failure::RefreshRace
+        | Failure::RefreshReplay
+        | Failure::RefreshExpired
+        | Failure::RefreshRevoked => (
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "授权凭据无效、过期或已失效。",
@@ -358,7 +366,11 @@ fn error(failure: Failure) -> Response {
         Failure::InvalidClient => "Client authentication failed.",
         Failure::InvalidScope => "The requested scope is invalid or not authorized.",
         Failure::InvalidTarget => "The requested resource does not match the authorization.",
-        Failure::InvalidGrant => "The grant is invalid, expired, or revoked.",
+        Failure::InvalidGrant
+        | Failure::RefreshRace
+        | Failure::RefreshReplay
+        | Failure::RefreshExpired
+        | Failure::RefreshRevoked => "The grant is invalid, expired, or revoked.",
         Failure::UnauthorizedClient => "The client cannot use this grant type.",
         Failure::UnsupportedGrantType => "The requested grant type is not supported.",
         Failure::UnsupportedResponseType => "Only the code response type is supported.",
@@ -379,17 +391,30 @@ fn error(failure: Failure) -> Response {
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
     }
-    response
+    (response, code)
 }
 
 fn client_error(failure: Failure) -> Response {
-    let mut response = error(failure);
+    let (mut response, code) = error_response(failure);
     if matches!(failure, Failure::InvalidClient) {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             HeaderValue::from_static("Basic realm=\"OAuth\""),
         );
     }
+    let reason = match failure {
+        Failure::RefreshRace => "refresh_race",
+        Failure::RefreshReplay => "refresh_replay",
+        Failure::RefreshExpired => "refresh_expired",
+        Failure::RefreshRevoked => "refresh_revoked",
+        Failure::UnsupportedMediaType => "unsupported_media_type",
+        Failure::RateLimited => "rate_limited",
+        _ => code,
+    };
+    response.extensions_mut().insert(TokenFailure {
+        reason,
+        error: code,
+    });
     response
 }
 

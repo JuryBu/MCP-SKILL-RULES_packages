@@ -1,7 +1,7 @@
 use super::clients::{Client, GRANT_TYPES, checked_url, client, ingress_urls, selected_ingress};
 use super::{
-    Failure, Fields, Outcome, account, equal_secret, get_record, opaque_secret, put_record,
-    scope_list,
+    AccessFailure, Failure, Fields, Outcome, account, equal_secret, get_record, opaque_secret,
+    put_record, scope_list,
 };
 use crate::platform::{open_secret, seal};
 use crate::{App, Tx, ident, sha, token, uid};
@@ -16,8 +16,9 @@ const APPROVAL_LIFETIME_MS: u64 = 10 * 60_000;
 const CODE_LIFETIME_MS: u64 = 2 * 60_000;
 const CODE_REPLAY_WINDOW_MS: u64 = 2 * 60_000;
 const CODE_EXPIRY_PREFIX: &str = "oauth:code_expiry:";
-const ACCESS_LIFETIME_MS: u64 = 15 * 60_000;
+const ACCESS_LIFETIME_MS: u64 = 2 * 60 * 60_000;
 const REFRESH_LIFETIME_MS: u64 = 30 * 24 * 60 * 60_000;
+pub(super) const REFRESH_RACE_WINDOW_MS: u64 = 15_000;
 const GRANT_LIFETIME_MS: u64 = 90 * 24 * 60 * 60_000;
 const APPROVAL_PURPOSE: &str = "superswarm-oauth-approval-v1";
 pub(super) const APPROVAL_FORM_LIMIT: usize = 16_384;
@@ -73,6 +74,8 @@ struct Grant {
     scopes: Vec<String>,
     resource: String,
     current_refresh_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_refresh_hash: Option<String>,
     expires_at: u64,
     revoked_at: Option<u64>,
 }
@@ -460,6 +463,7 @@ fn exchange_code(
         scopes: requested.clone(),
         resource: code.resource.clone(),
         current_refresh_hash: None,
+        previous_refresh_hash: None,
         expires_at: timestamp.saturating_add(lifetime),
         revoked_at: None,
     };
@@ -500,43 +504,46 @@ fn refresh(
     let Some(mut grant) = get_record::<Grant>(tx, &grant_key)? else {
         return Ok(Err(Failure::InvalidGrant));
     };
-    if grant.client_id != client.client_id
-        || grant.revoked_at.is_some()
-        || grant.expires_at <= timestamp
-    {
+    if grant.client_id != client.client_id {
         return Ok(Err(Failure::InvalidGrant));
+    }
+    if grant.revoked_at.is_some() {
+        return Ok(Err(Failure::RefreshRevoked));
+    }
+    if grant.expires_at <= timestamp {
+        return Ok(Err(Failure::RefreshExpired));
     }
     if credential.consumed_at.is_some()
         || grant.current_refresh_hash.as_deref() != Some(digest.as_str())
     {
+        if credential
+            .consumed_at
+            .and_then(|consumed_at| timestamp.checked_sub(consumed_at))
+            .is_some_and(|age| age < REFRESH_RACE_WINDOW_MS)
+            && grant
+                .current_refresh_hash
+                .as_deref()
+                .is_some_and(|current| current != digest.as_str())
+            && grant.previous_refresh_hash.as_deref() == Some(digest.as_str())
+            && valid_resource(fields, &grant.resource)
+            && grant_requested_scopes(fields, &grant).is_ok()
+        {
+            return Ok(Err(Failure::RefreshRace));
+        }
         grant.revoked_at = Some(timestamp);
         put_record(tx, &grant_key, &grant)?;
-        return Ok(Err(Failure::InvalidGrant));
+        return Ok(Err(Failure::RefreshReplay));
     }
     if credential.expires_at <= timestamp {
-        return Ok(Err(Failure::InvalidGrant));
+        return Ok(Err(Failure::RefreshExpired));
     }
-    if !valid_resource(fields, &grant.resource) {
-        return Ok(Err(Failure::InvalidTarget));
-    }
-    let Some((_account, mut permitted)) = account(tx, &grant.principal_id)? else {
-        return Ok(Err(Failure::InvalidGrant));
-    };
-    permitted.retain(|scope| grant.scopes.contains(scope));
-    let scopes = match requested_scopes(fields).and_then(|requested| {
-        if requested
-            .as_ref()
-            .is_some_and(|names| names.iter().any(|name| !grant.scopes.contains(name)))
-        {
-            return Err(Failure::InvalidScope);
-        }
-        effective_scopes(requested, permitted)
-    }) {
+    let scopes = match refresh_scopes(tx, &grant, fields)? {
         Ok(scopes) => scopes,
         Err(failure) => return Ok(Err(failure)),
     };
     credential.consumed_at = Some(timestamp);
     put_record(tx, &key, &credential)?;
+    grant.previous_refresh_hash = Some(digest);
     Ok(Ok(issue_tokens(
         tx,
         &credential.grant_id,
@@ -545,6 +552,29 @@ fn refresh(
         timestamp,
         true,
     )?))
+}
+
+fn grant_requested_scopes(fields: &Fields, grant: &Grant) -> Outcome<Option<Vec<String>>> {
+    let requested = requested_scopes(fields)?;
+    if requested
+        .as_ref()
+        .is_some_and(|names| names.iter().any(|name| !grant.scopes.contains(name)))
+    {
+        return Err(Failure::InvalidScope);
+    }
+    Ok(requested)
+}
+
+fn refresh_scopes(tx: &Tx<'_>, grant: &Grant, fields: &Fields) -> Result<Outcome<Vec<String>>> {
+    if !valid_resource(fields, &grant.resource) {
+        return Ok(Err(Failure::InvalidTarget));
+    }
+    let Some((_account, mut permitted)) = account(tx, &grant.principal_id)? else {
+        return Ok(Err(Failure::InvalidGrant));
+    };
+    permitted.retain(|scope| grant.scopes.contains(scope));
+    Ok(grant_requested_scopes(fields, grant)
+        .and_then(|requested| effective_scopes(requested, permitted)))
 }
 
 fn issue_tokens(
@@ -604,17 +634,13 @@ pub(super) fn access_identity(
     let Some(access) = get_record::<Access>(tx, &format!("oauth:access:{digest}"))? else {
         return Ok(None);
     };
-    ensure!(
-        access.revoked_at.is_none() && access.expires_at > timestamp,
-        "UNAUTHORIZED"
-    );
+    ensure!(access.revoked_at.is_none(), AccessFailure::AccessRevoked);
+    ensure!(access.expires_at > timestamp, AccessFailure::AccessExpired);
     let Some(grant) = get_record::<Grant>(tx, &format!("oauth:grant:{}", access.grant_id))? else {
-        bail!("UNAUTHORIZED");
+        bail!(AccessFailure::GrantUnavailable);
     };
-    ensure!(
-        grant.revoked_at.is_none() && grant.expires_at > timestamp,
-        "UNAUTHORIZED"
-    );
+    ensure!(grant.revoked_at.is_none(), AccessFailure::GrantRevoked);
+    ensure!(grant.expires_at > timestamp, AccessFailure::GrantExpired);
     let mut scopes = access.scopes;
     scopes.retain(|scope| grant.scopes.contains(scope));
     Ok(Some((grant.principal_id, scopes)))

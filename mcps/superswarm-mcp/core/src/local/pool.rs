@@ -23,6 +23,7 @@ pub(super) const GEMINI_MODES: [&str; 2] = ["chat", "task"];
 pub(super) const INGRESS_MAX: usize = 8;
 const INGRESS_FRESH_MS: u64 = 120_000;
 
+mod stride;
 #[cfg(test)]
 mod tests;
 
@@ -121,6 +122,10 @@ impl Runner {
         });
         json!({
             "runner_id": self.id,
+            "capabilities": {
+                "gemini_v2_models": self.state["gemini_v2_models"] == true,
+                "gemini_chat_effort": self.state["gemini_chat_effort"] == true,
+            },
             "machine_role": self.device["machine_role"],
             "enabled": self.device["enabled"],
             "online": self.online,
@@ -476,15 +481,15 @@ impl<'config> Pool<'config> {
         }
     }
 
-    pub(super) fn record_assignment(&mut self, task: &Value) {
-        if let Some(account) = self
-            .accounts
-            .iter_mut()
-            .find(|account| account["principal_id"] == task["slot_id"])
-        {
-            account["last_assigned_seq"] = task["assigned_seq"].clone();
-        }
+    pub(super) fn record_assignment(
+        &mut self,
+        tx: &mut Tx<'_>,
+        task: &Value,
+        cohort: stride::Cohort,
+    ) -> Result<()> {
+        self.advance_stride(tx, task, cohort)?;
         self.record(task);
+        Ok(())
     }
 
     pub(super) fn sample_account(
@@ -556,12 +561,12 @@ impl<'config> Pool<'config> {
         let candidates = [(provider, model.clone())];
         if !self.accounts.is_empty()
             && !loaded.is_empty()
-            && let Ok(account) = self.choose(&candidates, 1, effort)
+            && let Ok((account, _)) = self.choose(&candidates, 1, effort)
         {
             return Ok((account, model));
         }
         self.accounts.extend(loaded);
-        let account = self.choose(&candidates, 1, effort)?;
+        let (account, _) = self.choose(&candidates, 1, effort)?;
         Ok((account, model))
     }
 
@@ -735,14 +740,16 @@ impl<'config> Pool<'config> {
         candidates: &[(&str, String)],
         units: u64,
         effort: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, stride::Cohort)> {
         let mut choices = Vec::new();
         let mut cooldown = None::<u64>;
         let mut hot = false;
         let mut offline = false;
         let mut eligible_model = false;
         let mut awaiting_reconciliation = false;
-        for account in &self.accounts {
+        let mut missing_capability = false;
+        let mut groups = BTreeMap::<_, stride::Cohort>::new();
+        for (index, account) in self.accounts.iter().enumerate() {
             let provider = account["provider"].as_str().unwrap_or_default();
             let Some((preference, (_, model))) = candidates
                 .iter()
@@ -766,7 +773,7 @@ impl<'config> Pool<'config> {
             let (soft, hard) = caps(account, self.config);
             let units = if provider == "dot" { units } else { 1 };
             let projected = used.saturating_add(units);
-            if projected > hard {
+            if units > hard {
                 hot = true;
                 continue;
             }
@@ -780,41 +787,61 @@ impl<'config> Pool<'config> {
                     offline = true;
                     continue;
                 }
-                if !self
+                let mut supported = self
                     .runners
                     .iter()
-                    .any(|runner| runner.ready(slot) && runner.supports(model, effort))
-                {
+                    .filter(|runner| runner.serves(slot) && runner.supports(model, effort))
+                    .peekable();
+                if supported.peek().is_none() {
+                    missing_capability = true;
+                    continue;
+                }
+                if !supported.any(|runner| runner.ready(slot)) {
                     hot = true;
                     continue;
                 }
             }
-            let load = if provider == "gemini_web" {
-                used
-            } else {
-                used.saturating_mul(1_000) / hard.max(1)
-            };
+            let priority = stride::priority(account);
+            let group = (provider, priority);
+            let full = projected > hard;
+            groups
+                .entry(group)
+                .or_default()
+                .include(index, account, full);
+            if full {
+                hot = true;
+                continue;
+            }
+            let load = used.saturating_mul(1_000) / stride::weight(account);
             let last_assigned_seq = account["last_assigned_seq"].as_u64().unwrap_or_default();
-            choices.push((
-                (
-                    projected > soft,
-                    preference,
-                    load,
-                    projected,
-                    last_assigned_seq,
-                    slot,
-                ),
-                account,
-            ));
+            let rank = (projected > soft, preference, priority, load);
+            let tie = (projected, last_assigned_seq, slot);
+            choices.push((rank, group, tie, account));
         }
-        if let Some((_, chosen)) = choices.into_iter().min_by_key(|(key, _)| *key) {
+        if let Some((_, group, _, chosen)) =
+            choices
+                .into_iter()
+                .min_by_key(|(rank, group, tie, account)| {
+                    (
+                        *rank,
+                        groups.get(group).map(|cohort| cohort.pass(account)),
+                        *tie,
+                    )
+                })
+        {
             if !self.ingress_usable() {
                 bail!("INGRESS_UNHEALTHY 没有可用的逻辑入口");
             }
-            return Ok(chosen.clone());
+            let cohort = groups
+                .remove(&group)
+                .ok_or_else(|| anyhow::anyhow!("ACCOUNT_CHANGED"))?;
+            return Ok((chosen.clone(), cohort));
         }
         if awaiting_reconciliation {
             bail!("UNKNOWN_NEEDS_RECONCILE 匹配的 Gemini 槽位有原任务发送结果待核");
+        }
+        if missing_capability && !hot && cooldown.is_none() {
+            bail!("RUNNER_CAPABILITY_MISSING 在线执行器不支持所选模型或对话思考等级");
         }
         if let Some(until) = cooldown.filter(|_| !hot && !offline) {
             let seconds = until.saturating_sub(self.time).div_ceil(1_000);
@@ -850,6 +877,7 @@ impl<'config> Pool<'config> {
             "principal_id": account["principal_id"], "provider": account["provider"], "queue": account["queue"],
             "enabled": account["enabled"], "scopes": account["scopes"], "soft_cap": soft, "hard_cap": hard,
             "held_units": used, "cooldown_until": until,
+            "weight": stride::weight(account), "priority": stride::priority(account),
             "consecutive_unclaimed": account["consecutive_unclaimed"].as_u64().unwrap_or_default(),
             "soft_free": if available { soft.saturating_sub(used) } else { 0 },
             "hard_free": if available { hard.saturating_sub(used) } else { 0 },

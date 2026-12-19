@@ -414,6 +414,142 @@ async fn collect_and_recent_project_only_safe_release_reasons() -> Result<()> {
 }
 
 #[tokio::test]
+async fn cancellation_reason_is_exposed_only_for_local_cancelled_task_details() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let reason = "已核清原单，无需再保留名额";
+    let mut cancelled = fixture(2, now());
+    cancelled["manifest"] = json!([]);
+    cancelled["queue"] = json!("release-fixture");
+    cancelled["internal_phase"] = json!("queued");
+    let cancelled_id = cancelled["id"].as_str().unwrap();
+    let mut completed = fixture(3, now());
+    completed["manifest"] = json!([]);
+    completed["internal_phase"] = json!("completed");
+    completed["release_reason"] = json!("stale-release-reason");
+    let completed_id = completed["id"].as_str().unwrap();
+    app.write(|tx| {
+        tx.put(
+            "acct:collect-fixture",
+            &json!({
+                "principal_id":"collect-fixture","queue":"release-fixture",
+                "provider":"dot","enabled":true,"scopes":["read"],
+            }),
+        )?;
+        tx.save_task(&cancelled)?;
+        tx.save_task(&completed)
+    })?;
+    let released = crate::local::call(
+        &app,
+        "swarm_release",
+        &json!({"task_ids":[cancelled_id],"reason":reason}),
+    )
+    .await?;
+    assert_eq!(released["tasks"][0]["released"], true);
+    for view in ["summary", "tail", "full"] {
+        let mut args = json!({"task_ids":[cancelled_id, completed_id],"view":view});
+        let first = collect(&app, &args).await?;
+        let mut rows = first["tasks"].as_array().unwrap().clone();
+        if let Some(cursor) = first["next_cursor"].as_u64() {
+            assert_eq!(cursor, 1);
+            args["cursor"] = json!(cursor);
+            let second = collect(&app, &args).await?;
+            assert!(second["next_cursor"].is_null());
+            rows.extend_from_slice(second["tasks"].as_array().unwrap());
+        }
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["task_id"], cancelled_id);
+        assert_eq!(rows[1]["task_id"], completed_id);
+        assert_eq!(rows[0]["status"], "cancelled");
+        assert_eq!(rows[0]["error"]["code"], "TASK_CANCELLED");
+        assert_eq!(rows[0]["release_reason"], reason);
+        assert!(rows[0].get("release_reason_truncated").is_none());
+        assert_eq!(rows[1]["status"], "completed");
+        assert!(rows[1].get("release_reason").is_none());
+    }
+    let compact = collect(
+        &app,
+        &json!({"task_ids":[cancelled_id, completed_id],"view":"compact"}),
+    )
+    .await?;
+    assert_eq!(compact["release_reason_preview"], json!([reason, null]));
+    assert_eq!(compact["columns"].as_array().unwrap().len(), 13);
+    let recent = collect(&app, &json!({"status_filter":"recent"})).await?;
+    assert!(recent.get("release_reason_preview").is_none());
+    let remote = crate::lifecycle::call(
+        &app,
+        &json!({"principal_id":"collect-fixture"}),
+        "get_task",
+        &json!({"task_id":cancelled_id}),
+        128,
+    )?;
+    assert_eq!(remote["task"]["status"], "cancelled");
+    assert!(remote["task"].get("release_reason").is_none());
+    assert!(!remote.to_string().contains(reason));
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_cancellation_reasons_keep_task_and_artifact_cursors_usable() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let reason = format!("已人工核对{}", "\u{0001}".repeat(970));
+    let mut task = fixture(2, now());
+    task["internal_phase"] = json!("cancelled");
+    task["release_reason"] = json!(reason);
+    task["manifest"] = json!(
+        (0..18)
+            .map(|index| json!({
+                "artifact_id":format!("proof_{index}"),
+                "rel_path":format!("proof_{index}.txt"), "total_bytes":1,
+                "target_root":"outbox", "sha256":sha(b"p"),
+            }))
+            .collect::<Vec<_>>()
+    );
+    let mut next_task = fixture(3, now());
+    next_task["manifest"] = json!([]);
+    let task_id = task["id"].as_str().unwrap();
+    let next_task_id = next_task["id"].as_str().unwrap();
+    app.write(|tx| {
+        tx.save_task(&task)?;
+        tx.save_task(&next_task)
+    })?;
+    for view in ["summary", "tail", "full"] {
+        let page = rpc(
+            &app,
+            json!({"task_ids":[task_id, next_task_id],"view":view,"limit":1,"verify_checksums":false}),
+        )
+        .await?;
+        assert!(size(&page) <= 9_600);
+        let body = &page["result"]["structuredContent"];
+        let row = &body["tasks"][0];
+        let shortened = row["release_reason"].as_str().unwrap();
+        assert!(shortened.starts_with("已人工核对"));
+        assert!(reason.starts_with(shortened));
+        assert_eq!(row["release_reason_truncated"], true);
+        let artifact_cursor = row["next_artifact_cursor"].as_u64().unwrap();
+        assert!(artifact_cursor > 0 && artifact_cursor < 18);
+        assert_eq!(body["next_cursor"], 1);
+        let artifacts = collect(
+            &app,
+            &json!({"task_ids":[task_id],"view":view,"artifact_cursor":artifact_cursor,
+                    "verify_checksums":false}),
+        )
+        .await?;
+        let next = collect(
+            &app,
+            &json!({"task_ids":[task_id,next_task_id],"view":view,"limit":1,
+                    "cursor":body["next_cursor"],"verify_checksums":false}),
+        )
+        .await?;
+        assert_eq!(
+            artifacts["tasks"][0]["manifest"][0]["artifact_id"],
+            format!("proof_{artifact_cursor}")
+        );
+        assert_eq!(next["tasks"][0]["task_id"], next_task_id);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_views_keep_object_rows_and_share_field_verification_and_activity() -> Result<()> {
     let (_dir, app) = test_app()?;
     let at = now();

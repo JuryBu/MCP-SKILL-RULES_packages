@@ -151,11 +151,7 @@ fn project(tx: &Tx<'_>, task: &Value, at: u64) -> Result<Value> {
         .as_ref()
         .filter(|error| error["stage"] == lifecycle::StopReason::RELEASE_STAGE);
     let release_summary = release.and_then(|error| error["message"].as_str());
-    let summary = if release.is_some_and(|error| error["code"] == "TASK_FAILED") {
-        release_summary.or(progress)
-    } else {
-        progress.or(release_summary)
-    };
+    let summary = release_summary.or(progress);
     let artifact_count = task["manifest"].as_array().map_or(0, Vec::len);
     Ok(json!({
         "id": id, "name": task["name"].as_str(), "provider": provider, "status": status,

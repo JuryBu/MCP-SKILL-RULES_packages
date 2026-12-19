@@ -1,8 +1,8 @@
 use super::{
     CacheRef, DEFAULT_BYTES,
     approval::ApprovalState,
-    chars_prefix, excerpt, lease_remaining_sec, progress_percent, progress_summary, result_bytes,
-    runtime, runtime_comparison,
+    cancelled_release_reason, chars_prefix, excerpt, lease_remaining_sec, progress_percent,
+    progress_summary, result_bytes, runtime, runtime_comparison,
     selection::{Hit, Snapshot},
     size, task_error, usage_view, verified_runtime,
 };
@@ -89,6 +89,9 @@ pub(super) fn task_metadata(
         "result_id": task["result_id"], "artifact_count": task["manifest"].as_array().map_or(0, Vec::len),
         "error": task_error(task),
     });
+    if let Some(reason) = cancelled_release_reason(task) {
+        item["release_reason"] = json!(reason);
+    }
     if let Some(approval) = ApprovalState::from_task(task, at) {
         item["approval_state"] = approval.as_json();
     }
@@ -318,6 +321,9 @@ impl<'task> Detail<'task> {
         if !packed {
             self.set_summary_result(&mut item, 0, false);
             if !fits(&item) {
+                trim_release_reason(&mut item);
+            }
+            if !fits(&item) {
                 return None;
             }
             let mut min = 0;
@@ -383,6 +389,9 @@ impl<'task> Detail<'task> {
             if !fits(&item) {
                 self.set_partial_ref(&mut item);
             }
+            if !fits(&item) {
+                trim_release_reason(&mut item);
+            }
         }
         fits(&item).then_some(item)
     }
@@ -415,6 +424,15 @@ fn trim_previews(item: &mut Value, limit: usize, include_referenced_result: bool
         if let Some(Value::String(value)) = item.pointer_mut(pointer) {
             *value = excerpt(value, limit, tail && pointer == "/result").to_owned();
         }
+    }
+}
+
+fn trim_release_reason(item: &mut Value) {
+    if let Some(reason) = item["release_reason"].as_str()
+        && reason.len() > 192
+    {
+        item["release_reason"] = json!(excerpt(reason, 192, false));
+        item["release_reason_truncated"] = json!(true);
     }
 }
 

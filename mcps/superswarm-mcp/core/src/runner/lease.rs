@@ -139,6 +139,7 @@ pub(super) fn recover_unsent(tx: &mut Tx<'_>, task: &mut Value) -> Result<bool> 
         "slot_fence_gen",
         "runner_gates",
         "runner_last_dispatch_seq",
+        "runner_progress",
         "runner_lease_expires_at",
         "claim_token_hint",
     ] {
@@ -309,7 +310,6 @@ fn find_candidate(
         if phase(task) != "claimed_by_model"
             || lease_elapsed(task, at)
             || task["runner_id"] != runner.runner_id.as_str()
-            || delivery_model(task, runner).is_none()
         {
             continue;
         }
@@ -582,7 +582,7 @@ fn replay(
     {
         return Ok(None);
     }
-    if delivery_model(&task, runner).is_none() {
+    if operation.route == "new_chat" && delivery_model(&task, runner).is_none() {
         return Ok(None);
     }
     Ok(Some(lease_payload(
@@ -597,7 +597,11 @@ fn lease_payload(
     policy: &Policy,
     runner: &Runner,
 ) -> Result<Value> {
-    let model = delivery_model(task, runner).ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?;
+    let model = if operation.route == "new_chat" {
+        json!(delivery_model(task, runner).ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?)
+    } else {
+        task["model"].clone()
+    };
     let (claim_prompt, hint, manifest) = if receipt.message_seq == 0 {
         let hint = text(task, "claim_token_hint")?;
         let soft_deadline = task["soft_deadline_minutes"]
@@ -699,7 +703,6 @@ pub(super) fn check_follow_up(tx: &Tx<'_>, task: &Value, at: u64) -> Result<()> 
         .ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
     let runner =
         Runner::load(tx, runner_id)?.ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
-    ensure!(delivery_model(task, &runner).is_some(), "MODEL_UNAVAILABLE");
     let paired = device(tx, runner_id)?.ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
     let slot_id = text(task, "slot_id")?;
     let slot = Slot::load(tx, slot_id)?;

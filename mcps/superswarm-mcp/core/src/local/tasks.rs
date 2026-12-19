@@ -502,7 +502,7 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
                 (*fitting, std::cmp::Reverse(*seats), *index)
             });
             for (index, request, candidates, name, _, seats) in pending {
-                let account = pool.choose(&candidates.models, seats, request.effort)?;
+                let (account, cohort) = pool.choose(&candidates.models, seats, request.effort)?;
                 let provider = text(&account, "provider")?;
                 let model = candidates
                     .models
@@ -516,7 +516,7 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
                     .checked_add(1)
                     .ok_or_else(|| anyhow::anyhow!("LEDGER_FULL 派单序号已达上限"))?;
                 task["assigned_seq"] = json!(assigned_seq);
-                pool.record_assignment(&task);
+                pool.record_assignment(tx, &task, cohort)?;
                 chosen.push((index, task));
             }
             chosen.sort_by_key(|(index, _)| *index);

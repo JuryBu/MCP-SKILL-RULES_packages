@@ -216,6 +216,64 @@ fn lowering_capacity_before_first_send_revokes_only_unsent_assignment() -> Resul
 }
 
 #[test]
+fn reopening_history_does_not_require_new_chat_model_support() -> Result<()> {
+    for (model, mode, effort) in [
+        ("4_hydrogen", "task", None),
+        ("helium", "task", None),
+        ("carbon", "chat", Some("high")),
+    ] {
+        let (_directory, app) = crate::test_app()?;
+        let (owner, session, first) = started(&app)?;
+        assert_eq!(
+            begin(&app, &owner, session, &first, 0, "op_first", START + 3)?["permit_granted"],
+            true
+        );
+        authoritative_phase(&app, "claimed_by_model")?;
+        app.write(|tx| {
+            let mut claimed = tx.require(&format!("task:{FIRST}"))?;
+            claimed["model"] = json!(model);
+            claimed["mode"] = json!(mode);
+            claimed["effort"] = json!(effort);
+            lease::save(tx, &mut claimed)
+        })?;
+        heartbeat(
+            &app,
+            &owner,
+            session,
+            2,
+            START + 5,
+            vec![ledger_entry(&first, false, true)],
+        )?;
+        steer(&app, 1, "reopen_history", START + 6)?;
+        let follow = next(&app, &owner, session, "history", START + 7)?;
+        assert_eq!(follow["action_kind"], "follow_up");
+        assert_eq!(follow["task_id"], first["task_id"]);
+        assert_eq!(follow["slot_id"], first["slot_id"]);
+        assert_eq!(follow["slot_fence_gen"], first["slot_fence_gen"]);
+        assert_eq!(follow["lease_generation"], first["lease_generation"]);
+        assert_eq!(follow["model"], model);
+        assert_eq!(follow["mode"], mode);
+        assert_eq!(follow["effort"], json!(effort));
+        assert_eq!(follow["claim_prompt"], "补充");
+        assert_eq!(next(&app, &owner, session, "history", START + 8)?, follow);
+        assert_eq!(
+            begin(
+                &app,
+                &owner,
+                session,
+                &follow,
+                1,
+                "reopen_history",
+                START + 9,
+            )?["permit_granted"],
+            true
+        );
+        assert!(next(&app, &owner, session, "history", START + 10)?.is_null());
+    }
+    Ok(())
+}
+
+#[test]
 fn restarting_requeues_only_unsent_sibling_and_pins_follow_up() -> Result<()> {
     let (directory, app) = crate::test_app()?;
     let config = app.config.as_ref().clone();
@@ -234,6 +292,18 @@ fn restarting_requeues_only_unsent_sibling_and_pins_follow_up() -> Result<()> {
     assert!(pull(&app, &owner, session, "single", START + 7)?.is_null());
     let second = next(&app, &owner, session, "new_chat", START + 8)?;
     assert_eq!(second["task_id"], "second");
+    report(
+        &app,
+        &owner,
+        session,
+        &second,
+        0,
+        "second_initial",
+        "dispatching",
+        START + 8,
+    )?;
+    let dispatching = app.read(|tx| tx.require("task:second"))?;
+    assert_eq!(dispatching["runner_progress"]["stage"], "dispatching");
     steer(&app, 1, "op_follow", START + 9)?;
     assert!(next(&app, &owner, session, "busy_slot", START + 10)?.is_null());
     drop(app);
@@ -243,7 +313,15 @@ fn restarting_requeues_only_unsent_sibling_and_pins_follow_up() -> Result<()> {
         2
     );
     let generation = register(&app, &owner, "training", "another_boot", START + 11)?;
-    assert_eq!(phase(&app.read(|tx| tx.require("task:second"))?), "queued");
+    let recovered = app.read(|tx| tx.require("task:second"))?;
+    assert_eq!(phase(&recovered), "queued");
+    assert!(recovered.get("runner_progress").is_none());
+    assert_eq!(
+        recovered["lease_generation"].as_u64(),
+        dispatching["lease_generation"]
+            .as_u64()
+            .map(|generation| generation + 1)
+    );
     assert_eq!(phase(&task(&app)?), "claimed_by_model");
     assert_eq!(
         reconcile(&app, &owner, generation, closed.clone(), START + 12)?["actions"][0]["action"],

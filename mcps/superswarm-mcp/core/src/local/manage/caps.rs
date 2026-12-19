@@ -1,4 +1,4 @@
-use super::{App, pool, uint};
+use super::{App, now, pool, uint};
 use crate::ident;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -10,12 +10,17 @@ mod tests;
 const BATCH_MAX: usize = 20;
 const SOFT_CAP: &str = "soft_cap";
 const HARD_CAP: &str = "hard_cap";
+const WEIGHT: &str = "weight";
+const PRIORITY: &str = "priority";
+const DEFAULT_WEIGHT: u64 = 1;
+const MAX_WEIGHT: u64 = 100;
+const DEFAULT_PRIORITY: i64 = 0;
 const PRINCIPAL_ID: &str = "principal_id";
 const SLOT_ID: &str = "slot_id";
 const PRINCIPAL_IDS: &str = "principal_ids";
 const SLOTS: &str = "slots";
 const ARGUMENTS: &str = "arguments";
-const ACTION_FIELDS: [&str; 7] = [
+const ACTION_FIELDS: [&str; 9] = [
     "action",
     PRINCIPAL_ID,
     SLOT_ID,
@@ -23,6 +28,8 @@ const ACTION_FIELDS: [&str; 7] = [
     SLOTS,
     SOFT_CAP,
     HARD_CAP,
+    WEIGHT,
+    PRIORITY,
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -37,10 +44,13 @@ enum Problem {
     BatchLength,
     DuplicateId,
     UnknownAccount,
-    MissingCap,
+    MissingSettings,
+    MissingStoredCap,
     InvalidCap,
     HardRange,
     SoftRange,
+    Weight,
+    Priority,
 }
 
 impl Problem {
@@ -49,7 +59,7 @@ impl Problem {
             Self::Arguments => ("参数必须是对象", "请传入 set_slot_caps 的参数对象。"),
             Self::UnknownField => (
                 "含有此操作不支持的字段",
-                "只使用 action、principal_id、slot_id、principal_ids、slots、soft_cap、hard_cap。",
+                "只使用 action、principal_id、slot_id、principal_ids、slots、soft_cap、hard_cap、weight、priority。",
             ),
             Self::MissingTarget => (
                 "缺少要调整的账号标识",
@@ -74,15 +84,24 @@ impl Problem {
                 "未找到已登记的账号",
                 "请用 pool_manage 的 list_accounts 核对已登记的账号标识，修正后再提交。",
             ),
-            Self::MissingCap => (
-                "缺少容量设置",
-                "请至少提供 soft_cap 或 hard_cap 中的一个非空整数；0 也可用。",
+            Self::MissingSettings => (
+                "缺少容量或分流设置",
+                "请至少提供 soft_cap、hard_cap、weight、priority 中的一个整数。",
+            ),
+            Self::MissingStoredCap => (
+                "账号缺少有效的已存容量",
+                "请先补齐对应容量，再仅调整权重或优先级。",
             ),
             Self::InvalidCap => ("容量必须是非负整数", "请传整数，不要传字符串或小数。"),
             Self::HardRange => ("硬上限超出允许范围", "请按给出的范围重填 hard_cap。"),
             Self::SoftRange => (
                 "软上限超出允许范围",
                 "soft_cap 不能超过该账号调整后的 hard_cap，也不能超过当前平台上限。",
+            ),
+            Self::Weight => ("权重须为范围内的整数", "请按给出的范围重填 weight。"),
+            Self::Priority => (
+                "优先级须为有符号 64 位整数",
+                "请填写整数，不要传字符串或小数；可用负数。",
             ),
         }
     }
@@ -257,6 +276,53 @@ fn requested_cap(args: &Value, field: &'static str) -> Result<Option<u64>, CapsE
     }
 }
 
+fn requested_weight(args: &Value) -> Result<Option<u64>, CapsError> {
+    match &args[WEIGHT] {
+        Value::Null => Ok(None),
+        value => value
+            .as_u64()
+            .filter(|weight| (1..=MAX_WEIGHT).contains(weight))
+            .map(Some)
+            .ok_or_else(|| CapsError::new(WEIGHT, Problem::Weight).bounded(1, MAX_WEIGHT)),
+    }
+}
+
+fn requested_priority(args: &Value) -> Result<Option<i64>, CapsError> {
+    match &args[PRIORITY] {
+        Value::Null => Ok(None),
+        value => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| CapsError::new(PRIORITY, Problem::Priority)),
+    }
+}
+
+pub(super) fn initial_scheduling(args: &Value) -> Result<(u64, i64)> {
+    Ok((
+        requested_weight(args)?.unwrap_or(DEFAULT_WEIGHT),
+        requested_priority(args)?.unwrap_or(DEFAULT_PRIORITY),
+    ))
+}
+
+pub(super) fn has_work_scope(scopes: &Value) -> bool {
+    scopes
+        .as_array()
+        .is_some_and(|scopes| scopes.iter().any(|scope| scope == "work"))
+}
+
+pub(super) fn schedule_open(account: &Value, time: u64) -> bool {
+    account["enabled"] == true
+        && has_work_scope(&account["scopes"])
+        && account[HARD_CAP].as_u64() != Some(0)
+        && account["cooldown_until"].as_u64().unwrap_or_default() <= time
+}
+
+pub(super) fn reset_stride(account: &mut Value) {
+    if let Some(fields) = account.as_object_mut() {
+        fields.remove("stride_pass");
+    }
+}
+
 fn resolve_caps(
     config: &Value,
     provider: &str,
@@ -302,10 +368,14 @@ pub(super) fn set_slot_caps(app: &App, args: &Value) -> Result<Value> {
     let targets = targets(args)?;
     let hard = requested_cap(args, HARD_CAP)?;
     let soft = requested_cap(args, SOFT_CAP)?;
-    if hard.is_none() && soft.is_none() {
-        return Err(CapsError::new(SOFT_CAP, Problem::MissingCap).into());
+    let weight = requested_weight(args)?;
+    let priority = requested_priority(args)?;
+    let changes_caps = hard.is_some() || soft.is_some();
+    if !changes_caps && weight.is_none() && priority.is_none() {
+        return Err(CapsError::new(SOFT_CAP, Problem::MissingSettings).into());
     }
     app.write(|tx| {
+        let time = now();
         let mut changes = Vec::with_capacity(targets.ids.len());
         for (index, target) in targets.ids.iter().copied().enumerate() {
             let index = targets.batch.then_some(index);
@@ -317,7 +387,8 @@ pub(super) fn set_slot_caps(app: &App, args: &Value) -> Result<Value> {
                 .as_str()
                 .filter(|provider| pool::PROVIDERS.contains(provider))
                 .ok_or_else(|| anyhow!("INTERNAL_ERROR 容量记录缺少受支持的执行方"))?;
-            let (soft, hard) =
+            let was_open = schedule_open(&account, time);
+            let (soft, hard) = if changes_caps {
                 resolve_caps(&app.config, provider, Some(&account), |field, max| {
                     let (value, problem) = if field == HARD_CAP {
                         (hard, Problem::HardRange)
@@ -331,16 +402,47 @@ pub(super) fn set_slot_caps(app: &App, args: &Value) -> Result<Value> {
                             .into());
                     }
                     Ok(value)
-                })?;
-            account[SOFT_CAP] = json!(soft);
-            account[HARD_CAP] = json!(hard);
-            changes.push((target, key, account, soft, hard));
+                })?
+            } else {
+                let stored_cap = |field: &'static str| {
+                    account[field]
+                        .as_u64()
+                        .ok_or_else(|| CapsError::new(field, Problem::MissingStoredCap).at(index))
+                };
+                (stored_cap(SOFT_CAP)?, stored_cap(HARD_CAP)?)
+            };
+            let changed_weight = weight.is_some_and(|weight| {
+                account[WEIGHT]
+                    .as_u64()
+                    .filter(|value| (1..=MAX_WEIGHT).contains(value))
+                    .unwrap_or(DEFAULT_WEIGHT)
+                    != weight
+            });
+            let changed_priority = priority.is_some_and(|priority| {
+                account[PRIORITY].as_i64().unwrap_or(DEFAULT_PRIORITY) != priority
+            });
+            let mut row = json!({"principal_id": target, "soft_cap": soft, "hard_cap": hard});
+            if changes_caps {
+                account[SOFT_CAP] = json!(soft);
+                account[HARD_CAP] = json!(hard);
+            }
+            if let Some(weight) = weight {
+                account[WEIGHT] = json!(weight);
+                row[WEIGHT] = json!(weight);
+            }
+            if let Some(priority) = priority {
+                account[PRIORITY] = json!(priority);
+                row[PRIORITY] = json!(priority);
+            }
+            if changed_weight || changed_priority || (!was_open && schedule_open(&account, time)) {
+                reset_stride(&mut account);
+            }
+            changes.push((key, account, row));
         }
 
         let mut updated = Vec::with_capacity(changes.len());
-        for (target, key, account, soft, hard) in changes {
+        for (key, account, mut row) in changes {
             tx.put(&key, &account)?;
-            let mut row = json!({"principal_id": target, "soft_cap": soft, "hard_cap": hard});
             if !targets.batch {
                 row["ok"] = json!(true);
                 return Ok(row);

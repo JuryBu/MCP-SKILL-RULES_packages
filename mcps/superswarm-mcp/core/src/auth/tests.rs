@@ -19,6 +19,7 @@ use tower::ServiceExt;
 use url::{Url, form_urlencoded::Serializer};
 
 mod r2;
+mod refresh_rotation;
 
 const FIRST_ACCOUNT: &str = "fixture-dot";
 const SECOND_ACCOUNT: &str = "fixture-gemini";
@@ -708,8 +709,21 @@ async fn grant_rotation_and_replay_survive_reopen_without_cross_account_revocati
     let foreign_replay = refresh(&router, second_id, initial_refresh).await?;
     assert_eq!(foreign_replay.status(), StatusCode::BAD_REQUEST);
     assert!(authenticate(&app, replacement_access).is_ok());
+    app.write(|tx| {
+        let key = format!("oauth:refresh:{}", sha(initial_refresh));
+        let mut record = tx.require(&key)?;
+        record["consumed_at"] = json!(now().saturating_sub(super::grants::REFRESH_RACE_WINDOW_MS));
+        tx.put(&key, &record)
+    })?;
     let replay = refresh(&router, first_id, initial_refresh).await?;
     assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        replay
+            .extensions()
+            .get::<super::TokenFailure>()
+            .map(|audit| audit.reason),
+        Some("refresh_replay")
+    );
     assert_eq!(response_json(replay).await?["error"], "invalid_grant");
     assert!(authenticate(&app, initial_access).is_err());
     assert!(authenticate(&app, replacement_access).is_err());

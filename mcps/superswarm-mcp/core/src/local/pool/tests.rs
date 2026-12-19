@@ -240,6 +240,13 @@ async fn gemini_admission_requires_allowlist_and_registered_capabilities() -> Re
     )
     .await?;
     set_capabilities(false, false)?;
+    let legacy_runner = call(&app, "pool_status", &json!({})).await?;
+    assert_eq!(
+        legacy_runner["runners"][0]["capabilities"],
+        json!({
+            "gemini_v2_models":false, "gemini_chat_effort":false
+        })
+    );
     app.read(|tx| {
         let pool = Pool::load(&app, tx)?;
         assert_eq!(pool.fitting_slots(&helium_candidate, 1, None), 0);
@@ -247,10 +254,13 @@ async fn gemini_admission_requires_allowlist_and_registered_capabilities() -> Re
         assert_eq!(pool.fitting_slots(&carbon_candidate, 1, None), 1);
         Ok(())
     })?;
-    error_code(call(&app, "swarm_spawn", &helium).await, "NO_FREE_SLOTS");
+    error_code(
+        call(&app, "swarm_spawn", &helium).await,
+        "RUNNER_CAPABILITY_MISSING",
+    );
     error_code(
         call(&app, "swarm_spawn", &explicit_chat).await,
-        "NO_FREE_SLOTS",
+        "RUNNER_CAPABILITY_MISSING",
     );
     assert!(app.read(|tx| tx.scan("task:"))?.is_empty());
 
@@ -275,6 +285,22 @@ async fn gemini_admission_requires_allowlist_and_registered_capabilities() -> Re
     assert_eq!(saved["requested_runtime"]["model"], "helium");
     assert_eq!(saved["assigned_seq"], 1);
     let status = call(&app, "pool_status", &json!({})).await?;
+    set_capabilities(false, false)?;
+    error_code(
+        call(&app, "swarm_spawn", &explicit_chat).await,
+        "RUNNER_CAPABILITY_MISSING",
+    );
+    set_capabilities(true, true)?;
+    assert_eq!(
+        status["runners"][0]["capabilities"],
+        json!({
+            "gemini_v2_models":true, "gemini_chat_effort":true
+        })
+    );
+    error_code(
+        call(&app, "swarm_spawn", &explicit_chat).await,
+        "NO_FREE_SLOTS",
+    );
     let provider = &status["providers"]["gemini_web"];
     assert_eq!(provider["models"], json!(["carbon", "helium", "neon"]));
     assert_eq!(provider["efforts"], json!([]));
@@ -777,7 +803,7 @@ async fn gemini_without_verified_early_close_keeps_single_seat_and_safe_runner_f
             None,
         )
     })?;
-    assert_eq!(fallback["principal_id"], "dot-fallback");
+    assert_eq!(fallback.0["principal_id"], "dot-fallback");
 
     let soft_only = json!({"action":"set_slot_caps", "principal_id":GEMINI_SLOT, "soft_cap":1});
     call(&app, "pool_manage", &soft_only).await?;

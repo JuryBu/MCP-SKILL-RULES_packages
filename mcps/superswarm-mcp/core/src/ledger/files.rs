@@ -35,6 +35,7 @@ impl Drop for Reservation<'_> {
 pub(super) struct Changes {
     pub(super) rows: BTreeMap<String, Option<Value>>,
     pub(super) tasks: Vec<Value>,
+    stride_passes: BTreeMap<String, Option<u64>>,
 }
 
 fn dispatch_config(mut account: Option<Value>) -> Option<Value> {
@@ -156,6 +157,17 @@ impl Changes {
                 writer.put(&key, &account)?;
             }
             writer.put(ASSIGNMENT_COUNTER, &Value::from(sequence))?;
+            for (slot, pass) in &self.stride_passes {
+                let key = format!("acct:{slot}");
+                ensure!(
+                    dispatch_config(read_one(&original, &key)?)
+                        == dispatch_config(writer.get(&key)?),
+                    "ACCOUNT_CHANGED"
+                );
+                if let Some(pass) = pass {
+                    writer.record_stride(slot, *pass)?;
+                }
+            }
         }
         for (key, value) in &self.rows {
             if key.starts_with("workspace_owned:") && key.contains(":inbox:task:") {
@@ -179,6 +191,23 @@ impl Changes {
 }
 
 impl Tx<'_> {
+    pub(crate) fn watch_stride(&mut self, slot: &str) {
+        if let Some(changes) = self.staged.as_mut() {
+            changes.stride_passes.entry(slot.to_owned()).or_default();
+        }
+    }
+
+    pub(crate) fn record_stride(&mut self, slot: &str, pass: u64) -> Result<()> {
+        if let Some(changes) = self.staged.as_mut() {
+            changes.stride_passes.insert(slot.to_owned(), Some(pass));
+            return Ok(());
+        }
+        let key = format!("acct:{slot}");
+        let mut account = self.require(&key)?;
+        account["stride_pass"] = Value::from(pass);
+        self.put(&key, &account)
+    }
+
     pub(crate) fn file_busy(&self, task: &Value) -> bool {
         self.blocked.as_deref().is_some_and(|id| task["id"] == id)
     }
@@ -357,6 +386,39 @@ mod tests {
             assert_eq!(account["last_assigned_seq"], 9);
             assert_eq!(account["unclaimed_reset_seq"], 8);
             assert_eq!(tx.require(ASSIGNMENT_COUNTER)?, 9);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_changed_stride_reference_aborts_the_entire_staged_assignment() -> Result<()> {
+        let (_directory, app) = test_app()?;
+        app.write(|tx| {
+            tx.put(
+                "acct:anchor",
+                &json!({"enabled":true, "stride_pass":10_000}),
+            )?;
+            tx.put("acct:join", &json!({"enabled":true}))
+        })?;
+        let result = app.file_write(None, |staged| {
+            staged.watch_stride("anchor");
+            staged.record_stride("join", 20_000)?;
+            staged.save_task(&json!({
+                "id":"pending","slot_id":"join","provider":"dot","queue":"queue",
+                "internal_phase":"queued","revision":1,"assigned_seq":1
+            }))?;
+            app.write(|tx| {
+                tx.put(
+                    "acct:anchor",
+                    &json!({"enabled":false, "stride_pass":10_000}),
+                )
+            })
+        });
+        assert_eq!(result.unwrap_err().to_string(), "ACCOUNT_CHANGED");
+        app.read(|tx| {
+            assert!(tx.get("task:pending")?.is_none());
+            assert!(tx.require("acct:join")?["stride_pass"].is_null());
+            assert!(tx.require("acct:join")?["last_assigned_seq"].is_null());
             Ok(())
         })
     }

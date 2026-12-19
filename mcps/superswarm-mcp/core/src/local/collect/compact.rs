@@ -1,5 +1,6 @@
 use super::{
-    chars_prefix, gemini_parallelism, lease_remaining_sec, progress_percent, progress_preview,
+    cancelled_release_reason, chars_prefix, gemini_parallelism, lease_remaining_sec,
+    progress_percent, progress_preview,
     selection::{Entry, Snapshot},
     task_error,
 };
@@ -146,6 +147,15 @@ pub(super) fn pack<'task>(
             .collect::<Vec<_>>();
         if parallelism.iter().any(Option::is_some) {
             output["gemini_parallelism"] = json!(parallelism);
+        }
+        let release_reasons = tasks
+            .iter()
+            .map(|task| {
+                cancelled_release_reason(task).map(|reason| chars_prefix(reason, MAX_PROGRESS))
+            })
+            .collect::<Vec<_>>();
+        if release_reasons.iter().any(Option::is_some) {
+            output["release_reason_preview"] = json!(release_reasons);
         }
         page_metadata(&mut output, consumed);
         let names = tasks

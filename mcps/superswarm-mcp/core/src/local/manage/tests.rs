@@ -19,6 +19,236 @@ fn stored(app: &App, slot: &str) -> Result<Value> {
     app.read(|tx| tx.require(&format!("acct:{slot}")))
 }
 
+fn set_stride(app: &App, slot: &str) -> Result<()> {
+    app.write(|tx| {
+        let key = format!("acct:{slot}");
+        let mut account = tx.require(&key)?;
+        account["stride_pass"] = json!(1234);
+        tx.put(&key, &account)
+    })
+}
+
+#[tokio::test]
+async fn account_creation_persists_scheduling_defaults_and_validates_overrides() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_dot(&app, "defaults").await?;
+    let defaults = stored(&app, "defaults")?;
+    assert_eq!(defaults["weight"], 1);
+    assert_eq!(defaults["priority"], 0);
+    assert!(defaults.get("stride_pass").is_none());
+
+    let base = json!({
+        "action": "add_account", "principal_id": "custom", "provider": "dot",
+        "queue": "test-queue", "scopes": ["work"],
+    });
+    for (field, rejected) in [
+        ("weight", json!(0)),
+        ("weight", json!(101)),
+        ("weight", json!(-1)),
+        ("weight", json!(1.0)),
+        ("priority", json!(i64::MAX as u64 + 1)),
+        ("priority", json!("-1")),
+        ("priority", json!(1.0)),
+    ] {
+        let mut args = base.clone();
+        args[field] = rejected;
+        let error = call(&app, "pool_manage", &args).await.unwrap_err();
+        let payload = super::caps_error(&error).unwrap();
+        assert_eq!(payload["code"], "INVALID_ARGUMENT");
+        assert_eq!(payload["field"], field);
+        assert!(app.read(|tx| tx.get("acct:custom"))?.is_none());
+    }
+    let mut args = base;
+    args["weight"] = json!(100);
+    args["priority"] = json!(i64::MIN);
+    let reply = call(&app, "pool_manage", &args).await?;
+    let custom = stored(&app, "custom")?;
+    assert_eq!(reply["account"]["principal_id"], "custom");
+    assert_eq!(reply["account"]["weight"], custom["weight"]);
+    assert_eq!(reply["account"]["priority"], custom["priority"]);
+    assert_eq!(custom["weight"], 100);
+    assert_eq!(custom["priority"], i64::MIN);
+    assert!(custom.get("stride_pass").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduling_updates_preserve_omitted_caps_and_align_only_changed_accounts() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    for slot in ["first", "second"] {
+        add_dot(&app, slot).await?;
+        set_stride(&app, slot)?;
+    }
+    app.write(|tx| {
+        let mut account = tx.require("acct:first")?;
+        let fields = account.as_object_mut().unwrap();
+        fields.remove("weight");
+        fields.remove("priority");
+        tx.put("acct:first", &account)
+    })?;
+
+    let noop = json!({"action": "set_slot_caps", "slot_id": "first", "weight": 1, "priority": 0});
+    call(&app, "pool_manage", &noop).await?;
+    assert_eq!(stored(&app, "first")?["stride_pass"], 1234);
+
+    let single = json!({"action": "set_slot_caps", "principal_id": "first", "weight": 7});
+    let reply = call(&app, "pool_manage", &single).await?;
+    assert_eq!(
+        reply,
+        json!({"ok": true, "principal_id": "first", "soft_cap": 3, "hard_cap": 6, "weight": 7})
+    );
+    let first = stored(&app, "first")?;
+    assert_eq!(first["weight"], 7);
+    assert_eq!(first["priority"], 0);
+    assert!(first.get("stride_pass").is_none());
+    set_stride(&app, "first")?;
+
+    let batch = json!({
+        "action": "set_slot_caps", "slots": ["second", "first"],
+        "weight": 7, "priority": 0, "soft_cap": null, "hard_cap": null,
+    });
+    let reply = call(&app, "pool_manage", &batch).await?;
+    assert_eq!(reply["updated"][0]["principal_id"], "second");
+    assert_eq!(reply["updated"][1]["principal_id"], "first");
+    assert_eq!(stored(&app, "first")?["stride_pass"], 1234);
+    assert!(stored(&app, "second")?.get("stride_pass").is_none());
+
+    let priority = json!({
+        "action": "set_slot_caps", "principal_ids": ["first", "second"], "priority": i64::MAX,
+    });
+    let reply = call(&app, "pool_manage", &priority).await?;
+    for (index, slot) in ["first", "second"].into_iter().enumerate() {
+        assert_eq!(reply["updated"][index]["priority"], i64::MAX);
+        let record = stored(&app, slot)?;
+        assert_eq!(record["priority"], i64::MAX);
+        assert_eq!(record["weight"], 7);
+        assert_eq!(record["soft_cap"], 3);
+        assert_eq!(record["hard_cap"], 6);
+        assert!(record.get("stride_pass").is_none());
+    }
+    let mixed = json!({
+        "action": "set_slot_caps", "principal_ids": ["first", "second"],
+        "hard_cap": 2, "weight": 5, "priority": -3,
+    });
+    let reply = call(&app, "pool_manage", &mixed).await?;
+    for (index, slot) in ["first", "second"].into_iter().enumerate() {
+        assert_eq!(
+            reply["updated"][index],
+            json!({"principal_id": slot, "soft_cap": 2, "hard_cap": 2, "weight": 5, "priority": -3})
+        );
+        let record = stored(&app, slot)?;
+        for field in ["soft_cap", "hard_cap", "weight", "priority"] {
+            assert_eq!(record[field], reply["updated"][index][field]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduling_batches_reject_bad_values_and_missing_stored_caps_without_writes() -> Result<()>
+{
+    let (_directory, app) = test_app()?;
+    for slot in ["first", "second"] {
+        add_dot(&app, slot).await?;
+        set_stride(&app, slot)?;
+    }
+    let first = stored(&app, "first")?;
+    let second = stored(&app, "second")?;
+    let base = json!({"action": "set_slot_caps", "principal_ids": ["first", "second"]});
+    for (field, rejected) in [("weight", json!(101)), ("priority", json!("0"))] {
+        let mut args = base.clone();
+        args[field] = rejected;
+        let error = call(&app, "pool_manage", &args).await.unwrap_err();
+        assert_eq!(super::caps_error(&error).unwrap()["field"], field);
+        assert_eq!(stored(&app, "first")?, first);
+        assert_eq!(stored(&app, "second")?, second);
+    }
+    for field in ["soft_cap", "hard_cap"] {
+        let mut incomplete = second.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        app.write(|tx| tx.put("acct:second", &incomplete))?;
+        let mut args = base.clone();
+        args["weight"] = json!(5);
+        let error = call(&app, "pool_manage", &args).await.unwrap_err();
+        let payload = super::caps_error(&error).unwrap();
+        assert_eq!(payload["code"], "INVALID_ARGUMENT");
+        assert_eq!(payload["field"], field);
+        assert_eq!(payload["index"], 1);
+        assert_eq!(stored(&app, "first")?, first);
+        assert_eq!(stored(&app, "second")?, incomplete);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stride_is_cleared_on_admin_resume_but_not_when_remaining_available_or_blocked()
+-> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_dot(&app, "dot_1").await?;
+    set_stride(&app, "dot_1")?;
+    let mut caps = json!({"action": "set_slot_caps", "principal_id": "dot_1", "hard_cap": 0});
+    let mut state =
+        json!({"action": "set_account_state", "principal_id": "dot_1", "state": "disabled"});
+    call(&app, "pool_manage", &caps).await?;
+    assert_eq!(stored(&app, "dot_1")?["stride_pass"], 1234);
+    caps["hard_cap"] = json!(6);
+    call(&app, "pool_manage", &caps).await?;
+    assert!(stored(&app, "dot_1")?.get("stride_pass").is_none());
+
+    set_stride(&app, "dot_1")?;
+    call(&app, "pool_manage", &state).await?;
+    caps["hard_cap"] = json!(0);
+    call(&app, "pool_manage", &caps).await?;
+    caps["hard_cap"] = json!(6);
+    call(&app, "pool_manage", &caps).await?;
+    assert_eq!(stored(&app, "dot_1")?["stride_pass"], 1234);
+    state["state"] = json!("enabled");
+    call(&app, "pool_manage", &state).await?;
+    assert!(stored(&app, "dot_1")?.get("stride_pass").is_none());
+
+    set_stride(&app, "dot_1")?;
+    call(&app, "pool_manage", &state).await?;
+    caps["hard_cap"] = json!(5);
+    call(&app, "pool_manage", &caps).await?;
+    assert_eq!(stored(&app, "dot_1")?["stride_pass"], 1234);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_changes_to_work_permission_clear_stride() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_dot(&app, "dot_1").await?;
+    set_stride(&app, "dot_1")?;
+    let mut args = json!({
+        "action": "set_account_scopes", "principal_id": "dot_1", "scopes": ["read", "work"],
+    });
+    call(&app, "pool_manage", &args).await?;
+    assert_eq!(stored(&app, "dot_1")?["stride_pass"], 1234);
+    args["scopes"] = json!(["read"]);
+    call(&app, "pool_manage", &args).await?;
+    assert!(stored(&app, "dot_1")?.get("stride_pass").is_none());
+    set_stride(&app, "dot_1")?;
+    args["scopes"] = json!(["subscribe"]);
+    call(&app, "pool_manage", &args).await?;
+    assert_eq!(stored(&app, "dot_1")?["stride_pass"], 1234);
+    for enabled in [false, true] {
+        call(
+            &app,
+            "pool_manage",
+            &json!({"action": "set_account_state", "principal_id": "dot_1", "enabled": enabled}),
+        )
+        .await?;
+        assert_eq!(stored(&app, "dot_1")?["stride_pass"], 1234);
+    }
+    args["scopes"] = json!(["subscribe", "work"]);
+    call(&app, "pool_manage", &args).await?;
+    assert!(stored(&app, "dot_1")?.get("stride_pass").is_none());
+    set_stride(&app, "dot_1")?;
+    call(&app, "pool_manage", &args).await?;
+    assert_eq!(stored(&app, "dot_1")?["stride_pass"], 1234);
+    Ok(())
+}
+
 #[tokio::test]
 async fn dot_account_creation_rejects_case_insensitive_model_duplicates() -> Result<()> {
     let (_directory, app) = test_app()?;
@@ -122,6 +352,7 @@ async fn only_explicit_cooldown_changes_reset_unclaimed_and_retry_generation() -
         account["unclaimed_reset_generation"] = json!(4);
         account["cooldown_until"] = json!(until);
         account["cooldown_reason"] = json!("auto_unclaimed_cooldown");
+        account["stride_pass"] = json!(1234);
         tx.put("acct:dot_1", &account)
     })?;
     let mut expected = stored(&app, "dot_1")?;
@@ -161,8 +392,32 @@ async fn only_explicit_cooldown_changes_reset_unclaimed_and_retry_generation() -
     assert_eq!(state["consecutive_unclaimed"], 0);
     assert_eq!(state["unclaimed_reset_seq"], 57);
     assert_eq!(state["unclaimed_reset_generation"], 5);
+    assert_eq!(state["stride_pass"], 1234);
     assert!(state.get("cooldown_reason").is_none());
     assert!((before..=now()).contains(&state["unclaimed_reset_at"].as_u64().unwrap()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn entering_cooldown_clears_stride_once_at_the_management_write() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_dot(&app, "dot_1").await?;
+    set_stride(&app, "dot_1")?;
+    let until = now() + 120_000;
+    let args = json!({
+        "action": "set_account_state", "principal_id": "dot_1",
+        "state": "cooldown", "cooldown_until": until,
+    });
+    call(&app, "pool_manage", &args).await?;
+    let state = stored(&app, "dot_1")?;
+    assert_eq!(state["cooldown_until"], until);
+    assert_eq!(state["unclaimed_reset_generation"], 1);
+    assert!(state.get("stride_pass").is_none());
+
+    set_stride(&app, "dot_1")?;
+    let previous = stored(&app, "dot_1")?;
+    call(&app, "pool_manage", &args).await?;
+    assert_eq!(stored(&app, "dot_1")?, previous);
     Ok(())
 }
 
@@ -175,6 +430,7 @@ async fn clearing_cooldown_resets_a_legacy_account_without_assignment_sequence()
         account["cooldown_until"] = json!(now() + 120_000);
         account["consecutive_unclaimed"] = json!(1);
         account["cooldown_reason"] = json!("auto_unclaimed_cooldown");
+        account["stride_pass"] = json!(1234);
         tx.put("acct:dot_1", &account)
     })?;
     let before = now();
@@ -192,7 +448,19 @@ async fn clearing_cooldown_resets_a_legacy_account_without_assignment_sequence()
     assert_eq!(state["unclaimed_reset_seq"], 0);
     assert_eq!(state["unclaimed_reset_generation"], 1);
     assert!(state.get("cooldown_reason").is_none());
+    assert!(state.get("stride_pass").is_none());
     assert!((before..=now()).contains(&state["unclaimed_reset_at"].as_u64().unwrap()));
+    set_stride(&app, "dot_1")?;
+    let previous = stored(&app, "dot_1")?;
+    call(
+        &app,
+        "pool_manage",
+        &json!({
+            "action": "set_account_state", "principal_id": "dot_1", "cooldown_until": 0,
+        }),
+    )
+    .await?;
+    assert_eq!(stored(&app, "dot_1")?, previous);
     Ok(())
 }
 
