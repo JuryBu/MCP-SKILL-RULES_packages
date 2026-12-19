@@ -6,7 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { PROGRESS_PHASES } from '../constants.mjs';
+import { DEFAULTS, PROGRESS_PHASES } from '../constants.mjs';
 import { sanitizeQuotaObservation } from '../browser/quota-parser.mjs';
 
 const LEDGER_SCHEMA_VERSION = 2;
@@ -101,16 +101,97 @@ function makeCodedError(message, code) {
   return err;
 }
 
+function parseNonNegNumberOpt(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') {
+    return fallback;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function parsePosIntOpt(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') {
+    return fallback;
+  }
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
 /**
  * Runner 本地原子意图账本。
  */
 export class RunnerLedger {
-  constructor({ ledgerPath } = {}) {
+  constructor({
+    ledgerPath,
+    terminalRetentionMs = DEFAULTS.LEDGER_TERMINAL_RETENTION_MS,
+    maxTerminalEntries = DEFAULTS.LEDGER_MAX_TERMINAL_ENTRIES,
+    pruneIntervalMs = DEFAULTS.LEDGER_PRUNE_INTERVAL_MS,
+  } = {}) {
     if (!ledgerPath || !String(ledgerPath).trim()) {
       throw new Error('RunnerLedger 初始化失败：必须提供有效的 ledgerPath');
     }
     this.ledgerPath = path.resolve(String(ledgerPath).trim());
+    this.terminalRetentionMs = parseNonNegNumberOpt(terminalRetentionMs, DEFAULTS.LEDGER_TERMINAL_RETENTION_MS);
+    this.maxTerminalEntries = parsePosIntOpt(maxTerminalEntries, DEFAULTS.LEDGER_MAX_TERMINAL_ENTRIES);
+    this.pruneIntervalMs = parseNonNegNumberOpt(pruneIntervalMs, DEFAULTS.LEDGER_PRUNE_INTERVAL_MS);
+    this._lastPrunedAtMs = 0;
     this.data = createEmptyLedger();
+  }
+
+  /**
+   * 惰性裁剪已超留存期（含非法/缺失时间戳）或超数量上限的终态条目（绝不裁剪任何非终态条目）。
+   * 返回本次实际裁剪的条数。
+   */
+  pruneExpiredTerminalEntries(nowMs = Date.now()) {
+    const entries = this.data?.entries;
+    if (!entries || typeof entries !== 'object') {
+      return 0;
+    }
+    const safeNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    let pruned = 0;
+    const remainingTerminals = [];
+
+    for (const [tid, entry] of Object.entries(entries)) {
+      if (!entry || !TERMINAL_STATUSES.has(entry.status)) {
+        continue;
+      }
+      const updatedMs = Date.parse(entry.updated_at || '');
+      const hasValidTs = Number.isFinite(updatedMs);
+      if (this.terminalRetentionMs > 0 && (!hasValidTs || safeNow - updatedMs > this.terminalRetentionMs)) {
+        delete entries[tid];
+        pruned += 1;
+        continue;
+      }
+      remainingTerminals.push({ tid, updatedMs: hasValidTs ? updatedMs : -Infinity });
+    }
+
+    if (remainingTerminals.length > this.maxTerminalEntries) {
+      remainingTerminals.sort((a, b) => a.updatedMs - b.updatedMs);
+      const excess = remainingTerminals.length - this.maxTerminalEntries;
+      for (let i = 0; i < excess; i += 1) {
+        delete entries[remainingTerminals[i].tid];
+        pruned += 1;
+      }
+    }
+
+    this._lastPrunedAtMs = safeNow;
+    return pruned;
+  }
+
+  _maybeLazyPrune(nowMs = Date.now()) {
+    const entries = this.data?.entries;
+    if (!entries || typeof entries !== 'object') return 0;
+    let terminalCount = 0;
+    for (const entry of Object.values(entries)) {
+      if (entry && TERMINAL_STATUSES.has(entry.status)) {
+        terminalCount += 1;
+      }
+    }
+    if (terminalCount === 0) return 0;
+    const dueByInterval = this._lastPrunedAtMs === 0 || (nowMs - this._lastPrunedAtMs) >= this.pruneIntervalMs;
+    const dueByCap = terminalCount > this.maxTerminalEntries;
+    if (!dueByInterval && !dueByCap) return 0;
+    return this.pruneExpiredTerminalEntries(nowMs);
   }
 
   /**
@@ -174,18 +255,22 @@ export class RunnerLedger {
       const messages = entry.messages && typeof entry.messages === 'object' && !Array.isArray(entry.messages)
         ? entry.messages
         : {};
+      const statusStr = String(entry.status || PROGRESS_PHASES.DISPATCHING);
+      const rawUpdatedAt = typeof entry.updated_at === 'string' ? entry.updated_at : '';
+      const validUpdatedAt = rawUpdatedAt && Number.isFinite(Date.parse(rawUpdatedAt));
       normalizedEntries[tid] = {
         task_id: tid,
         lease_generation: Number.isInteger(Number(entry.lease_generation)) ? Number(entry.lease_generation) : 0,
         slot_id: entry.slot_id ?? null,
         slot_fence_gen: entry.slot_fence_gen ?? null,
-        status: String(entry.status || PROGRESS_PHASES.DISPATCHING),
+        status: statusStr,
         chat_url: normalizeChatUrl(entry.chat_url),
         auto_approval_count: Number.isInteger(Number(entry.auto_approval_count)) && Number(entry.auto_approval_count) >= 0
           ? Number(entry.auto_approval_count)
           : 0,
         messages,
-        updated_at: typeof entry.updated_at === 'string' ? entry.updated_at : nowIso(),
+        // 终态条目若缺失/非法时间戳，绝不续命为 nowIso()（留空由 pruneExpiredTerminalEntries 清理）；非终态保底给 nowIso()
+        updated_at: validUpdatedAt ? rawUpdatedAt : (TERMINAL_STATUSES.has(statusStr) ? '' : nowIso()),
       };
     }
 
@@ -209,13 +294,17 @@ export class RunnerLedger {
       slot_quotas: normalizedQuotas,
     };
 
+    // 仅在内存执行启动期惰性裁剪，不在只读 load() 阶段主动覆盖写盘（防与常驻写端竞争）
+    this.pruneExpiredTerminalEntries(Date.now());
+
     return structuredClone(this.data);
   }
 
   /**
-   * 通过同目录临时文件 + fsync + 原子重命名安全落盘。
+   * 通过同目录临时文件 + fsync + 原子重命名安全落盘（落盘前按间隔/封顶惰性裁剪超期终态条目）。
    */
   save() {
+    this._maybeLazyPrune(Date.now());
     const dir = path.dirname(this.ledgerPath);
     fs.mkdirSync(dir, { recursive: true });
 
@@ -260,6 +349,17 @@ export class RunnerLedger {
     const tid = normalizeTaskId(taskId);
     const entry = this.data.entries[tid];
     return entry ? structuredClone(entry) : null;
+  }
+
+  /**
+   * 判断指定任务在本地账本中是否已落入终态（completed / failed / released / cancelled / expired）。
+   */
+  isTerminal(taskId) {
+    if (!taskId || !String(taskId).trim()) return false;
+    const tid = String(taskId).trim();
+    if (!Object.prototype.hasOwnProperty.call(this.data.entries, tid)) return false;
+    const entry = this.data.entries[tid];
+    return Boolean(entry && TERMINAL_STATUSES.has(entry.status));
   }
 
   /**

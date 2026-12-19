@@ -198,6 +198,10 @@ export class RunnerEngine {
     this.pullLoopPromise = null;
     this.activeHeartbeatPromise = null;
     this._registerPromise = null;
+    // 心跳串行发送锁：确保常规心跳与所有辅助心跳（早关确认/配额/冷却）严格按递增 heartbeat_seq FIFO 发出，绝不乱序被网关拒收
+    this._heartbeatSendChain = Promise.resolve();
+    // 闲置回收与保活轮换防重入后台 Promise（绝不阻塞周期心跳主路径）
+    this._idleReapPromise = null;
     // 当前正在挂起的 pull_lease 长轮询与拉单短睡控制器：当某槽早关页或终态释槽且旧长轮询未包含该槽时，毫秒级唤醒重拉
     this._activePull = null;
     this._pullSleepController = null;
@@ -216,6 +220,8 @@ export class RunnerEngine {
     this.taskApprovalProbeInFlight = new Set();
     // 单槽正在执行 V2.2 无侵入纯文本流式测速采样的槽位集合（全机严守同刻最多 1 路测速、绝不同时锁双槽，计入 browser_active_pages）
     this.slotSpeedProbeInFlight = new Set();
+    // 单槽正在异步执行 release_pages 关页善后的引用计数（slotId -> count），供 isSlotProtected 与 pull 准入共享防抢槽
+    this.slotReleaseInFlight = new Map();
     // 正在执行或已领的测速 probe_id 防重入集合
     this.probeSpeedIdsInFlight = new Set();
     this.speedSampler = speedSampler || new GeminiSpeedSampler({
@@ -246,6 +252,20 @@ export class RunnerEngine {
         this.trackBackgroundWork(
           this.enqueueTaskWork(info.taskId, () => this.handlePlatformTaskLimitRejection(info)),
         );
+      });
+    }
+    // 活跃页观察器检测到页面被外部关闭（死页自愈）时，同步切态 early_closed_cloud 并毫秒级唤醒拉单循环
+    if (this.driver && typeof this.driver.setActivePageClosedExternallyObserver === 'function') {
+      this.driver.setActivePageClosedExternallyObserver(({ taskId, slotId, leaseGeneration }) => {
+        if (taskId) {
+          const active = this.activeLeases.get(taskId);
+          if (active && (!Number.isFinite(Number(leaseGeneration)) || Number(active.leaseGeneration) === Number(leaseGeneration))) {
+            active.state = 'early_closed_cloud';
+          }
+        }
+        if (slotId && this.running && !this.draining) {
+          this.wakePullLoopForSlots([slotId], 'active_page_closed_externally');
+        }
       });
     }
     // 活跃页后台观察器严格共享同一显式开关体系（沙箱/MCP/黑名单模式）与单任务上限计数（严禁绕过默认关闭开关或上限）
@@ -313,9 +333,39 @@ export class RunnerEngine {
     return !this.driver.hasActivePage(active.taskId) && Boolean(this.ledger.getChatUrl(active.taskId));
   }
 
+  _isSlotReleasing(slotId) {
+    return Boolean(slotId && (this.slotReleaseInFlight.get(slotId) || 0) > 0);
+  }
+
+  _incSlotReleaseInFlight(slotId) {
+    if (!slotId) return;
+    this.slotReleaseInFlight.set(slotId, (this.slotReleaseInFlight.get(slotId) || 0) + 1);
+  }
+
+  _decSlotReleaseInFlight(slotId) {
+    if (!slotId) return;
+    const next = (this.slotReleaseInFlight.get(slotId) || 0) - 1;
+    if (next <= 0) {
+      this.slotReleaseInFlight.delete(slotId);
+    } else {
+      this.slotReleaseInFlight.set(slotId, next);
+    }
+  }
+
+  /**
+   * 统一单调推进内存 activeLeases 中同代租约的 messageSeq（防核心 runner_last_dispatch_seq 领先导致漏巡检与锁槽）。
+   */
+  _advanceActiveLeaseMessageSeq(taskId, leaseGeneration, messageSeq) {
+    const active = this.activeLeases.get(taskId);
+    if (!active) return;
+    if (Number(active.leaseGeneration) === Number(leaseGeneration)) {
+      active.messageSeq = maxNonNegativeIntSeq(active.messageSeq, messageSeq);
+    }
+  }
+
   /**
    * 判定槽位当前是否可纳入 pull_lease 的 available_slot_ids：
-   * - 严禁同槽并发开两页（slotDispatchInFlight / slotQuotaProbeInFlight / slotApprovalProbeInFlight 或仍有 page_open=true 时绝不拉新单）；
+   * - 严禁同槽并发开两页（slotDispatchInFlight / slotQuotaProbeInFlight / slotApprovalProbeInFlight / slotReleaseInFlight 或仍有 page_open=true 时绝不拉新单）；
    * - 若该槽无前端开页锁且无暂停/冷却/补登（即使挂有多条已早关页的云端在途任务），可立刻接新单或 follow_up；
    * - 兼容保守模式下 busy + !page_open + has_chat_url 等待同任务 follow_up 的槽。
    */
@@ -325,6 +375,7 @@ export class RunnerEngine {
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
       this.slotSpeedProbeInFlight.has(slotId) ||
+      this._isSlotReleasing(slotId) ||
       this.hasOpenPageOnSlot(slotId)
     ) {
       return false;
@@ -602,8 +653,17 @@ export class RunnerEngine {
         return { task_id: taskId, action, result: 'message_closed_task_preserved' };
       }
 
-      await this.driver.releasePage(taskId).catch(() => {});
+      const closedOk = await this.driver.releasePage(taskId).catch(() => false);
+      const stillOpen = this.driver.hasActivePage(taskId);
       const slotId = localEntry?.slot_id || dir.slot_id;
+      if (!closedOk && stillOpen) {
+        this.eventLogger?.emit('reconcile_release_page_unconfirmed', {
+          task_id: taskId,
+          lease_generation: leaseGen,
+          slot_id: slotId,
+        }, 'warn');
+        return { task_id: taskId, action, result: 'release_unconfirmed' };
+      }
       if (slotId) this.chromePool.markSlotIdle(slotId, taskId);
       this.activeLeases.delete(taskId);
       this.ledger.markTerminal({
@@ -661,6 +721,7 @@ export class RunnerEngine {
           phase: PROGRESS_PHASES.RECONCILE_UNKNOWN,
           reasonCode: ERROR_CODES.CHAT_URL_MISSING,
           retryable: false,
+          pageOpen: this.driver.hasActivePage(taskId),
           detail: '本机缺少会话网址，无法只读复核，转人工或维护核查',
         });
         return { task_id: taskId, action, result: 'reconcile_unknown_no_chat_url' };
@@ -685,14 +746,19 @@ export class RunnerEngine {
           phase: PROGRESS_PHASES.RECONCILE_CONFIRMED_FAILED,
         });
         if (!this.ledger.hasOtherPermittedMessages(taskId, leaseGen, messageSeq)) {
-          this.ledger.markTerminal({
-            taskId,
-            leaseGeneration: leaseGen,
-            terminalStatus: 'failed',
-          });
-          this.chromePool.markSlotIdle(slotId, taskId);
-          this.activeLeases.delete(taskId);
-          this.cleanupTaskAttachments(taskId);
+          if (this.driver.hasActivePage(taskId)) {
+            await this.driver.releasePage(taskId).catch(() => false);
+          }
+          if (!this.driver.hasActivePage(taskId)) {
+            this.ledger.markTerminal({
+              taskId,
+              leaseGeneration: leaseGen,
+              terminalStatus: 'failed',
+            });
+            this.chromePool.markSlotIdle(slotId, taskId);
+            this.activeLeases.delete(taskId);
+            this.cleanupTaskAttachments(taskId);
+          }
         }
         await this.reportProgressSafe({
           taskId,
@@ -702,6 +768,7 @@ export class RunnerEngine {
           slotId,
           phase: PROGRESS_PHASES.RECONCILE_CONFIRMED_FAILED,
           retryable: false,
+          pageOpen: this.driver.hasActivePage(taskId),
           detail: inspectRes.detail || '只读复查证实网页报错未发出',
         });
         return { task_id: taskId, action, result: 'reconcile_confirmed_failed' };
@@ -714,15 +781,22 @@ export class RunnerEngine {
           messageSeq,
           phase: PROGRESS_PHASES.PROMPT_SENT_UNCONFIRMED,
         });
-        this.chromePool.markSlotBusy(slotId, taskId, { allowRecover: true });
+        const hasOpenPage = this.driver.hasActivePage(taskId);
+        // 早关模式下若重启后本进程无活跃开页，绝不误锁槽位 BUSY（与 WAIT_OR_HOLD_PAGE 保持一致）
+        if (!this.earlyCloseVerified || hasOpenPage) {
+          this.chromePool.markSlotBusy(slotId, taskId, { allowRecover: true });
+        }
+        const prevActive = this.activeLeases.get(taskId);
+        const prevActiveSameGenSeq =
+          prevActive && Number(prevActive.leaseGeneration) === leaseGen ? prevActive.messageSeq : 0;
         const ledgerMaxSeq = getLedgerMaxMessageSeq(localEntry, leaseGen);
         this.activeLeases.set(taskId, {
           taskId,
           leaseGeneration: leaseGen,
           slotId,
-          slotFenceGen: Number(localEntry?.slot_fence_gen || 0),
-          messageSeq: maxNonNegativeIntSeq(messageSeq, ledgerMaxSeq),
-          state: 'waiting_cloud',
+          slotFenceGen: Number(localEntry?.slot_fence_gen || dir.slot_fence_gen || 0),
+          messageSeq: maxNonNegativeIntSeq(prevActiveSameGenSeq, messageSeq, ledgerMaxSeq),
+          state: hasOpenPage ? 'waiting_cloud' : 'early_closed_cloud',
         });
         await this.reportProgressSafe({
           taskId,
@@ -732,6 +806,7 @@ export class RunnerEngine {
           slotId,
           phase: PROGRESS_PHASES.PROMPT_SENT_UNCONFIRMED,
           retryable: false,
+          pageOpen: hasOpenPage,
           detail: '只读复查确认会话已发出，继续等待网关认领',
         });
         return { task_id: taskId, action, result: 'reconcile_confirmed_sent' };
@@ -751,6 +826,7 @@ export class RunnerEngine {
         slotId,
         phase: PROGRESS_PHASES.RECONCILE_UNKNOWN,
         retryable: false,
+        pageOpen: this.driver.hasActivePage(taskId),
         detail: inspectRes.detail || '只读复查未能明确判定是否发出',
       });
       return { task_id: taskId, action, result: 'reconcile_unknown' };
@@ -764,8 +840,13 @@ export class RunnerEngine {
         messageSeq,
         phase: PROGRESS_PHASES.RECONCILE_UNKNOWN,
       });
-      if (slotId) this.chromePool.markSlotIdle(slotId, taskId);
-      this.activeLeases.delete(taskId);
+      if (this.driver.hasActivePage(taskId)) {
+        await this.driver.releasePage(taskId).catch(() => false);
+      }
+      if (!this.driver.hasActivePage(taskId)) {
+        if (slotId) this.chromePool.markSlotIdle(slotId, taskId);
+        this.activeLeases.delete(taskId);
+      }
       this.eventLogger?.emit('task_unknown_needs_reconcile', {
         task_id: taskId,
         lease_generation: leaseGen,
@@ -778,34 +859,68 @@ export class RunnerEngine {
   }
 
   /**
-   * 仅发送一次心跳请求（供常规周期心跳与 dev_fallback 排空末拍确认复用）。
+   * 仅发送一次心跳请求（带严格 FIFO 串行发送锁、停机短路与重连对账屏障，供常规周期心跳与所有辅助心跳复用，
+   * 彻底防止辅助心跳并发抢跑导致 heartbeat_seq 乱序被网关拒绝，或重连期间抢跑污染 reconcile_query）。
    */
   async _sendHeartbeatPayload() {
-    this.heartbeatSeq += 1;
-    const sentHeartbeatSeq = this.heartbeatSeq;
-    const admission = this.evaluateAdmission();
-    const resp = await this.gateway.heartbeat({
-      sessionGen: this.sessionGen,
-      heartbeatSeq: sentHeartbeatSeq,
-      availRamMb: admission.availRamMb,
-      memLoadPct: admission.memLoadPct,
-      admitNewDispatch: admission.admitNewDispatch,
-      admitReason: admission.reason,
-      browserActivePages: admission.activePages,
-      slots: this.getGatewaySlotSnapshots(),
-      activeLeases: this.getActiveLeaseSnapshots(),
-    });
-    this.heartbeatErrorStreak = 0;
-    return { admission, response: resp, heartbeatSeq: sentHeartbeatSeq };
+    const run = async () => {
+      if (this.stopped) {
+        const err = new Error('runner_stopped');
+        err.code = 'RUNNER_STOPPED';
+        throw err;
+      }
+      // 重连对账进行中时等待其完成，严防新 session_gen 心跳抢跑跳过核心首拍 hold 恢复
+      if (this._registerPromise) {
+        await this._registerPromise.catch(() => {});
+        if (this.stopped) {
+          const err = new Error('runner_stopped');
+          err.code = 'RUNNER_STOPPED';
+          throw err;
+        }
+      }
+      this.heartbeatSeq += 1;
+      const sentHeartbeatSeq = this.heartbeatSeq;
+      const admission = this.evaluateAdmission();
+      const resp = await this.gateway.heartbeat({
+        sessionGen: this.sessionGen,
+        heartbeatSeq: sentHeartbeatSeq,
+        availRamMb: admission.availRamMb,
+        memLoadPct: admission.memLoadPct,
+        admitNewDispatch: admission.admitNewDispatch,
+        admitReason: admission.reason,
+        browserActivePages: admission.activePages,
+        slots: this.getGatewaySlotSnapshots(),
+        activeLeases: this.getActiveLeaseSnapshots(),
+      });
+      this.heartbeatErrorStreak = 0;
+      return { admission, response: resp, heartbeatSeq: sentHeartbeatSeq };
+    };
+    const p = this._heartbeatSendChain.then(run, run);
+    // 吞掉前序网络异常，避免单次心跳超时毒化后续心跳队列
+    this._heartbeatSendChain = p.then(() => undefined, () => undefined);
+    return p;
   }
 
   /**
    * 执行单次心跳：上报真实可用内存、三态计数与活跃租约，处理 drain / release_pages / steer_dispatches。
-   * 注意：steer_dispatches 异步入队执行，绝不阻塞心跳循环触发假离线；
-   * 传 waitForSteers: true 时供同步单测等待本拍派出的 steer 全部执行完毕。
+   * 注意：周期循环（scheduleNextHeartbeat）传 waitForReleasePages=false, waitForIdleReap=false，
+   * 将关页、顺风车用量采样与闲置回收全量异步解耦出心跳主路径，绝不阻塞触发假离线；
+   * 同步单测直接调用 runHeartbeatOnce() 时默认保持兼容同步等待（并支持显式开关测试非阻塞）。
    */
-  async runHeartbeatOnce({ waitForSteers = false, waitForApprovalProbes = false, waitForSpeedProbes = false } = {}) {
-    const p = this._runHeartbeatInternal({ waitForSteers, waitForApprovalProbes, waitForSpeedProbes });
+  async runHeartbeatOnce({
+    waitForSteers = false,
+    waitForApprovalProbes = false,
+    waitForSpeedProbes = false,
+    waitForReleasePages = true,
+    waitForIdleReap = true,
+  } = {}) {
+    const p = this._runHeartbeatInternal({
+      waitForSteers,
+      waitForApprovalProbes,
+      waitForSpeedProbes,
+      waitForReleasePages,
+      waitForIdleReap,
+    });
     this.activeHeartbeatPromise = p;
     try {
       return await p;
@@ -1010,7 +1125,7 @@ export class RunnerEngine {
     }
 
     if (updatedAny && this.running && !this.draining && this.sessionGen > 0) {
-      await this._sendAndConsumeHeartbeat({ reason: 'on_demand_quota_heartbeat' }).catch((err) => {
+      await this._sendAndConsumeHeartbeat({ reason: 'on_demand_quota_heartbeat', waitForReleasePages: false }).catch((err) => {
         this.eventLogger?.emit('quota_probe_heartbeat_error', { error: err?.message || 'unknown' }, 'warn');
       });
     }
@@ -1031,6 +1146,8 @@ export class RunnerEngine {
     waitForSteers = false,
     waitForApprovalProbes = false,
     waitForSpeedProbes = false,
+    waitForReleasePages = true,
+    deferSessionRenew = false,
     confirmDepth = 0,
   } = {}) {
     const { admission, response: resp, heartbeatSeq: receivedHeartbeatSeq } = await this._sendHeartbeatPayload();
@@ -1040,6 +1157,8 @@ export class RunnerEngine {
       waitForSteers,
       waitForApprovalProbes,
       waitForSpeedProbes,
+      waitForReleasePages,
+      deferSessionRenew,
       confirmDepth,
     });
     return {
@@ -1061,6 +1180,8 @@ export class RunnerEngine {
       waitForSteers = false,
       waitForApprovalProbes = false,
       waitForSpeedProbes = false,
+      waitForReleasePages = true,
+      deferSessionRenew = false,
       confirmDepth = 0,
     } = {},
   ) {
@@ -1074,7 +1195,13 @@ export class RunnerEngine {
 
     if (isSessionRenewRequired(resp)) {
       this.eventLogger?.emit('heartbeat_session_renew_required', { session_gen: this.sessionGen, reason }, 'warn');
-      await this.ensureRegistered();
+      // 若当前正处于 enqueueTaskWork(taskId) 同步调用栈内（如 platform_task_limit 同步心跳），
+      // 必须异步触发 ensureRegistered() 防止 reconcileOnReconnect -> enqueueTaskWork(taskId) 永久自死锁
+      if (deferSessionRenew) {
+        this.trackBackgroundWork(this.ensureRegistered());
+      } else {
+        await this.ensureRegistered();
+      }
       return { renewed: true, releasedAny: false, earlyClosedAny: false, releasedSlotIds: new Set() };
     }
 
@@ -1086,39 +1213,94 @@ export class RunnerEngine {
     let releasedAny = false;
     let earlyClosedAny = false;
     const releasedSlotIds = new Set();
-    for (const rel of releasePages) {
-      const slotHint = this.activeLeases.get(rel.task_id)?.slotId
-        || this.ledger.getTask(rel.task_id)?.slot_id
-        || rel.slot_id
-        || null;
-      const ok = await this.enqueueTaskWork(rel.task_id, () => this.handleReleasePageDirective(rel));
-      if (ok) {
-        releasedAny = true;
-        if (slotHint) releasedSlotIds.add(slotHint);
-        if (String(rel.reason || '').trim().toLowerCase() === 'early_close_after_claim') {
-          earlyClosedAny = true;
+
+    const executeReleasePagesBatch = async (trackedSlotIds = []) => {
+      let batchReleasedAny = false;
+      let batchEarlyClosedAny = false;
+      const batchSlotIds = new Set();
+      try {
+        for (const rel of releasePages) {
+          if (!rel || !rel.task_id) continue;
+          let slotHint = null;
+          let ok = false;
+          try {
+            slotHint = this.activeLeases.get(rel.task_id)?.slotId
+              || this.ledger.getTask(rel.task_id)?.slot_id
+              || rel.slot_id
+              || null;
+            ok = await this.enqueueTaskWork(rel.task_id, () => this.handleReleasePageDirective(rel));
+          } catch (err) {
+            this.eventLogger?.emit('release_page_directive_error', {
+              task_id: rel?.task_id || null,
+              error: err?.message || 'unknown',
+            }, 'warn');
+          }
+          if (ok) {
+            batchReleasedAny = true;
+            if (slotHint) batchSlotIds.add(slotHint);
+            if (String(rel.reason || '').trim().toLowerCase() === 'early_close_after_claim') {
+              batchEarlyClosedAny = true;
+            }
+          }
+        }
+      } finally {
+        for (const sid of trackedSlotIds) {
+          this._decSlotReleaseInFlight(sid);
         }
       }
-    }
 
-    // 收到 early_close_after_claim 关完页后立即补发一拍确认心跳（并同样消费其回包，限定最大嵌套深度防死循环），
-    // 使网关无需干等下一轮心跳周期即可秒派下一单；紧接着唤醒挂起中的旧长轮询立即重拉最新可用槽位
-    if (earlyClosedAny && !this.draining && confirmDepth < 2) {
-      await this._sendAndConsumeHeartbeat({
-        reason: 'early_close_confirm',
-        waitForSteers,
-        waitForApprovalProbes,
-        waitForSpeedProbes,
-        confirmDepth: confirmDepth + 1,
-      }).catch((err) => {
-        this.eventLogger?.emit('early_close_confirm_heartbeat_error', { error: err?.message || 'unknown' }, 'warn');
-      });
-    }
-    if (releasedAny && !this.draining && releasedSlotIds.size > 0) {
-      this.wakePullLoopForSlots(
-        Array.from(releasedSlotIds),
-        earlyClosedAny ? 'early_close_heartbeat_confirmed' : 'terminal_page_released',
-      );
+      // 收到 early_close_after_claim 关完页后立即补发一拍确认心跳（并同样消费其回包，限定最大嵌套深度防死循环），
+      // 使网关无需干等下一轮心跳周期即可秒派下一单；紧接着唤醒挂起中的旧长轮询立即重拉最新可用槽位
+      if (batchEarlyClosedAny && !this.draining && confirmDepth < 2) {
+        await this._sendAndConsumeHeartbeat({
+          reason: 'early_close_confirm',
+          waitForSteers,
+          waitForApprovalProbes,
+          waitForSpeedProbes,
+          waitForReleasePages,
+          confirmDepth: confirmDepth + 1,
+        }).catch((err) => {
+          this.eventLogger?.emit('early_close_confirm_heartbeat_error', { error: err?.message || 'unknown' }, 'warn');
+        });
+      }
+      if (batchReleasedAny && !this.draining && batchSlotIds.size > 0) {
+        this.wakePullLoopForSlots(
+          Array.from(batchSlotIds),
+          batchEarlyClosedAny ? 'early_close_heartbeat_confirmed' : 'terminal_page_released',
+        );
+      }
+      return { batchReleasedAny, batchEarlyClosedAny, batchSlotIds };
+    };
+
+    const shouldAwaitReleasePages = Boolean(
+      waitForReleasePages || (this.draining && this.config.machineRole === MACHINE_ROLES.DEV_FALLBACK),
+    );
+    const asyncReleasingSlotIds = new Set();
+    if (releasePages.length > 0) {
+      const trackedSlotIds = [];
+      for (const rel of releasePages) {
+        if (!rel || !rel.task_id) continue;
+        let sid = rel?.slot_id || this.activeLeases.get(rel.task_id)?.slotId || null;
+        if (!sid) {
+          try {
+            sid = this.ledger.getTask(rel.task_id)?.slot_id || null;
+          } catch {
+            sid = null;
+          }
+        }
+        if (sid) {
+          this._incSlotReleaseInFlight(sid);
+          trackedSlotIds.push(sid);
+          if (!shouldAwaitReleasePages) asyncReleasingSlotIds.add(sid);
+        }
+      }
+      const releaseWork = this.trackBackgroundWork(executeReleasePagesBatch(trackedSlotIds));
+      if (shouldAwaitReleasePages) {
+        const relSummary = (await releaseWork) || { batchReleasedAny: false, batchEarlyClosedAny: false, batchSlotIds: new Set() };
+        releasedAny = Boolean(relSummary.batchReleasedAny);
+        earlyClosedAny = Boolean(relSummary.batchEarlyClosedAny);
+        for (const sid of relSummary.batchSlotIds || []) releasedSlotIds.add(sid);
+      }
     }
 
     const steers = Array.isArray(resp.steer_dispatches) ? resp.steer_dispatches : [];
@@ -1144,7 +1326,7 @@ export class RunnerEngine {
 
     // V2.2 渠道 B 按需手动纯文本流式测速取样：单拍最多 1 条、绝不阻塞心跳主循环、严禁自动定时拉起；
     // 同拍若有 approval_probes / steers 指向同槽，优先让位给高优先级业务巡检与续传
-    const reservedSlots = new Set();
+    const reservedSlots = new Set(asyncReleasingSlotIds);
     for (const st of steers) {
       const sid = st?.slot_id || (st?.task_id ? this.activeLeases.get(st.task_id)?.slotId : null);
       if (sid) reservedSlots.add(sid);
@@ -1184,12 +1366,65 @@ export class RunnerEngine {
     return { renewed: false, releasedAny, earlyClosedAny, releasedSlotIds };
   }
 
-  async _runHeartbeatInternal({ waitForSteers = false, waitForApprovalProbes = false, waitForSpeedProbes = false } = {}) {
+  /**
+   * 后台单飞执行闲置非保活浏览器回收与保活浏览器安全轮换（含临回收顺风车用量采样），
+   * 通过防重入锁避免周期心跳连续触发重入，且绝不阻塞周期心跳主路径。
+   */
+  _triggerIdleReapWork({ availRamMb = null, waitForReleasePages = false } = {}) {
+    if (this._idleReapPromise) {
+      return this._idleReapPromise;
+    }
+    const work = this.trackBackgroundWork(
+      this.chromePool
+        .reapIdleBrowsers(Date.now(), {
+          availRamMb,
+          isSlotProtected: (sid) =>
+            this.slotSpeedProbeInFlight.has(sid) ||
+            this.slotDispatchInFlight.has(sid) ||
+            this.slotQuotaProbeInFlight.has(sid) ||
+            this.slotApprovalProbeInFlight.has(sid) ||
+            this._isSlotReleasing(sid) ||
+            this.hasOpenPageOnSlot(sid),
+          beforeReapSlot: async (sid) => {
+            // 临闲置关闭/安全轮换前最后搭一趟顺风车采样（仅活槽且已到采样周期，绝不唤醒休眠槽），回包同样统一消费绝不吞指令
+            const probeRes = await this.maybePiggybackQuotaProbe(sid, { reason: 'before_idle_reap' });
+            if (probeRes?.probed && this.running && !this.draining) {
+              await this._sendAndConsumeHeartbeat({
+                reason: 'before_idle_reap_quota_heartbeat',
+                waitForReleasePages,
+              }).catch((err) => {
+                this.eventLogger?.emit('quota_probe_heartbeat_error', { slot_id: sid, trigger: 'before_idle_reap', error: err?.message || 'unknown' }, 'warn');
+              });
+            }
+          },
+        })
+        .catch((err) => {
+          this.eventLogger?.emit('idle_browser_reap_error', { error: err?.message || 'unknown' }, 'warn');
+          return [];
+        })
+        .finally(() => {
+          if (this._idleReapPromise === work) {
+            this._idleReapPromise = null;
+          }
+        }),
+    );
+    this._idleReapPromise = work;
+    return work;
+  }
+
+  async _runHeartbeatInternal({
+    waitForSteers = false,
+    waitForApprovalProbes = false,
+    waitForSpeedProbes = false,
+    waitForReleasePages = true,
+    waitForIdleReap = true,
+  } = {}) {
     const { admission, response: resp, renewed, releasedAny } = await this._sendAndConsumeHeartbeat({
       reason: 'periodic_heartbeat',
       waitForSteers,
       waitForApprovalProbes,
       waitForSpeedProbes,
+      waitForReleasePages,
       confirmDepth: 0,
     });
 
@@ -1197,23 +1432,15 @@ export class RunnerEngine {
       return { admission, response: resp, renewed: true };
     }
 
-    await this.chromePool.reapIdleBrowsers(Date.now(), {
-      isSlotProtected: (sid) =>
-        this.slotSpeedProbeInFlight.has(sid) ||
-        this.slotDispatchInFlight.has(sid) ||
-        this.slotQuotaProbeInFlight.has(sid) ||
-        this.slotApprovalProbeInFlight.has(sid) ||
-        this.hasOpenPageOnSlot(sid),
-      beforeReapSlot: async (sid) => {
-        // 临闲置关闭前最后搭一趟顺风车采样（仅活槽且已到采样周期，绝不唤醒休眠槽），回包同样统一消费绝不吞指令
-        const probeRes = await this.maybePiggybackQuotaProbe(sid, { reason: 'before_idle_reap' });
-        if (probeRes?.probed && this.running && !this.draining) {
-          await this._sendAndConsumeHeartbeat({ reason: 'before_idle_reap_quota_heartbeat' }).catch((err) => {
-            this.eventLogger?.emit('quota_probe_heartbeat_error', { slot_id: sid, trigger: 'before_idle_reap', error: err?.message || 'unknown' }, 'warn');
-          });
-        }
-      },
-    });
+    if (!(this.draining && this.config.machineRole === MACHINE_ROLES.DEV_FALLBACK)) {
+      const idleReapPromise = this._triggerIdleReapWork({
+        availRamMb: admission?.availRamMb ?? null,
+        waitForReleasePages,
+      });
+      if (waitForIdleReap) {
+        await idleReapPromise;
+      }
+    }
 
     // 对仍活着的空闲槽（如刚早关页空闲或 keep_warm 常驻活槽）异步搭顺风车采样，单拍至多 1 槽、绝不阻塞心跳或唤醒休眠 Chrome
     if (this.running && !this.draining && typeof this.driver?.probeSlotUsage === 'function') {
@@ -1239,7 +1466,10 @@ export class RunnerEngine {
           this.trackBackgroundWork(
             this.maybePiggybackQuotaProbe(sid, { reason: 'heartbeat_idle_piggyback', nowMs }).then(async (probeRes) => {
               if (probeRes?.probed && this.running && !this.draining) {
-                await this._sendAndConsumeHeartbeat({ reason: 'idle_piggyback_quota_heartbeat' }).catch((err) => {
+                await this._sendAndConsumeHeartbeat({
+                  reason: 'idle_piggyback_quota_heartbeat',
+                  waitForReleasePages: false,
+                }).catch((err) => {
                   this.eventLogger?.emit('quota_probe_heartbeat_error', { slot_id: sid, trigger: 'heartbeat_idle_piggyback', error: err?.message || 'unknown' }, 'warn');
                 });
               }
@@ -1940,6 +2170,7 @@ export class RunnerEngine {
       // 自动早关页（云端已认领，仅关前端 Chrome 页释放内存与槽位开页名额）：
       // 严禁清账本或移出 activeLeases，保持 page_open=false, has_chat_url=true 直至终态到达
       const existingLease = this.activeLeases.get(taskId);
+      const alreadyEarlyClosed = !hadOpenPage && existingLease && existingLease.state === 'early_closed_cloud';
       if (existingLease) {
         existingLease.state = 'early_closed_cloud';
         if (leaseGen > existingLease.leaseGeneration) {
@@ -1967,6 +2198,10 @@ export class RunnerEngine {
           ),
           state: 'early_closed_cloud',
         });
+      }
+      if (alreadyEarlyClosed) {
+        // 跨拍重入幂等：上一拍异步关页已完成早关切态，本拍不再重复触发 early_close_confirm 确认风暴
+        return false;
       }
       this.eventLogger?.emit('page_early_closed', {
         task_id: taskId,
@@ -2133,6 +2368,7 @@ export class RunnerEngine {
           phase: PROGRESS_PHASES.DISPATCH_FAILED,
           reasonCode: ERROR_CODES.DOM_VERIFICATION_FAILED,
           retryable: false,
+          pageOpen: this.driver.hasActivePage(taskId),
           detail: `非法的派发模式 mode=${JSON.stringify(lease.mode)}（仅支持 chat / task）`,
         });
         return { status: 'failed', reasonCode: ERROR_CODES.DOM_VERIFICATION_FAILED };
@@ -2160,6 +2396,7 @@ export class RunnerEngine {
             phase: PROGRESS_PHASES.DISPATCH_FAILED,
             reasonCode: resolvedModel.code,
             retryable: false,
+            pageOpen: this.driver.hasActivePage(taskId),
             detail: resolvedModel.message,
           });
           return { status: 'failed', reasonCode: resolvedModel.code };
@@ -2182,6 +2419,7 @@ export class RunnerEngine {
             phase: PROGRESS_PHASES.DISPATCH_FAILED,
             reasonCode: ERROR_CODES.DOM_VERIFICATION_FAILED,
             retryable: false,
+            pageOpen: this.driver.hasActivePage(taskId),
             detail,
           });
           return { status: 'failed', reasonCode: ERROR_CODES.DOM_VERIFICATION_FAILED };
@@ -2236,6 +2474,7 @@ export class RunnerEngine {
       busyReasons.push(`slot_state:${slotRec?.state || 'unavailable'}`);
     }
     if (busyReasons.length > 0) {
+      this._advanceActiveLeaseMessageSeq(taskId, leaseGeneration, messageSeq);
       const slotState = (slotProbeBusy || this.hasOpenPageOnSlot(slotId)) ? SLOT_STATES.BUSY : (slotRec?.state || 'unavailable');
       this.eventLogger?.emit('lease_rejected_slot_not_available', {
         task_id: taskId,
@@ -2255,6 +2494,7 @@ export class RunnerEngine {
         phase: PROGRESS_PHASES.DISPATCH_FAILED,
         reasonCode: 'SLOT_NOT_AVAILABLE',
         retryable: true,
+        pageOpen: this.driver.hasActivePage(taskId),
         detail: `派发前复检槽位已不可用（当前状态：${slotState}）`,
       });
       return { status: 'slot_not_available', slotState };
@@ -2265,6 +2505,7 @@ export class RunnerEngine {
     if (actionKind === ACTION_KINDS.FOLLOW_UP) {
       localChatUrl = this.ledger.getChatUrl(taskId);
       if (!localChatUrl) {
+        this._advanceActiveLeaseMessageSeq(taskId, leaseGeneration, messageSeq);
         await this.reportProgressSafe({
           taskId,
           leaseGeneration,
@@ -2274,6 +2515,7 @@ export class RunnerEngine {
           phase: PROGRESS_PHASES.DISPATCH_FAILED,
           reasonCode: ERROR_CODES.CHAT_URL_MISSING,
           retryable: false,
+          pageOpen: this.driver.hasActivePage(taskId),
           detail: '执行器本机缺失该任务会话网址，拒绝错开新对话',
         });
         return { status: 'failed', reasonCode: ERROR_CODES.CHAT_URL_MISSING };
@@ -2308,6 +2550,7 @@ export class RunnerEngine {
         opId,
         slotId,
         phase: PROGRESS_PHASES.DISPATCHING,
+        pageOpen: this.driver.hasActivePage(taskId),
       });
 
       const localFiles = await this.downloadFallbackAttachments({
@@ -2399,6 +2642,7 @@ export class RunnerEngine {
         opId,
         slotId,
         phase: PROGRESS_PHASES.PROMPT_SENT_UNCONFIRMED,
+        pageOpen: this.driver.hasActivePage(taskId),
         observedRuntime: dispatchRes.observedRuntime || null,
       });
 
@@ -2441,6 +2685,15 @@ export class RunnerEngine {
       return { status: 'ignored_stale_generation' };
     }
     if (!slotId || !this.driver.hasActivePage(taskId)) {
+      // 双向闭环：活跃页已不存在时必须实报 pageOpen: false、单调推进 activeLeases.messageSeq 并释放该任务在槽位上的开页锁，
+      // 防止核心 hold.page_open 死锁、槽位错锁 BUSY 或核心 runner_last_dispatch_seq 领先导致漏巡检。
+      if (active && Number(active.leaseGeneration) === leaseGeneration) {
+        active.messageSeq = maxNonNegativeIntSeq(active.messageSeq, messageSeq);
+        active.state = 'early_closed_cloud';
+      }
+      if (slotId) {
+        this.chromePool.markSlotIdle(slotId, taskId);
+      }
       await this.reportProgressSafe({
         taskId,
         leaseGeneration,
@@ -2450,6 +2703,7 @@ export class RunnerEngine {
         phase: PROGRESS_PHASES.DISPATCH_FAILED,
         reasonCode: 'ACTIVE_PAGE_MISSING',
         retryable: true,
+        pageOpen: false,
         detail: '活跃页面已不存在，需改由 follow_up 重开本机已存会话网址',
       });
       return { status: 'active_page_missing' };
@@ -2460,8 +2714,12 @@ export class RunnerEngine {
       ? localTask.messages?.[String(messageSeq)]
       : null;
     if (existingMsg?.begin_send_permitted_at || existingMsg?.prompt_sent_at) {
+      this._advanceActiveLeaseMessageSeq(taskId, leaseGeneration, messageSeq);
       return { status: 'blocked_duplicate_already_permitted' };
     }
+
+    // 校验通过后立即单调推进内存 activeLeases.messageSeq，确保后续任意路径（成功/失败/SlotPaused/RECONCILE_UNKNOWN）不回退序列号
+    this._advanceActiveLeaseMessageSeq(taskId, leaseGeneration, messageSeq);
 
     const gateState = { beginSendAttempted: false, permitPersisted: false };
     try {
@@ -2520,6 +2778,7 @@ export class RunnerEngine {
         opId,
         slotId,
         phase: PROGRESS_PHASES.PROMPT_SENT_UNCONFIRMED,
+        pageOpen: this.driver.hasActivePage(taskId),
       });
       return { status: 'steer_sent', taskId, leaseGeneration, messageSeq };
     } catch (err) {
@@ -2532,6 +2791,8 @@ export class RunnerEngine {
         slotId,
         gateState,
         keepSlotOnFailure: true,
+        actionKind: 'steer',
+        hadPrevLease: Boolean(active),
       });
     }
   }
@@ -2551,6 +2812,8 @@ export class RunnerEngine {
     gateState,
     keepSlotOnFailure,
   }) {
+    const pageStillOpen = this.driver.hasActivePage(taskId);
+    this._advanceActiveLeaseMessageSeq(taskId, leaseGeneration, messageSeq);
     if (gateState.permitPersisted || deniedReason === 'already_permitted_replay' || deniedReason === 'local_already_permitted') {
       this.ledger.markPhase({
         taskId,
@@ -2568,6 +2831,7 @@ export class RunnerEngine {
         phase: PROGRESS_PHASES.RECONCILE_UNKNOWN,
         reasonCode: deniedReason || ERROR_CODES.BEGIN_SEND_DENIED,
         retryable: false,
+        pageOpen: pageStillOpen,
         detail: `begin_send 返回既有放行记录，严守零双投拦截二次点击并转待核查（${deniedReason}）`,
       });
       return { status: 'reconcile_unknown', deniedReason };
@@ -2583,24 +2847,39 @@ export class RunnerEngine {
     });
     const hasOtherPermitted = this.ledger.hasOtherPermittedMessages(taskId, leaseGeneration, messageSeq);
     if (!keepSlotOnFailure && !hasOtherPermitted) {
-      this.chromePool.markSlotIdle(slotId, taskId);
-      this.activeLeases.delete(taskId);
-      this.ledger.markTerminal({
-        taskId,
-        leaseGeneration,
-        terminalStatus: 'released',
-      });
+      // 严守关页未证实（pageStillOpen===true）时绝不释槽删表谎报空槽
+      if (!pageStillOpen) {
+        this.chromePool.markSlotIdle(slotId, taskId);
+        this.activeLeases.delete(taskId);
+        this.ledger.markTerminal({
+          taskId,
+          leaseGeneration,
+          terminalStatus: 'released',
+        });
+      }
       this.cleanupTaskAttachments(taskId);
-    } else if (!keepSlotOnFailure && hasOtherPermitted && !this.driver.hasActivePage(taskId)) {
-      // 续聊未过门控但前序消息仍在云端在途：保留 activeLeases，早关模式下释放前端开页锁；
-      // 与核心 runner_last_dispatch_seq 保持单调对齐（绝不倒退 messageSeq，防 presence.rs 跳过 approval_probes）
-      if (this.earlyCloseVerified) {
+    } else if (hasOtherPermitted && !pageStillOpen) {
+      // 续聊/steer 未过门控且原页已不在（包含 steer 期间页意外关闭）：保留 activeLeases，释放前端开页锁并单调推进 messageSeq
+      if (this.earlyCloseVerified || keepSlotOnFailure) {
         this.chromePool.markSlotIdle(slotId, taskId);
       }
       const existingLease = this.activeLeases.get(taskId);
-      if (existingLease) {
+      if (existingLease && Number(existingLease.leaseGeneration) === leaseGeneration) {
         existingLease.state = 'early_closed_cloud';
         existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
+      }
+      this.cleanupTaskAttachments(taskId);
+    } else {
+      // keepSlotOnFailure 且原页仍在：不关页不释槽，但同样单调推进 messageSeq 防止核心序列号领先漏巡检
+      if (keepSlotOnFailure && !pageStillOpen) {
+        this.chromePool.markSlotIdle(slotId, taskId);
+      }
+      const existingLease = this.activeLeases.get(taskId);
+      if (existingLease && Number(existingLease.leaseGeneration) === leaseGeneration) {
+        existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
+        if (!pageStillOpen) {
+          existingLease.state = 'early_closed_cloud';
+        }
       }
       this.cleanupTaskAttachments(taskId);
     }
@@ -2613,6 +2892,7 @@ export class RunnerEngine {
       phase: PROGRESS_PHASES.DISPATCH_FAILED,
       reasonCode: deniedReason || ERROR_CODES.BEGIN_SEND_DENIED,
       retryable: false,
+      pageOpen: pageStillOpen,
       detail: `发送门控明确拒绝：${deniedReason || 'denied'}`,
     });
     return { status: 'not_sent', deniedReason };
@@ -2837,19 +3117,31 @@ export class RunnerEngine {
     hadPrevLease = false,
   }) {
     const hasOtherPermitted = this.ledger.hasOtherPermittedMessages(taskId, leaseGeneration, messageSeq);
+    this._advanceActiveLeaseMessageSeq(taskId, leaseGeneration, messageSeq);
     if (err instanceof SlotPausedError) {
+      const hasOpenPage = this.driver.hasActivePage(taskId);
       this.chromePool.pauseSlot(slotId, err.pauseState, err.reason || err.message);
       if (!keepSlotOnFailure && !gateState.beginSendAttempted && !gateState.permitPersisted && !hasOtherPermitted) {
-        this.chromePool.markSlotIdle(slotId, taskId);
-        this.activeLeases.delete(taskId);
+        if (!hasOpenPage) {
+          this.chromePool.markSlotIdle(slotId, taskId);
+          this.activeLeases.delete(taskId);
+        }
         this.cleanupTaskAttachments(taskId);
-      } else if (!keepSlotOnFailure && !gateState.beginSendAttempted && !gateState.permitPersisted && hasOtherPermitted && !this.driver.hasActivePage(taskId)) {
+      } else if (!keepSlotOnFailure && !gateState.beginSendAttempted && !gateState.permitPersisted && hasOtherPermitted && !hasOpenPage) {
+        // 清理该任务在暂停槽上残留的 activeTaskId（不覆写暂停态），确保人工补登 resumeSlot 后槽位回到 READY 而非卡 BUSY
+        this.chromePool.markSlotIdle(slotId, taskId);
         const existingLease = this.activeLeases.get(taskId);
         if (existingLease) {
           existingLease.state = 'early_closed_cloud';
           existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
         }
         this.cleanupTaskAttachments(taskId);
+      } else if (keepSlotOnFailure && !hasOpenPage) {
+        this.chromePool.markSlotIdle(slotId, taskId);
+        const existingLease = this.activeLeases.get(taskId);
+        if (existingLease && Number(existingLease.leaseGeneration) === leaseGeneration) {
+          existingLease.state = 'early_closed_cloud';
+        }
       }
       this.ledger.markPhase({
         taskId,
@@ -2875,6 +3167,7 @@ export class RunnerEngine {
         phase: PROGRESS_PHASES.SLOT_PAUSED,
         reasonCode: err.code,
         retryable: false,
+        pageOpen: this.driver.hasActivePage(taskId),
         detail: err.message,
       });
       return { status: 'slot_paused', reasonCode: err.code };
@@ -2925,6 +3218,7 @@ export class RunnerEngine {
         phase: PROGRESS_PHASES.RECONCILE_UNKNOWN,
         reasonCode: code,
         retryable: false,
+        pageOpen: this.driver.hasActivePage(taskId),
         detail: `begin_send 已发出或已放行后出现异常，严守 Fail-Closed 转待核查：${err?.message || 'unknown'}`,
       });
       return { status: 'reconcile_unknown', reasonCode: code, error: sanitizeStringValue(err?.message || '') };
@@ -2959,6 +3253,20 @@ export class RunnerEngine {
       if (existingLease) {
         existingLease.state = pageStillOpen ? 'waiting_cloud' : 'early_closed_cloud';
         existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
+      }
+      this.cleanupTaskAttachments(taskId);
+    } else if (keepSlotOnFailure) {
+      // steer 活跃页失败双向闭环：若活跃页在异常期间已关闭/失联，必须释放槽位并转 early_closed_cloud，
+      // 无论页面是否存活均单调推进同代 activeLeases.messageSeq，防止漏巡检与锁槽死锁。
+      if (!pageStillOpen && slotId) {
+        this.chromePool.markSlotIdle(slotId, taskId);
+      }
+      const existingLease = this.activeLeases.get(taskId);
+      if (existingLease && Number(existingLease.leaseGeneration) === leaseGeneration) {
+        existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
+        if (!pageStillOpen) {
+          existingLease.state = 'early_closed_cloud';
+        }
       }
       this.cleanupTaskAttachments(taskId);
     }
@@ -3028,7 +3336,7 @@ export class RunnerEngine {
       phase: PROGRESS_PHASES.DISPATCH_FAILED,
       reasonCode: gatewayReasonCode,
       retryable: err?.retryable === false || gatewayReasonCode === ERROR_CODES.MODEL_UNAVAILABLE ? false : true,
-      pageOpen: isSoftFollowUpDeferral ? pageStillOpen : null,
+      pageOpen: pageStillOpen,
       detail: err?.message || 'dispatch_error',
     });
     return {
@@ -3059,7 +3367,10 @@ export class RunnerEngine {
           this.wakePullLoopForSlots([slotId], 'slot_cooldown_expired');
         }
         this.trackBackgroundWork(
-          this._sendAndConsumeHeartbeat({ reason: 'slot_cooldown_expired_heartbeat' }).catch((err) => {
+          this._sendAndConsumeHeartbeat({
+            reason: 'slot_cooldown_expired_heartbeat',
+            waitForReleasePages: false,
+          }).catch((err) => {
             this.eventLogger?.emit('cooldown_expired_heartbeat_error', {
               slot_id: slotId,
               error: err?.message || 'unknown',
@@ -3099,7 +3410,10 @@ export class RunnerEngine {
     if (!active || active.state === 'early_closed_cloud') {
       return { status: 'ignored_already_claimed_or_closed', taskId };
     }
-    if (typeof this.ledger?.isTerminal === 'function' && this.ledger.isTerminal(taskId)) {
+    const isLedgerTerminal = typeof this.ledger?.isTerminal === 'function'
+      ? this.ledger.isTerminal(taskId)
+      : Boolean(localTask && TERMINAL_STATUSES.has(localTask.status));
+    if (isLedgerTerminal) {
       return { status: 'ignored_already_terminal', taskId };
     }
 
@@ -3147,29 +3461,41 @@ export class RunnerEngine {
     }
 
     active.state = 'prompt_sent_unconfirmed';
-    // 先发 1 拍同步心跳：让核心在校验 reconcile_confirmed_failed 前先落盘 hold.has_chat_url=true / page_open=false 与槽位 cooldown
+    // 先发 1 拍同步心跳：让核心在校验 reconcile_confirmed_failed 前先落盘 hold.has_chat_url=true / page_open=false 与槽位 cooldown；
+    // 必须传 waitForReleasePages=false + deferSessionRenew=true，严防当前位于 enqueueTaskWork(taskId) 同步栈内发生永久自死锁！
+    let syncHeartbeatRes = null;
     if (typeof this.gateway?.heartbeat === 'function' && this.sessionGen > 0) {
-      await this._sendAndConsumeHeartbeat({ reason: 'platform_task_limit_sync' }).catch((err) => {
+      syncHeartbeatRes = await this._sendAndConsumeHeartbeat({
+        reason: 'platform_task_limit_sync',
+        waitForReleasePages: false,
+        deferSessionRenew: true,
+      }).catch((err) => {
         this.eventLogger?.emit('platform_task_limit_sync_heartbeat_error', {
           task_id: taskId,
           slot_id: effSlotId,
           error: err?.message || 'unknown',
         }, 'warn');
+        return null;
       });
     }
 
-    // 竞态防线：若同步心跳瞬间已收到 early_close_after_claim 或终态释放，说明云端恰好已领单/收尾，立即止步绝不误杀
+    // 竞态防线：若同步心跳回包中已下发当前 taskId 的 release_pages（说明云端恰好已领单早关或终态收尾），立即止步绝不误杀
+    const syncReleasePages = Array.isArray(syncHeartbeatRes?.response?.release_pages)
+      ? syncHeartbeatRes.response.release_pages
+      : [];
+    const claimedOrReleasedInSync = syncReleasePages.some((rel) => rel && rel.task_id === taskId);
     const afterSync = this.activeLeases.get(taskId);
-    if (!afterSync || afterSync.state === 'early_closed_cloud') {
+    if (claimedOrReleasedInSync || !afterSync || afterSync.state === 'early_closed_cloud') {
       return { status: 'ignored_claimed_during_sync', taskId };
     }
 
-    const reportedPhase = hasChatUrl
+    const canFinalizeFailed = Boolean(hasChatUrl && pageClosed);
+    const reportedPhase = canFinalizeFailed
       ? PROGRESS_PHASES.RECONCILE_CONFIRMED_FAILED
       : PROGRESS_PHASES.RECONCILE_UNKNOWN;
-    const detail = hasChatUrl
+    const detail = canFinalizeFailed
       ? `platform_task_limit_15: Gemini 平台返回并发任务上限（15 个）拒单，已秒关页并冷却槽位 ${Math.round(cooldownMs / 1000)}s`
-      : `platform_task_limit_15: 命中平台并发任务上限拒单但未获具体会话 URL，严守 Fail-Closed 转待核查并冷却槽位 ${Math.round(cooldownMs / 1000)}s`;
+      : `platform_task_limit_15: 命中平台并发任务上限拒单但${!hasChatUrl ? '未获具体会话 URL' : '页面关闭未证实'}，严守 Fail-Closed 转待核查并冷却槽位 ${Math.round(cooldownMs / 1000)}s`;
 
     await this.reportProgressSafe({
       taskId,
@@ -3179,7 +3505,7 @@ export class RunnerEngine {
       slotId: effSlotId,
       phase: reportedPhase,
       reasonCode: ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED,
-      retryable: hasChatUrl,
+      retryable: canFinalizeFailed,
       pageOpen: !pageClosed,
       detail,
     });
@@ -3192,7 +3518,7 @@ export class RunnerEngine {
       errorCode: ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED,
     });
 
-    if (hasChatUrl) {
+    if (canFinalizeFailed) {
       this.ledger.markTerminal({
         taskId,
         leaseGeneration: effLeaseGen,
@@ -3223,12 +3549,17 @@ export class RunnerEngine {
       'warn',
     );
 
-    if (hasChatUrl && typeof this.gateway?.heartbeat === 'function' && this.sessionGen > 0) {
-      await this._sendAndConsumeHeartbeat({ reason: 'platform_task_limit_failed_confirm' }).catch(() => {});
+    if (canFinalizeFailed && typeof this.gateway?.heartbeat === 'function' && this.sessionGen > 0) {
+      // 严禁 waitForReleasePages=true：真实 Rust 核心在终态后必下发同 taskId release_pages，同步等将触发 enqueueTaskWork 永久自死锁
+      await this._sendAndConsumeHeartbeat({
+        reason: 'platform_task_limit_failed_confirm',
+        waitForReleasePages: false,
+        deferSessionRenew: true,
+      }).catch(() => {});
     }
 
     return {
-      status: hasChatUrl ? 'platform_task_limit_failed' : 'reconcile_unknown',
+      status: canFinalizeFailed ? 'platform_task_limit_failed' : 'reconcile_unknown',
       reasonCode: 'platform_task_limit_15',
       errorCode: ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED,
       reportedPhase,
@@ -3305,7 +3636,7 @@ export class RunnerEngine {
   async _runImmediateHeartbeatAfterRegister(trigger = 'startup') {
     if (!this.running) return;
     try {
-      await this.runHeartbeatOnce();
+      await this.runHeartbeatOnce({ waitForReleasePages: false, waitForIdleReap: false });
     } catch (err) {
       this.eventLogger?.emit('immediate_heartbeat_error', {
         trigger,
@@ -3341,7 +3672,7 @@ export class RunnerEngine {
       this.heartbeatTimer = null;
       if (!this.running) return;
       try {
-        await this.runHeartbeatOnce();
+        await this.runHeartbeatOnce({ waitForReleasePages: false, waitForIdleReap: false });
       } catch (err) {
         this.heartbeatErrorStreak += 1;
         this.eventLogger?.emit('heartbeat_error', {

@@ -140,6 +140,13 @@ export const DEFAULTS = Object.freeze({
   MAX_BROWSER_PAGES: 2, // 首发保守活跃浏览器页数（2..3）
   KEEP_WARM_SLOTS: 1, // 高频保活槽位数，余槽按需拉起与闲置回收
   IDLE_BROWSER_CLOSE_SEC: 300, // 闲置非保活浏览器自动关闭秒数
+  KEEP_WARM_ROTATE_INTERVAL_SEC: 18 * 3600, // 保活 Chrome 完全空闲时的定期安全轮换周期（默认 18h，防 PagedPool 长期累积；0 关闭）
+  KEEP_WARM_ROTATE_MIN_IDLE_SEC: 60, // 保活 Chrome 安全轮换前要求的最小连续空闲秒数
+  KEEP_WARM_ROTATE_LOW_RAM_MB: 4608, // 可用物理内存低于 4.5 GiB 且保活进程运行超阈值并完全空闲时提前安全轮换
+  KEEP_WARM_ROTATE_LOW_RAM_MIN_UPTIME_SEC: 3600, // 高内存压力下触发保活安全轮换的最短已运行时长（1h，防频繁重启抖动）
+  LEDGER_TERMINAL_RETENTION_MS: 7 * 24 * 3600 * 1000, // 账本终态条目默认留存 7 天（保留跨天 follow_up chat_url，超期惰性裁剪）
+  LEDGER_MAX_TERMINAL_ENTRIES: 500, // 账本终态条目数量上限（超出按最旧 updated_at 惰性裁剪，绝不裁剪非终态）
+  LEDGER_PRUNE_INTERVAL_MS: 10 * 60 * 1000, // 账本惰性裁剪最小间隔（10 分钟）
   QUOTA_PROBE_INTERVAL_SEC: 900, // 顺风车用量采样最小间隔秒数（默认 15 分钟，0 表示关闭自动采样）
   AUTO_APPROVE_SANDBOX_RUN_COMMAND: false, // 默认关闭：仅显式开启后才允许自动点击 Gemini 沙箱「运行命令」确认卡
   AUTO_APPROVE_SUPERSWARM_MCP_TOOL: false, // 默认关闭：仅显式开启后才允许在静默巡检中自动点击自家 Superswarm Mcp 官方 12 工具偶发确认卡

@@ -56,7 +56,14 @@ import {
   computeStreamingMetrics,
   estimateTokensV1,
 } from '../src/sampling/speed-metrics.mjs';
-import { GeminiSpeedSampler } from '../src/sampling/gemini-speed-sampler.mjs';
+import {
+  GeminiSpeedSampler,
+  classifySpeedAnswerErrorOrRateLimit,
+  installInPageStreamProbeScript,
+  isFallbackStreamCandidateUrl,
+  isMatchingStreamUrl,
+  selectFallbackStreamAnchor,
+} from '../src/sampling/gemini-speed-sampler.mjs';
 import {
   ipv4FirstLookup,
   isRetryableDownloadError,
@@ -76,6 +83,7 @@ import {
   classifyGeneratingControls,
   classifyIdleWithoutComplete,
   classifyPlatformTaskLimitSnapshot,
+  classifyPromoBanner,
   classifyPromoModalDialog,
   classifySandboxApprovalCard,
   classifySuperswarmConfirmationCard,
@@ -88,6 +96,7 @@ import {
   GeminiDriver,
   hasValidSandboxCwd,
   isAllowedSandboxCwdPath,
+  isBenignPromoNoticeText,
   isDeprecatedGeminiModel,
   isExactSuperswarmMcpMentionLabel,
   isNonActionConfirmationButton,
@@ -103,6 +112,9 @@ import {
   PageGeneratingBusyError,
   partitionUploadFilesByType,
   PlatformTaskLimitError,
+  PlaywrightPageAdapter,
+  PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN,
+  PROMO_BANNER_POSITIVE_PATTERN,
   PROMPT_EDITOR_EXCLUDE_SELECTOR,
   PROMPT_EDITOR_TIER_SELECTORS,
   resolveRequestedGeminiModel,
@@ -8118,5 +8130,1432 @@ test('发送按钮前置预检在 beforeClickSend 前阻断双路径并兼容轻
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.8 P0-1：ACTIVE_PAGE_MISSING 与 steer 失败双向闭环、实测 pageOpen 与 reconcileOnReconnect 早关防错锁 BUSY', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v228-p01-'));
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v228-p01',
+      slots: [
+        { slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true },
+        { slot_id: 'gemini-2', cdp_port: 19231, keep_warm: false },
+      ],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    ledger.load();
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    const progressCalls = [];
+
+    const openPageSet = new Set();
+    let steerMode = 'missing';
+    const fakeDriver = {
+      hasActivePage: (taskId) => openPageSet.has(taskId),
+      getActivePageCount: () => openPageSet.size,
+      hasOpenPageOnSlot: () => false,
+      getActivePageTaskIdsOnSlot: () => [],
+      getActivePageSlotIds: () => new Set(),
+      sendSteerOnActivePage: async ({ taskId }) => {
+        if (steerMode === 'missing') {
+          return {
+            sent: false,
+            errorCode: 'ACTIVE_PAGE_MISSING',
+            reason: 'active_page_missing',
+            pageOpen: false,
+          };
+        }
+        if (steerMode === 'not_sent_page_died') {
+          openPageSet.delete(taskId);
+          return {
+            sent: false,
+            errorCode: 'DISPATCH_ERROR',
+            reason: 'page_closed_mid_steer',
+            pageOpen: false,
+          };
+        }
+        if (steerMode === 'throw_page_died') {
+          openPageSet.delete(taskId);
+          throw Object.assign(new Error('Target page crashed'), { code: 'DISPATCH_ERROR' });
+        }
+        if (steerMode === 'throw_page_alive') {
+          throw Object.assign(new Error('Temporary click miss'), { code: 'DISPATCH_ERROR' });
+        }
+        return { sent: true, pageOpen: true };
+      },
+      releasePage: async () => true,
+      inspectReadonlyChatUrl: async () => ({ outcome: 'confirmed_sent' }),
+      closeAllPages: async () => {},
+    };
+    const fakeGateway = {
+      register: async () => ({ session_gen: 1, heartbeat_interval_sec: 10, offline_threshold_sec: 30, early_close_verified: true }),
+      heartbeat: async () => ({ ok: true, release_pages: [], steer_dispatches: [] }),
+      reportProgress: async (payload) => {
+        progressCalls.push(payload);
+        return { ok: true };
+      },
+      reconcileQuery: async () => ({
+        directives: [
+          {
+            task_id: 'task_reconcile_early_closed',
+            lease_generation: 1,
+            action: RECONCILE_ACTIONS.INSPECT_READONLY_CHAT_URL,
+          },
+        ],
+      }),
+      destroy: () => {},
+    };
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: fakeGateway,
+      ledger,
+      memoryGuard: new MemoryGuard({ sampleFn: () => ({ total_mb: 16384, available_mb: 8192, used_percent: 50 }) }),
+      jobLauncher,
+      chromePool,
+      driver: fakeDriver,
+      eventLogger,
+    });
+    engine.sessionGen = 1;
+    engine.earlyCloseVerified = true;
+
+    // 1. ACTIVE_PAGE_MISSING：必传 pageOpen:false、单调推进 activeLeases.messageSeq、转 early_closed_cloud 并释槽 READY
+    ledger.recordIntent({
+      taskId: 'task_steer_missing',
+      slotId: 'gemini-1',
+      slotFenceGen: 1,
+      leaseGeneration: 2,
+      messageSeq: 0,
+      opId: 'op_0',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+    });
+    ledger.markBeginSendPermitted({ taskId: 'task_steer_missing', leaseGeneration: 2, messageSeq: 0 });
+    ledger.markPromptSent({ taskId: 'task_steer_missing', leaseGeneration: 2, messageSeq: 0, chatUrl: 'https://gemini.google.com/app/steer1' });
+    chromePool.markSlotBusy('gemini-1', 'task_steer_missing');
+    engine.activeLeases.set('task_steer_missing', {
+      taskId: 'task_steer_missing',
+      slotId: 'gemini-1',
+      leaseGeneration: 2,
+      messageSeq: 1,
+      state: 'prompt_sent',
+    });
+
+    steerMode = 'missing';
+    await engine.handleSteerDispatch({
+      task_id: 'task_steer_missing',
+      slot_id: 'gemini-1',
+      slot_fence_gen: 1,
+      lease_generation: 2,
+      message_seq: 3,
+      op_id: 'op_steer_3',
+      prompt: '继续输出',
+    });
+    const missingProgress = progressCalls[progressCalls.length - 1];
+    assert.equal(missingProgress.phase, PROGRESS_PHASES.DISPATCH_FAILED);
+    assert.equal(missingProgress.reasonCode, 'ACTIVE_PAGE_MISSING');
+    assert.equal(missingProgress.pageOpen, false, 'ACTIVE_PAGE_MISSING 必须显式上报 pageOpen=false');
+    assert.equal(engine.activeLeases.get('task_steer_missing')?.messageSeq, 3, 'activeLeases.messageSeq 必须单调推进');
+    assert.equal(engine.activeLeases.get('task_steer_missing')?.state, 'early_closed_cloud');
+    assert.equal(chromePool.getSlot('gemini-1')?.state, SLOT_STATES.READY, '页已缺失时必须同步释槽回到 READY');
+
+    // 2. steer 命中 handleSendNotExecuted / handleDispatchError：页已死时释槽并报 pageOpen:false，页仍活时保 BUSY 并报 pageOpen:true
+    openPageSet.add('task_steer_missing');
+    chromePool.markSlotBusy('gemini-1', 'task_steer_missing');
+    steerMode = 'not_sent_page_died';
+    await engine.handleSteerDispatch({
+      task_id: 'task_steer_missing',
+      slot_id: 'gemini-1',
+      slot_fence_gen: 1,
+      lease_generation: 2,
+      message_seq: 4,
+      op_id: 'op_steer_4',
+      prompt: '再催一次',
+    });
+    assert.equal(progressCalls[progressCalls.length - 1].pageOpen, false);
+    assert.equal(engine.activeLeases.get('task_steer_missing')?.messageSeq, 4);
+    assert.equal(chromePool.getSlot('gemini-1')?.state, SLOT_STATES.READY);
+
+    openPageSet.add('task_steer_missing');
+    chromePool.markSlotBusy('gemini-1', 'task_steer_missing');
+    steerMode = 'throw_page_alive';
+    await engine.handleSteerDispatch({
+      task_id: 'task_steer_missing',
+      slot_id: 'gemini-1',
+      slot_fence_gen: 1,
+      lease_generation: 2,
+      message_seq: 5,
+      op_id: 'op_steer_5',
+      prompt: '页活异常',
+    });
+    assert.equal(progressCalls[progressCalls.length - 1].pageOpen, true, '活跃页尚在时应如实上报 pageOpen=true');
+    assert.equal(engine.activeLeases.get('task_steer_missing')?.messageSeq, 5);
+    assert.equal(chromePool.getSlot('gemini-1')?.state, SLOT_STATES.BUSY, '活跃页尚在时保持 BUSY');
+
+    steerMode = 'throw_page_died';
+    await engine.handleSteerDispatch({
+      task_id: 'task_steer_missing',
+      slot_id: 'gemini-1',
+      slot_fence_gen: 1,
+      lease_generation: 2,
+      message_seq: 6,
+      op_id: 'op_steer_6',
+      prompt: '页崩异常',
+    });
+    assert.equal(progressCalls[progressCalls.length - 1].pageOpen, false, '异常期间页已关闭时必须上报 pageOpen=false');
+    assert.equal(engine.activeLeases.get('task_steer_missing')?.messageSeq, 6);
+    assert.equal(chromePool.getSlot('gemini-1')?.state, SLOT_STATES.READY, '异常期间页已关闭时必须释槽 READY');
+
+    // 3. reconcileOnReconnect confirmed_sent：早关模式且 0 开页绝不错锁 BUSY，非早关模式仍正确锁 BUSY
+    ledger.recordIntent({
+      taskId: 'task_reconcile_early_closed',
+      slotId: 'gemini-2',
+      slotFenceGen: 1,
+      leaseGeneration: 1,
+      messageSeq: 0,
+      opId: 'op_rec_0',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+    });
+    ledger.markBeginSendPermitted({ taskId: 'task_reconcile_early_closed', leaseGeneration: 1, messageSeq: 0 });
+    ledger.markPromptSent({ taskId: 'task_reconcile_early_closed', leaseGeneration: 1, messageSeq: 0, chatUrl: 'https://gemini.google.com/app/rec1' });
+
+    await engine.reconcileOnReconnect();
+    assert.equal(chromePool.getSlot('gemini-2')?.state, SLOT_STATES.READY, '早关模式 0 开页 confirmed_sent 绝不可错锁 BUSY');
+    assert.equal(engine.activeLeases.get('task_reconcile_early_closed')?.state, 'early_closed_cloud');
+    assert.equal(progressCalls[progressCalls.length - 1].pageOpen, false);
+
+    // 反例：关闭 earlyCloseVerified 时，confirmed_sent 仍应锁槽 BUSY
+    engine.earlyCloseVerified = false;
+    await engine.reconcileOnReconnect();
+    assert.equal(chromePool.getSlot('gemini-2')?.state, SLOT_STATES.BUSY, '非早关模式 confirmed_sent 必须锁定 BUSY');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.8 P0-2：PlaywrightPageAdapter.closePage 超时保护且先 Target.closeTarget 后 browser.close()，及 watcher 死页自动摘除释槽', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v228-p02-'));
+  try {
+    // 1. 验证 page.close() 抛错时严格顺序：newPage -> page.close -> newBrowserCDPSession -> Target.closeTarget -> detach -> browser.close
+    const adapter = new PlaywrightPageAdapter();
+    const order = [];
+    let closedFlag = false;
+    const mockPage = {
+      __superswarmTargetId: 'tgt_dead_99',
+      isClosed: () => closedFlag,
+      context: () => ({
+        pages: () => [mockPage],
+        newPage: async () => {
+          order.push('newPage');
+          return {};
+        },
+      }),
+      close: async () => {
+        order.push('page.close');
+        throw new Error('page hung');
+      },
+    };
+    const mockBrowser = {
+      newBrowserCDPSession: async () => {
+        order.push('newBrowserCDPSession');
+        return {
+          send: async (method, params) => {
+            order.push(`${method}:${params?.targetId}`);
+            closedFlag = true;
+            return { success: true };
+          },
+          detach: async () => {
+            order.push('bcdp.detach');
+          },
+        };
+      },
+      close: async () => {
+        order.push('browser.close');
+      },
+    };
+    const ok = await adapter.closePage(mockPage, mockBrowser);
+    assert.equal(ok, true);
+    assert.deepEqual(order, [
+      'newPage',
+      'page.close',
+      'newBrowserCDPSession',
+      'Target.closeTarget:tgt_dead_99',
+      'bcdp.detach',
+      'browser.close',
+    ]);
+    assert.ok(
+      order.indexOf('Target.closeTarget:tgt_dead_99') < order.indexOf('browser.close'),
+      'Target.closeTarget 必须严格早于 browser.close()',
+    );
+
+    // 2. 验证 page.close() 永不结算（彻底挂死）时，超时兜底生效且仍先 Target.closeTarget 后 browser.close()
+    const hungOrder = [];
+    let hungClosed = false;
+    const hungPage = {
+      __superswarmTargetId: 'tgt_hung_1',
+      isClosed: () => hungClosed,
+      context: () => ({ pages: () => [hungPage, {}] }),
+      close: () => {
+        hungOrder.push('page.close.hung');
+        return new Promise(() => {}); // 永不 resolve
+      },
+    };
+    const hungBrowser = {
+      newBrowserCDPSession: async () => ({
+        send: async (method, params) => {
+          hungOrder.push(`${method}:${params?.targetId}`);
+          hungClosed = true;
+          return { success: true };
+        },
+        detach: async () => {},
+      }),
+      close: async () => {
+        hungOrder.push('browser.close');
+      },
+    };
+    const t0 = Date.now();
+    const hungOk = await adapter.closePage(hungPage, hungBrowser);
+    const elapsed = Date.now() - t0;
+    assert.equal(hungOk, true);
+    assert.ok(elapsed >= 1300 && elapsed < 3500, `超时兜底应在 ~1.5s 内触发而非挂死，实测=${elapsed}ms`);
+    assert.deepEqual(hungOrder, ['page.close.hung', 'Target.closeTarget:tgt_hung_1', 'browser.close']);
+
+    // 3. 验证 _startPageApprovalWatcher 检测到 page.isClosed() 立即摘除 activePages、断连 browser、释槽 READY 并写审计事件
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v228-p02',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+    });
+    const driverCfg = { ...cfg, approvalWatcherIntervalMs: 30 };
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    chromePool.ensureSlotBrowser = async (slotId) => ({ slotId, cdpPort: 19230, wsEndpoint: 'ws://127.0.0.1:19230/x' });
+
+    let pageClosedExternally = false;
+    let browserClosedCalls = 0;
+    const driver = new GeminiDriver({
+      config: driverCfg,
+      chromePool,
+      eventLogger,
+      pageAdapter: {
+        async openPage() {
+          return {
+            page: {
+              url: () => 'https://gemini.google.com/app/watcher-dead',
+              isClosed: () => pageClosedExternally,
+            },
+            browser: {
+              close: async () => {
+                browserClosedCalls += 1;
+              },
+            },
+          };
+        },
+        async closePage() {
+          return true;
+        },
+        async inspectPage() {
+          return { url: 'https://gemini.google.com/app/watcher-dead', title: 'Gemini', bodyText: '', hasComposer: true };
+        },
+        async fillPrompt() {},
+        async clickSend() {
+          return { chatUrl: 'https://gemini.google.com/app/watcher-dead' };
+        },
+        async dismissTaskOnboardingAndApproveTools() {
+          return [];
+        },
+      },
+    });
+    chromePool.markSlotBusy('gemini-1', 'task_dead_watcher');
+    const disp = await driver.executeDispatch({
+      taskId: 'task_dead_watcher',
+      slotId: 'gemini-1',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      actionKind: ACTION_KINDS.NEW_CHAT,
+      prompt: 'watcher dead test',
+      beforeClickSend: async () => ({ permitGranted: true }),
+    });
+    assert.equal(disp.sent, true);
+    assert.equal(driver.hasActivePage('task_dead_watcher'), true);
+
+    // 模拟用户或 Chrome 崩溃从外部关闭页面（watcher 最小周期 250ms）
+    pageClosedExternally = true;
+    await new Promise((r) => setTimeout(r, 380));
+
+    assert.equal(driver.hasActivePage('task_dead_watcher'), false, 'watcher 发现死页必须立即摘除 activePages');
+    assert.equal(browserClosedCalls, 1, 'watcher 发现死页必须关闭残留 browser CDP 连接');
+    assert.equal(chromePool.getSlot('gemini-1')?.state, SLOT_STATES.READY, 'watcher 发现死页必须立即释槽 READY');
+    const events = fs.readFileSync(cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.ok(
+      events.some((e) => e.event_type === 'active_page_closed_externally' && e.details?.task_id === 'task_dead_watcher'),
+      '必须落盘 active_page_closed_externally 脱敏审计事件',
+    );
+    await driver.closeAllPages();
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.8 P0-3：carbon 测速 24~27 字报错/限流拦截、children.length===1 思考头实测隔离、RUN_NONCE 与 Island 流式网络锚点', async () => {
+  // 1. classifySpeedAnswerErrorOrRateLimit 正反例必红
+  const rlZh = classifySpeedAnswerErrorOrRateLimit('您已达到此模型的用量上限，请稍后再试。', { runNonce: 'a1b2c3d4e5f6' });
+  assert.deepEqual(rlZh, {
+    outcome: SAMPLE_OUTCOMES.FAILED,
+    reason: SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED,
+    category: 'answer_rate_limit',
+  });
+  const rlEn = classifySpeedAnswerErrorOrRateLimit("You've reached your usage limit for this model. Try again later.", {
+    runNonce: 'a1b2c3d4e5f6',
+  });
+  assert.equal(rlEn?.reason, SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED);
+
+  const errZh = classifySpeedAnswerErrorOrRateLimit('出了点问题，请稍后重试。', { runNonce: 'a1b2c3d4e5f6' });
+  assert.equal(errZh?.outcome, SAMPLE_OUTCOMES.FAILED);
+  assert.equal(errZh?.reason, SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR);
+
+  const authZh = classifySpeedAnswerErrorOrRateLimit('登录已过期，请重新登录。', { runNonce: 'a1b2c3d4e5f6' });
+  assert.equal(authZh?.reason, SAMPLE_SKIP_OR_ERROR_REASONS.AUTH_REQUIRED);
+
+  // 反例：命中 RUN_NONCE、超 260 字正常长文（即使文中含「发生错误/达到上限」）以及正向促销均不得误拦截
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('RUN_NONCE=a1b2c3d4e5f6 压降控制出现错误与达到上限时的边界说明', { runNonce: 'a1b2c3d4e5f6' }),
+    null,
+    '含本次 RUN_NONCE 的正文绝不误判报错',
+  );
+  const longTechText = '高海拔液冷机房两相沸腾微通道压降在发生错误边界或达到上限工况下呈现非线性振荡特征。'.repeat(10);
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit(longTechText, { runNonce: 'a1b2c3d4e5f6' }),
+    null,
+    '超 260 字正常技术长文绝不误拦截',
+  );
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('限时畅享更高用量限额', { runNonce: 'a1b2c3d4e5f6' }),
+    null,
+    '正向促销横幅绝不误判为限流',
+  );
+
+  // 2. 真实执行 installInPageStreamProbeScript 验证 children.length===1 动态思考标题绝不落入正文 + 促销横幅不误判限流
+  const makeMiniEl = (tag, attrs = {}, textVal = '', childNodes = []) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      parentElement: null,
+      classList: { contains: () => false },
+      hasAttribute: (k) => Object.prototype.hasOwnProperty.call(el.attrs, k),
+      getAttribute: (k) => (Object.prototype.hasOwnProperty.call(el.attrs, k) ? el.attrs[k] : null),
+      getBoundingClientRect: () => ({ width: 200, height: 24 }),
+      matches: (sel) => {
+        if (sel.includes('confirmation-action-card')) return el.attrs['data-test-id'] === 'confirmation-action-card';
+        return false;
+      },
+      closest: () => null,
+      cloneNode: () => {
+        const clonedChildren = el.children.map((c) => c.cloneNode(true));
+        return makeMiniEl(tag, attrs, textVal, clonedChildren);
+      },
+      remove: () => {
+        if (el.parentElement) {
+          el.parentElement.children = el.parentElement.children.filter((c) => c !== el);
+        }
+      },
+      querySelector: (sel) => el.querySelectorAll(sel)[0] || null,
+      querySelectorAll: (sel) => {
+        const res = [];
+        const parts = sel.split(',').map((s) => s.trim());
+        const check = (node) => {
+          for (const p of parts) {
+            if (p.includes('button[aria-expanded]') && node.tagName === 'BUTTON' && node.hasAttribute('aria-expanded')) return true;
+            if (p === 'p' && node.tagName === 'P') return true;
+            if (p === 'button' && node.tagName === 'BUTTON') return true;
+            if (p === '[role="toolbar"]' && node.attrs.role === 'toolbar') return true;
+            if (p === '[role="alert"]' && node.attrs.role === 'alert') return true;
+          }
+          return false;
+        };
+        const dfs = (cur) => {
+          for (const c of cur.children) {
+            if (check(c)) res.push(c);
+            dfs(c);
+          }
+        };
+        dfs(el);
+        return res;
+      },
+      get textContent() {
+        return textVal + el.children.map((c) => c.textContent).join('');
+      },
+      get firstChild() {
+        if (textVal) {
+          return { nodeType: 3, nodeValue: textVal, nextSibling: el.children[0] || null };
+        }
+        return el.children[0] || null;
+      },
+    };
+    const appendChild = (c) => {
+      c.parentElement = el;
+      el.children.push(c);
+      for (let i = 0; i < el.children.length; i += 1) {
+        el.children[i].nextSibling = el.children[i + 1] || null;
+      }
+      return c;
+    };
+    el.appendChild = appendChild;
+    for (const c of childNodes) appendChild(c);
+    return el;
+  };
+
+  // 构建 1 个子块（children.length===1）的 Carbon 动态思考头（25 字，不含「思考/thought」字样）+ 正向促销 alert
+  const thoughtBtn = makeMiniEl('button', { 'aria-expanded': 'false' }, '分析高海拔液冷两相沸腾微通道压降控制边界');
+  const thoughtLabelSpan = makeMiniEl('span', {}, '分析高海拔液冷两相沸腾微通道压降控制边界');
+  const thoughtBlock = makeMiniEl('div', {}, '', [thoughtBtn, thoughtLabelSpan]);
+  const modelResponse = makeMiniEl('section', { 'data-test-id': 'model-response' }, '', [thoughtBlock]);
+  const promoAlert = makeMiniEl('div', { role: 'alert' }, '限时畅享更高用量限额');
+  const rootBody = makeMiniEl('body', {}, '', [promoAlert, modelResponse]);
+
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  const savedMO = globalThis.MutationObserver;
+  try {
+    globalThis.window = {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    globalThis.document = {
+      body: rootBody,
+      querySelectorAll: (sel) => {
+        if (sel === '[data-test-id="model-response"]') return [modelResponse];
+        if (sel.includes('[role="alert"]')) return [promoAlert];
+        return [];
+      },
+    };
+    globalThis.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 20,
+      runNonce: 'deadbeef1234',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const stThinking = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    assert.ok(stThinking.tThinkRel !== null, 'children.length===1 动态思考头应记入 tThinkRel');
+    assert.equal(stThinking.lastAnswerLen, 0, 'children.length===1 动态思考头绝不能漏入正文 answerText');
+    assert.equal(stThinking.rateLimited, false, '正向促销 alert 绝不能触发 rateLimited');
+
+    // 随后第 2 个正文子块出现并带 RUN_NONCE
+    const proseP = makeMiniEl('p', {}, 'RUN_NONCE=deadbeef1234 正文已正式开始连续输出两相沸腾微通道压降机理分析。');
+    const proseBlock = makeMiniEl('div', {}, '', [proseP]);
+    modelResponse.appendChild(proseBlock);
+    const fin = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(fin.hasRunNonce, true);
+    assert.equal(fin.finalAnswerText.includes('分析高海拔液冷两相沸腾微通道压降控制边界'), false, '思考标题绝不能混进最终正文');
+    assert.ok(fin.finalAnswerText.includes('RUN_NONCE=deadbeef1234'));
+  } finally {
+    try { globalThis.window?.__superswarmSpeedProbe?.destroy?.(); } catch {}
+    globalThis.window = savedWindow;
+    globalThis.document = savedDocument;
+    globalThis.MutationObserver = savedMO;
+  }
+
+  // 3. Island 流式 URL 识别与噪声排除
+  assert.equal(isMatchingStreamUrl('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate'), true);
+  assert.equal(isMatchingStreamUrl('https://alkalimakersuite-pa.clients6.google.com/v1/models/gemini:streamGenerateContent'), true);
+  assert.equal(isFallbackStreamCandidateUrl('https://alkalimakersuite-pa.clients6.google.com/v1/chat/converse'), true);
+  assert.equal(isFallbackStreamCandidateUrl('https://waa-pa.clients6.google.com/v1/record'), false, '遥测域 waa-pa 必须排除');
+  assert.equal(isFallbackStreamCandidateUrl('https://gemini.google.com/_/BardChatUi/data/batchexecute'), false, 'batchexecute 必须排除');
+  assert.equal(isFallbackStreamCandidateUrl('https://gemini.google.com/logimpressions'), false, 'logimpressions 必须排除');
+
+  // 4. selectFallbackStreamAnchor：支持 protobuf/2-chunk 与 keep-alive 在途流，拒绝时间窗外与噪声流
+  const bestCompleted = selectFallbackStreamAnchor({
+    tSendClickNodeMs: 1000,
+    tAnswerAbsNodeMs: 1800,
+    tDomEndAbsNodeMs: 4200,
+    completedFallbacks: [
+      { tReqNodeMs: 1050, tNetEndNodeMs: 1200, dataChunks: 5, totalBytes: 8000, httpStatus: 200, mimeType: 'application/json+protobuf' },
+      { tReqNodeMs: 1050, tNetEndNodeMs: 4100, dataChunks: 5, totalBytes: 9000, httpStatus: 429, mimeType: 'text/event-stream' },
+      { tReqNodeMs: 1120, tNetEndNodeMs: 4050, dataChunks: 3, totalBytes: 2400, httpStatus: 200, mimeType: 'application/json+protobuf' },
+    ],
+    inflightFallbacks: [],
+  });
+  assert.equal(bestCompleted?.tNetEndNodeMs, 4050);
+
+  const bestInflight = selectFallbackStreamAnchor({
+    tSendClickNodeMs: 1000,
+    tAnswerAbsNodeMs: 1900,
+    tDomEndAbsNodeMs: 5000,
+    completedFallbacks: [],
+    inflightFallbacks: [
+      {
+        tReqNodeMs: 1150,
+        tNetEndNodeMs: null,
+        tNetLastDataNodeMs: 4850,
+        dataChunks: 2,
+        totalBytes: 3200,
+        httpStatus: 200,
+        mimeType: 'application/grpc-web-text',
+      },
+    ],
+  });
+  assert.equal(bestInflight?.tNetLastDataNodeMs, 4850, '尚未触发 loadingFinished 的 HTTP/2 keep-alive 流应以 tNetLastDataNodeMs 捕获');
+
+  // 5. GeminiSpeedSampler 端到端：25 字限流短句正文（无 alert、无 429、无 RUN_NONCE）必须拦截为 FAILED + RATE_LIMITED，绝不误报 completed
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v228-p03-'));
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v228-p03',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    chromePool.getExistingSlotCdp = async () => ({ slotId: 'gemini-1', cdpPort: 19230, wsEndpoint: 'ws://127.0.0.1:19230/x', reused: true });
+
+    let probeInstalled = false;
+    const mockPage = {
+      isClosed: () => false,
+      context: () => ({ pages: () => [mockPage, {}], newCDPSession: async () => null }),
+      close: async () => {},
+      evaluate: async (fn) => {
+        const src = String(fn);
+        if (src.includes('querySelectorAll(\'[data-test-id="model-response"]\').length')) return 0;
+        if (src.includes('__superswarmSpeedProbe') && src.includes('getLightStatus')) {
+          return {
+            tThinkRel: 120,
+            tAnswerRel: 300,
+            lastGrowthRel: 350,
+            lastAnswerLen: 25,
+            sampleCount: 1,
+            hasToolbar: true,
+            hasRunNonce: false,
+            truncated: false,
+            rateLimited: false,
+          };
+        }
+        if (src.includes('__superswarmSpeedProbe') && src.includes('finalize')) {
+          return {
+            tThinkRel: 120,
+            tAnswerRel: 300,
+            lastGrowthRel: 350,
+            samples: [{ t_ms: 300, answer_chars: 25 }],
+            finalAnswerText: '您已达到此模型的用量上限，请稍后再试。',
+            truncated: false,
+            rateLimited: false,
+            hasToolbar: true,
+            hasRunNonce: false,
+            domThrottled: false,
+          };
+        }
+        probeInstalled = true;
+        return { installed: true, anchorNow: 0 };
+      },
+    };
+    const fakeAdapter = {
+      openPage: async () => ({ page: mockPage, browser: { close: async () => {} } }),
+      inspectPage: async () => ({ url: 'https://gemini.google.com/app', title: 'Gemini', bodyText: '', errorBannerText: '限时畅享更高用量限额', hasComposer: true }),
+      selectModeAndModel: async () => ({ observedMode: 'chat', observedModel: 'carbon', observedEffort: null }),
+      fillPrompt: async () => {},
+      clickSend: async () => ({ clickedAtNodeMs: performance.now() }),
+      detectGeneratingState: async () => ({ isGenerating: false, indicator: null }),
+    };
+    const sampler = new GeminiSpeedSampler({
+      config: cfg,
+      chromePool,
+      driver: { _getAdapter: () => fakeAdapter },
+      eventLogger,
+    });
+    const out = await sampler.runSpeedSample({
+      sessionGen: 1,
+      probeId: 'spd_p03_err_body',
+      slotId: 'gemini-1',
+      requestedModel: 'carbon',
+      maxDurationSec: 15,
+    });
+    assert.equal(probeInstalled, true);
+    assert.equal(out.report.outcome, SAMPLE_OUTCOMES.FAILED, '25 字限流正文绝不能误判为 completed');
+    assert.equal(out.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED);
+    assert.doesNotThrow(() => assertSampleReportContract(out.report));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.8 P1-2：_sendHeartbeatPayload 严格 FIFO 串行发送锁（防乱序/单错不毒化）与周期心跳异步解耦不阻塞', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v228-p12-'));
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v228-p12',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    ledger.load();
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+
+    // 1. 4 路并发调用 _sendHeartbeatPayload，刻意设置倒序延迟 + 第 2 次失败：必须严格按 [1,2,3,4] 到达且不毒化队列
+    const receivedSeqs = [];
+    const delays = [80, 10, 50, 5];
+    let callIdx = 0;
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: {
+        heartbeat: async ({ heartbeatSeq }) => {
+          const idx = callIdx;
+          callIdx += 1;
+          await new Promise((r) => setTimeout(r, delays[idx] ?? 5));
+          receivedSeqs.push(heartbeatSeq);
+          if (idx === 1) {
+            throw new Error('transient_hb_network_error');
+          }
+          return { ok: true, release_pages: [], steer_dispatches: [] };
+        },
+        destroy: () => {},
+      },
+      ledger,
+      memoryGuard: new MemoryGuard({ sampleFn: () => ({ total_mb: 16384, available_mb: 8192, used_percent: 50 }) }),
+      jobLauncher,
+      chromePool,
+      driver: {
+        getActivePageCount: () => 0,
+        hasActivePage: () => false,
+        hasOpenPageOnSlot: () => false,
+        getActivePageTaskIdsOnSlot: () => [],
+        getActivePageSlotIds: () => new Set(),
+      },
+      eventLogger,
+    });
+    engine.sessionGen = 1;
+
+    const settled = await Promise.allSettled([
+      engine._sendHeartbeatPayload(),
+      engine._sendHeartbeatPayload(),
+      engine._sendHeartbeatPayload(),
+      engine._sendHeartbeatPayload(),
+    ]);
+    assert.deepEqual(receivedSeqs, [1, 2, 3, 4], '串行锁必须保证 heartbeat_seq 严格单调顺序到达网关');
+    assert.equal(settled[0].status, 'fulfilled');
+    assert.equal(settled[1].status, 'rejected');
+    assert.equal(settled[2].status, 'fulfilled', '前序单次网络失败绝不能毒化后续心跳');
+    assert.equal(settled[3].status, 'fulfilled');
+
+    // 2. 周期心跳 waitForReleasePages=false / waitForIdleReap=false 绝不被慢关页与慢回收阻塞
+    let slowReleaseFinished = false;
+    let slowReapFinished = false;
+    chromePool.reapIdleBrowsers = async () => {
+      await new Promise((r) => setTimeout(r, 320));
+      slowReapFinished = true;
+      return [];
+    };
+    const engineAsync = new RunnerEngine({
+      config: cfg,
+      gateway: {
+        heartbeat: async () => ({
+          ok: true,
+          release_pages: [{ task_id: 'task_slow_rel', slot_id: 'gemini-1', lease_generation: 1, reason: 'completed' }],
+          steer_dispatches: [],
+        }),
+        destroy: () => {},
+      },
+      ledger,
+      memoryGuard: new MemoryGuard({ sampleFn: () => ({ total_mb: 16384, available_mb: 8192, used_percent: 50 }) }),
+      jobLauncher,
+      chromePool,
+      driver: {
+        getActivePageCount: () => 0,
+        hasActivePage: () => true,
+        hasOpenPageOnSlot: () => false,
+        getActivePageTaskIdsOnSlot: () => [],
+        getActivePageSlotIds: () => new Set(),
+        releasePage: async () => {
+          await new Promise((r) => setTimeout(r, 320));
+          slowReleaseFinished = true;
+          return true;
+        },
+        captureActiveChatUrl: async () => null,
+      },
+      eventLogger,
+    });
+    engineAsync.sessionGen = 1;
+    engineAsync.activeLeases.set('task_slow_rel', { taskId: 'task_slow_rel', slotId: 'gemini-1', leaseGeneration: 1, messageSeq: 0, state: 'prompt_sent' });
+
+    const startMs = Date.now();
+    await engineAsync.runHeartbeatOnce({ waitForReleasePages: false, waitForIdleReap: false });
+    const elapsedMs = Date.now() - startMs;
+    assert.ok(elapsedMs < 180, `异步解耦心跳应秒返不阻塞，实测=${elapsedMs}ms`);
+
+    await Promise.allSettled(Array.from(engineAsync.inFlightWork));
+    assert.equal(slowReleaseFinished, true, '后台 release_pages 必须完整落地执行');
+    assert.equal(slowReapFinished, true, '后台 reapIdleBrowsers 必须完整落地执行');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.8 P1-4：ChromePool 保活 Chrome 安全空闲轮换 + RunnerLedger 惰性终态裁剪与 isTerminal + 死码修复', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v228-p14-'));
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v228-p14',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+
+    let killCalls = 0;
+    const armRunningKeepWarmSlot = ({ startedAt, lastActiveAt }) => {
+      const slot = chromePool.getSlot('gemini-1');
+      slot.browserRunning = true;
+      slot.ownedProcess = true;
+      slot.startedAt = startedAt;
+      slot.lastActiveAt = lastActiveAt;
+      slot.state = SLOT_STATES.READY;
+      slot.activeTaskId = null;
+      slot.readonlyRefCount = 0;
+      slot.manualLoginActive = false;
+      slot.handle = {
+        pid: 99999,
+        isAlive: () => slot.browserRunning,
+        killTree: async () => {
+          killCalls += 1;
+          slot.browserRunning = false;
+        },
+      };
+      return slot;
+    };
+
+    const now = Date.now();
+    // 1. 有活跃任务 / 只读保护 / 外部保护 / 空闲不足 60s 时绝不轮换保活 Chrome
+    const slot = armRunningKeepWarmSlot({ startedAt: now - 20 * 3600 * 1000, lastActiveAt: now - 120 * 1000 });
+    slot.activeTaskId = 'task_busy';
+    assert.deepEqual(await chromePool.reapIdleBrowsers(now), []);
+    slot.activeTaskId = null;
+
+    slot.readonlyRefCount = 1;
+    assert.deepEqual(await chromePool.reapIdleBrowsers(now), []);
+    slot.readonlyRefCount = 0;
+
+    assert.deepEqual(await chromePool.reapIdleBrowsers(now, { isSlotProtected: () => true }), []);
+
+    slot.lastActiveAt = now - 10 * 1000; // 空闲仅 10s < 60s
+    assert.deepEqual(await chromePool.reapIdleBrowsers(now), []);
+    assert.equal(killCalls, 0);
+
+    // 2. 完全空闲且达到 18h 定时轮换阈值 → 触发安全轮换 + 调 beforeReapSlot + 写 keep_warm_browser_rotated 审计
+    slot.lastActiveAt = now - 120 * 1000;
+    let beforeReapCalls = 0;
+    const rotatedScheduled = await chromePool.reapIdleBrowsers(now, {
+      availRamMb: 8000,
+      beforeReapSlot: async () => {
+        beforeReapCalls += 1;
+      },
+    });
+    assert.deepEqual(rotatedScheduled, ['gemini-1']);
+    assert.equal(beforeReapCalls, 1);
+    assert.equal(killCalls, 1);
+
+    // 3. 低内存触发安全轮换：uptime < 1h 不抖动，uptime >= 1h 且 availRamMb < 4608 触发 low_ram 轮换
+    armRunningKeepWarmSlot({ startedAt: now - 15 * 60 * 1000, lastActiveAt: now - 120 * 1000 });
+    assert.deepEqual(await chromePool.reapIdleBrowsers(now, { availRamMb: 4000 }), [], '运行不足 1h 时低内存不得频繁抖动重启');
+
+    armRunningKeepWarmSlot({ startedAt: now - 2 * 3600 * 1000, lastActiveAt: now - 120 * 1000 });
+    const rotatedLowRam = await chromePool.reapIdleBrowsers(now, { availRamMb: 4000 });
+    assert.deepEqual(rotatedLowRam, ['gemini-1']);
+    assert.equal(killCalls, 2);
+
+    const poolEvents = fs.readFileSync(cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const rotEvents = poolEvents.filter((e) => e.event_type === 'keep_warm_browser_rotated');
+    assert.equal(rotEvents.length, 2);
+    assert.equal(rotEvents[0].details?.reason, 'scheduled_uptime');
+    assert.equal(rotEvents[1].details?.reason, 'low_ram');
+
+    // 4. RunnerLedger 惰性裁剪终态条目 + 绝不删非终态 + isTerminal 真实生效
+    const ledger = new RunnerLedger({
+      ledgerPath: cfg.paths.ledgerPath,
+      terminalRetentionMs: 1000,
+      maxTerminalEntries: 2,
+      pruneIntervalMs: 0,
+    });
+    ledger.load();
+    const baseMs = Date.now();
+    const isoAt = (deltaMs) => new Date(baseMs + deltaMs).toISOString();
+    ledger.data.entries = {
+      t_old_done: { task_id: 't_old_done', status: 'completed', updated_at: isoAt(-5000) },
+      t_old_exp: { task_id: 't_old_exp', status: 'expired', updated_at: isoAt(-4000) },
+      t_recent_1: { task_id: 't_recent_1', status: 'completed', updated_at: isoAt(-300) },
+      t_recent_2: { task_id: 't_recent_2', status: 'failed', updated_at: isoAt(-200) },
+      t_recent_3: { task_id: 't_recent_3', status: 'cancelled', updated_at: isoAt(-100) },
+      t_old_inflight: { task_id: 't_old_inflight', status: 'prompt_sent_unconfirmed', updated_at: isoAt(-999999) },
+      t_old_unknown: { task_id: 't_old_unknown', status: 'reconcile_unknown', updated_at: isoAt(-999999) },
+    };
+    assert.equal(ledger.isTerminal('t_recent_1'), true);
+    assert.equal(ledger.isTerminal('t_old_inflight'), false);
+    assert.equal(ledger.isTerminal('non_existent'), false);
+
+    ledger.save();
+    assert.equal(ledger.getTask('t_old_done'), null, '超期终态必须被惰性裁剪');
+    assert.equal(ledger.getTask('t_old_exp'), null, '超期 expired 必须被惰性裁剪');
+    assert.equal(ledger.getTask('t_recent_1'), null, '超出 maxTerminalEntries 的最旧终态必须被裁剪');
+    assert.ok(ledger.getTask('t_recent_2'), '最新 2 条终态应保留');
+    assert.ok(ledger.getTask('t_recent_3'), '最新 2 条终态应保留');
+    assert.ok(ledger.getTask('t_old_inflight'), '非终态 prompt_sent_unconfirmed 无论多旧严禁被裁剪');
+    assert.ok(ledger.getTask('t_old_unknown'), '非终态 reconcile_unknown 无论多旧严禁被裁剪');
+
+    // 5. handlePlatformTaskLimitRejection 死码修复验证：已终态任务不再重复走限流失败上报
+    const progressCalls = [];
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: {
+        reportProgress: async (p) => {
+          progressCalls.push(p);
+          return { ok: true };
+        },
+        heartbeat: async () => ({ ok: true }),
+        destroy: () => {},
+      },
+      ledger,
+      memoryGuard: new MemoryGuard({ sampleFn: () => ({ total_mb: 16384, available_mb: 8192, used_percent: 50 }) }),
+      jobLauncher,
+      chromePool,
+      driver: {
+        hasActivePage: () => false,
+        getActivePageCount: () => 0,
+        hasOpenPageOnSlot: () => false,
+        getActivePageTaskIdsOnSlot: () => [],
+        getActivePageSlotIds: () => new Set(),
+        releasePage: async () => true,
+      },
+      eventLogger,
+    });
+    engine.sessionGen = 1;
+    await engine.handlePlatformTaskLimitRejection({
+      taskId: 't_recent_2',
+      slotId: 'gemini-1',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      detectedAtStage: 'active_watcher',
+    });
+    assert.equal(progressCalls.length, 0, 'isTerminal 修复生效后，已终态任务不得被重复限流失败上报');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.8 P1-5：Google 输入框上方促销横幅防劫持（白名单正反例 + 消极关闭 + _locateModelTrigger 严格分档）', async () => {
+  // 1. isBenignPromoNoticeText 正反例必红
+  assert.equal(isBenignPromoNoticeText('限时畅享更高用量限额'), true);
+  assert.equal(isBenignPromoNoticeText('Enjoy higher usage limits for a limited time'), true);
+  // 必红坏反例：真限流提示常伴随「更高用量限额」引导升级，严禁误放行！
+  assert.equal(
+    isBenignPromoNoticeText('您已达到当前用量上限，请升级以限时畅享更高用量限额'),
+    false,
+    '含「已达到当前用量上限」的真限流提示严禁被促销白名单误放行',
+  );
+  assert.equal(
+    isBenignPromoNoticeText("You've reached your usage limit. Upgrade to enjoy higher usage limits for a limited time."),
+    false,
+    '含 reached your usage limit 的真限流严禁误放行',
+  );
+  assert.equal(isBenignPromoNoticeText('HTTP 429 Too many requests'), false);
+  assert.equal(isBenignPromoNoticeText('出了点问题，请稍后重试'), false);
+
+  // 2. classifyPromoBanner 仅点消极关闭按钮，绝不点升级 CTA、绝不误关任务引导卡或 Superswarm MCP 确认卡
+  const dismissZh = classifyPromoBanner({
+    text: '限时畅享更高用量限额',
+    buttonLabels: ['了解详情', '×'],
+  });
+  assert.deepEqual(dismissZh, { shouldDismiss: true, buttonIndex: 1, buttonLabel: '×' });
+
+  const dismissEn = classifyPromoBanner({
+    text: 'Enjoy higher usage limits for a limited time',
+    buttonLabels: ['Upgrade now', 'Dismiss'],
+  });
+  assert.deepEqual(dismissEn, { shouldDismiss: true, buttonIndex: 1, buttonLabel: 'Dismiss' });
+
+  const rejectRealLimit = classifyPromoBanner({
+    text: '您已达到当前用量上限，限时畅享更高用量限额',
+    buttonLabels: ['×'],
+  });
+  assert.equal(rejectRealLimit.shouldDismiss, false);
+
+  const rejectMcp = classifyPromoBanner({
+    text: 'Superswarm Mcp 限时畅享更高用量限额',
+    buttonLabels: ['×'],
+  });
+  assert.equal(rejectMcp.shouldDismiss, false, '严禁误关 Superswarm Mcp 卡片');
+
+  // 3. _locateModelTrigger 严格分档循环：高档排 alert/status/promo/upsell/banner test-id 且不误杀 <header role="banner">，低档宽泛选择器追加排 [role="banner"]
+  const adapter = new PlaywrightPageAdapter();
+  const tiers = adapter._getModelTriggerTierSelectors();
+  assert.ok(tiers[0].includes('[data-test-id="bard-mode-menu-button"]'));
+  assert.ok(
+    tiers.every((sel) => sel.includes(':not([role="alert"] *)') && sel.includes(':not([role="status"] *)')),
+    '全部分档必须排除 [role="alert"] 与 [role="status"]',
+  );
+  assert.equal(tiers[0].includes(':not([role="banner"] *)'), false, '高档精确锚点不误杀顶栏 <header role="banner">');
+  assert.ok(
+    tiers.slice(5).every((sel) => sel.includes(':not([role="banner"] *)')),
+    '低档宽泛模型选择器必须排除 [role="banner"]',
+  );
+
+  const queriedSelectors = [];
+  const fakePage = {
+    locator(sel) {
+      queriedSelectors.push(sel);
+      return {
+        first() {
+          return {
+            _sel: sel,
+            async isVisible() {
+              return sel.startsWith('bard-mode-switcher button');
+            },
+          };
+        },
+      };
+    },
+    async waitForTimeout() {},
+  };
+  const picked = await adapter._locateModelTrigger(fakePage, { timeoutMs: 1000 });
+  assert.ok(picked._sel.startsWith('bard-mode-switcher button'));
+  assert.equal(queriedSelectors.length, 2, '高优先级分档命中后必须立即返回，不再触碰低档宽泛选择器');
+});
+
+test('V2.2.8 审查A必红回归：handlePlatformTaskLimitRejection 零自死锁、关页未证实不污染 isClosed、watcher 无 TOCTOU、账本非法时间戳裁剪与不写盘', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v228-reva-'));
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v228-reva',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({
+      ledgerPath: cfg.paths.ledgerPath,
+      terminalRetentionMs: null, // 传入 null 不得被 Number(null)=0 静默关闭 TTL
+      maxTerminalEntries: 10,
+      pruneIntervalMs: 0,
+    });
+    assert.ok(ledger.terminalRetentionMs > 0, 'null 构造参数不得静默关闭终态 TTL 裁剪');
+
+    // 1. A-P0-1：在 enqueueTaskWork('t_deadlock') 内调用 handlePlatformTaskLimitRejection，真实 Rust 核心回推同 taskId release_pages 时绝不永久自死锁
+    ledger.load();
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    let hbCount = 0;
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: {
+        heartbeat: async () => {
+          hbCount += 1;
+          // 模拟真实 Rust 核心：第 2 拍（reconcile_confirmed_failed 之后）回推同 taskId 的 release_pages
+          if (hbCount === 2) {
+            return {
+              ok: true,
+              release_pages: [{ task_id: 't_deadlock', slot_id: 'gemini-1', lease_generation: 1, reason: 'failed' }],
+              steer_dispatches: [],
+            };
+          }
+          return { ok: true, release_pages: [], steer_dispatches: [] };
+        },
+        reportProgress: async () => ({ ok: true }),
+        destroy: () => {},
+      },
+      ledger,
+      memoryGuard: new MemoryGuard({ sampleFn: () => ({ total_mb: 16384, available_mb: 8192, used_percent: 50 }) }),
+      jobLauncher,
+      chromePool,
+      driver: {
+        hasActivePage: () => false,
+        getActivePageCount: () => 0,
+        hasOpenPageOnSlot: () => false,
+        getActivePageTaskIdsOnSlot: () => [],
+        getActivePageSlotIds: () => new Set(),
+        releasePage: async () => true,
+        closeAllPages: async () => {},
+        captureActiveChatUrl: async () => 'https://gemini.google.com/app/deadlock1',
+      },
+      eventLogger,
+    });
+    engine.sessionGen = 1;
+    ledger.recordIntent({
+      taskId: 't_deadlock',
+      slotId: 'gemini-1',
+      slotFenceGen: 1,
+      leaseGeneration: 1,
+      messageSeq: 0,
+      opId: 'op_dl_0',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+    });
+    ledger.markBeginSendPermitted({ taskId: 't_deadlock', leaseGeneration: 1, messageSeq: 0 });
+    ledger.markPromptSent({ taskId: 't_deadlock', leaseGeneration: 1, messageSeq: 0, chatUrl: 'https://gemini.google.com/app/deadlock1' });
+    engine.activeLeases.set('t_deadlock', { taskId: 't_deadlock', slotId: 'gemini-1', leaseGeneration: 1, messageSeq: 0, state: 'prompt_sent' });
+
+    const dlRes = await Promise.race([
+      engine.enqueueTaskWork('t_deadlock', () =>
+        engine.handlePlatformTaskLimitRejection({
+          taskId: 't_deadlock',
+          slotId: 'gemini-1',
+          leaseGeneration: 1,
+          messageSeq: 0,
+          chatUrl: 'https://gemini.google.com/app/deadlock1',
+        }),
+      ),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('SELF_DEADLOCK_TIMEOUT')), 1500)),
+    ]);
+    assert.equal(dlRes.status, 'platform_task_limit_failed');
+    await Promise.allSettled(Array.from(engine.inFlightWork));
+    await engine.stop();
+
+    // 2. A-P0-2：Target.closeTarget 失败且 browser.close() 会污染 page.isClosed() 时，releasePage 严守 !closeConfirmed 不谎报 true、不删 activePages
+    const adapter = new PlaywrightPageAdapter();
+    let pollutedIsClosed = false;
+    let browserCloseCalled = 0;
+    const unclosablePage = {
+      __superswarmTargetId: 'tgt_stubborn',
+      isClosed: () => pollutedIsClosed,
+      context: () => ({ pages: () => [unclosablePage, {}] }),
+      close: async () => {
+        throw new Error('frozen page');
+      },
+    };
+    const pollutingBrowser = {
+      newBrowserCDPSession: async () => ({
+        send: async () => ({ success: false }),
+        detach: async () => {},
+      }),
+      close: async () => {
+        browserCloseCalled += 1;
+        pollutedIsClosed = true; // 模拟真实 Playwright browserClosed() 污染 page.isClosed()
+      },
+    };
+    const driverUnconfirmed = new GeminiDriver({
+      config: cfg,
+      chromePool,
+      eventLogger,
+      pageAdapter: adapter,
+    });
+    driverUnconfirmed.activePages.set('t_stubborn', {
+      slotId: 'gemini-1',
+      page: unclosablePage,
+      browser: pollutingBrowser,
+      watcherTimer: null,
+      clickedApprovalKeys: new Map(),
+    });
+    const relOk = await driverUnconfirmed.releasePage('t_stubborn');
+    assert.equal(relOk, false, '关页未证实成功时 releasePage 绝不可谎报 true');
+    assert.equal(driverUnconfirmed.hasActivePage('t_stubborn'), true, '未证实关页必须保留在 activePages 等待重试');
+    assert.equal(browserCloseCalled, 0, 'keepBrowserOnUnconfirmed=true 时不得提前断开 browser.close() 污染 isClosed 句柄');
+
+    // 3. A-P0-3：watcher 死页自愈必须先同步摘除与 markSlotIdle，再 await browser.close()，绝不误释慢断连期间同任务的新 follow_up 槽位锁
+    const driverRace = new GeminiDriver({
+      config: { ...cfg, approvalWatcherIntervalMs: 250 },
+      chromePool,
+      eventLogger,
+      pageAdapter: {
+        async dismissTaskOnboardingAndApproveTools() {
+          return [];
+        },
+      },
+    });
+    let isDead = false;
+    let resolveSlowClose;
+    const slowBrowserClose = new Promise((r) => {
+      resolveSlowClose = r;
+    });
+    let externallyClosedCallbackFired = false;
+    driverRace.setActivePageClosedExternallyObserver(({ taskId }) => {
+      if (taskId === 't_race') externallyClosedCallbackFired = true;
+    });
+    const oldEntry = {
+      slotId: 'gemini-1',
+      leaseGeneration: 1,
+      page: { isClosed: () => isDead },
+      browser: { close: () => slowBrowserClose },
+      watcherTimer: null,
+      watcherBusy: false,
+      clickedApprovalKeys: new Map(),
+    };
+    chromePool.getSlot('gemini-1').state = SLOT_STATES.READY;
+    chromePool.markSlotBusy('gemini-1', 't_race');
+    driverRace.activePages.set('t_race', oldEntry);
+    driverRace._startPageApprovalWatcher('t_race', oldEntry);
+
+    isDead = true;
+    await new Promise((r) => setTimeout(r, 320));
+    // 此时 slowBrowserClose 尚未 resolve，但 watcher 应已同步释槽完毕并通知引擎
+    assert.equal(driverRace.hasActivePage('t_race'), false);
+    assert.equal(externallyClosedCallbackFired, true);
+    assert.equal(chromePool.getSlot('gemini-1')?.state, SLOT_STATES.READY);
+    // 模拟在 slowBrowserClose 挂起期间，同任务拉到 follow_up 重新锁槽 BUSY
+    chromePool.markSlotBusy('gemini-1', 't_race');
+    resolveSlowClose();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(chromePool.getSlot('gemini-1')?.state, SLOT_STATES.BUSY, '旧 watcher browser.close 结束后绝不可误释新 follow_up 槽位锁');
+
+    // 4. A-P1-3：beforeReapSlot 期间 Chrome handle 换新实例时绝不误杀新 Chrome
+    const poolHandleCheck = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    const s1 = poolHandleCheck.getSlot('gemini-1');
+    let oldKilled = 0;
+    let newKilled = 0;
+    const oldHandle = { pid: 1001, isAlive: () => true, killTree: async () => { oldKilled += 1; } };
+    const newHandle = { pid: 1002, isAlive: () => true, killTree: async () => { newKilled += 1; } };
+    s1.browserRunning = true;
+    s1.ownedProcess = true;
+    s1.startedAt = Date.now() - 24 * 3600 * 1000;
+    s1.lastActiveAt = Date.now() - 120 * 1000;
+    s1.handle = oldHandle;
+    const reaped = await poolHandleCheck.reapIdleBrowsers(Date.now(), {
+      beforeReapSlot: async () => {
+        s1.handle = newHandle; // 模拟采样期间旧实例退出并重建了新实例
+      },
+    });
+    assert.deepEqual(reaped, [], 'handle 身份已变更时必须放弃轮换');
+    assert.equal(oldKilled, 0);
+    assert.equal(newKilled, 0, '绝不可误杀刚拉起的新 Chrome 实例');
+
+    // 5. A-P1-4：账本非法/空时间戳终态条目必须被裁剪且 load() 绝不隐式覆写磁盘
+    const diskLedgerPath = path.join(tmpRoot, 'readonly-load-ledger.json');
+    const diskPayload = JSON.stringify({
+      schema_version: 1,
+      updated_at: '2026-01-01T00:00:00.000Z',
+      entries: {
+        bad_ts_terminal: { task_id: 'bad_ts_terminal', status: 'completed', updated_at: '' },
+        bad_str_terminal: { task_id: 'bad_str_terminal', status: 'failed', updated_at: 'not-a-date' },
+        valid_inflight: { task_id: 'valid_inflight', status: 'prompt_sent_unconfirmed', updated_at: '' },
+      },
+      slot_quotas: {},
+    });
+    fs.writeFileSync(diskLedgerPath, diskPayload, 'utf8');
+    const beforeRaw = fs.readFileSync(diskLedgerPath, 'utf8');
+    const roLedger = new RunnerLedger({ ledgerPath: diskLedgerPath, terminalRetentionMs: 1000, pruneIntervalMs: 0 });
+    roLedger.load();
+    assert.equal(roLedger.getTask('bad_ts_terminal'), null, '空时间戳终态条目应被裁剪，绝不永久逃逸 TTL');
+    assert.equal(roLedger.getTask('bad_str_terminal'), null, '非法日期字符串终态条目应被裁剪');
+    assert.ok(roLedger.getTask('valid_inflight'), '非终态条目绝不裁剪');
+    assert.equal(fs.readFileSync(diskLedgerPath, 'utf8'), beforeRaw, '只读 load() 绝不产生隐藏写盘副作用');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.8 审查B必红回归：防短一元protobuf伪造render_lag、8条真限流绕过封死、思考头边界三反例与错误短句中英对齐', async () => {
+  // 1. B-P0-1：1.2KB 短 application/json+protobuf POST 绝不可压死 58KB 长流造假 render_lag_ms=19700ms
+  const pickedKeepAlive = selectFallbackStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 12000,
+    tDomEndAbsNodeMs: 32000,
+    completedFallbacks: [
+      { tReqNodeMs: 11500, tNetEndNodeMs: 12300, dataChunks: 1, totalBytes: 1200, httpStatus: 200, mimeType: 'application/json+protobuf' },
+    ],
+    inflightFallbacks: [
+      { tReqNodeMs: 50, tNetEndNodeMs: null, tNetLastDataNodeMs: 31800, dataChunks: 45, totalBytes: 58000, httpStatus: 200, mimeType: 'application/json' },
+    ],
+  });
+  assert.equal(pickedKeepAlive?.totalBytes, 58000, '绝不能把 1.2KB 短一元 RPC 错选为流式锚点压死 58KB 在途长流');
+  assert.equal(isFallbackStreamCandidateUrl('https://appsgrowthpromo-pa.clients6.google.com/v1/promo'), false);
+  assert.equal(isFallbackStreamCandidateUrl('https://jnn-pa.googleapis.com/v1/generate'), false);
+  assert.equal(isMatchingStreamUrl('https://evil.example.com/v1/models/gemini:streamGenerateContent'), false, '非 Google 域绝不可命中主匹配');
+
+  // 2. B-P0-2：8 条真实限流/报错叠加促销引导复合文案全部必红返回 false
+  const bypassCases = [
+    "You've reached your Gemini 2.5 Pro usage limit. Upgrade to enjoy higher usage limits.",
+    'Limit reached. Enjoy higher usage limits for a limited time.',
+    "You've hit your usage limit. Upgrade to enjoy higher usage limits.",
+    '您的 Carbon 使用限制已满，升级可限时畅享更高用量限额',
+    '您已用完 Carbon 免费次数，立即升级以畅享更高用量',
+    '当前正在运行的任务过多（上限：15 个）。限时免费升级以获取更多并发额度',
+    '您达到 Gemini 4 Carbon 深度思考模式的使用上限，限时畅享更高用量限额',
+    'Network error occurred. Enjoy higher usage limits for a limited time.',
+    'Session expired. Enjoy higher usage limits for a limited time.',
+    '服务暂时不可用，限时畅享更高用量限额',
+  ];
+  for (const txt of bypassCases) {
+    assert.equal(isBenignPromoNoticeText(txt), false, `真限流/错误复合文案绝不可被白名单误放行：${txt}`);
+  }
+  assert.equal(classifyPromoBanner({ text: '限时畅享更高用量限额', buttonLabels: ['了解详情', '关闭提示'] }).shouldDismiss, true);
+  assert.equal(classifyPromoBanner({ text: 'Enjoy higher usage limits for a limited time', buttonLabels: ['Upgrade', 'Close message'] }).shouldDismiss, true);
+
+  // 3. B-P1-1：8 条真实限流/报错短句全拦 + 中英文「稍后再试」归类统一
+  const mustBeRateLimited = [
+    '您已达到此模型的使用限制。',
+    '你已达到 Carbon 的使用限制，将在明天上午 10:00 重置。',
+    '您已超出配额。',
+    '请求过多，请稍候再试。',
+    "You've reached your Carbon limit until 10:00 AM.",
+    "You've reached your daily limit for this model.",
+  ];
+  for (const s of mustBeRateLimited) {
+    assert.equal(classifySpeedAnswerErrorOrRateLimit(s, { runNonce: 'abc999' })?.reason, SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED, `应判 rate_limited：${s}`);
+  }
+  const mustBeNetworkErr = [
+    "Gemini couldn't generate a response.",
+    'An unknown error occurred.',
+    'Something went wrong. Please try again later.',
+    '出了点问题，请稍后再试。',
+  ];
+  for (const s of mustBeNetworkErr) {
+    assert.equal(classifySpeedAnswerErrorOrRateLimit(s, { runNonce: 'abc999' })?.reason, SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR, `应统一判 network_error：${s}`);
+  }
+
+  // 4. B-P0-3 & B-P1-2：真实执行 installInPageStreamProbeScript 覆盖 4 大 DOM 边界反例 + 真限流 alert 必红
+  const makeDom = (tag, attrs = {}, textVal = '', childNodes = []) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      parentElement: null,
+      classList: { contains: () => false },
+      hasAttribute: (k) => Object.prototype.hasOwnProperty.call(el.attrs, k),
+      getAttribute: (k) => (Object.prototype.hasOwnProperty.call(el.attrs, k) ? el.attrs[k] : null),
+      getBoundingClientRect: () => ({ width: el.attrs.hidden !== undefined ? 0 : 200, height: el.attrs.hidden !== undefined ? 0 : 24 }),
+      matches: (sel) => {
+        if (sel.includes('progressbar')) return el.attrs.role === 'progressbar';
+        if (sel.includes('confirmation-action-card')) return el.attrs['data-test-id'] === 'confirmation-action-card';
+        return false;
+      },
+      closest: (sel) => {
+        let cur = el;
+        while (cur) {
+          if (sel.includes('pre') && cur.tagName === 'PRE') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      cloneNode: () => makeDom(tag, attrs, textVal, el.children.map((c) => c.cloneNode(true))),
+      remove: () => {
+        if (el.parentElement) el.parentElement.children = el.parentElement.children.filter((c) => c !== el);
+      },
+      querySelector: (sel) => el.querySelectorAll(sel)[0] || null,
+      querySelectorAll: (sel) => {
+        const res = [];
+        const parts = sel.split(',').map((s) => s.trim());
+        const check = (node, depth) => {
+          for (const p of parts) {
+            if (p.startsWith(':scope > button[aria-expanded]') && depth === 1 && node.tagName === 'BUTTON' && node.hasAttribute('aria-expanded')) return true;
+            if (p.startsWith(':scope > div > button[aria-expanded]') && depth === 2 && node.tagName === 'BUTTON' && node.hasAttribute('aria-expanded')) return true;
+            if (p.startsWith(':scope > div > div > button[aria-expanded]') && depth === 3 && node.tagName === 'BUTTON' && node.hasAttribute('aria-expanded')) return true;
+            if (p === 'button[aria-expanded]' && node.tagName === 'BUTTON' && node.hasAttribute('aria-expanded')) return true;
+            if (p === 'p' && node.tagName === 'P') return true;
+            if (p === '[role="toolbar"]' && node.attrs.role === 'toolbar') return true;
+            if (p === '[aria-label="Copy" i]' && /^copy$/i.test(node.attrs['aria-label'] || '')) return true;
+            if (p === '[role="alert"]' && node.attrs.role === 'alert') return true;
+          }
+          return false;
+        };
+        const dfs = (cur, d) => {
+          for (const c of cur.children) {
+            if (check(c, d)) res.push(c);
+            dfs(c, d + 1);
+          }
+        };
+        dfs(el, 1);
+        return res;
+      },
+      get textContent() {
+        return textVal + el.children.map((c) => c.textContent).join('');
+      },
+      get firstChild() {
+        if (textVal) return { nodeType: 3, nodeValue: textVal, nextSibling: el.children[0] || null };
+        return el.children[0] || null;
+      },
+    };
+    const appendChild = (c) => {
+      c.parentElement = el;
+      el.children.push(c);
+      for (let i = 0; i < el.children.length; i += 1) el.children[i].nextSibling = el.children[i + 1] || null;
+      return c;
+    };
+    el.appendChild = appendChild;
+    for (const c of childNodes) appendChild(c);
+    return el;
+  };
+
+  const savedW = globalThis.window;
+  const savedD = globalThis.document;
+  const savedM = globalThis.MutationObserver;
+  try {
+    globalThis.window = {
+      getComputedStyle: (node) => ({ display: node?.hasAttribute?.('hidden') ? 'none' : 'block', visibility: 'visible', opacity: '1' }),
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    globalThis.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+
+    // 反例 A + B：[avatarDiv, thoughtBlock(含 600 字 [hidden] 折叠思考正文)] 位于末尾 idx=1 时仍 0 泄漏 + 真限流 alert 必红
+    const avatarDiv = makeDom('div', {}, '');
+    const hiddenThoughtBody = makeDom('div', { hidden: '' }, '内部折叠思考推理过程'.repeat(60));
+    const thoughtTail = makeDom('div', {}, '', [
+      makeDom('button', { 'aria-expanded': 'false' }, '分析微通道两相压降控制'),
+      makeDom('span', {}, '分析微通道两相压降控制'),
+      hiddenThoughtBody,
+    ]);
+    const respAB = makeDom('section', { 'data-test-id': 'model-response' }, '', [avatarDiv, thoughtTail]);
+    const realLimitAlert = makeDom('div', { role: 'alert' }, '您已达到当前使用上限，请稍后再试');
+    globalThis.document = {
+      body: makeDom('body', {}, '', [realLimitAlert, respAB]),
+      querySelectorAll: (sel) => {
+        if (sel === '[data-test-id="model-response"]') return [respAB];
+        if (sel.includes('[role="alert"]')) return [realLimitAlert];
+        return [];
+      },
+    };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 20,
+      runNonce: 'feedface1234',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const stAB = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    assert.equal(stAB.lastAnswerLen, 0, '[avatarDiv, thoughtBlock] 含 600 字隐藏思考正文绝不可漏入正文');
+    assert.equal(stAB.rateLimited, true, '真限流 [role="alert"] 必须真实触发 rateLimited=true');
+    globalThis.window.__superswarmSpeedProbe.destroy();
+
+    // 反例 C：单层 response-wrapper 包裹 [div.thought(Show thinking), div.prose(p + pre>Copy)]，绝不整块误吞且代码块 Copy 不误触发 hasToolbar
+    const thoughtInner = makeDom('div', {}, '', [makeDom('button', { 'aria-expanded': 'false' }, 'Show thinking')]);
+    const codeCopyBtn = makeDom('button', { 'aria-label': 'Copy' }, 'Copy');
+    const codePre = makeDom('pre', {}, '', [codeCopyBtn]);
+    const proseInner = makeDom('div', {}, '', [makeDom('p', {}, 'RUN_NONCE=feedface1234 这是合法正文输出'), codePre]);
+    const wrapper = makeDom('div', {}, '', [thoughtInner, proseInner]);
+    const respC = makeDom('section', { 'data-test-id': 'model-response' }, '', [wrapper]);
+    globalThis.document = {
+      body: makeDom('body', {}, '', [respC]),
+      querySelectorAll: (sel) => (sel === '[data-test-id="model-response"]' ? [respC] : []),
+    };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 20,
+      runNonce: 'feedface1234',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const stC = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.ok(stC.finalAnswerText.includes('RUN_NONCE=feedface1234'), '单层 wrapper 内的合法正文绝不可被整块吞成 0 字');
+    assert.equal(stC.hasToolbar, false, '代码块 <pre> 内部的 Copy 按钮绝不可提前锁死 hasToolbar=true');
+  } finally {
+    try { globalThis.window?.__superswarmSpeedProbe?.destroy?.(); } catch {}
+    globalThis.window = savedW;
+    globalThis.document = savedD;
+    globalThis.MutationObserver = savedM;
   }
 });

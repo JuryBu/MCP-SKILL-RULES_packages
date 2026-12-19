@@ -488,6 +488,42 @@ export function loadConfig(overrides = {}) {
     maxBrowserPages,
     keepWarmSlots,
     idleBrowserCloseSec: Number(overrides.idleBrowserCloseSec ?? runnerSection.idle_browser_close_sec ?? DEFAULTS.IDLE_BROWSER_CLOSE_SEC),
+    keepWarmRotateIntervalSec: Number(
+      overrides.keepWarmRotateIntervalSec ??
+        process.env.SUPERSWARM_KEEP_WARM_ROTATE_INTERVAL_SEC ??
+        runnerSection.keep_warm_rotate_interval_sec ??
+        DEFAULTS.KEEP_WARM_ROTATE_INTERVAL_SEC,
+    ),
+    keepWarmRotateMinIdleSec: Number(
+      overrides.keepWarmRotateMinIdleSec ??
+        runnerSection.keep_warm_rotate_min_idle_sec ??
+        DEFAULTS.KEEP_WARM_ROTATE_MIN_IDLE_SEC,
+    ),
+    keepWarmRotateLowRamMb: Number(
+      overrides.keepWarmRotateLowRamMb ??
+        runnerSection.keep_warm_rotate_low_ram_mb ??
+        DEFAULTS.KEEP_WARM_ROTATE_LOW_RAM_MB,
+    ),
+    keepWarmRotateLowRamMinUptimeSec: Number(
+      overrides.keepWarmRotateLowRamMinUptimeSec ??
+        runnerSection.keep_warm_rotate_low_ram_min_uptime_sec ??
+        DEFAULTS.KEEP_WARM_ROTATE_LOW_RAM_MIN_UPTIME_SEC,
+    ),
+    ledgerTerminalRetentionMs: Number(
+      overrides.ledgerTerminalRetentionMs ??
+        runnerSection.ledger_terminal_retention_ms ??
+        DEFAULTS.LEDGER_TERMINAL_RETENTION_MS,
+    ),
+    ledgerMaxTerminalEntries: Number(
+      overrides.ledgerMaxTerminalEntries ??
+        runnerSection.ledger_max_terminal_entries ??
+        DEFAULTS.LEDGER_MAX_TERMINAL_ENTRIES,
+    ),
+    ledgerPruneIntervalMs: Number(
+      overrides.ledgerPruneIntervalMs ??
+        runnerSection.ledger_prune_interval_ms ??
+        DEFAULTS.LEDGER_PRUNE_INTERVAL_MS,
+    ),
     quotaProbeIntervalSec: (() => {
       const raw = Number(
         overrides.quotaProbeIntervalSec ??

@@ -98,6 +98,7 @@ export class ChromePool {
     this.fetchImpl = fetchImpl;
     this.slots = new Map();
     this._launching = new Map();
+    this._closing = new Map();
 
     const configuredSlots = Array.isArray(config.slots) ? config.slots : [];
     for (const slot of configuredSlots) {
@@ -111,6 +112,7 @@ export class ChromePool {
         state: slot.initialState || SLOT_STATES.READY,
         activeTaskId: null,
         lastActiveAt: 0,
+        startedAt: 0,
         handle: null,
         ownedProcess: false,
         browserRunning: false,
@@ -256,6 +258,11 @@ export class ChromePool {
   async ensureSlotBrowser(slotId, { forManualLogin = false, startUrl = null, detached = false } = {}) {
     const slot = this._requireSlot(slotId);
 
+    // 若该槽正在执行 killTree 关停/轮换，先等彻底退净再探活或拉起，杜绝复用垂死 CDP 或撞 Profile 锁
+    if (this._closing.has(slotId)) {
+      await this._closing.get(slotId).catch(() => {});
+    }
+
     if (this._launching.has(slotId)) {
       return this._launching.get(slotId);
     }
@@ -288,7 +295,11 @@ export class ChromePool {
     const existing = await this.probeCdpVersion(slot.cdpPort);
     if (existing && typeof existing.webSocketDebuggerUrl === 'string' && existing.webSocketDebuggerUrl.trim()) {
       slot.browserRunning = true;
-      slot.lastActiveAt = Date.now();
+      const now = Date.now();
+      slot.lastActiveAt = now;
+      if (!slot.startedAt) {
+        slot.startedAt = now;
+      }
       if (forManualLogin) {
         slot.manualLoginActive = true;
         if (startUrl) {
@@ -331,7 +342,9 @@ export class ChromePool {
       slot.ownedProcess = false;
       slot.browserRunning = true;
       slot.manualLoginActive = Boolean(forManualLogin);
-      slot.lastActiveAt = Date.now();
+      const now = Date.now();
+      slot.lastActiveAt = now;
+      slot.startedAt = now;
       const wsEndpoint = await this.waitForCdp(slot.cdpPort, 20000, {
         getSpawnError: () => detachedSpawnError,
         isAlive: () => !detachedSpawnError,
@@ -364,7 +377,9 @@ export class ChromePool {
     if (forManualLogin) {
       slot.manualLoginActive = true;
     }
-    slot.lastActiveAt = Date.now();
+    const launchedAt = Date.now();
+    slot.lastActiveAt = launchedAt;
+    slot.startedAt = launchedAt;
 
     if (handle?.child && typeof handle.child.once === 'function') {
       handle.child.once('exit', () => {
@@ -373,6 +388,7 @@ export class ChromePool {
           slot.ownedProcess = false;
           slot.browserRunning = false;
           slot.manualLoginActive = false;
+          slot.startedAt = 0;
         }
       });
     }
@@ -404,6 +420,7 @@ export class ChromePool {
         slot.ownedProcess = false;
         slot.browserRunning = false;
         slot.manualLoginActive = false;
+        slot.startedAt = 0;
       }
       throw err;
     }
@@ -586,28 +603,66 @@ export class ChromePool {
     ) {
       return false;
     }
+    if (this._closing.has(slot.slotId)) {
+      await this._closing.get(slot.slotId).catch(() => {});
+      return false;
+    }
     const handle = slot.handle;
     slot.handle = null;
     slot.ownedProcess = false;
     slot.browserRunning = false;
-    try {
-      if (typeof handle.killTree === 'function') {
-        await handle.killTree();
+    slot.startedAt = 0;
+    const closePromise = (async () => {
+      try {
+        if (typeof handle.killTree === 'function') {
+          await handle.killTree();
+        }
+      } catch {
+        // 忽略已退出进程异常
       }
-    } catch {
-      // 忽略已退出进程异常
+    })();
+    this._closing.set(slot.slotId, closePromise);
+    try {
+      await closePromise;
+    } finally {
+      if (this._closing.get(slot.slotId) === closePromise) {
+        this._closing.delete(slot.slotId);
+      }
     }
     return true;
   }
 
   /**
-   * 回收闲置超时且非保活的托管 Chrome 进程，绝不误杀正在启动、人工补登、只读复查或受上层调度锁保护的窗口。
-   * 支持可选 beforeReapSlot(slotId) 与 isSlotProtected(slotId) 回调。
+   * 回收闲置超时的非保活托管 Chrome，并对完全空闲无页无探针的保活 Chrome 执行定期（默认 18h）或高内存压力安全轮换，
+   * 彻底防止常驻 Chrome 长期运行累积 Windows PagedPool / 句柄，且绝不误杀正在启动、人工补登、只读复查或受上层调度锁保护的窗口。
+   * 支持可选 beforeReapSlot(slotId)、isSlotProtected(slotId) 与 availRamMb（用于高内存压力提前轮换）。
    */
-  async reapIdleBrowsers(nowMs = Date.now(), { beforeReapSlot = null, isSlotProtected = null } = {}) {
+  async reapIdleBrowsers(nowMs = Date.now(), { beforeReapSlot = null, isSlotProtected = null, availRamMb = null } = {}) {
     this._refreshCooldowns(nowMs);
     const idleSec = Number(this.config.idleBrowserCloseSec ?? DEFAULTS.IDLE_BROWSER_CLOSE_SEC);
-    const thresholdMs = Math.max(0, idleSec * 1000);
+    const thresholdMs = Math.max(0, (Number.isFinite(idleSec) ? idleSec : DEFAULTS.IDLE_BROWSER_CLOSE_SEC) * 1000);
+    const rawRotateIntervalSec = this.config.keepWarmRotateIntervalSec ?? DEFAULTS.KEEP_WARM_ROTATE_INTERVAL_SEC;
+    const keepWarmRotateIntervalMs = Number.isFinite(Number(rawRotateIntervalSec)) && Number(rawRotateIntervalSec) > 0
+      ? Number(rawRotateIntervalSec) * 1000
+      : 0;
+    const rawMinIdleSec = Number(this.config.keepWarmRotateMinIdleSec ?? DEFAULTS.KEEP_WARM_ROTATE_MIN_IDLE_SEC);
+    const keepWarmMinIdleMs = Math.max(
+      0,
+      (Number.isFinite(rawMinIdleSec) ? rawMinIdleSec : DEFAULTS.KEEP_WARM_ROTATE_MIN_IDLE_SEC) * 1000,
+    );
+    const rawLowRamMb = Number(this.config.keepWarmRotateLowRamMb ?? DEFAULTS.KEEP_WARM_ROTATE_LOW_RAM_MB);
+    const keepWarmLowRamMb = Number.isFinite(rawLowRamMb) ? rawLowRamMb : DEFAULTS.KEEP_WARM_ROTATE_LOW_RAM_MB;
+    const rawLowRamUptimeSec = Number(
+      this.config.keepWarmRotateLowRamMinUptimeSec ?? DEFAULTS.KEEP_WARM_ROTATE_LOW_RAM_MIN_UPTIME_SEC,
+    );
+    const keepWarmLowRamMinUptimeMs = Math.max(
+      0,
+      (Number.isFinite(rawLowRamUptimeSec) ? rawLowRamUptimeSec : DEFAULTS.KEEP_WARM_ROTATE_LOW_RAM_MIN_UPTIME_SEC) * 1000,
+    );
+    const numericAvailRamMb = availRamMb !== null && availRamMb !== undefined && Number.isFinite(Number(availRamMb))
+      ? Number(availRamMb)
+      : null;
+
     const closedSlotIds = [];
     const checkProtected = (sid) => {
       try {
@@ -622,27 +677,53 @@ export class ChromePool {
         !slot.ownedProcess ||
         !slot.handle ||
         slot.activeTaskId ||
-        slot.keepWarm ||
         slot.manualLoginActive ||
         slot.readonlyRefCount > 0 ||
         this._launching.has(slot.slotId) ||
+        this._closing.has(slot.slotId) ||
         checkProtected(slot.slotId)
       ) {
         continue;
       }
       const idleDuration = nowMs - slot.lastActiveAt;
-      if (idleDuration < thresholdMs) {
+      let rotateReason = null;
+      let uptimeMs = 0;
+
+      if (slot.keepWarm) {
+        if (idleDuration < keepWarmMinIdleMs) {
+          continue;
+        }
+        const effectiveStartedAt = slot.startedAt > 0 ? slot.startedAt : slot.lastActiveAt;
+        uptimeMs = effectiveStartedAt > 0 ? Math.max(0, nowMs - effectiveStartedAt) : 0;
+        if (keepWarmRotateIntervalMs > 0 && uptimeMs >= keepWarmRotateIntervalMs) {
+          rotateReason = 'scheduled_uptime';
+        } else if (
+          numericAvailRamMb !== null &&
+          keepWarmLowRamMb > 0 &&
+          numericAvailRamMb < keepWarmLowRamMb &&
+          uptimeMs >= keepWarmLowRamMinUptimeMs
+        ) {
+          rotateReason = 'low_ram';
+        } else {
+          continue;
+        }
+      } else if (idleDuration < thresholdMs) {
         continue;
       }
 
+      const originalHandle = slot.handle;
       if (typeof beforeReapSlot === 'function') {
         await beforeReapSlot(slot.slotId).catch(() => {});
-        // 若回调期间该槽接了新单、开始测速或被占，放弃本次回收
+        // 若回调期间该槽接了新单、开始测速、被占，或进程已退出/重建为新实例，放弃本次回收/轮换
         if (
+          !slot.ownedProcess ||
+          !slot.handle ||
+          slot.handle !== originalHandle ||
           slot.activeTaskId ||
           slot.manualLoginActive ||
           slot.readonlyRefCount > 0 ||
           this._launching.has(slot.slotId) ||
+          this._closing.has(slot.slotId) ||
           checkProtected(slot.slotId)
         ) {
           continue;
@@ -653,21 +734,43 @@ export class ChromePool {
       slot.handle = null;
       slot.ownedProcess = false;
       slot.browserRunning = false;
+      slot.startedAt = 0;
 
-      try {
-        if (typeof handle.killTree === 'function') {
-          await handle.killTree();
+      const closePromise = (async () => {
+        try {
+          if (typeof handle.killTree === 'function') {
+            await handle.killTree();
+          }
+        } catch {
+          // 进程可能已提前退出，继续完成其余槽位回收
         }
-      } catch {
-        // 进程可能已提前退出，继续完成其余槽位回收
+      })();
+      this._closing.set(slot.slotId, closePromise);
+      try {
+        await closePromise;
+      } finally {
+        if (this._closing.get(slot.slotId) === closePromise) {
+          this._closing.delete(slot.slotId);
+        }
       }
 
       closedSlotIds.push(slot.slotId);
-      this._emitEvent('idle_browser_reaped', {
-        slot_id: slot.slotId,
-        cdp_port: slot.cdpPort,
-        idle_ms: idleDuration,
-      });
+      if (slot.keepWarm) {
+        this._emitEvent('keep_warm_browser_rotated', {
+          slot_id: slot.slotId,
+          cdp_port: slot.cdpPort,
+          reason: rotateReason,
+          uptime_ms: uptimeMs,
+          idle_ms: idleDuration,
+          avail_ram_mb: numericAvailRamMb,
+        });
+      } else {
+        this._emitEvent('idle_browser_reaped', {
+          slot_id: slot.slotId,
+          cdp_port: slot.cdpPort,
+          idle_ms: idleDuration,
+        });
+      }
     }
 
     return closedSlotIds;
@@ -730,6 +833,7 @@ export class ChromePool {
         slot.handle = null;
         slot.ownedProcess = false;
         slot.browserRunning = false;
+        slot.startedAt = 0;
         try {
           if (typeof handle.killTree === 'function') {
             await handle.killTree();
@@ -740,6 +844,7 @@ export class ChromePool {
         }
       } else {
         slot.browserRunning = false;
+        slot.startedAt = 0;
       }
     }
     this._emitEvent('browser_pool_shutdown', {
