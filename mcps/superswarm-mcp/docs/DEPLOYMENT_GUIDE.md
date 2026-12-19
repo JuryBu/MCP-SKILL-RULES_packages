@@ -289,14 +289,16 @@ python mcps/superswarm-mcp/scripts/generate_client_snippet.py --probe
      "hard_cap": 1
    }
    ```
-2. 签发一次性 OAuth 审批密码（短时有效，用完即废）：
+2. 签发一次性 OAuth 审批密码（V2.2.6 起默认有效 **30 分钟 / `1800` 秒**，支持可选整数 `ttl_seconds` 自定义 `60..=3600` 秒，用完即废）：
    ```json
-   // 调用本地 MCP 工具 pool_manage
+   // 调用本地 MCP 工具 pool_manage（省略 ttl_seconds 默认 1800 秒）
    {
      "action": "issue_oauth_otp",
-     "principal_id": "dot_1"
+     "principal_id": "dot_1",
+     "ttl_seconds": 1800
    }
    ```
+   > 注意区分两套计时：**OTP 有效期**（默认 30 分钟，最长 60 分钟）与**浏览器授权审批页面会话**（固定独立计时 **10 分钟**）。如果页面停留超时报错，只需回到插件管理页重新发起绑定打开新的审批页，即可继续使用同一枚仍在有效期内、尚未消费的原 OTP，无需重签。
 
 ### 8.2 在 ChatGPT 网页端绑定插件并核对「12 工具 + 2 事件」
 
@@ -453,7 +455,7 @@ npm run self-check
    node ./src/cli.mjs login-slot gemini-1
    ```
 2. 在弹出的浏览器窗口中登录对应的 Google 账号并打开 `https://gemini.google.com`；
-3. 在总控端签发该槽位的 OAuth OTP：
+3. 在总控端签发该槽位的 OAuth OTP（默认有效 30 分钟，可按需传 `ttl_seconds: 60..=3600`；审批页会话仍独立计时 10 分钟，页超时重开授权页即可复用未过期原码）：
    ```json
    // 调用本地 MCP 工具 pool_manage
    { "action": "issue_oauth_otp", "principal_id": "gemini-1" }
@@ -566,16 +568,16 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 
 控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可。本机控制面另提供仅限手动触发的零污染取样接口（`POST /api/sample/trigger`、`GET /api/samples`、`GET /api/calibration`，绝不开启自动定时采样，且与业务用量账本完全隔离；V2.2.1-C 起支持优先挑全空槽、无全空槽时按剩余并发名额新开独立线程带载测速，同时保持跨渠道全机单路测速互斥；有剩余名额时仍以业务优先：Gemini 有排队、占页、可用内存不足 4608 MiB，或同账号任务需要重开网页、临近到期时，仍会暂缓测速；带载样本按 `concurrent_tasks` 独立标注并发数且绝不覆盖空载基线，03 栏在仅含带载样本时诚实标示暂不缩放）；公网入口访问 `/ui/` 与 `/api/sample/*` 均永远返回 `404`。
 
-### 11.2 日常 6 工具核心要点速查（V2.2.5）
+### 11.2 日常 6 工具核心要点速查（V2.2.6）
 
-| 工具 | 核心用法与 V2.1 ～ V2.2.5 新特性 |
+| 工具 | 核心用法与 V2.1 ～ V2.2.6 新特性 |
 |---|---|
 | `pool_status` | 派前查软/硬空位、各账号 `weight`/`priority`（`include_slots=true`）、三态计数（采样占位与业务在途任务计数解耦）、按模型细分合法档位的 `providers.dot.model_efforts`、按模式细分的 `providers.gemini_web.mode_efforts`（`chat: ["low","medium","high"]`, `task: []`；规范型号 `carbon`/`helium`/`neon`）、执行器内存、`capabilities` 与 `admit_reason`、Gemini 用量采样 |
-| `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)` 与 **`read_globs` / `write_globs` 读写权限分离**（兼容 `allowed_globs`）；按平台与模式本地秒拒不兼容思考档位（如 `gpt-6.2-astra`/`gpt-6.2-sol` 拒 `persistent`；`gemini_web` 主力 `task` 模式无思考等级拒传 `effort`，仅 `chat` 支持 `low/medium/high` 且省略沿用网页并如实读回、不补 `low`；`gemini_web` 双向兼容 `carbon↔4_carbon`/`neon↔4_neon` 并统一规范化点号 `.`，`4_hydrogen` 明拒并引导改用 `helium`）；大工程推荐在本地传 **`lease_ttl_sec = 7200`**（远端领单/续租省略 `lease_seconds` 直接继承），写盘活跃滑窗保底续租扩至 5 分钟窗 / 30 分钟额度且显式心跳可重置；**V2.2.5 平滑加权分流**：在 `soft_cap` 保护与偏好之后按 `priority`（小值优先）→ 瞬时加权载荷 → 单调 Stride 游标分配多号（新入/改权/解冷自动对齐同组基线防暴灌），缺省等权轮转，且精准区分执行器能力不足与槽满；`dot` 滞留 `queued` 90 秒/240 秒自动有限补铃（最多 2 次），单槽连空 2 单自动 15 分钟可逆短冷却、收到无产物 `PLATFORM_TRANSIENT` 显式退单自动 240 秒微冷却导流至健康号；同账号同队列 Dot 活单仅在运行环境重置确失凭证时可重调 `claim_task` 安全换新证；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；新单撞执行器短时巡检（确认未发 `SLOT_NOT_AVAILABLE`）自动有限重排（5s/15s，最多 2 次），单笔 `unknown_needs_reconcile` 锁槽时允许同槽合法初始 `queued` 新单自动重排至健康槽（原待核单保持不动，未知态严禁重投）；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
+| `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)` 与 **`read_globs` / `write_globs` 读写权限分离**（兼容 `allowed_globs`）；**V2.2.6 看图防呆**：Gemini 网页端看图须经 `attachments` 原生直传（单单建议 `<=10` 张），不吃 `workspace_read_image` 图像块，动态读工作区图片用 `dot`；受理 `gemini_web` 时若最终 `inbox_manifest`（含导入产物）超 10 件或零附件但生效读规则（`read_globs` 优先）显式匹配常见图片后缀，回执附不阻断、不改参的 `warnings` 软提示（远端 `workspace_read_image` 亦对 `gemini_web` 附运行时文字警示）；按平台与模式本地秒拒不兼容思考档位（如 `gpt-6.2-astra`/`gpt-6.2-sol` 拒 `persistent`；`gemini_web` 主力 `task` 模式无思考等级拒传 `effort`，仅 `chat` 支持 `low/medium/high` 且省略沿用网页并如实读回、不补 `low`；`gemini_web` 双向兼容 `carbon↔4_carbon`/`neon↔4_neon` 并统一规范化点号 `.`，`4_hydrogen` 明拒并引导改用 `helium`）；大工程推荐在本地传 **`lease_ttl_sec = 7200`**（远端领单/续租省略 `lease_seconds` 直接继承），写盘活跃滑窗保底续租扩至 5 分钟窗 / 30 分钟额度且显式心跳可重置；**V2.2.5 平滑加权分流**：在 `soft_cap` 保护与偏好之后按 `priority`（小值优先）→ 瞬时加权载荷 → 单调 Stride 游标分配多号（新入/改权/解冷自动对齐同组基线防暴灌），缺省等权轮转，且精准区分执行器能力不足与槽满；`dot` 滞留 `queued` 90 秒/240 秒自动有限补铃（最多 2 次），单槽连空 2 单自动 15 分钟可逆短冷却、收到无产物 `PLATFORM_TRANSIENT` 显式退单自动 240 秒微冷却导流至健康号；同账号同队列 Dot 活单仅在运行环境重置确失凭证时可重调 `claim_task` 安全换新证；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；新单撞执行器短时巡检（确认未发 `SLOT_NOT_AVAILABLE`）自动有限重排（5s/15s，最多 2 次），单笔 `unknown_needs_reconcile` 锁槽时允许同槽合法初始 `queued` 新单自动重排至健康槽（原待核单保持不动，未知态严禁重投）；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
 | `swarm_collect` | 支持无参 `{}` 或 `status_filter="active"\|"recent"` 找回活跃单（彻底隐藏采样单）；默认 13 列清晰 `compact`（含真实 `task_id`、清晰进度、阻塞同槽提示与匿名槽位 `slot_alias`；非 `TASK_FAILED` 如 `WORKER_REFUSED` 退单摘要优先展示退单说明、不被旧进度遮盖）；`cancelled` 态透出 `release_reason`；租约到期时如已有交卷成品，清晰区分带产物可取回与零产出失败；批量查多单支持局部容错（按项分列 `not_found_ids`/`not_found_indices`/`invalid_indices`/`duplicate_indices`）；派发失败时本地 `summary`/`tail`/`full` 保留旧码兼容并附白名单诊断（`stage`/`reason_code`/`send_state`，含 `SLOT_NOT_AVAILABLE`/`PLATFORM_TASK_LIMIT_REACHED`，仅许可前确证标 `not_sent`，许可后未决仍 `UNKNOWN_NEEDS_RECONCILE` + `send_state="unknown"` 禁重投，零透传原始详情）；远端 `release_task` 退单按安全白名单（`MODEL_NOT_SUPPORTED`/`MODEL_UNAVAILABLE`/`RUNTIME_MISMATCH`/`EFFORT_UNSUPPORTED`/`SUBAGENT_START_FAILED`/`AUTH_FAILED`/`LEASE_EXPIRED`/`PLATFORM_TRANSIENT`/`PARTIAL_DELIVERY`/`NEEDS_LOCAL_VERIFICATION`，后两者不自动重试不冷却；其余有已提交文件的普通退单提示文件可取回，空手仍提示原因不详，`WORKER_REFUSED` 透传原因码）输出固定中文提示，零自由文本回显；Gemini 早关页停笔忘交卷巡检命中 `finished_without_complete` 后核心按 `>=180s` 冷却最多自动下发 2 次轻量催交，遇未许可 `not_sent`（槽忙/拉单响应丢失预约到期/未建预约页重开）均自动 5 秒冷却待页空补催一次（共用总限 2 次），手动 `swarm_send` 走 `follow_up` 时刷新 `approval_state.manual_message_seq` 与 `nudge_status` 替换旧 `manual_review`；**校验分层（V2.2.3+）**：`summary`/`tail`/`full` 省略 `verify_checksums` 时严校全部 `outbox`（显式 `target_root: null` 与缺失统一视作 `outbox`）、可变 `workspace` 逐件标 `checksum_verified=false` + `checksum_status=changed\|missing\|unavailable` 且保留原 SHA 不阻断完好 `outbox` 读取，显式 `true` 两处全严校、`false` 不验、`compact` 默认不验 |
 | `swarm_send` | 原单追加指令或催交；Gemini 已领单支持 `delivery_mode="auto"`（活跃期走心跳 `pending_steers` 防打断，早关页且静默 `>300s` 自动重开页先做双闸门生成态检查）；V2.2.3 ～ V2.2.4 起所有网页 `follow_up` 及 `new_chat + mode==="chat"` 自动键入 `@` 精准点选 `Superswarm Mcp` 插入结构化实体（双兼容新版 Lexical 与旧版 Angular `@Super` 截断过滤/Quill 芯片，含换行正文走合成 `ClipboardEvent('paste')` 原子粘贴防 Island 截断），彻底打通 `chat` 模式 MCP 挂载与子代理唤醒脱落恢复，同时刷新停笔单的手动续催展示状态且不篡改真实活动时间；V2.2.5 解绑 `follow_up` 历史 `delivery_model` 限制 |
 | `swarm_release` | 取消运行单（显式 `cancel_running=true`）或在人工核实原任务后释放异常待核占坑（`force_reconcile=true`，`reason` 透出至 `swarm_collect`），主动取消默认静默不推打扰通知 |
-| `pool_manage` | 账号登记（含大小写判重及可选 `weight`/`priority`）、启停/冷却（`set_account_state`）、单号/批量改限与调权（`set_slot_caps` 支持 `principal_ids` 原子批改 `soft_cap`/`hard_cap`/`weight`/`priority`）、单号/同平台批量改模型白名单（`set_account_models`，原子拒绝跨平台混批与大小写重名）、签发 OAuth OTP、配对执行器、健康探测与用量导出 |
+| `pool_manage` | 账号登记（含大小写判重及可选 `weight`/`priority`）、启停/冷却（`set_account_state`）、单号/批量改限与调权（`set_slot_caps` 支持 `principal_ids` 原子批改 `soft_cap`/`hard_cap`/`weight`/`priority`）、单号/同平台批量改模型白名单（`set_account_models`，原子拒绝跨平台混批与大小写重名）、签发 OAuth OTP（V2.2.6 默认 `1800` 秒，支持可选 `ttl_seconds: 60..=3600`）、配对执行器、健康探测与用量导出 |
 
 ---
 
@@ -603,4 +605,6 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 | 执行器报 `avail_ram_below_threshold` 暂不接单 | 执行器机实时物理可用内存低于 `min_avail_ram_mb`（默认 `3584 MiB`） | 属主动内存熔断保护，云端在途任务不受影响；待内存回升自动恢复接单，或按机器实况调优配置 |
 | `dot` 上游退单报 `MODEL_NOT_SUPPORTED` 或需批量切换默认模型 | 上游调整 ChatGPT 账号可用子代理模型策略（例如暂不支持某个最新型号） | 先调用 `pool_manage(action="set_account_models", principal_ids=["dot_1",...], models=[...])` 同平台原子扩展或更新允许模型白名单，再在仓外私有 `config.toml` 的 `[dot_defaults]` 中调整默认 `model` 与 `effort` 并重启核心即可平滑切换，无需重建账号或重做 OAuth 绑定 |
 | 某槽闲置后偶发 `claim_task` 撞 `401 Unauthorized` | 上游云端连接器在短期 `access_token` 过期边界或并发刷新 `refresh_token` 时未能透明重试 | V2.2.5 起新签与刷新 `access_token` 有效期延长至 2 小时（`7200s`），并对 `<15s` 同客户端直接前代并发刷新提供防误撤短窗（返回 `400 invalid_grant` 但保留胜出 Grant）；可在 `$SUPERSWARM_DATA_ROOT\logs\core-stderr.log` 查看限流脱敏的 `superswarm_auth` 审计行（含 `time_ms`、`path`、`status`、`reason`，零凭据明文）排查是否因 Grant 吊销需重新绑定 |
+| Gemini 看图任务退单称看不到像素或 `workspace_read_image` 仅见元数据 | Google 网页端自定义 MCP 桥接会剥离 `ImageContent` 像素块，仅保留文本元数据 | 给 `gemini_web` 派看图/视觉盲审单请将图片放入 `swarm_spawn.attachments`（由执行器走网页原生 `+` 上传，单单建议 `<=10` 张），动态读取工作区图片请改派 `dot`；V2.2.6 起 `swarm_spawn` 软提示与 `workspace_read_image` 运行时警示均会自动防呆提醒 |
+| 绑定插件提交 OTP 时提示审批页过期或 `access_denied` | 浏览器 OAuth 审批页面会话固定独立计时 10 分钟（与 OTP 默认 30 分钟有效期分开计算） | 不要刷新报错页；回到插件管理页重新点击连接打开新的授权审批页，直接填入同一枚仍在有效期内、尚未消费的原 OTP 即可一次通过（也可调用 `issue_oauth_otp` 传入 `ttl_seconds` 最高 3600 秒重签新码） |
 | 脱敏发布前自检 | 向共享仓库提交文档或代码前需防止私有信息混入 | 运行 `python mcps/superswarm-mcp/scripts/check_redaction.py mcps/superswarm-mcp`，确认 `0 findings` |
