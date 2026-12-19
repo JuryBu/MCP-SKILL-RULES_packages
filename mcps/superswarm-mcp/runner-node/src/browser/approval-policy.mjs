@@ -101,7 +101,7 @@ export function extractSuperswarmMcpToolName({
 
     // 2B) 整句锚定中文确认文案
     const zhAnchoredPatterns = [
-      /^(?:是否|要)?(?:允许|确认)(?:\s*Gemini)?\s*(?:使用|运行|调用)(?:\s*[“"'「]?Superswarm\s*Mcp[”"'」]?\s*中的)?\s*[“"'「]([A-Za-z][A-Za-z0-9_\s-]{1,63})[”"'」](?:\s*(?:工具|操作))?\s*(?:吗)?[？?。.]?$/i,
+      /^(?:是否|要)?(?:允许|确认|让)(?:\s*Gemini)?\s*(?:使用|运行|调用)(?:\s*[“"'「]?Superswarm\s*Mcp[”"'」]?\s*中的)?\s*[“"'「]([A-Za-z][A-Za-z0-9_\s-]{1,63})[”"'」](?:\s*(?:工具|操作))?\s*(?:吗)?[？?。.]?$/i,
       /^Superswarm\s*Mcp\s*[:：\-·/|]\s*([A-Za-z][A-Za-z0-9_\s-]{1,63})$/i,
     ];
     for (const pat of zhAnchoredPatterns) {
@@ -111,16 +111,16 @@ export function extractSuperswarmMcpToolName({
       }
     }
 
-    // 2C) 整句锚定英文确认文案（优先带引号，次选非贪婪遇介词/句尾停止）
+    // 2C) 整句锚定英文确认文案（优先带引号，次选非贪婪遇介词/句尾停止；覆盖 Island 2026 真实前缀 "Let Gemini use ..."）
     const enQuotedMatch = safeBody.match(
-      /^(?:Do you want(?:\s+Gemini)?\s+to\s+|Allow(?:\s+Gemini)?\s+to\s+|Permit(?:\s+Gemini)?\s+to\s+)?(?:use|run|call)\s+[“"'`]([A-Za-z][A-Za-z0-9_\s-]{1,63})[”"'`](?:\s+(?:from|in|on|with|to|for|now|using|via|tool)\b[^()]*|[?？.]|$)/i,
+      /^(?:Do you want(?:\s+Gemini)?\s+to\s+|Allow(?:\s+Gemini)?\s+to\s+|Permit(?:\s+Gemini)?\s+to\s+|Let(?:\s+Gemini)?\s+)?(?:use|run|call)\s+[“"'`]([A-Za-z][A-Za-z0-9_\s-]{1,63})[”"'`](?:\s+(?:from|in|on|with|to|for|now|using|via|tool)\b[^()]*|[?？.]|$)/i,
     );
     if (enQuotedMatch && enQuotedMatch[1] && !SUPERSWARM_MCP_APP_NAME_PATTERN.test(enQuotedMatch[1])) {
       return normalizeMcpToolName(enQuotedMatch[1]);
     }
 
     const enUnquotedMatch = safeBody.match(
-      /^(?:Do you want(?:\s+Gemini)?\s+to\s+|Allow(?:\s+Gemini)?\s+to\s+|Permit(?:\s+Gemini)?\s+to\s+)(?:use|run|call)\s+([A-Za-z][A-Za-z0-9_]*(?:[\s_-][A-Za-z0-9_]+){0,3}?)(?:\s+(?:from|in|on|with|to|for|now|using|via|tool)\b|[?？.]|$)/i,
+      /^(?:Do you want(?:\s+Gemini)?\s+to\s+|Allow(?:\s+Gemini)?\s+to\s+|Permit(?:\s+Gemini)?\s+to\s+|Let(?:\s+Gemini)?\s+)(?:use|run|call)\s+([A-Za-z][A-Za-z0-9_]*(?:[\s_-][A-Za-z0-9_]+){0,3}?)(?:\s+(?:from|in|on|with|to|for|now|using|via|tool)\b|[?？.]|$)/i,
     );
     if (enUnquotedMatch && enUnquotedMatch[1] && !SUPERSWARM_MCP_APP_NAME_PATTERN.test(enUnquotedMatch[1])) {
       return normalizeMcpToolName(enUnquotedMatch[1]);

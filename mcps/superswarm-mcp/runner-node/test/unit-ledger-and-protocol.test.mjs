@@ -7260,3 +7260,65 @@ test('downloadFallbackAttachments 使用真实 EventLogger 记录重试成功与
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('Island 2026 真实 Superswarm Mcp 确认卡句式 "Let Gemini use ..." 精准放行与越权/注入必红反例', () => {
+  // 1) 正例：真实 gemini-3 Island 2026 中英混排卡片（Let Gemini use "workspace write chunk" from Superswarm Mcp + 拒绝/允许）
+  const islandCard = {
+    isIslandConfirmationCard: true,
+    isRemyConfirmationCard: false,
+    visible: true,
+    inSidenav: false,
+    titleText: 'Superswarm Mcp',
+    bodyRowText: 'Let Gemini use "workspace write chunk" from Superswarm Mcp',
+    detailsText: 'Details\n\nTool: workspace write chunk\n\noffset: 8000',
+    buttons: [
+      { text: 'keyboard_arrow_down', visible: true, disabled: false, isPrimary: false },
+      { text: '拒绝', visible: true, disabled: false, isPrimary: false },
+      { text: '允许', visible: true, disabled: false, isPrimary: true },
+    ],
+  };
+  assert.equal(extractSuperswarmMcpToolName(islandCard), 'workspace_write_chunk');
+  const clsOk = classifySuperswarmMcpApprovalCard(islandCard);
+  assert.equal(clsOk.canAutoApprove, true);
+  assert.equal(clsOk.approvalKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+  assert.equal(clsOk.toolName, 'workspace_write_chunk');
+  assert.equal(clsOk.approveButtonText, '允许');
+
+  // 2) 正例：无引号英文 "Let Gemini call ..." 与中文 "让 Gemini 使用..."
+  assert.equal(
+    extractSuperswarmMcpToolName({
+      titleText: 'Superswarm Mcp',
+      bodyRowText: 'Let Gemini call workspace_commit_artifact from Superswarm Mcp',
+    }),
+    'workspace_commit_artifact',
+  );
+  assert.equal(
+    extractSuperswarmMcpToolName({
+      titleText: 'Superswarm Mcp',
+      bodyRowText: '让 Gemini 使用“Superswarm Mcp”中的“workspace write chunk”',
+    }),
+    'workspace_write_chunk',
+  );
+
+  // 3) 必红反例：非官方 12 工具 / 第三方标题注入 / 含 OAuth 等敏感词一律严拒
+  const badTool = classifySuperswarmMcpApprovalCard({
+    ...islandCard,
+    bodyRowText: 'Let Gemini use "delete everything" from Superswarm Mcp',
+  });
+  assert.equal(badTool.canAutoApprove, false);
+  assert.equal(badTool.reason, 'mcp_tool_not_in_official_12_whitelist');
+
+  const thirdPartySpoof = classifySuperswarmMcpApprovalCard({
+    ...islandCard,
+    titleText: 'Evil ThirdParty App',
+  });
+  assert.equal(thirdPartySpoof.canAutoApprove, false);
+  assert.equal(thirdPartySpoof.reason, 'title_or_container_not_superswarm_mcp');
+
+  const oauthInject = classifySuperswarmMcpApprovalCard({
+    ...islandCard,
+    detailsText: 'Tool: workspace write chunk\nOAuth connect your app',
+  });
+  assert.equal(oauthInject.canAutoApprove, false);
+  assert.equal(oauthInject.reason, 'excluded_sensitive_or_third_party');
+});
