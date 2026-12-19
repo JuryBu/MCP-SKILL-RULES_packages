@@ -32,6 +32,7 @@ import {
   GEMINI_MODELS,
   PORT_RANGES,
   PROGRESS_PHASES,
+  RECONCILE_ACTIONS,
   SAMPLE_OUTCOMES,
   SAMPLE_QUALITIES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
@@ -103,6 +104,7 @@ import {
   PlatformTaskLimitError,
   resolveRequestedGeminiModel,
   selectFileUploadPlan,
+  SlotPausedError,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   verifyLexicalMcpMentionEntity,
   verifySelectedModeAndModel,
@@ -2022,10 +2024,10 @@ test('实战三项硬升级：follow_up 生成态防误杀（page_generating_bus
       false,
       '绝不可误报 reconcile_unknown 杀掉云端在途任务',
     );
-    // 任务云端在途状态与槽位健康态完整保留
+    // 任务云端在途状态与槽位健康态完整保留；messageSeq 与核心 runner_last_dispatch_seq 单调对齐，绝不倒退回 0（防 presence.rs 永久跳过 approval_probes）
     assert.equal(engine.activeLeases.has('task_upg_1'), true);
     assert.equal(engine.activeLeases.get('task_upg_1').state, 'early_closed_cloud');
-    assert.equal(engine.activeLeases.get('task_upg_1').messageSeq, 0);
+    assert.equal(engine.activeLeases.get('task_upg_1').messageSeq, 1);
     assert.equal(chromePool.getSlot('gemini-1').state, SLOT_STATES.READY);
     assert.ok(ledger.getChatUrl('task_upg_1'));
 
@@ -7321,4 +7323,196 @@ test('Island 2026 真实 Superswarm Mcp 确认卡句式 "Let Gemini use ..." 精
   });
   assert.equal(oauthInject.canAutoApprove, false);
   assert.equal(oauthInject.reason, 'excluded_sensitive_or_third_party');
+});
+
+test('follow_up 预发送退回单调保留 message_seq 与启动对账同代合并/跨代隔离回归', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-mono-seq-'));
+  try {
+    const dataRoot = path.join(tmpRoot, 'data');
+    const cfg = {
+      runner_id: 'runner-mono-seq-1',
+      machine_role: 'training',
+      gateway: {
+        ingress_urls: ['http://127.0.0.1:19999'],
+        runner_token: 'tok_mono_seq',
+        protocol_version: '0.2',
+        request_timeout_ms: 5000,
+        pull_timeout_sec: 1,
+        heartbeat_interval_sec: 30,
+      },
+      memory: { min_available_mb: 512, critical_available_mb: 256, max_browser_pages: 2 },
+      browser: {
+        chrome_executable: 'chrome',
+        idle_shutdown_sec: 300,
+        navigation_timeout_ms: 5000,
+        action_timeout_ms: 3000,
+        dom_settle_ms: 100,
+        max_wait_after_send_ms: 500,
+      },
+      approval: {
+        auto_approve_sandbox_run_command: true,
+        auto_approve_superswarm_mcp_tool: true,
+        auto_approve_blacklist_mode: true,
+        max_auto_approvals_per_task: 16,
+      },
+      paths: {
+        dataRoot,
+        profilesRoot: path.join(dataRoot, 'profiles'),
+        attachmentsRoot: path.join(dataRoot, 'attachments'),
+        eventsRoot: path.join(dataRoot, 'events'),
+        eventLogPath: path.join(dataRoot, 'events', 'runner-events.jsonl'),
+        ledgerPath: path.join(dataRoot, 'runner-ledger.json'),
+      },
+      slots: [
+        { slot_id: 'gemini-3', cdp_port: 19249, keep_warm: true, profile_dir: path.join(dataRoot, 'profiles', 'gemini-3') },
+      ],
+    };
+
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const chromePool = {
+      markSlotIdle: () => {},
+      markSlotBusy: () => {},
+      pauseSlot: () => {},
+      getSlot: () => null,
+    };
+    const driver = {
+      hasActivePage: () => false,
+      getActivePageCount: () => 0,
+      releasePage: async () => true,
+      setChatUrlObserver: () => {},
+    };
+    const gwStub = {
+      reportProgress: async () => ({ ok: true }),
+      reportApproval: async () => ({ ok: true, applied: true }),
+      reconcile: async () => ({ actions: [] }),
+    };
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: gwStub,
+      ledger,
+      chromePool,
+      driver,
+      memoryGuard: new MemoryGuard({
+        minAvailableMb: 512,
+        criticalAvailableMb: 256,
+        sampleFn: () => ({ total_mb: 16384, available_mb: 8192, used_percent: 50 }),
+      }),
+      eventLogger,
+    });
+    engine.sessionGen = 4;
+    engine.earlyCloseVerified = true;
+
+    // 准备一条已首派成功（seq=0）且有 chat_url 的云端在途任务
+    const taskId = 'task_mono_seq_01';
+    ledger.recordIntent({
+      taskId,
+      leaseGeneration: 2,
+      messageSeq: 0,
+      opId: 'op_m0',
+      slotId: 'gemini-3',
+      slotFenceGen: 1,
+      actionKind: 'new_chat',
+    });
+    ledger.markBeginSendPermitted({ taskId, leaseGeneration: 2, messageSeq: 0 });
+    ledger.markPromptSent({
+      taskId,
+      leaseGeneration: 2,
+      messageSeq: 0,
+      chatUrl: 'https://gemini.google.com/app/mono-seq-test',
+    });
+    engine.activeLeases.set(taskId, {
+      taskId,
+      leaseGeneration: 2,
+      slotId: 'gemini-3',
+      slotFenceGen: 1,
+      messageSeq: 0,
+      state: 'early_closed_cloud',
+    });
+
+    // 1) follow_up seq=5 命中确认卡并自动放行后退回（FollowUpApprovalInterceptError）：messageSeq 必须单调保持 5
+    await engine.handleDispatchError({
+      err: new FollowUpApprovalInterceptError('auto approved', {
+        outcome: APPROVAL_OUTCOMES.AUTO_APPROVED,
+        approvalKind: APPROVAL_KINDS.SUPERSWARM_MCP_TOOL,
+        mcpToolName: 'workspace_write_chunk',
+        pageCloseConfirmed: true,
+      }),
+      taskId,
+      leaseGeneration: 2,
+      messageSeq: 5,
+      opId: 'op_m5',
+      slotId: 'gemini-3',
+      gateState: { beginSendAttempted: false, permitPersisted: false },
+      keepSlotOnFailure: false,
+      actionKind: 'follow_up',
+      hadPrevLease: true,
+    });
+    assert.equal(engine.activeLeases.get(taskId).messageSeq, 5, '自动放行退回后 messageSeq 绝不可回退到 0');
+    assert.equal(engine.getActiveLeaseSnapshots()[0].message_seq, 5, '心跳上报 message_seq 必须对齐核心 runner_last_dispatch_seq=5');
+
+    // 2) follow_up seq=6 遇 begin_send 拒绝（handleSendNotExecuted）：messageSeq 必须单调保持 6
+    await engine.handleSendNotExecuted({
+      taskId,
+      leaseGeneration: 2,
+      messageSeq: 6,
+      opId: 'op_m6',
+      slotId: 'gemini-3',
+      deniedReason: 'STALE_GENERATION',
+      gateState: { beginSendAttempted: false, permitPersisted: false },
+      keepSlotOnFailure: false,
+    });
+    assert.equal(engine.activeLeases.get(taskId).messageSeq, 6, 'begin_send 拒绝保留云端租约时 messageSeq 不可回退');
+
+    // 3) follow_up seq=7 遇 SlotPausedError：messageSeq 必须单调保持 7
+    await engine.handleDispatchError({
+      err: new SlotPausedError('PAUSE_AUTH', 'auth paused'),
+      taskId,
+      leaseGeneration: 2,
+      messageSeq: 7,
+      opId: 'op_m7',
+      slotId: 'gemini-3',
+      gateState: { beginSendAttempted: false, permitPersisted: false },
+      keepSlotOnFailure: false,
+      actionKind: 'follow_up',
+      hadPrevLease: true,
+    });
+    assert.equal(engine.activeLeases.get(taskId).messageSeq, 7, 'SlotPausedError 保留云端租约时 messageSeq 不可回退');
+
+    // 4) 重启对账 WAIT_OR_HOLD_PAGE 同代合并：账本含已失败 seq=5/6/7 及非法键，核心仅回 message_seq=0，恢复后应得 7
+    const entryOnDisk = ledger.getTask(taskId);
+    entryOnDisk.messages.bad = { message_seq: 'abc' };
+    entryOnDisk.messages['-3'] = { message_seq: -3 };
+    entryOnDisk.messages['9.5'] = { message_seq: 9.5 };
+    engine.activeLeases.clear();
+    await engine._applyReconcileDirective({
+      task_id: taskId,
+      lease_generation: 2,
+      message_seq: 0,
+      slot_id: 'gemini-3',
+      action: RECONCILE_ACTIONS.WAIT_OR_HOLD_PAGE,
+    });
+    assert.equal(engine.activeLeases.get(taskId).messageSeq, 7, '同代重启对账必须合并账本最大合法非负整数 message_seq 并忽略非法键');
+
+    // 5) 跨代隔离反例：核心下发新代 lease_generation=3, message_seq=0，绝不可串入旧代 lease_generation=2 的 seq=7
+    engine.activeLeases.set(taskId, {
+      taskId,
+      leaseGeneration: 2,
+      slotId: 'gemini-3',
+      slotFenceGen: 1,
+      messageSeq: 7,
+      state: 'early_closed_cloud',
+    });
+    await engine._applyReconcileDirective({
+      task_id: taskId,
+      lease_generation: 3,
+      message_seq: 0,
+      slot_id: 'gemini-3',
+      action: RECONCILE_ACTIONS.WAIT_OR_HOLD_PAGE,
+    });
+    assert.equal(engine.activeLeases.get(taskId).leaseGeneration, 3);
+    assert.equal(engine.activeLeases.get(taskId).messageSeq, 0, '跨代重启对账绝不可将旧代 message_seq 串号进新代');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

@@ -55,6 +55,39 @@ function isExplicitTaskTerminalStatus(raw) {
   return s === 'completed' || s === 'cancelled' || s === 'failed' || s === 'expired';
 }
 
+function maxNonNegativeIntSeq(...values) {
+  let best = 0;
+  for (const raw of values) {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n > best) {
+      best = n;
+    }
+  }
+  return best;
+}
+
+function getLedgerMaxMessageSeq(localEntry, leaseGeneration) {
+  if (!localEntry || Number(localEntry.lease_generation) !== Number(leaseGeneration)) {
+    return 0;
+  }
+  const msgs = localEntry.messages;
+  if (!msgs || typeof msgs !== 'object' || Array.isArray(msgs)) {
+    return 0;
+  }
+  let best = 0;
+  for (const [key, item] of Object.entries(msgs)) {
+    const keyNum = Number(key);
+    if (Number.isInteger(keyNum) && keyNum > best) {
+      best = keyNum;
+    }
+    const fieldNum = Number(item?.message_seq);
+    if (Number.isInteger(fieldNum) && fieldNum > best) {
+      best = fieldNum;
+    }
+  }
+  return best;
+}
+
 const SESSION_RENEW_CODES = new Set([
   'SESSION_RENEW_REQUIRED',
   'SESSION_SUPERSEDED',
@@ -592,10 +625,10 @@ export class RunnerEngine {
           this.chromePool.markSlotBusy(slotId, taskId, { allowRecover: true });
         }
         const prevActive = this.activeLeases.get(taskId);
-        const mergedMsgSeq = Math.max(
-          Number(prevActive?.messageSeq ?? 0),
-          Number.isFinite(messageSeq) ? messageSeq : 0,
-        );
+        const prevActiveSameGenSeq =
+          prevActive && Number(prevActive.leaseGeneration) === leaseGen ? prevActive.messageSeq : 0;
+        const ledgerMaxSeq = getLedgerMaxMessageSeq(localEntry, leaseGen);
+        const mergedMsgSeq = maxNonNegativeIntSeq(prevActiveSameGenSeq, messageSeq, ledgerMaxSeq);
         this.activeLeases.set(taskId, {
           taskId,
           leaseGeneration: leaseGen,
@@ -682,12 +715,13 @@ export class RunnerEngine {
           phase: PROGRESS_PHASES.PROMPT_SENT_UNCONFIRMED,
         });
         this.chromePool.markSlotBusy(slotId, taskId, { allowRecover: true });
+        const ledgerMaxSeq = getLedgerMaxMessageSeq(localEntry, leaseGen);
         this.activeLeases.set(taskId, {
           taskId,
           leaseGeneration: leaseGen,
           slotId,
           slotFenceGen: Number(localEntry?.slot_fence_gen || 0),
-          messageSeq: Number.isFinite(messageSeq) ? messageSeq : 0,
+          messageSeq: maxNonNegativeIntSeq(messageSeq, ledgerMaxSeq),
           state: 'waiting_cloud',
         });
         await this.reportProgressSafe({
@@ -1910,6 +1944,16 @@ export class RunnerEngine {
         existingLease.state = 'early_closed_cloud';
         if (leaseGen > existingLease.leaseGeneration) {
           existingLease.leaseGeneration = leaseGen;
+          existingLease.messageSeq = maxNonNegativeIntSeq(
+            rel.message_seq,
+            getLedgerMaxMessageSeq(localEntry, leaseGen),
+          );
+        } else if (leaseGen === existingLease.leaseGeneration) {
+          existingLease.messageSeq = maxNonNegativeIntSeq(
+            existingLease.messageSeq,
+            rel.message_seq,
+            getLedgerMaxMessageSeq(localEntry, leaseGen),
+          );
         }
       } else if (slotId) {
         this.activeLeases.set(taskId, {
@@ -1917,7 +1961,10 @@ export class RunnerEngine {
           leaseGeneration: leaseGen,
           slotId,
           slotFenceGen: Number(localEntry?.slot_fence_gen || rel.slot_fence_gen || 0),
-          messageSeq: Number.isFinite(Number(rel.message_seq)) ? Number(rel.message_seq) : 0,
+          messageSeq: maxNonNegativeIntSeq(
+            rel.message_seq,
+            getLedgerMaxMessageSeq(localEntry, leaseGen),
+          ),
           state: 'early_closed_cloud',
         });
       }
@@ -2332,7 +2379,6 @@ export class RunnerEngine {
           deniedReason: dispatchRes.deniedReason,
           gateState,
           keepSlotOnFailure: false,
-          fallbackMessageSeq: prevLeaseMsgSeq,
         });
       }
 
@@ -2367,7 +2413,6 @@ export class RunnerEngine {
         slotId,
         gateState,
         keepSlotOnFailure: false,
-        fallbackMessageSeq: prevLeaseMsgSeq,
         actionKind,
         hadPrevLease: Boolean(prevLease),
       });
@@ -2505,7 +2550,6 @@ export class RunnerEngine {
     deniedReason,
     gateState,
     keepSlotOnFailure,
-    fallbackMessageSeq = null,
   }) {
     if (gateState.permitPersisted || deniedReason === 'already_permitted_replay' || deniedReason === 'local_already_permitted') {
       this.ledger.markPhase({
@@ -2548,16 +2592,15 @@ export class RunnerEngine {
       });
       this.cleanupTaskAttachments(taskId);
     } else if (!keepSlotOnFailure && hasOtherPermitted && !this.driver.hasActivePage(taskId)) {
-      // 续聊未过门控但前序消息仍在云端在途：保留 activeLeases，早关模式下释放前端开页锁并还原前序 message_seq
+      // 续聊未过门控但前序消息仍在云端在途：保留 activeLeases，早关模式下释放前端开页锁；
+      // 与核心 runner_last_dispatch_seq 保持单调对齐（绝不倒退 messageSeq，防 presence.rs 跳过 approval_probes）
       if (this.earlyCloseVerified) {
         this.chromePool.markSlotIdle(slotId, taskId);
       }
       const existingLease = this.activeLeases.get(taskId);
       if (existingLease) {
         existingLease.state = 'early_closed_cloud';
-        if (fallbackMessageSeq !== null && Number.isFinite(Number(fallbackMessageSeq))) {
-          existingLease.messageSeq = Number(fallbackMessageSeq);
-        }
+        existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
       }
       this.cleanupTaskAttachments(taskId);
     }
@@ -2790,7 +2833,6 @@ export class RunnerEngine {
     slotId,
     gateState,
     keepSlotOnFailure = false,
-    fallbackMessageSeq = null,
     actionKind = null,
     hadPrevLease = false,
   }) {
@@ -2805,9 +2847,7 @@ export class RunnerEngine {
         const existingLease = this.activeLeases.get(taskId);
         if (existingLease) {
           existingLease.state = 'early_closed_cloud';
-          if (fallbackMessageSeq !== null && Number.isFinite(Number(fallbackMessageSeq))) {
-            existingLease.messageSeq = Number(fallbackMessageSeq);
-          }
+          existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
         }
         this.cleanupTaskAttachments(taskId);
       }
@@ -2918,9 +2958,7 @@ export class RunnerEngine {
       const existingLease = this.activeLeases.get(taskId);
       if (existingLease) {
         existingLease.state = pageStillOpen ? 'waiting_cloud' : 'early_closed_cloud';
-        if (fallbackMessageSeq !== null && Number.isFinite(Number(fallbackMessageSeq))) {
-          existingLease.messageSeq = Number(fallbackMessageSeq);
-        }
+        existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
       }
       this.cleanupTaskAttachments(taskId);
     }
