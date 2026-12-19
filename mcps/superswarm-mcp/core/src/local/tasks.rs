@@ -435,11 +435,83 @@ pub(crate) fn sample_task(app: &App, tx: &Tx<'_>, account: &Value, model: &str) 
     )
 }
 
+fn image_extension(extension: &str) -> bool {
+    let mut suffix = String::new();
+    let mut letters = extension.chars();
+    while let Some(letter) = letters.next() {
+        if letter == '[' {
+            let Some((class, rest)) = letters.as_str().split_once(']') else {
+                return false;
+            };
+            let Some(first) = class.chars().next() else {
+                return false;
+            };
+            if !class.chars().all(|ch| ch.eq_ignore_ascii_case(&first)) {
+                return false;
+            }
+            suffix.push(first.to_ascii_lowercase());
+            letters = rest.chars();
+        } else {
+            suffix.push(letter.to_ascii_lowercase());
+        }
+    }
+    matches!(suffix.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+}
+
+fn image_glob(pattern: &str) -> bool {
+    if let Some((prefix, choices)) = pattern
+        .strip_suffix('}')
+        .and_then(|head| head.rsplit_once('{'))
+    {
+        return choices.split(',').any(|choice| {
+            (prefix.ends_with('.') && image_extension(choice))
+                || choice
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| image_extension(ext))
+        });
+    }
+    pattern
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| image_extension(ext))
+}
+
+fn image_warning(task: &Value) -> Option<&'static str> {
+    if task["provider"] != "gemini_web" {
+        return None;
+    }
+    let count = task["inbox_manifest"].as_array().map_or(0, Vec::len);
+    if count > 10 {
+        return Some("Gemini 附件超过 10 个可能丢件，请拆单或拼图至 10 个以内。");
+    }
+    if count != 0 {
+        return None;
+    }
+    let workspace = &task["workspace"];
+    let patterns = workspace
+        .get("read_globs")
+        .or_else(|| workspace.get("allowed_globs"))?
+        .as_array()?;
+    patterns
+        .iter()
+        .filter_map(Value::as_str)
+        .any(image_glob)
+        .then_some("Gemini 的 workspace_read_image 可能丢图，请用 attachments 传图或改派 dot。")
+}
+
 fn receipt(task: &Value) -> Value {
-    json!({
+    let mut name = excerpt(task["name"].as_str().unwrap_or_default(), 40, false);
+    let mut receipt = json!({
         "task_id": task["id"], "provider": task["provider"], "status": task["status"],
-        "name": excerpt(task["name"].as_str().unwrap_or_default(), 40, false),
-    })
+        "name": name,
+    });
+    if let Some(warning) = image_warning(task) {
+        receipt["warnings"] = json!([warning]);
+        while size(&receipt["name"]) > 42 && !name.is_empty() {
+            name = excerpt(name, name.len() / 2, false);
+            receipt["name"] = json!(name);
+        }
+    }
+    receipt
 }
 
 pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
@@ -530,6 +602,9 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
         let mut response = json!({ "ok": true, "tasks": receipts });
         if !batch {
             response["task_id"] = response["tasks"][0]["task_id"].clone();
+            if let Some(warnings) = response["tasks"][0].get("warnings").cloned() {
+                response["warnings"] = warnings;
+            }
         }
         remember(tx, whole_key.as_ref(), &response)?;
         Ok(response)

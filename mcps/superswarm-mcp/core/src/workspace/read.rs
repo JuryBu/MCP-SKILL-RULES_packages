@@ -424,10 +424,16 @@ pub(super) fn image(app: &App, task: &Value, args: &Value) -> Result<Value> {
     );
     let data = STANDARD.encode(preview);
     ensure!(data.len() <= IMAGE_ENCODED, "IMAGE_TOO_LARGE");
-    Ok(json!({
+    let mut result = json!({
         "rel_path": path, "width": width, "height": height, "mime_type": original_mime,
         "total_bytes": size, "file_sha256": checksum,
         "preview_width": preview_width, "preview_height": preview_height,
         "_image": {"type": "image", "data": data, "mimeType": mime},
-    }))
+    });
+    if task["provider"] == "gemini_web" {
+        result["warning"] = json!(
+            "Gemini 网页端可能只传回图片信息。若看不到图像，请勿猜测或用 Base64 填充上下文；请尽快调用 release_task，建议用 attachments 传图或改派 dot。"
+        );
+    }
+    Ok(result)
 }

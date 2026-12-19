@@ -527,6 +527,24 @@ fn image_contains_original_hash_mime_and_bounded_preview() -> Result<()> {
         }),
     )?;
     assert_eq!(unscaled["_image"]["mimeType"], "image/png");
+    let mut comparable = unscaled.clone();
+    let warning = comparable
+        .as_object_mut()
+        .unwrap()
+        .remove("warning")
+        .unwrap();
+    for instruction in ["Base64", "release_task", "attachments", "dot"] {
+        assert!(warning.as_str().unwrap().contains(instruction));
+    }
+    record["provider"] = json!("dot");
+    let dot = invoke(
+        &app,
+        &mut record,
+        "workspace_read_image",
+        json!({"root":"inbox","rel_path":"sample.png"}),
+    )?;
+    assert_eq!(dot, comparable);
+    record["provider"] = json!("gemini_web");
     assert_eq!(
         STANDARD.decode(unscaled["_image"]["data"].as_str().unwrap())?,
         original

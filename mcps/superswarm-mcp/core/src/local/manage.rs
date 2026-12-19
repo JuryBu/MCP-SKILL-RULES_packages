@@ -1,6 +1,7 @@
 use super::{
     DEFAULT_BYTES, collect, flag, optional_id, optional_text, pool, required_id, size, uint,
 };
+use crate::auth::{INVALID_OTP_TTL, OTP_TTL_SECONDS_RANGE, issue_otp};
 use crate::{App, Tx, active, ident, now, sha, text, token};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -27,6 +28,15 @@ pub(super) async fn manage(app: &App, args: &Value) -> Result<Value> {
         "set_slot_caps" => caps::set_slot_caps(app, args),
         "issue_oauth_otp" => {
             let id = principal(args)?;
+            let ttl_seconds = args
+                .get("ttl_seconds")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|seconds| OTP_TTL_SECONDS_RANGE.contains(seconds))
+                        .ok_or_else(|| anyhow::anyhow!("{INVALID_OTP_TTL}"))
+                })
+                .transpose()?;
             app.write(|tx| {
                 let account = account(tx, id)?;
                 ensure!(account["enabled"] == true, "ACCOUNT_DISABLED 账号未启用");
@@ -36,7 +46,7 @@ pub(super) async fn manage(app: &App, args: &Value) -> Result<Value> {
                         .is_some_and(|scopes| !scopes.is_empty()),
                     "SCOPE_REQUIRED 尚未授予可批准的范围"
                 );
-                crate::auth::issue_otp(tx, id)
+                issue_otp(tx, id, ttl_seconds)
             })
         }
         "list_runners" => {

@@ -7,6 +7,59 @@ const RESTRICTED: &str = "only-test-model";
 
 mod weighted;
 
+#[test]
+fn image_receipts_warn_only_for_explicit_patterns_or_more_than_ten_files() {
+    let mut task = json!({"provider":"gemini_web","id":"task_test","name":"test","status":"queued","inbox_manifest":[]});
+    for pattern in [
+        "*.PNG",
+        "**/*.Jpg",
+        "input.jpeg",
+        "a.WeBP",
+        "x.gif",
+        "**/*.{png,jpg}",
+        "*.[pP][nN][gG]",
+    ] {
+        for field in ["allowed_globs", "read_globs"] {
+            task["workspace"] = json!({field:[pattern]});
+            let receipt = super::receipt(&task);
+            let warning = receipt["warnings"][0].as_str().unwrap();
+            assert!(warning.contains("workspace_read_image") && warning.contains("dot"));
+        }
+    }
+    for policy in [
+        json!({}),
+        json!({"write_globs":["*.jpg"]}),
+        json!({"allowed_globs":["**/*", "fake.png.txt", "x.gif/*", "*.jpeg2000"]}),
+        json!({"read_globs":["*.txt"], "allowed_globs":["*.png"]}),
+    ] {
+        task["workspace"] = policy;
+        assert!(super::receipt(&task).get("warnings").is_none());
+    }
+    task["workspace"] = json!({"read_globs":["*.gif"]});
+    task["inbox_manifest"] = json!(vec![json!({}); 10]);
+    assert!(super::receipt(&task).get("warnings").is_none());
+    task["inbox_manifest"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"source_task_id":"from-previous"}));
+    let receipt = super::receipt(&task);
+    assert!(receipt["warnings"][0].as_str().unwrap().contains("10"));
+    task["provider"] = json!("dot");
+    assert!(super::receipt(&task).get("warnings").is_none());
+}
+
+#[test]
+fn warnings_and_ids_fit_inline_even_for_a_full_batch_of_escaped_names() {
+    let task = json!({"id":crate::uid("task_"),"provider":"gemini_web","status":"queued",
+        "name":"\\".repeat(40),"workspace":{"read_globs":["*.png"]},"inbox_manifest":[]});
+    let receipt = super::receipt(&task);
+    assert_eq!(receipt["task_id"], task["id"]);
+    assert!(receipt["warnings"].is_array());
+    let batch = json!({"ok":true,"tasks":vec![receipt; super::MAX_BATCH]});
+    let envelope = crate::rpc::local_envelope(&json!("a".repeat(36)));
+    assert!(crate::rpc::fits_local(&batch, envelope));
+}
+
 async fn add_dot(app: &App, slot: &str, models: &[&str]) -> Result<()> {
     call(
         app,

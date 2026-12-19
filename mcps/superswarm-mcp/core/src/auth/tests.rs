@@ -55,13 +55,50 @@ fn enabled(app: &App, principal: &str, enabled: bool) -> Result<()> {
 }
 
 fn otp(app: &App, principal: &str) -> Result<String> {
-    let issued = app.write(|tx| issue_otp(tx, principal))?;
+    let issued = app.write(|tx| issue_otp(tx, principal, None))?;
     assert!(
         issued["expires_at"]
             .as_u64()
             .is_some_and(|expiry| expiry > now())
     );
     Ok(text(&issued, "otp")?.to_owned())
+}
+
+#[test]
+fn issue_otp_stores_the_lifetime_of_each_new_code() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    account_fixture(&app, FIRST_ACCOUNT, "dot")?;
+
+    let mut records = Vec::new();
+    for (ttl_seconds, lifetime_ms) in [
+        (None, 1_800_000),
+        (Some(60), 60_000),
+        (Some(3_600), 3_600_000),
+    ] {
+        let before = now();
+        let issued = app.write(|tx| issue_otp(tx, FIRST_ACCOUNT, ttl_seconds))?;
+        let expires_at = issued["expires_at"]
+            .as_u64()
+            .context("missing OTP expiry")?;
+        assert!((before + lifetime_ms..=now() + lifetime_ms).contains(&expires_at));
+        records.push((
+            format!("oauth:otp:{}", sha(text(&issued, "otp")?)),
+            expires_at,
+        ));
+    }
+
+    for (key, expires_at) in records {
+        let stored = app.read(|tx| tx.require(&key))?;
+        assert_eq!(stored["expires_at"].as_u64(), Some(expires_at));
+    }
+    for ttl_seconds in [59, 3_601, u64::MAX] {
+        let outcome = app.write(|tx| issue_otp(tx, FIRST_ACCOUNT, Some(ttl_seconds)));
+        let error = outcome
+            .err()
+            .context("invalid ttl_seconds unexpectedly accepted")?;
+        assert_eq!(error.to_string(), super::INVALID_OTP_TTL);
+    }
+    Ok(())
 }
 
 fn service(app: &App) -> Router {
@@ -414,6 +451,54 @@ async fn registration_rejects_unapproved_uri_forms() -> Result<()> {
         assert!(client.get("client_secret").is_none());
     }
     assert_eq!(app.read(|tx| tx.scan("oauth:client:"))?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_approval_page_can_be_reopened_without_extending_the_code() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    account_fixture(&app, FIRST_ACCOUNT, "dot")?;
+    let client = dynamic_client(&service(&app), CALLBACK, "Approval").await?;
+    let challenge = pkce(&"v".repeat(43));
+    let fields: super::Fields = authorization_fields(
+        text(&client, "client_id")?,
+        CALLBACK,
+        &challenge,
+        FIRST_ACCOUNT,
+    )
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect();
+    let issued = app.write(|tx| issue_otp(tx, FIRST_ACCOUNT, None))?;
+    let expires = issued["expires_at"].as_u64().context("missing expiry")?;
+    let open_page = |at| {
+        app.read(|tx| {
+            let page = super::grants::prepare(&app, tx, &fields, None, at)?
+                .map_err(|failure| anyhow::anyhow!("approval page: {failure:?}"))?;
+            Ok(page.approval_id)
+        })
+    };
+    let submit = |reference, at| {
+        app.write(|tx| {
+            let post = super::Fields::from([
+                ("approval_id".to_owned(), reference),
+                ("otp".to_owned(), text(&issued, "otp")?.to_owned()),
+            ]);
+            super::grants::approve(&app, tx, &post, None, at)
+        })
+    };
+    let original = open_page(expires - 1_800_000)?;
+    let later = expires - 1_200_000;
+    assert!(matches!(
+        submit(original, later)?,
+        Err(super::Failure::AccessDenied)
+    ));
+    let fresh = open_page(later)?;
+    assert!(submit(fresh.clone(), later)?.is_ok());
+    assert!(matches!(
+        submit(fresh, later)?,
+        Err(super::Failure::AccessDenied)
+    ));
     Ok(())
 }
 
@@ -928,7 +1013,7 @@ async fn expired_otp_and_disabled_accounts_fail_closed() -> Result<()> {
     let raw = text(&issued, "access_token")?;
     assert!(authenticate(&app, raw).is_ok());
     enabled(&app, FIRST_ACCOUNT, false)?;
-    assert!(app.write(|tx| issue_otp(tx, FIRST_ACCOUNT)).is_err());
+    assert!(app.write(|tx| issue_otp(tx, FIRST_ACCOUNT, None)).is_err());
     assert!(authenticate(&app, raw).is_err());
     assert_eq!(
         refresh(&service, client_id, text(&issued, "refresh_token")?)

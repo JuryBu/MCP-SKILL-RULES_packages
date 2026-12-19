@@ -4,6 +4,8 @@ use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, io::Write};
 
+mod repetition;
+
 #[derive(Deserialize, Serialize)]
 enum Tokenizer {
     #[serde(rename = "tok_est_v1")]
@@ -90,12 +92,12 @@ impl Leg {
         };
         let too_short = target_tokens.is_some_and(|target| below_40_percent(est_tokens, target))
             || target_utf8_bytes.is_some_and(|target| below_40_percent(utf8_bytes, target))
-            || body.trim().is_empty();
+            || body.is_empty();
         let quality_flag = if !tail_marker_ok {
             Quality::MissingTailMarker
         } else if too_short {
             Quality::ShortOutput
-        } else if duplicate_windows * 4 > windows {
+        } else if repetition::low_entropy(&chars, dup_ngram_ratio) {
             Quality::LowEntropy
         } else if elapsed_ms.is_none() {
             Quality::MissingClock

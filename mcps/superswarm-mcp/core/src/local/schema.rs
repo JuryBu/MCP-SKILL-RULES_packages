@@ -99,6 +99,7 @@ fn manage() -> Value {
             "priority": { "type": "integer", "default": 0 },
             "cooldown_until": { "type": "integer", "minimum": 0, "description": "Unix 毫秒。" },
             "cooldown_seconds": { "type": "integer", "minimum": 0, "maximum": 604800 },
+            "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 3600, "default": 1800, "description": "审批码" },
             "runner_id": id,
             "machine_role": { "type": "string", "enum": ["training", "dev_fallback"] },
             "slots": list(id.clone(), 1, 20), "rotate": boolean(false),
@@ -139,7 +140,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "单发或批量。auto 未传模型和模式走 Dot，只传 mode 走 Gemini。Gemini 默认 carbon/task，task 不传 effort，subagent_count 建议 1～10，省略按需，整单占一席；chat 仅 1，effort 可省略或 low/medium/high。租期 task 默认 1800 秒，其余 900 秒。软截止仅建议。读写分设，缺省沿用 allowed_globs；仅设一侧且无旧规则则禁另一侧。ro 禁写。",
+            "单发或批量。auto 无模型和模式用 Dot，仅传 mode 用 Gemini。Gemini 默认 carbon/task，task 禁 effort，subagent_count 建议 1～10，省略按需，占一席；chat 仅 1，effort 可选 low/medium/high。Gemini 看图用 attachments（建议≤10张），不用 workspace_read_image；动态读图用 dot。默认租期 task 1800 秒，其余 900 秒。软截止仅建议。读写缺省沿用 allowed_globs；只设一侧且无旧规则则禁另一侧。ro 禁写。",
             spawn,
             false,
             false
@@ -252,6 +253,11 @@ mod tests {
         assert!(view.get("default").is_none());
         assert!(properties["subagent_count"].get("default").is_none());
         let manage = input("pool_manage");
+        let ttl = &manage["properties"]["ttl_seconds"];
+        assert_eq!(ttl["type"], "integer");
+        assert_eq!(ttl["minimum"], 60);
+        assert_eq!(ttl["maximum"], 3600);
+        assert_eq!(ttl["default"], 1800);
         for (alias, target) in [
             ("principal_ids", "slots"),
             ("slot_id", "principal_id"),

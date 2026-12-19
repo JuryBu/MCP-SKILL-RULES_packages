@@ -128,6 +128,11 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
     let code = error_code(error);
     let detail = error.to_string();
     let (message, suggested, retryable) = match (remote, code.as_str()) {
+        (false, "INVALID_ARGUMENT") if detail == crate::auth::INVALID_OTP_TTL => (
+            "ttl_seconds 须为 60 至 3600 秒的整数",
+            "请传入有效秒数，或省略该字段使用默认的 1800 秒。",
+            false,
+        ),
         (false, "MODEL_UNAVAILABLE") if detail.ends_with(crate::gemini::RETIRED_HINT) => (
             crate::gemini::RETIRED_HINT,
             "请明确指定 helium，并用 pool_status 确认账号已启用。",

@@ -75,6 +75,53 @@ fn assert_gemini_runtime(
 }
 
 #[tokio::test]
+async fn image_warnings_follow_selected_provider_and_worker_replays() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    ready_gemini_slot(&app).await?;
+    dot(&app, "test-dot", 2, 2).await?;
+    let source = tempfile::tempdir()?;
+    let attachment = source.path().join("notes.txt");
+    std::fs::write(&attachment, b"notes")?;
+    let workspace = json!({"root_path":source.path(), "access":"ro", "read_globs":["**/*.JpEg"]});
+    let mut batch = json!({
+        "prompt":PROMPT, "workspace":workspace, "attachments":[attachment],
+        "workers":[
+            {"mode":"task", "attachments":[], "idempotency_key":"image-worker"},
+            {"provider":"dot", "model":MODEL, "attachments":[]}
+        ]
+    });
+    let first = call(&app, "swarm_spawn", &batch).await?;
+    assert!(first.get("warnings").is_none());
+    let gemini = &first["tasks"][0];
+    assert_eq!(gemini["provider"], "gemini_web");
+    assert!(
+        gemini["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("attachments")
+    );
+    assert!(first["tasks"][1].get("warnings").is_none());
+    let saved = stored(&app, task_id(gemini)?)?;
+    assert_eq!(saved["workspace"], workspace);
+    assert_eq!(saved["inbox_manifest"], json!([]));
+    assert!(saved.get("warnings").is_none());
+    batch["workers"].as_array_mut().unwrap().truncate(1);
+    assert_eq!(
+        call(&app, "swarm_spawn", &batch).await?["tasks"][0],
+        *gemini
+    );
+    advance(&app, task_id(gemini)?, "failed")?;
+
+    let request = json!({"provider":"gemini_web", "prompt":PROMPT, "workspace":workspace,
+                         "attachments":[attachment], "idempotency_key":"one-attachment"});
+    let single = call(&app, "swarm_spawn", &request).await?;
+    assert!(single.get("warnings").is_none());
+    assert!(single["tasks"][0].get("warnings").is_none());
+    assert_eq!(single, call(&app, "swarm_spawn", &request).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn gemini_without_private_defaults_uses_carbon_and_task() -> Result<()> {
     let (_directory, app) = test_app()?;
     ready_gemini_slot(&app).await?;

@@ -30,7 +30,7 @@ fn complete(task: &mut Value, result: &str, elapsed: Option<u64>) {
 
 fn han(offset: u32, count: u32) -> String {
     (offset..offset + count)
-        .map(|index| char::from_u32(0x4e00 + index).unwrap())
+        .map(|index| char::from_u32(0x4e00 + (index * 7919) % 20_000).unwrap())
         .collect()
 }
 
@@ -154,6 +154,99 @@ fn unicode_estimate_uses_final_shared_coefficient_and_excludes_tail() {
     assert_eq!(leg["chars_other"], 3);
     assert_eq!(leg["utf8_bytes"], body.len());
     assert_eq!(leg["est_tokens"], 11);
+}
+
+#[test]
+fn repeated_terminology_is_not_a_copied_passage() {
+    let prose = concat!(
+        "The Blue Heron Field Observatory and Weather Station opened its doors for one wet afternoon in May. ",
+        "从溪边回来的孩子把泥鞋留在门外，口袋里的木尺已经泡得发胀。 ",
+        "Inside the Blue Heron Field Observatory and Weather Station, a volunteer weighed a handful of hailstones. ",
+        "风向仪突然偏向北方，值班员飞奔上楼，发现窗框上挂了一角破帆。 ",
+        "By dusk the road past the Blue Heron Field Observatory and Weather Station had turned to ice. ",
+        "这时候桥对岸的灯亮了，原来失约的校车正在缓缓爬坡。 ",
+        "In a letter to the Blue Heron Field Observatory and Weather Station, the driver enclosed the lost ruler."
+    );
+    let measurement = result("long", "SL", 80, prose, Some(500));
+    assert!(measurement["long"]["dup_ngram_ratio"].as_f64().unwrap() > 0.25);
+    assert_eq!(measurement["quality_flag"], "ok");
+    let copy = format!("{prose}\n\n{prose}");
+    let disguised = copy
+        .chars()
+        .enumerate()
+        .flat_map(|(index, ch)| [ch, char::from_u32(0xe0100 + (index % 240) as u32).unwrap()])
+        .collect::<String>();
+    for body in [copy, disguised] {
+        assert_eq!(
+            result("long", "SL", 80, &body, Some(500))["quality_flag"],
+            "low_entropy"
+        );
+    }
+}
+
+#[test]
+fn changing_fields_and_padding_do_not_make_a_speed_sample() {
+    let mut seed = 1_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let template: String = (0..128)
+        .map(|_| {
+            format!(
+                "先查#{:08x}，再抄#{:08x}，最后核对#{:08x}。\n",
+                next(),
+                next(),
+                next()
+            )
+        })
+        .collect();
+    let words = [
+        "oak", "ash", "elm", "fir", "yew", "bay", "box", "gum", "rye", "fig", "pea", "nut",
+    ];
+    let mut shuffled = String::new();
+    for _ in 0..128 {
+        let mut row = words;
+        for index in (1..row.len()).rev() {
+            row.swap(index, (next() >> 8) as usize % (index + 1));
+        }
+        shuffled.push_str(&row.join(" "));
+        shuffled.push('\n');
+    }
+    let ordered: String = (0x4e00..0x5200).filter_map(char::from_u32).collect();
+    for body in [
+        template,
+        shuffled,
+        ordered,
+        "!? 。\t\n".repeat(160),
+        " ".repeat(900),
+    ] {
+        let measured = result("long", "SL", 300, &body, Some(500));
+        assert_eq!(measured["quality_flag"], "low_entropy");
+        assert_eq!(measured["long"]["utf8_bytes"], body.len());
+    }
+}
+
+#[test]
+fn padding_and_changing_names_are_not_new_content() {
+    let mut padded = han(0, 2082);
+    padded.push_str(&" ".repeat(960));
+    let mut template = String::new();
+    for person in [
+        "Mira", "Hana", "Omar", "Tessa", "Ada", "Blair", "Iris", "Finn",
+    ] {
+        for place in [
+            "Larch", "Cedar", "Willow", "Elm", "Alder", "Maple", "Birch", "Walnut",
+        ] {
+            template.push_str(&format!(
+                "At {place} Quay, {person} checks the seal and signs the form. 请到 {place} 把包裹交给 {person}，签收后沿原路返回，不必填写其他内容。\n"
+            ));
+        }
+    }
+    for body in [padded, template] {
+        let measured = result("long", "SL", 4000, &body, Some(500));
+        assert_eq!(measured["quality_flag"], "low_entropy");
+    }
 }
 
 #[test]

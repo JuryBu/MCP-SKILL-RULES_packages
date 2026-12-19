@@ -1,5 +1,5 @@
 use crate::{App, local::call, now, test_app};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 async fn add_dot(app: &App, slot: &str) -> Result<()> {
@@ -12,6 +12,65 @@ async fn add_dot(app: &App, slot: &str) -> Result<()> {
         }),
     )
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn issue_oauth_otp_honors_default_and_inclusive_ttl_boundaries() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_dot(&app, "approval").await?;
+    for (requested, seconds) in [(None, 1_800), (Some(60), 60), (Some(3_600), 3_600)] {
+        let mut args = json!({"action": "issue_oauth_otp", "principal_id": "approval"});
+        if let Some(requested) = requested {
+            args["ttl_seconds"] = json!(requested);
+        }
+        let before = now();
+        let reply = call(&app, "pool_manage", &args).await?;
+        let expires_at = reply["expires_at"].as_u64().context("missing OTP expiry")?;
+        let lifetime_ms = seconds * 1_000;
+        assert!((before + lifetime_ms..=now() + lifetime_ms).contains(&expires_at));
+        assert!(reply["otp"].as_str().is_some_and(|otp| !otp.is_empty()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn issue_oauth_otp_rejects_non_integer_and_out_of_range_ttl() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_dot(&app, "approval").await?;
+    for rejected in [
+        Value::Null,
+        json!("60"),
+        json!(true),
+        json!([]),
+        json!({}),
+        json!(-1),
+        json!(59),
+        json!(3_601),
+        json!(60.0),
+        serde_json::from_str("6e1")?,
+        serde_json::from_str("18446744073709551616")?,
+    ] {
+        let args = json!({"action": "issue_oauth_otp", "principal_id": "approval", "ttl_seconds": rejected});
+        let outcome = call(&app, "pool_manage", &args).await;
+        let error = outcome
+            .err()
+            .context("invalid ttl_seconds unexpectedly accepted")?;
+        assert_eq!(crate::rpc::error_code(&error), "INVALID_ARGUMENT");
+        assert!(error.to_string().contains("ttl_seconds 须为 60 至 3600"));
+        let rendered = crate::rpc::tool_error(&error, false);
+        assert_eq!(rendered["isError"], false);
+        assert_eq!(
+            rendered["structuredContent"]["error"]["code"],
+            "INVALID_ARGUMENT"
+        );
+        assert!(
+            rendered["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ttl_seconds 须为 60 至 3600")
+        );
+    }
     Ok(())
 }
 

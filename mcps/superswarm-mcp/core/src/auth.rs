@@ -15,7 +15,9 @@ mod web;
 mod tests;
 
 const SCOPES: [&str; 3] = ["read", "work", "subscribe"];
-const OTP_LIFETIME_MS: u64 = 10 * 60_000;
+const DEFAULT_OTP_TTL_SECONDS: u64 = 1_800;
+pub(crate) const OTP_TTL_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 60..=3_600;
+pub(crate) const INVALID_OTP_TTL: &str = "INVALID_ARGUMENT ttl_seconds 须为 60 至 3600 秒的整数";
 
 pub fn router() -> Router<App> {
     web::router()
@@ -101,11 +103,16 @@ pub fn authenticate(app: &App, raw: &str) -> Result<Value> {
     })
 }
 
-pub fn issue_otp(tx: &mut Tx<'_>, principal_id: &str) -> Result<Value> {
+pub fn issue_otp(tx: &mut Tx<'_>, principal_id: &str, ttl_seconds: Option<u64>) -> Result<Value> {
+    let ttl_seconds = ttl_seconds.unwrap_or(DEFAULT_OTP_TTL_SECONDS);
+    ensure!(
+        OTP_TTL_SECONDS_RANGE.contains(&ttl_seconds),
+        "{INVALID_OTP_TTL}"
+    );
     ensure!(ident(principal_id), "INVALID_PRINCIPAL_ID");
     let account = authorized_account(tx, principal_id, None)?;
     let otp = token();
-    let expires_at = now().saturating_add(OTP_LIFETIME_MS);
+    let expires_at = now().saturating_add(ttl_seconds * 1_000);
     put_record(
         tx,
         &format!("oauth:otp:{}", sha(&otp)),
