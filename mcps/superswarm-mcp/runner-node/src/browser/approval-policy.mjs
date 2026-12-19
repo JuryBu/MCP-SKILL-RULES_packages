@@ -51,7 +51,7 @@ export const MCP_CARD_HARD_EXCLUSION_PATTERNS = Object.freeze([
 ]);
 
 const GENERIC_CONFIRM_BODY_PATTERN =
-  /^(?:您确定要继续执行此操作吗[？?]?|Are you sure you want to continue\??|This action has been flagged as potentially unsafe\.?|请审核你认为可能敏感的操作和信息.*|Please review.*)$/i;
+  /^(?:您确定要继续执行此操作吗[？?]?|Are you sure you want to continue\??|This action has been flagged as potentially unsafe\.?|请审核你认为可能敏感的操作和信息.*|Please review.*|(?:是否|要)?(?:允许|允許|让|讓)\s*Gemini\s*(?:(?:与|與|向)\s*[“"'「]?Superswarm\s*Mcp[”"'」]?\s*)?(?:共享|分享)(?:信息|資訊|数据|數據|内容|內容)(?:来|來)?完成(?:此|该|这项|這項|你的)?(?:任务|任務)(?:吗|嗎)?[？?。.]?|(?:(?:Do you want(?:\s+to)?\s+)?(?:allow|let)\s+Gemini(?:\s+to)?|Do you want\s+Gemini\s+to)\s+share\s+(?:info|information|data)(?:\s+with\s+Superswarm\s*Mcp)?\s+to\s+complete\s+(?:this|the|your)\s+task[？?.]?)$/i;
 
 export const NON_ACTION_CONFIRMATION_BTN_PATTERN =
   /^(?:keyboard_arrow_(?:down|up|left|right)|expand_(?:more|less)|chevron_(?:left|right)|content_copy|more_(?:vert|horiz))$/i;
