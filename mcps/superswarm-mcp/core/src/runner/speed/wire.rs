@@ -179,7 +179,8 @@ impl Report {
         ];
         self.observed_model.is_some()
             && (regression.iter().all(|present| *present)
-                || self.sample_quality == Quality::Bursty && !regression.contains(&true))
+                || matches!(self.sample_quality, Quality::Bursty | Quality::ShortOutput)
+                    && !regression.contains(&true))
             && [
                 self.t_req_to_answer_ms,
                 self.t_total_ms,
@@ -263,6 +264,10 @@ impl Report {
         {
             return Quality::Failed;
         }
+        let short_threshold = (u128::from(target_tokens) * 35 / 100).max(200);
+        if u128::from(self.est_tokens.unwrap_or_default()) < short_threshold {
+            return Quality::ShortOutput;
+        }
         if self.ols_r2.unwrap_or_default() < 0.95
             || self.max_chunk_jump_ratio.unwrap_or_default() > 0.30
             || self.chunk_count.unwrap_or_default() < 10
@@ -271,9 +276,6 @@ impl Report {
         }
         if self.render_lag_ms.unwrap_or_default() > 1500 {
             return Quality::RenderLagged;
-        }
-        if u128::from(self.est_tokens.unwrap_or_default()) * 5 < u128::from(target_tokens) * 2 {
-            return Quality::ShortOutput;
         }
         if self.dup_ngram_ratio.unwrap_or_default() > 0.25 {
             return Quality::LowEntropy;

@@ -52,6 +52,19 @@ pub fn tick(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     lease::tick(tx, &Policy::from_app(app), now())
 }
 
+pub(crate) fn needs_tick(app: &App, tx: &Tx<'_>, tasks: &[Value], at: u64) -> Result<bool> {
+    lease::needs_tick(tx, &Policy::from_app(app), tasks, at)
+}
+
+pub(crate) fn tick_with_tasks(
+    app: &App,
+    tx: &mut Tx<'_>,
+    tasks: &mut [Value],
+    at: u64,
+) -> Result<()> {
+    lease::tick_with_tasks(tx, &Policy::from_app(app), tasks, at)
+}
+
 pub(crate) use lease::{page_open, prefer_heartbeat};
 
 pub(crate) fn can_queue(

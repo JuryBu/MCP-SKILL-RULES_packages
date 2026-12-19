@@ -7,6 +7,8 @@ mod journal;
 mod ownership;
 mod paths;
 mod read;
+mod reclaim;
+mod space;
 mod storage;
 mod transfer;
 mod upload;
@@ -17,7 +19,11 @@ mod tests;
 pub(crate) use cache::cache_created;
 pub(crate) use ownership::undo_inputs;
 pub(crate) use paths::outbox_location;
-pub use storage::sweep;
+pub use reclaim::sweep;
+pub(crate) use reclaim::{mark_terminal, prepare};
+#[cfg(windows)]
+pub(crate) use space::FileBatch;
+pub(crate) use space::{Space, check_restore, invalidate as invalidate_space};
 pub(crate) use transfer::verify_artifact_entry;
 pub use transfer::{finish, ingest, verify_artifacts};
 

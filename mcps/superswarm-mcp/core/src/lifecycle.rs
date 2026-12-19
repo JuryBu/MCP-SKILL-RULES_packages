@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 mod io;
+pub(crate) use io::{ReadChanges, ReadLedger};
 #[cfg(test)]
 mod io_tests;
 mod queued;
@@ -14,6 +15,8 @@ mod tests;
 pub(crate) const MAX_LEASE_SECONDS: u64 = 7200;
 const PLATFORM_TRANSIENT_COOLDOWN_MS: u64 = 240_000;
 pub(crate) use queued::record_cooldown as record_rate_limit;
+pub(crate) use queued::reset_stalled;
+pub(crate) use queued::reset_stalled_on_activity;
 pub(crate) use queued::reset_unclaimed;
 pub(crate) use recovery::{
     GEMINI_MAX_SUBAGENTS, GeminiParallelism, StopReason, claim_deadline, compare_runtime,
@@ -91,6 +94,83 @@ fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
     let mut position = format!("{prefix}{after:020}");
     let mut found = Vec::<Value>::new();
     let mut bytes = serde_json::to_vec(&json!({"tasks":[],"next_cursor":u64::MAX}))?.len();
+    let visible = |task: &Value| {
+        task["slot_id"] == account["principal_id"]
+            && task["queue"] == account["queue"]
+            && args
+                .get("status")
+                .is_none_or(|status| status == &task["status"])
+            && task["available_at"].as_u64().unwrap_or(0) <= at
+    };
+    let mut append = |task: &Value| -> Result<Option<Value>> {
+        let view = external(task);
+        bytes += serde_json::to_vec(&view)?.len() + usize::from(!found.is_empty());
+        if let Some(previous) = found.last()
+            && (found.len() >= limit || bytes > BUDGET)
+        {
+            return Ok(Some(previous["cursor"].clone()));
+        }
+        found.push(view);
+        Ok(None)
+    };
+    if matches!(args["status"].as_str(), Some("queued" | "running")) {
+        let verified = tx
+            .get("system:active_index_verified_v1")?
+            .and_then(|value| value.as_bool());
+        let indexed = match verified {
+            Some(verified) => verified,
+            None => match tx.get("system:cursor")?.and_then(|value| value.as_u64()) {
+                Some(last) => tx
+                    .page(&prefix, &format!("{prefix}{last:020}"), 1)?
+                    .is_empty(),
+                None => tx.page(&prefix, &position, 1)?.is_empty(),
+            },
+        };
+        if indexed {
+            let capacity = limit.max(1).saturating_add(1);
+            let mut pending = std::collections::BTreeMap::new();
+            let mut anchor = "active:".to_owned();
+            loop {
+                let rows = tx.page("active:", &anchor, BATCH)?;
+                let exhausted = rows.len() < BATCH;
+                for (key, _) in rows {
+                    let id = &key["active:".len()..];
+                    if let Some(task) = tx.get(&format!("task:{id}"))?
+                        && active(&task)
+                        && visible(&task)
+                        && let Some(cursor) =
+                            task["cursor"].as_u64().filter(|cursor| *cursor > after)
+                        && (pending.len() < capacity
+                            || pending
+                                .last_key_value()
+                                .is_some_and(|(last, _)| cursor < *last))
+                        && tx
+                            .get(&format!("{prefix}{cursor:020}"))?
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            == Some(id)
+                    {
+                        pending.insert(cursor, task);
+                        if pending.len() > capacity {
+                            pending.pop_last();
+                        }
+                    }
+                    anchor = key;
+                }
+                if exhausted {
+                    break;
+                }
+            }
+            let mut next_cursor = Value::Null;
+            for task in pending.into_values() {
+                if let Some(cursor) = append(&task)? {
+                    next_cursor = cursor;
+                    break;
+                }
+            }
+            return Ok(json!({"tasks":found,"next_cursor":next_cursor}));
+        }
+    }
     let cursor = 'scan: loop {
         let keys = tx.page(&prefix, &position, BATCH)?;
         let exhausted = keys.len() < BATCH;
@@ -101,23 +181,11 @@ fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
                 bail!("INVALID_TASK_ID")
             };
             let task = tx.require(&format!("task:{id}"))?;
-            let visible = task["slot_id"] == account["principal_id"]
-                && task["queue"] == account["queue"]
-                && args
-                    .get("status")
-                    .is_none_or(|status| status == &task["status"])
-                && task["available_at"].as_u64().unwrap_or(0) <= at;
-            if !visible {
-                continue;
-            }
-            let view = external(&task);
-            bytes += serde_json::to_vec(&view)?.len() + usize::from(!found.is_empty());
-            if let Some(previous) = found.last()
-                && (found.len() >= limit || bytes > BUDGET)
+            if visible(&task)
+                && let Some(cursor) = append(&task)?
             {
-                break 'scan previous["cursor"].clone();
+                break 'scan cursor;
             }
-            found.push(view);
         }
         if exhausted {
             break Value::Null;
@@ -471,22 +539,17 @@ fn call_at(
             Ok(snapshot)
         })?;
         let (answer, effect) = workspace::read_with_effect(app, &snapshot, name, args)?;
-        return app.write(|tx| {
-            let mut task = load(tx)?;
+        io::finish_read(app, &answer, input_size, effect, |tx| {
+            let task = load(tx)?;
             let at = clock();
             check_lease(&task, args, at)?;
             ensure!(
                 task["lease_generation"] == snapshot["lease_generation"],
                 "LEASE_INVALID"
             );
-            if effect != workspace::IoEffect::None {
-                io::record_read(&mut task, at);
-            }
-            task["revision"] = json!(task["revision"].as_u64().unwrap_or_default() + 1);
-            account_io(&mut task, input_size, &answer)?;
-            tx.save_task(&task)?;
-            Ok(answer)
-        });
+            Ok((task, at))
+        })?;
+        return Ok(answer);
     }
     let apply = |tx: &mut Tx<'_>| {
         let mut task = load(tx)?;
@@ -515,6 +578,7 @@ fn call_at(
                     crate::sampling::record_dot_claim(tx, &mut task)?;
                     if !sample {
                         queued::record_claim(tx, &task, admitted_at)?;
+                        queued::stamp_stalled_claim(tx, &mut task)?;
                     }
                 }
                 granted
@@ -529,6 +593,7 @@ fn call_at(
                 let deadline = lease_deadline(at, &task, args);
                 io::explicit_renew(&mut task, at, deadline);
                 task["last_heartbeat_at"] = json!(at);
+                queued::reset_stalled_on_activity(tx, &task, at)?;
                 if name == "report_progress" && !sample {
                     let summary = text(args, "summary")?;
                     ensure!(summary.len() <= 8192, "INVALID_ARGUMENT");
@@ -670,21 +735,67 @@ pub fn maintain(app: &App) -> Result<()> {
     maintain_with_clock(app, now)
 }
 
+fn reminder_due(task: &Value, epoch: u64) -> bool {
+    phase(task) == "claimed_by_model"
+        && task["provider"] == "dot"
+        && !crate::sampling::is_sample(task)
+        && task["lease_expires_at"]
+            .as_u64()
+            .is_some_and(|deadline| epoch < deadline && deadline - epoch <= 60_000)
+        && task["reminders"].as_u64().unwrap_or(0) < 2
+        && task["last_reminder_at"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(30_000)
+            < epoch
+}
+
 fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
+    let at = clock();
+    let (due, check_files) = app.read(|tx| {
+        let tasks = tx.active_tasks()?;
+        let mut due = runner::needs_tick(app, tx, &tasks, at)?
+            || tx
+                .get("speed:pending")?
+                .is_some_and(|pending| pending["expires_at"].as_u64().unwrap_or_default() <= at)
+            || crate::local::reroute::can_redistribute(app, tx, &tasks)?;
+        let mut check_files = Vec::new();
+        for task in &tasks {
+            if reminder_due(task, at) {
+                check_files.push(text(task, "id")?.to_owned());
+            }
+            due |= claim_deadline(app, task).is_some_and(|deadline| at >= deadline)
+                || (phase(task) == "queued" && queued::notification_due(task, at))
+                || (phase(task) == "claimed_by_model" && lease_elapsed(task, at));
+        }
+        Ok((due, check_files))
+    })?;
+    if !due && check_files.is_empty() {
+        return Ok(());
+    }
+    let mut partial = std::collections::HashMap::new();
+    for id in check_files {
+        if ident(&id) {
+            let folder = app.root().join("workspaces").join(&id).join("outbox");
+            partial.insert(
+                id,
+                folder
+                    .read_dir()
+                    .is_ok_and(|mut files| files.next().is_some()),
+            );
+        }
+    }
     let assignment_lane = app.try_assignment_lane();
     app.write(|tx| {
-        runner::tick(app, tx)?;
         let epoch = clock();
-        crate::sampling::expire(tx, epoch)?;
         let mut tasks = tx.active_tasks()?;
-        if assignment_lane.is_some() {
-            crate::local::reroute::redistribute(app, tx, &mut tasks)?;
-        }
-        for mut task in tasks {
-            if tx.file_busy(&task) {
+        runner::tick_with_tasks(app, tx, &mut tasks, epoch)?;
+        crate::sampling::expire(tx, epoch)?;
+        for task in &mut tasks {
+            if tx.file_busy(task) {
                 continue;
             }
-            if claim_deadline(app, &task).is_some_and(|deadline| epoch >= deadline) {
+            if claim_deadline(app, task).is_some_and(|deadline| epoch >= deadline) {
                 task["internal_phase"] = json!("expired");
                 task["error"] = json!({"code":"DOT_UNCLAIMED"});
                 task["completed_at"] = json!(epoch);
@@ -696,7 +807,7 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                 continue;
             }
             if phase(&task) == "queued" {
-                queued::notify_if_due(tx, &mut task, epoch)?;
+                queued::notify_if_due(tx, task, epoch)?;
                 continue;
             }
             if !active(&task) || phase(&task) != "claimed_by_model" {
@@ -706,26 +817,15 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                 continue;
             };
             if epoch >= deadline {
+                queued::record_stalled(tx, task, epoch)?;
                 task["internal_phase"] = json!("expired");
                 let (code, message) = StopReason::expiry(&task).description();
                 task["error"] = json!({"code":code,"message":message});
                 task["completed_at"] = json!(epoch);
-            } else if task["provider"] == "dot"
-                && !crate::sampling::is_sample(&task)
-                && deadline - epoch <= 60_000
-                && task["reminders"].as_u64().unwrap_or(0) < 2
-                && task["last_reminder_at"].as_u64().unwrap_or(0) + 30_000 < epoch
+            } else if reminder_due(task, epoch)
+                && let Some(has_files) = partial.get(text(task, "id")?)
             {
-                let directory = app
-                    .root()
-                    .join("workspaces")
-                    .join(text(&task, "id")?)
-                    .join("outbox");
-                task["partial_present"] = json!(
-                    directory
-                        .read_dir()
-                        .is_ok_and(|mut files| files.next().is_some())
-                );
+                task["partial_present"] = json!(has_files);
                 task["last_reminder_at"] = json!(epoch);
                 task["reminders"] = json!(task["reminders"].as_u64().unwrap_or(0) + 1);
                 events::enqueue(tx, &task, "task.available")?;
@@ -734,6 +834,9 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
             }
             task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
             tx.save_task(&task)?;
+        }
+        if assignment_lane.is_some() {
+            crate::local::reroute::redistribute(app, tx, &mut tasks)?;
         }
         Ok(())
     })

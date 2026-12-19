@@ -107,6 +107,7 @@ impl Fixture {
                 page_open: false,
                 open_requested: false,
                 release_notice: None,
+                page_sequence: None,
             });
             slot.save(tx, slot_id)
         })
@@ -180,6 +181,12 @@ fn probe_sequence_lag_after_heartbeat_delivery_does_not_hide_an_idle_task() -> R
                 "steers":[{"message_seq":1, "delivery_route":"pending_steers"}]
             }),
         )?;
+        if dispatched > 0 {
+            fixture.edit_hold(SLOTS[0], "idle", |hold| {
+                hold.page_open = true;
+                hold.page_sequence = Some(0);
+            })?;
+        }
         let report = json!({"active_leases":[{
             "task_id":"idle", "lease_generation":LEASE, "slot_id":SLOTS[0],
             "message_seq":0, "page_open":false, "has_chat_url":true
@@ -190,6 +197,11 @@ fn probe_sequence_lag_after_heartbeat_delivery_does_not_hide_an_idle_task() -> R
         assert_eq!(saved["approval_probe_pending"]["message_seq"], 1);
         assert_eq!(saved["runner_last_dispatch_seq"], dispatched);
         assert_eq!(saved["runner_gates"], gates);
+        assert!(
+            !fixture
+                .app
+                .read(|tx| Ok(Slot::load(tx, SLOTS[0])?.page_busy()))?
+        );
         assert!(fixture.beat(2, NOW + 5_000, report)?["approval_probes"].is_null());
     }
     Ok(())

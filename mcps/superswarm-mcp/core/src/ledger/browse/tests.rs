@@ -111,6 +111,39 @@ fn old_rows_are_visible_during_bounded_backfill_and_keep_their_sequence() -> Res
 }
 
 #[test]
+fn legacy_browse_in_a_file_stage_keeps_original_membership_and_task_details() -> Result<()> {
+    let (_temp, app) = crate::test_app()?;
+    let mut old = sample("task_old", "slot", "gemini_web", "queued");
+    old["cursor"] = json!(1);
+    app.write_transaction(|tx| {
+        tx.del(INDEX_STATE)?;
+        tx.put("system:cursor", &json!(1))?;
+        tx.put("task:task_old", &old)?;
+        tx.put("active:task_old", &Value::Null)
+    })?;
+    app.file_write(None, |staged| {
+        let mut terminal = old.clone();
+        terminal["internal_phase"] = json!("completed");
+        let mut added = sample("task_new", "slot", "gemini_web", "queued");
+        added["cursor"] = json!(2);
+        app.write_transaction(|tx| {
+            tx.put("system:cursor", &json!(2))?;
+            tx.put("task:task_old", &terminal)?;
+            tx.del("active:task_old")?;
+            tx.put("task:task_new", &added)?;
+            tx.put("active:task_new", &Value::Null)
+        })?;
+        for active_only in [false, true] {
+            assert_eq!(
+                staged.browse_tasks(active_only, None, 1)?,
+                [(1, old.clone())]
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn indexed_active_skips_older_binary_terminal_updates() -> Result<()> {
     let (_temp, app) = crate::test_app()?;
     app.write(|tx| {

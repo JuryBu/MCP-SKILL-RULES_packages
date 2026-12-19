@@ -15,6 +15,206 @@ async fn add_dot(app: &App, slot: &str) -> Result<()> {
     Ok(())
 }
 
+async fn add_reroute_account(app: &App, provider: &str, slot: &str, hard_cap: u64) -> Result<()> {
+    call(
+        app,
+        "pool_manage",
+        &json!({
+            "action": "add_account", "principal_id": slot, "provider": provider,
+            "queue": format!("{slot}-work"), "scopes": ["work", "subscribe"],
+            "soft_cap": hard_cap, "hard_cap": hard_cap,
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+fn initial_reroute_task(id: &str, slot: &str, provider: &str) -> Value {
+    let (model, mode) = if provider == "gemini_web" {
+        ("4_carbon", Some("task"))
+    } else {
+        ("astra", None)
+    };
+    json!({
+        "id": id, "slot_id": slot, "queue": format!("{slot}-work"),
+        "provider": provider, "model": model, "mode": mode, "internal_phase": "queued",
+        "lease_generation": 0, "message_seq": 0, "subagent_count": 1,
+        "revision": 1, "created_at": now(),
+    })
+}
+
+#[tokio::test]
+async fn dot_cooldown_keeps_deadlines_and_enqueues_target_bell_with_weighted_capacity() -> Result<()>
+{
+    let (_directory, app) = test_app()?;
+    add_reroute_account(&app, "dot", "source", 10).await?;
+    add_reroute_account(&app, "dot", "target", 2).await?;
+    let mut first = initial_reroute_task("first", "source", "dot");
+    first["subagent_count"] = json!(2);
+    first["inbox_manifest"] = json!([{"rel_path": "input.txt"}]);
+    let claim_deadline = crate::lifecycle::claim_deadline(&app, &first);
+    app.write(|tx| {
+        tx.put("event_route:target:task.available:sub_target", &Value::Null)?;
+        tx.put(
+            "subscription:sub_target",
+            &json!({
+                "id": "sub_target", "tenant": "default", "principal_id": "target",
+                "provider": "dot", "queue": "target-work", "kind": "task.available",
+                "url": "https://gateway.example.com/events", "generation": "fixture",
+                "active": true, "expires_at": u64::MAX, "verified_at": now(), "sealed_key": "",
+                "previous_key": null,
+            }),
+        )?;
+        tx.save_task(&first)?;
+        let mut sample = initial_reroute_task("sample", "source", "dot");
+        sample["purpose"] = json!("speed_sample");
+        tx.save_task(&sample)?;
+        let mut retry = initial_reroute_task("retry", "source", "dot");
+        retry["lease_generation"] = json!(1);
+        tx.save_task(&retry)?;
+        let mut expired = initial_reroute_task("expired", "source", "dot");
+        expired["created_at"] = json!(now() - 910_000);
+        tx.save_task(&expired)?;
+        tx.save_task(&initial_reroute_task("no_capacity", "source", "dot"))
+    })?;
+    call(
+        &app,
+        "pool_manage",
+        &json!({
+            "action":"set_account_state", "principal_id":"source", "state":"cooldown",
+            "cooldown_seconds":60,
+        }),
+    )
+    .await?;
+    app.read(|tx| {
+        let moved = tx.require("task:first")?;
+        assert_eq!(moved["slot_id"], "target");
+        assert_eq!(moved["queue"], "target-work");
+        assert_eq!(moved["cursor"], 1);
+        assert_eq!(moved["revision"], 2);
+        assert_eq!(moved["inbox_manifest"], first["inbox_manifest"]);
+        assert_eq!(
+            crate::lifecycle::claim_deadline(&app, &moved),
+            claim_deadline
+        );
+        assert!(tx.get("queue:source:00000000000000000001")?.is_none());
+        assert_eq!(tx.require("queue:target:00000000000000000001")?, "first");
+        for id in ["sample", "retry", "expired", "no_capacity"] {
+            assert_eq!(
+                tx.require(&format!("task:{id}"))?["slot_id"],
+                "source",
+                "{id}"
+            );
+        }
+        let event = tx.require("event_once:sub_target:fixture:first:2")?;
+        let delivery = tx.require(&format!(
+            "event_outbox:{}",
+            event.as_str().context("event id")?
+        ))?;
+        let payload: Value =
+            serde_json::from_str(delivery["body"].as_str().context("event body")?)?;
+        assert_eq!(payload["name"], "task.available");
+        assert_eq!(
+            payload["data"],
+            json!({
+                "queue":"target-work", "revision":2, "status":"queued", "task_id":"first",
+            })
+        );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn disabled_gemini_slot_moves_after_assignment_lane_frees() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    for slot in ["source", "target"] {
+        add_reroute_account(&app, "gemini_web", slot, 1).await?;
+    }
+    app.write(|tx| {
+        tx.put(
+            "device:test",
+            &json!({
+                "enabled": true, "machine_role": "training", "slots": ["source", "target"],
+            }),
+        )?;
+        tx.put("runner:test", &json!({
+            "online_until": now() + 60_000, "heartbeat_seq": 1, "avail_ram_mb": 4096,
+            "admit_new_dispatch": true, "max_browser_pages": 1, "admit_reason": "ok",
+            "slots": [{"slot_id":"source","state":"ready"},{"slot_id":"target","state":"ready"}],
+        }))?;
+        tx.save_task(&initial_reroute_task("awaiting", "source", "gemini_web"))
+    })?;
+    let lane = app.try_assignment_lane().context("test assignment lane")?;
+    let disabled = call(
+        &app,
+        "pool_manage",
+        &json!({"action":"set_account_state","principal_id":"source","state":"disabled"}),
+    )
+    .await?;
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(
+        app.read(|tx| tx.require("task:awaiting"))?["slot_id"],
+        "source"
+    );
+    drop(lane);
+    crate::lifecycle::maintain(&app)?;
+    let moved = app.read(|tx| tx.require("task:awaiting"))?;
+    assert_eq!(moved["slot_id"], "target");
+    assert_eq!(moved["queue"], "target-work");
+    assert_eq!(moved["lease_generation"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_enable_thaws_and_resets_only_the_current_streaks() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_dot(&app, "source").await?;
+    let until = now() + 120_000;
+    app.write(|tx| {
+        let mut account = tx.require("acct:source")?;
+        account["enabled"] = json!(false);
+        account["cooldown_until"] = json!(until);
+        account["cooldown_reason"] = json!("auto_stalled_cooldown");
+        account["consecutive_unclaimed"] = json!(1);
+        account["stride_pass"] = json!(1234);
+        tx.put("acct:source", &account)?;
+        tx.put(
+            "stalled:dot:source",
+            &json!({"reset_generation":4,"consecutive_stalled":2}),
+        )
+    })?;
+    let still_cooling = call(
+        &app,
+        "pool_manage",
+        &json!({
+            "action":"set_account_state","principal_id":"source","enabled":true,
+        }),
+    )
+    .await?;
+    assert_eq!(still_cooling["cooldown_cleared"], false);
+    assert_eq!(still_cooling["cooldown_until"], until);
+    let cleared = call(
+        &app,
+        "pool_manage",
+        &json!({
+            "action":"set_account_state","principal_id":"source","state":"enabled",
+        }),
+    )
+    .await?;
+    assert_eq!(cleared["cooldown_cleared"], true);
+    assert_eq!(cleared["cooldown_until"], 0);
+    app.read(|tx| {
+        let account = tx.require("acct:source")?;
+        assert_eq!(account["consecutive_unclaimed"], 0);
+        assert!(account.get("cooldown_reason").is_none());
+        assert!(account.get("stride_pass").is_none());
+        let stalled = tx.require("stalled:dot:source")?;
+        assert_eq!(stalled["consecutive_stalled"], 0);
+        assert_eq!(stalled["manual_reset_generation"], 5);
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn issue_oauth_otp_honors_default_and_inclusive_ttl_boundaries() -> Result<()> {
     let (_directory, app) = test_app()?;

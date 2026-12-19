@@ -255,8 +255,11 @@ pub(super) fn approve(
         else {
             return Ok(Err(Failure::AccessDenied));
         };
-        if pending.purpose != APPROVAL_PURPOSE || pending.expires_at <= timestamp {
+        if pending.purpose != APPROVAL_PURPOSE {
             return Ok(Err(Failure::AccessDenied));
+        }
+        if pending.expires_at <= timestamp {
+            return Ok(Err(Failure::ApprovalPageExpired));
         }
         let Some(client) = client(tx, &pending.request.client_id)? else {
             return Ok(Err(Failure::InvalidRequest));
@@ -281,15 +284,19 @@ pub(super) fn approve(
     let Some(approval) = get_record::<ApprovalCode>(tx, &otp_key)? else {
         return Ok(Err(Failure::AccessDenied));
     };
-    if approval.expires_at <= timestamp {
-        tx.del(&otp_key)?;
-        return Ok(Err(Failure::AccessDenied));
-    }
-    if request
+    let wrong_principal = request
         .principal_hint
         .as_deref()
-        .is_some_and(|hint| hint != approval.principal_id.as_str())
-    {
+        .is_some_and(|hint| hint != approval.principal_id.as_str());
+    if approval.expires_at <= timestamp {
+        tx.del(&otp_key)?;
+        return Ok(Err(if wrong_principal {
+            Failure::AccessDenied
+        } else {
+            Failure::ApprovalCodeExpired
+        }));
+    }
+    if wrong_principal {
         return Ok(Err(Failure::AccessDenied));
     }
     let Some((_account, mut permitted)) = account(tx, &approval.principal_id)? else {

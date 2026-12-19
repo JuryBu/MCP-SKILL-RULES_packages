@@ -17,6 +17,13 @@ pub(crate) fn caps_error(error: &anyhow::Error) -> Option<serde_json::Value> {
 }
 
 pub(super) async fn manage(app: &App, args: &Value) -> Result<Value> {
+    if text(args, "action")? == "probe_health" {
+        return probe_health(app).await;
+    }
+    super::blocking(app, args, manage_sync).await
+}
+
+fn manage_sync(app: &App, args: &Value) -> Result<Value> {
     match text(args, "action")? {
         "list_accounts" => {
             app.read(|tx| page(args, "accounts", pool::Pool::load(app, tx)?.accounts_view()))
@@ -54,9 +61,8 @@ pub(super) async fn manage(app: &App, args: &Value) -> Result<Value> {
         }
         "pair_runner" => pair_runner(app, args),
         "set_ingress" => set_ingress(app, args),
-        "probe_health" => probe_health(app).await,
         "export_usage" => collect::export_usage(app, args),
-        "mark_iteration_best" => super::blocking(app, args, collect::mark_best).await,
+        "mark_iteration_best" => collect::mark_best(app, args),
         _ => bail!("UNKNOWN_ACTION 未知号池管理操作"),
     }
 }
@@ -305,28 +311,55 @@ fn account_state(app: &App, args: &Value) -> Result<Value> {
         state != Some("cooldown") || has_until || has_seconds,
         "INVALID_ARGUMENT 须提供冷却结束时间"
     );
+    let explicit_enable = state == Some("enabled") && !has_until && !has_seconds;
+    let may_close = state == Some("disabled") || has_enabled || has_until || has_seconds;
+    let assignment_lane = may_close.then(|| app.try_assignment_lane()).flatten();
     app.write(|tx| {
         let mut account = account(tx, id)?;
         let time = now();
         let was_open = caps::schedule_open(&account, time);
-        let mut cooldown_transition = false;
+        let previous_until = account["cooldown_until"].as_u64().unwrap_or_default();
         if let Some(state @ ("enabled" | "disabled")) = state {
             let enabled = state == "enabled";
-            ensure!(!has_enabled || flag(args, "enabled", enabled)? == enabled, "INVALID_ARGUMENT 启用状态冲突");
+            ensure!(
+                !has_enabled || flag(args, "enabled", enabled)? == enabled,
+                "INVALID_ARGUMENT 启用状态冲突"
+            );
             account["enabled"] = json!(enabled);
         } else if has_enabled {
             account["enabled"] = json!(flag(args, "enabled", false)?);
         }
-        if has_until || has_seconds {
-            let until = if has_until { uint(args, "cooldown_until", 0, 0, u64::MAX)? } else {
+        let requested_until = if explicit_enable {
+            Some(0)
+        } else if has_until || has_seconds {
+            let until = if has_until {
+                uint(args, "cooldown_until", 0, 0, u64::MAX)?
+            } else {
                 let seconds = uint(args, "cooldown_seconds", 0, 0, 7 * 24 * 3_600)?;
-                if seconds == 0 { 0 } else { time.saturating_add(seconds * 1_000) }
+                if seconds == 0 {
+                    0
+                } else {
+                    time.saturating_add(seconds * 1_000)
+                }
             };
-            ensure!(state != Some("cooldown") || until > time, "INVALID_ARGUMENT 冷却结束时间须晚于当前时间");
-            let previous_until = account["cooldown_until"].as_u64().unwrap_or_default();
+            ensure!(
+                state != Some("cooldown") || until > time,
+                "INVALID_ARGUMENT 冷却结束时间须晚于当前时间"
+            );
+            Some(until)
+        } else {
+            None
+        };
+        let cooldown_cleared = requested_until.is_some_and(|until| {
+            until <= time
+                && ((previous_until != 0 && previous_until != until)
+                    || !account["cooldown_reason"].is_null())
+        });
+        let mut cooldown_transition = explicit_enable && cooldown_cleared;
+        if let Some(until) = requested_until {
             account["cooldown_until"] = json!(until);
-            if until != previous_until {
-                cooldown_transition = (previous_until <= time && until > time)
+            if explicit_enable || until != previous_until || cooldown_cleared {
+                cooldown_transition |= (previous_until <= time && until > time)
                     || (previous_until != 0 && until <= time);
                 crate::lifecycle::reset_unclaimed(&mut account, time);
                 if let Some(fields) = account.as_object_mut() {
@@ -334,11 +367,20 @@ fn account_state(app: &App, args: &Value) -> Result<Value> {
                 }
             }
         }
+        if (explicit_enable || cooldown_cleared) && account["provider"] == "dot" {
+            crate::lifecycle::reset_stalled(tx, id, time)?;
+        }
         if cooldown_transition || (!was_open && caps::schedule_open(&account, time)) {
             caps::reset_stride(&mut account);
         }
         tx.put(&format!("acct:{id}"), &account)?;
-        Ok(json!({ "ok": true, "principal_id": id, "enabled": account["enabled"], "cooldown_until": account["cooldown_until"] }))
+        if assignment_lane.is_some() && super::reroute::account_closed(&account, time) {
+            super::reroute::redistribute_slot(app, tx, id)?;
+        }
+        Ok(json!({
+            "ok": true, "principal_id": id, "enabled": account["enabled"],
+            "cooldown_until": account["cooldown_until"], "cooldown_cleared": cooldown_cleared,
+        }))
     })
 }
 
@@ -414,7 +456,10 @@ fn set_ingress(app: &App, args: &Value) -> Result<Value> {
 }
 
 async fn probe_health(app: &App) -> Result<Value> {
-    let urls = app.read(|tx| pool::ingress_urls(app, tx))?;
+    let worker = app.clone();
+    let urls =
+        tokio::task::spawn_blocking(move || worker.read(|tx| pool::ingress_urls(&worker, tx)))
+            .await??;
     let mut results = tokio::task::JoinSet::new();
     for url in urls {
         let worker = app.clone();
@@ -428,19 +473,23 @@ async fn probe_health(app: &App) -> Result<Value> {
     while let Some(result) = results.join_next().await {
         records.push(result.map_err(|_| anyhow::anyhow!("INGRESS_PROBE_FAILED 入口探测中断"))?);
     }
-    app.write(|tx| {
-        let configured = pool::ingress_urls(app, tx)?;
-        for (url, record) in &records {
-            if configured.contains(url) {
-                tx.put(&pool::ingress_key(url), record)?;
+    let worker = app.clone();
+    tokio::task::spawn_blocking(move || {
+        worker.write(|tx| {
+            let configured = pool::ingress_urls(&worker, tx)?;
+            for (url, record) in &records {
+                if configured.contains(url) {
+                    tx.put(&pool::ingress_key(url), record)?;
+                }
             }
-        }
-        let snapshot = pool::Pool::load(app, tx)?;
-        let runners = snapshot
-            .runners_view()
-            .into_iter()
-            .take(8)
-            .collect::<Vec<_>>();
-        Ok(json!({ "ok": true, "ingress": snapshot.health_view(), "runners": runners }))
+            let snapshot = pool::Pool::load(&worker, tx)?;
+            let runners = snapshot
+                .runners_view()
+                .into_iter()
+                .take(8)
+                .collect::<Vec<_>>();
+            Ok(json!({ "ok": true, "ingress": snapshot.health_view(), "runners": runners }))
+        })
     })
+    .await?
 }

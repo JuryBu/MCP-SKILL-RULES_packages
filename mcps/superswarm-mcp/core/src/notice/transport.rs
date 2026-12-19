@@ -1,5 +1,5 @@
 use super::{Notice, is_redirected, reply::read_reply};
-use crate::{ident, uid};
+use crate::{ident, now, uid};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 const MAX_FILE_BYTES: usize = 64 * 1024;
 const PROTOCOL: &str = "2025-11-25";
+const REQUEST_TIMEOUT_MS: u64 = 15_000;
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct Address {
@@ -406,7 +407,7 @@ impl Connection {
             .http1_only()
             .pool_max_idle_per_host(0)
             .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_millis(REQUEST_TIMEOUT_MS))
             .build()
             .map_err(|_| anyhow::anyhow!("NOTICE_CLIENT_UNAVAILABLE"))?;
         Ok(Self {
@@ -495,6 +496,12 @@ impl Connection {
     }
 
     pub(super) async fn send(&self, notice: &Notice, version: &str) -> Outcome {
+        if notice
+            .in_flight
+            .is_none_or(|flight| flight.lock_until <= now().saturating_add(REQUEST_TIMEOUT_MS))
+        {
+            return Outcome::Retry("NOTICE_SEND_WINDOW_ELAPSED");
+        }
         let Ok(arguments) = send_arguments(notice) else {
             return Outcome::Blocked("NOTICE_TASK_STATE_INVALID");
         };
@@ -519,8 +526,7 @@ impl Connection {
     }
 }
 
-fn send_arguments(notice: &Notice) -> Result<Value> {
-    let route = notice.route.as_ref().context("NOTICE_TARGET_NOT_TRUSTED")?;
+pub(super) fn message_text(notice: &Notice) -> Result<String> {
     let status = match notice.terminal.as_str() {
         "completed" => "已完成",
         "failed" => "已失败",
@@ -541,6 +547,15 @@ fn send_arguments(notice: &Notice) -> Result<Value> {
             notice.artifact_count, notice.task_id
         ));
     }
+    Ok(body)
+}
+
+fn send_arguments(notice: &Notice) -> Result<Value> {
+    let route = notice.route.as_ref().context("NOTICE_TARGET_NOT_TRUSTED")?;
+    let body = notice
+        .wire_text
+        .as_deref()
+        .context("NOTICE_TEXT_UNRESERVED")?;
     Ok(json!({
         "caller": route.caller,
         "target": route.target,

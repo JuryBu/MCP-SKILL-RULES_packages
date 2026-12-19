@@ -1,5 +1,6 @@
 use super::ownership;
 use super::paths::{self, Dir, Grant, IO_ERROR, Root};
+use super::space;
 use super::storage::{self, CHUNK_BYTES, FILE_BYTES};
 use crate::{App, Tx, ident, sha, text, uid};
 use anyhow::{Context, Result, bail, ensure};
@@ -21,7 +22,26 @@ fn array<'a>(args: &'a Value, key: &str, limit: usize) -> Result<&'a [Value]> {
     }
 }
 
+struct InputBatch {
+    root: Dir,
+    destination: Option<(String, Dir)>,
+}
+
+impl InputBatch {
+    fn parent(&mut self, app: &App, tx: &mut Tx<'_>, id: &str, subdir: &str) -> Result<Dir> {
+        if let Some((path, held)) = &self.destination
+            && path == subdir
+        {
+            return Ok(held.clone());
+        }
+        let parent = ownership::directory(app, tx, id, "inbox", subdir)?;
+        self.destination = Some((subdir.to_owned(), parent.clone()));
+        Ok(parent)
+    }
+}
+
 fn write_input(
+    batch: &mut InputBatch,
     app: &App,
     tx: &mut Tx<'_>,
     task: &mut Value,
@@ -34,7 +54,7 @@ fn write_input(
 ) -> Result<()> {
     let id = text(task, "id")?;
     ensure!(total <= FILE_BYTES, "FILE_TOO_LARGE");
-    let mut entries = storage::manifest(task, Root::Inbox)?.to_vec();
+    let entries = storage::manifest(task, Root::Inbox)?;
     ensure!(
         entries.len() < 1024,
         "WORKSPACE_QUOTA_EXCEEDED 附件条数已达上限"
@@ -46,7 +66,7 @@ fn write_input(
         );
     }
     let (subdir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let parent = ownership::directory(app, tx, id, "inbox", subdir)?;
+    let parent = batch.parent(app, tx, id, subdir)?;
     if let Some(mut existing) = paths::file_open(&parent, name, false, false)? {
         ensure!(
             existing
@@ -62,7 +82,8 @@ fn write_input(
             "ARTIFACT_CONFLICT 输入路径已有不同内容"
         );
     } else {
-        storage::check_growth(app, tx, id, total, "inbox")?;
+        space::reserve_under(app, tx, &batch.root, id, total, total, "inbox")?;
+        let change = space::Change::new(app);
         let linked = if let Some((source_dir, source_name, _, _)) = origin {
             match fs::hard_link(
                 source_dir.path().join(source_name),
@@ -90,7 +111,7 @@ fn write_input(
         };
         if !linked {
             let mut temporary = storage::temp(&parent)?;
-            let (size, hash) = storage::digest(source, FILE_BYTES, Some(temporary.as_file_mut()))?;
+            let (size, hash) = storage::digest(source, total, Some(temporary.as_file_mut()))?;
             ensure!(
                 size == total && hash == checksum,
                 "ARTIFACT_CHECKSUM_MISMATCH 输入附件在读取期间发生变化"
@@ -98,6 +119,11 @@ fn write_input(
             storage::immutable(temporary, &parent, name)?;
         }
         let written = paths::file_open(&parent, name, false, false)?.context(IO_ERROR)?;
+        ensure!(
+            written.metadata()?.len() == total,
+            "ARTIFACT_CHECKSUM_MISMATCH"
+        );
+        change.apply(id, "inbox", 0, total);
         ownership::remember_file(tx, id, "inbox", path, &parent, &written)?;
     }
     let mut entry = json!({
@@ -108,12 +134,23 @@ fn write_input(
         entry["source_task_id"] = json!(source_id);
         entry["source_artifact_id"] = json!(artifact_id);
     }
-    entries.push(entry);
-    task["inbox_manifest"] = Value::Array(entries);
+    if task["inbox_manifest"].is_null() {
+        task["inbox_manifest"] = json!([]);
+    }
+    task["inbox_manifest"]
+        .as_array_mut()
+        .context("WORKSPACE_LEDGER_INVALID")?
+        .push(entry);
     Ok(())
 }
 
-fn import_artifacts(app: &App, tx: &mut Tx<'_>, task: &mut Value, selector: &Value) -> Result<()> {
+fn import_artifacts(
+    batch: &mut InputBatch,
+    app: &App,
+    tx: &mut Tx<'_>,
+    task: &mut Value,
+    selector: &Value,
+) -> Result<()> {
     let id = text(selector, "task_id")?;
     ensure!(
         ident(id) && text(task, "id")? != id,
@@ -159,6 +196,7 @@ fn import_artifacts(app: &App, tx: &mut Tx<'_>, task: &mut Value, selector: &Val
         let path = format!("{id}/{source_path}");
         paths::relative(&path)?;
         write_input(
+            batch,
             app,
             tx,
             task,
@@ -201,13 +239,19 @@ pub fn ingest(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value) -> Res
             Ok((path, explicit))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut batch = InputBatch {
+        root: paths::managed(app)?,
+        destination: None,
+    };
+    let mut previous = None;
     for (path, explicit) in plans {
-        let (parent, name) = paths::local_file(app, task, path)?;
+        let (parent, name) = paths::local_file(app, task, path, &mut previous)?;
         let rel_path = explicit.unwrap_or(name.as_str());
         let mut source =
             paths::file_open(&parent, &name, false, true)?.context("WORKSPACE_NOT_FOUND")?;
         let (total, checksum) = storage::digest(&mut source, FILE_BYTES, None)?;
         write_input(
+            &mut batch,
             app,
             tx,
             task,
@@ -220,7 +264,7 @@ pub fn ingest(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value) -> Res
         )?;
     }
     for selector in sources {
-        import_artifacts(app, tx, task, selector)?;
+        import_artifacts(&mut batch, app, tx, task, selector)?;
     }
     storage::touch(tx, text(task, "id")?)
 }
@@ -429,7 +473,7 @@ pub fn finish(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value) -> Res
     let snapshot = serde_json::to_vec(&snapshot).context(IO_ERROR)?;
     let previous =
         paths::regular_meta(&dir.path().join("manifest.json"))?.map_or(0, |meta| meta.len());
-    let snapshot_growth = (snapshot.len() as u64).saturating_sub(previous);
+    let snapshot_size = snapshot.len() as u64;
     if !inline.is_empty() {
         let outbox = paths::root_for(app, task, Root::Outbox, true)?.context(IO_ERROR)?;
         let mut pending = Vec::new();
@@ -453,34 +497,38 @@ pub fn finish(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value) -> Res
             growth += item.body.len() as u64;
             pending.push(item);
         }
-        storage::check_growth(app, tx, id, growth, "outbox")?;
-        storage::check_growth(
+        space::check(app, tx, id, growth, "outbox")?;
+        space::check(
             app,
             tx,
             id,
-            growth.saturating_add(snapshot_growth),
+            growth.saturating_add(snapshot_size),
             "manifest",
         )?;
         for item in pending {
             let (parent, name) = outbox
                 .parent_for(text(&item.entry, "rel_path")?, true)?
                 .context(IO_ERROR)?;
+            let change = space::Change::new(app);
             let mut temporary = storage::temp(&parent)?;
             temporary
                 .as_file_mut()
                 .write_all(&item.body)
                 .context(IO_ERROR)?;
             storage::immutable(temporary, &parent, name)?;
+            change.apply(id, "outbox", 0, item.body.len() as u64);
         }
     } else {
-        storage::check_growth(app, tx, id, snapshot_growth, "manifest")?;
+        space::check(app, tx, id, snapshot_size, "manifest")?;
     }
+    let change = space::Change::new(app);
     let mut file = storage::temp(&dir)?;
     file.as_file_mut().write_all(&snapshot).context(IO_ERROR)?;
     file.as_file().sync_all().context(IO_ERROR)?;
     file.persist(dir.path().join("manifest.json"))
         .map_err(|_| anyhow::anyhow!(IO_ERROR))?;
     dir.sync()?;
+    change.apply(id, "manifest", previous, snapshot_size);
     storage::touch(tx, id)?;
     task["manifest"] = updated["manifest"].clone();
     Ok(())

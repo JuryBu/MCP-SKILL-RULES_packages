@@ -122,6 +122,24 @@ pub(super) fn confirm_idle(tx: &mut Tx<'_>, runner: &Runner, at: u64) -> Result<
     Ok(())
 }
 
+pub(super) fn runner_restarted(tx: &mut Tx<'_>, runner_id: &str, at: u64) -> Result<()> {
+    let Some(pending) = tx
+        .get(PENDING)?
+        .filter(|pending| pending["runner_id"] == runner_id)
+    else {
+        return Ok(());
+    };
+    if pending["timed_out"] == true {
+        return tx.del(PENDING);
+    }
+    sampling::finish_gemini(
+        tx,
+        &pending,
+        &json!({"outcome":"failed","sample_quality":"failed","skip_or_error_reason":"runner_restarted"}),
+        at,
+    )
+}
+
 fn quiet_task(task: &Value, runner: &Runner, at: u64) -> Result<bool> {
     let observed = &task["runner_approval"];
     let waiting = observed["lease_generation"] == task["lease_generation"]
@@ -144,7 +162,7 @@ fn quiet_task(task: &Value, runner: &Runner, at: u64) -> Result<bool> {
         && !waiting
         && !has_pending
         && !super::approval::holds_page(task, runner, at)
-        && !lease::reopen_in_progress(task, runner.session_gen, at)?
+        && !lease::reopen_in_progress(task, runner, at)?
         && lease::next_steer(task)?.is_none())
 }
 

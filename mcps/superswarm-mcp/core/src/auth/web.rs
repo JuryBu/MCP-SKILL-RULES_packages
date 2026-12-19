@@ -1,5 +1,5 @@
-use super::{Failure, Fields, Outcome, TokenFailure, clients, grants};
-use crate::{App, Tx, now, sha};
+use super::{Failure, Fields, Outcome, TokenFailure, clients, grants, rate::Lane};
+use crate::{App, Tx, now};
 use anyhow::Result;
 use axum::{
     Extension, Json, Router,
@@ -13,29 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
 
-const RATE_WINDOW_MS: u64 = 60_000;
-const RATE_PREFIX: &str = "oauth:rate:";
-
 type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
-
-#[derive(Clone, Copy)]
-enum Lane {
-    Register,
-    Authorize,
-    Token,
-    Revoke,
-}
-
-impl Lane {
-    fn limits(self) -> (&'static str, u64, u64) {
-        match self {
-            Self::Register => ("register", 12, 120),
-            Self::Authorize => ("authorize", 30, 240),
-            Self::Token => ("token", 60, 600),
-            Self::Revoke => ("revoke", 30, 240),
-        }
-    }
-}
 
 pub(super) fn router() -> Router<App> {
     Router::new()
@@ -116,51 +94,15 @@ fn source_address(app: &App, peer: Peer, headers: &HeaderMap) -> Option<IpAddr> 
     Some(forwarded_address(app, address, headers).unwrap_or(address))
 }
 
-fn admit(tx: &mut Tx<'_>, lane: Lane, address: Option<IpAddr>, timestamp: u64) -> Result<bool> {
-    let window = timestamp / RATE_WINDOW_MS;
-    let previous = tx
-        .get("oauth:rate_window")?
-        .and_then(|value| value.as_u64());
-    if previous.is_none_or(|previous| previous < window) {
-        for (key, _) in tx.scan(RATE_PREFIX)? {
-            tx.del(&key)?;
-        }
-        tx.put("oauth:rate_window", &json!(window))?;
-    }
-    let address = address.map_or_else(|| "unknown".to_owned(), |address| address.to_string());
-    let (label, per_ip, total) = lane.limits();
-    let global_key = format!("{RATE_PREFIX}{label}:global");
-    let peer_key = format!("{RATE_PREFIX}{label}:ip:{}", sha(&address));
-    let global_count = tx
-        .get(&global_key)?
-        .and_then(|value| value.as_u64())
-        .unwrap_or_default();
-    let peer_count = tx
-        .get(&peer_key)?
-        .and_then(|value| value.as_u64())
-        .unwrap_or_default();
-    if peer_count >= per_ip || global_count >= total {
-        return Ok(false);
-    }
-    tx.put(&global_key, &json!(global_count + 1))?;
-    tx.put(&peer_key, &json!(peer_count + 1))?;
-    Ok(true)
-}
-
-fn limited<Output>(
+fn limited_write<Output>(
     app: &App,
     lane: Lane,
     address: Option<IpAddr>,
     operation: impl FnOnce(&mut Tx<'_>, u64) -> Result<Outcome<Output>>,
 ) -> Outcome<Output> {
-    app.write(|tx| {
-        let timestamp = now();
-        if !admit(tx, lane, address, timestamp)? {
-            return Ok(Err(Failure::RateLimited));
-        }
-        operation(tx, timestamp)
-    })
-    .map_err(|_| Failure::ServerError)?
+    app.oauth_rate.admit(lane, address)?;
+    app.write(|tx| operation(tx, now()))
+        .map_err(|_| Failure::ServerError)?
 }
 
 fn media_type(headers: &HeaderMap, expected: &str) -> bool {
@@ -341,6 +283,16 @@ fn error_response(failure: Failure) -> (Response, &'static str) {
             "access_denied",
             "审批未通过，请在本机检查审批码或重新签发。",
         ),
+        Failure::ApprovalPageExpired => (
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            "审批页面已超过 10 分钟，请回客户端重新发起连接。原审批码若未使用且未过期，仍可在新页面使用。",
+        ),
+        Failure::ApprovalCodeExpired => (
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            "一次性审批码已过期，请在本机重新签发。审批码默认有效 30 分钟，以签发时长为准。",
+        ),
         Failure::UnsupportedMediaType => (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "invalid_request",
@@ -375,6 +327,10 @@ fn error_response(failure: Failure) -> (Response, &'static str) {
         Failure::UnsupportedGrantType => "The requested grant type is not supported.",
         Failure::UnsupportedResponseType => "Only the code response type is supported.",
         Failure::AccessDenied => "The authorization request was denied.",
+        Failure::ApprovalPageExpired => {
+            "The approval page expired. Restart authorization in the client. An unused, unexpired approval code is still valid."
+        }
+        Failure::ApprovalCodeExpired => "The approval code expired. Issue a new approval code.",
         Failure::UnsupportedMediaType => "The request content type is not supported.",
         Failure::RateLimited => "Too many requests. Try again later.",
         Failure::ServerError => "The authorization server could not process the request.",
@@ -427,7 +383,7 @@ fn token_response(response: impl IntoResponse) -> Response {
 }
 
 async fn register(State(app): State<App>, peer: Peer, headers: HeaderMap, body: Bytes) -> Response {
-    let outcome = limited(
+    let outcome = limited_write(
         &app,
         Lane::Register,
         source_address(&app, peer, &headers),
@@ -472,24 +428,13 @@ async fn authorize_page(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let outcome = limited(
-        &app,
-        Lane::Authorize,
-        source_address(&app, peer, &headers),
-        |tx, timestamp| {
-            let fields = match fields(query.as_deref().unwrap_or_default().as_bytes()) {
-                Ok(fields) => fields,
-                Err(failure) => return Ok(Err(failure)),
-            };
-            grants::prepare(
-                &app,
-                tx,
-                &fields,
-                single_header(&headers, "host"),
-                timestamp,
-            )
-        },
-    );
+    let outcome = (|| {
+        app.oauth_rate
+            .admit(Lane::Authorize, source_address(&app, peer, &headers))?;
+        let fields = fields(query.as_deref().unwrap_or_default().as_bytes())?;
+        app.read(|tx| grants::prepare(&app, tx, &fields, single_header(&headers, "host"), now()))
+            .map_err(|_| Failure::ServerError)?
+    })();
     let page = match outcome {
         Ok(page) => page,
         Err(failure) => return no_referrer(error(failure)),
@@ -505,6 +450,7 @@ async fn authorize_page(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>SuperSwarm 授权审批</title></head>\
          <body><main><h1>SuperSwarm 授权审批</h1><p>客户端：<bdi>{client}</bdi></p><p>回调来源：<bdi dir=\"ltr\">{origin}</bdi></p>\
          <p>申请权限：{scopes}</p><p>请输入本机管理命令签发的一次性审批码。仅授予客户端、账号和审批码共同允许的权限。</p>\
+         <p>审批页有效 10 分钟，过期请回客户端重新发起连接。审批码默认有效 30 分钟，以签发时长为准；未使用且未过期的码可在新页面继续用。</p>\
          <form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"approval_id\" value=\"{approval}\">\
          <label>审批码 <input type=\"password\" name=\"otp\" autocomplete=\"off\" maxlength=\"43\" required></label>\
          <button type=\"submit\">同意授权</button></form></main></body></html>"
@@ -537,7 +483,7 @@ async fn authorize_submit(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let outcome = limited(
+    let outcome = limited_write(
         &app,
         Lane::Authorize,
         source_address(&app, peer, &headers),
@@ -575,7 +521,7 @@ fn client_operation<Output>(
     body: &[u8],
     operation: impl FnOnce(&mut Tx<'_>, &clients::Client, &Fields, u64) -> Result<Outcome<Output>>,
 ) -> Outcome<Output> {
-    limited(
+    limited_write(
         app,
         lane,
         source_address(app, peer, headers),

@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::super::{approval, presence};
-use super::{Gate, Progress, Runner, Slot, Tx, gate, save, task_lease, text};
+use super::{Gate, Progress, Runner, Slot, Tx, gate, task_lease, text};
 
 const RETRY_COOLDOWN_MS: u64 = 5_000;
 
@@ -114,10 +114,15 @@ pub(super) fn record_unsent(
     });
 }
 
-pub(super) fn advance(tx: &mut Tx<'_>, task: &mut Value, at: u64) -> Result<()> {
+pub(super) fn prepare<'task>(
+    tx: &Tx<'_>,
+    task: &Value,
+    other_tasks: impl Iterator<Item = &'task Value>,
+    at: u64,
+) -> Result<Option<Value>> {
     let retry = &task["auto_nudge_retry"];
     let Some(source) = retry["source_seq"].as_u64() else {
-        return Ok(());
+        return Ok(None);
     };
     let queued = retry["queued_seq"].as_u64();
     let runner = Runner::load(tx, text(task, "runner_id")?)?;
@@ -132,14 +137,16 @@ pub(super) fn advance(tx: &mut Tx<'_>, task: &mut Value, at: u64) -> Result<()> 
         if (!same_live_lease || !is_current(task, sequence))
             && nudge_steer(task, sequence)
             && gate(task, sequence)?.is_none_or(|gate| gate.send_permitted_at.is_none())
-            && withdraw(task, sequence, None)
         {
-            if task["runner_approval"]["outcome"] == "finished_without_complete" {
-                task["runner_approval"]["nudge_status"] = json!("not_sent");
+            let mut updated = task.clone();
+            if withdraw(&mut updated, sequence, None) {
+                if updated["runner_approval"]["outcome"] == "finished_without_complete" {
+                    updated["runner_approval"]["nudge_status"] = json!("not_sent");
+                }
+                return Ok(Some(updated));
             }
-            save(tx, task)?;
         }
-        return Ok(());
+        return Ok(None);
     }
     let still_unsent = match gate(task, source)? {
         Some(entry) => {
@@ -162,16 +169,19 @@ pub(super) fn advance(tx: &mut Tx<'_>, task: &mut Value, at: u64) -> Result<()> 
         || task["runner_approval"]["outcome"] != "finished_without_complete"
         || task["runner_approval"]["nudge_status"] != "not_sent"
     {
-        task["auto_nudge_retry"] = Value::Null;
-        return save(tx, task);
+        let mut updated = task.clone();
+        updated["auto_nudge_retry"] = Value::Null;
+        return Ok(Some(updated));
     }
     let Some(runner) = runner.filter(|runner| runner.admitted(at)) else {
-        return Ok(());
+        return Ok(None);
     };
+    if !retry["ready_at"].as_u64().is_some_and(|ready| ready <= at) {
+        return Ok(None);
+    }
     let slot_id = text(task, "slot_id")?;
     let slot = Slot::load(tx, slot_id)?;
-    if !retry["ready_at"].as_u64().is_some_and(|ready| ready <= at)
-        || slot.page_busy()
+    if slot.page_busy()
         || !slot.holds(&runner.runner_id, &task_lease(task)?)
         || task["slot_fence_gen"] != slot.slot_fence_gen
         || !runner
@@ -180,29 +190,33 @@ pub(super) fn advance(tx: &mut Tx<'_>, task: &mut Value, at: u64) -> Result<()> 
             .any(|report| report.slot_id == slot_id && report.state == "ready")
         || presence::account_enabled(tx, slot_id, at)?.is_none()
     {
-        return Ok(());
+        return Ok(None);
+    }
+    if approval::holds_page(task, &runner, at) {
+        return Ok(None);
     }
     let mut inspecting = 0;
-    for other in tx.active_tasks()? {
-        if approval::holds_page(&other, &runner, at) {
+    for other in other_tasks {
+        if approval::holds_page(other, &runner, at) {
             if other["slot_id"] == slot_id {
-                return Ok(());
+                return Ok(None);
             }
             inspecting += 1;
         }
     }
     if !super::page_capacity(tx, &runner, inspecting)? {
-        return Ok(());
+        return Ok(None);
     }
-    let status = approval::nudge(tx, task, at, true)?;
+    let mut updated = task.clone();
+    let status = approval::nudge(tx, &mut updated, at, true)?;
     if status == "deferred" {
-        return Ok(());
+        return Ok(None);
     }
     if status == "queued" {
-        task["auto_nudge_retry"]["queued_seq"] = task["last_auto_nudge_seq"].clone();
+        updated["auto_nudge_retry"]["queued_seq"] = updated["last_auto_nudge_seq"].clone();
     } else {
-        task["auto_nudge_retry"] = Value::Null;
+        updated["auto_nudge_retry"] = Value::Null;
     }
-    task["runner_approval"]["nudge_status"] = json!(status);
-    save(tx, task)
+    updated["runner_approval"]["nudge_status"] = json!(status);
+    Ok(Some(updated))
 }

@@ -1,17 +1,14 @@
 use crate::gemini;
+use crate::ledger::usage::{HistoryWindow, PREFIX as USAGE_PREFIX, history_page};
 use crate::lifecycle::{StopReason, verified_value, visible_verification};
-use crate::local::collect::{KnownTotal, UsageMeasures};
 use crate::local::pool::DOT_EFFORTS;
 use crate::{Tx, sha};
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, TimeZone};
+use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeZone};
 use serde_json::{Value, json};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::BTreeSet;
 
 const PAGE_SIZE: usize = 20;
-const FAST_WINDOW: usize = 4 * PAGE_SIZE;
-const USAGE_PREFIX: &str = "usage:";
 const DOT_MODELS: &[&str] = &[
     "GPT-6.3 Astra",
     "GPT-6.3 Sol",
@@ -28,169 +25,41 @@ const DOT_MODELS: &[&str] = &[
     "gpt-6.2-astra",
 ];
 
-struct CalendarWindow {
-    start: NaiveDate,
-    end: NaiveDate,
-    epoch_bounds: Option<(i64, i64)>,
-}
-
-impl CalendarWindow {
-    fn new(period: &str, stamp: u64) -> Result<Option<Self>> {
-        if period == "all" {
-            return Ok(None);
-        }
-        let day = i64::try_from(stamp)
-            .ok()
-            .and_then(DateTime::from_timestamp_millis)
-            .context("INVALID_ARGUMENT 当前时间无效")?
-            .with_timezone(&Local)
-            .date_naive();
-        let (start, end) = match period {
-            "day" => (day, day.succ_opt()),
-            "week" => {
-                let start = day
-                    .checked_sub_days(Days::new(u64::from(day.weekday().num_days_from_monday())))
-                    .context("INVALID_ARGUMENT 周起始时间无效")?;
-                (start, start.checked_add_days(Days::new(7)))
-            }
-            "month" => {
-                let start = day.with_day(1).context("INVALID_ARGUMENT 月起始时间无效")?;
-                (start, start.checked_add_months(Months::new(1)))
-            }
-            _ => bail!("INVALID_ARGUMENT 战绩时间范围不支持"),
-        };
-        let end = end.context("INVALID_ARGUMENT 战绩结束时间无效")?;
-        let midnight = |date: NaiveDate| {
-            Local
-                .from_local_datetime(&date.and_hms_opt(0, 0, 0)?)
-                .single()
-                .map(|time| time.timestamp_millis())
-        };
-        Ok(Some(Self {
-            start,
-            end,
-            epoch_bounds: midnight(start).zip(midnight(end)),
-        }))
+fn calendar_window(period: &str, stamp: u64) -> Result<HistoryWindow> {
+    if period == "all" {
+        return Ok(HistoryWindow::All);
     }
-
-    fn contains(&self, stamp: Option<u64>) -> bool {
-        let Some(stamp) = stamp.and_then(|value| i64::try_from(value).ok()) else {
-            return false;
-        };
-        if let Some((start, end)) = self.epoch_bounds {
-            return (start..end).contains(&stamp);
+    let day = i64::try_from(stamp)
+        .ok()
+        .and_then(DateTime::from_timestamp_millis)
+        .context("INVALID_ARGUMENT 当前时间无效")?
+        .with_timezone(&Local)
+        .date_naive();
+    let (start, end) = match period {
+        "day" => (day, day.succ_opt()),
+        "week" => {
+            let start = day
+                .checked_sub_days(Days::new(u64::from(day.weekday().num_days_from_monday())))
+                .context("INVALID_ARGUMENT 周起始时间无效")?;
+            (start, start.checked_add_days(Days::new(7)))
         }
-        DateTime::from_timestamp_millis(stamp).is_some_and(|time| {
-            let day = time.with_timezone(&Local).date_naive();
-            (self.start..self.end).contains(&day)
-        })
-    }
-}
-
-struct Query<'a> {
-    provider: &'a str,
-    window: Option<CalendarWindow>,
-}
-
-impl Query<'_> {
-    fn scan(&self, tx: &Tx<'_>, mut visit: impl FnMut(String, u64, &Value)) -> Result<()> {
-        let mut cursor = USAGE_PREFIX.to_owned();
-        loop {
-            let batch = tx
-                .page(USAGE_PREFIX, &cursor, 32)
-                .context("读取战绩记录失败")?;
-            if batch.is_empty() {
-                return Ok(());
-            }
-            for (key, record) in batch {
-                cursor.clone_from(&key);
-                let stamp = record["completed_at"].as_u64();
-                if (self.provider == "all" || record["provider"].as_str() == Some(self.provider))
-                    && matches!(
-                        record["status"].as_str(),
-                        Some("completed" | "failed" | "cancelled" | "expired")
-                    )
-                    && self
-                        .window
-                        .as_ref()
-                        .is_none_or(|window| window.contains(stamp))
-                {
-                    visit(key, stamp.unwrap_or_default(), &record);
-                }
-            }
+        "month" => {
+            let start = day.with_day(1).context("INVALID_ARGUMENT 月起始时间无效")?;
+            (start, start.checked_add_months(Months::new(1)))
         }
-    }
-
-    fn rank_timestamp(
-        &self,
-        tx: &Tx<'_>,
-        mut rank: usize,
-        min: u64,
-        max: u64,
-    ) -> Result<(u64, usize)> {
-        let mut prefix = min;
-        let varying_bytes = (u64::BITS - (min ^ max).leading_zeros()).div_ceil(8);
-        for byte_index in (0..varying_bytes).rev() {
-            let shift = byte_index * 8;
-            let mask = (u64::MAX << shift) << 8;
-            let common = prefix & mask;
-            let mut histogram = [0_usize; 256];
-            self.scan(tx, |_, stamp, _| {
-                if stamp & mask == common {
-                    histogram[((stamp >> shift) & 255) as usize] += 1;
-                }
-            })?;
-            let selected = histogram
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(byte, &count)| {
-                    if rank < count {
-                        Some(byte)
-                    } else {
-                        rank -= count;
-                        None
-                    }
-                });
-            prefix = common | ((selected.context("战绩排序位置无效")? as u64) << shift);
-        }
-        Ok((prefix, rank))
-    }
-}
-
-#[derive(Default)]
-struct Totals {
-    total: usize,
-    completed: usize,
-    failed: usize,
-    artifacts: KnownTotal,
-    measures: UsageMeasures,
-}
-
-impl Totals {
-    fn record(&mut self, record: &Value) {
-        self.total += 1;
-        if record["status"] == "completed" {
-            self.completed += 1;
-        } else if record["status"] == "failed" {
-            self.failed += 1;
-        }
-        self.artifacts.add(record["artifact_count"].as_u64());
-        self.measures.record(record);
-    }
-}
-
-type PageKeys = BinaryHeap<Reverse<(u64, Reverse<String>)>>;
-
-fn keep_key(keys: &mut PageKeys, limit: usize, stamp: u64, key: String) {
-    let candidate = Reverse((stamp, Reverse(key)));
-    if keys.len() < limit {
-        keys.push(candidate);
-    } else if let Some(mut worst) = keys.peek_mut() {
-        if candidate < *worst {
-            *worst = candidate;
-        }
-    }
+        _ => bail!("INVALID_ARGUMENT 战绩时间范围不支持"),
+    };
+    let end = end.context("INVALID_ARGUMENT 战绩结束时间无效")?;
+    let midnight = |date: NaiveDate| {
+        Local
+            .from_local_datetime(&date.and_time(NaiveTime::MIN))
+            .single()
+            .map(|time| time.timestamp_millis().max(0) as u64)
+    };
+    Ok(match midnight(start).zip(midnight(end)) {
+        Some((from, until)) => HistoryWindow::Epoch(from..until),
+        None => HistoryWindow::LocalDates(start..end),
+    })
 }
 
 fn safe_model<'catalog>(
@@ -377,71 +246,43 @@ pub(super) fn report(
         matches!(provider, "all" | "dot" | "gemini_web"),
         "INVALID_ARGUMENT 战绩服务商不支持"
     );
-    let query = Query {
-        provider,
-        window: CalendarWindow::new(period, stamp)?,
-    };
     let offset = page.saturating_mul(PAGE_SIZE);
-    let limit = offset.saturating_add(PAGE_SIZE);
-    let mut totals = Totals::default();
-    let mut gemini_models = BTreeMap::<_, Totals>::new();
-    let (mut min, mut max) = (u64::MAX, 0);
-    let mut keys = PageKeys::new();
-    query.scan(tx, |key, stamp, record| {
-        totals.record(record);
-        if record["provider"] == "gemini_web" {
-            let model = verified_value(record, "model")
-                .as_str()
-                .and_then(gemini::historical);
-            gemini_models.entry(model).or_default().record(record);
-        }
-        min = min.min(stamp);
-        max = max.max(stamp);
-        if limit <= FAST_WINDOW {
-            keep_key(&mut keys, limit, stamp, key);
-        }
-    })?;
-    let mut skip = offset;
-    if offset < totals.total && limit > FAST_WINDOW {
-        let (boundary, mut skip_ties) = query.rank_timestamp(tx, offset, min, max)?;
-        query.scan(tx, |key, stamp, _| {
-            if stamp == boundary && skip_ties > 0 {
-                skip_ties -= 1;
-            } else if stamp <= boundary {
-                keep_key(&mut keys, PAGE_SIZE, stamp, key);
-            }
-        })?;
-        skip = 0;
-    }
-    let rows = keys
-        .into_sorted_vec()
+    let result = history_page(
+        tx,
+        provider,
+        calendar_window(period, stamp)?,
+        offset,
+        PAGE_SIZE,
+    )?;
+    let totals = result.totals;
+    let rows = result
+        .keys
         .into_iter()
-        .skip(skip)
-        .map(|Reverse((_, Reverse(key)))| row(tx, &key, aliases, catalog))
+        .map(|key| row(tx, &key, aliases, catalog))
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({
-        "total": totals.total,
+        "total": totals.records,
         "page": page,
-        "pages": totals.total.div_ceil(PAGE_SIZE),
+        "pages": totals.records.div_ceil(PAGE_SIZE as u64),
         "completed": totals.completed,
         "failed": totals.failed,
         "artifacts": totals.artifacts.value(),
-        "estimated_tokens": totals.measures.estimated_tokens.value(),
-        "measured_tasks": totals.measures.estimates,
-        "active_seconds": totals.measures.active_seconds(),
-        "timed_tasks": totals.measures.timed_tasks,
-        "bytes_in": totals.measures.bytes_in.value(),
-        "bytes_out": totals.measures.bytes_out.value(),
-        "token_floor": totals.measures.token_floor.value(),
-        "gemini_models": gemini_models.into_iter().map(|(model, totals)| json!({
-            "model": model,
-            "total": totals.total,
+        "estimated_tokens": totals.estimated_tokens.value(),
+        "measured_tasks": totals.estimated_tokens.count,
+        "active_seconds": totals.active_seconds(),
+        "timed_tasks": totals.timed_tasks(),
+        "bytes_in": totals.bytes_in.value(),
+        "bytes_out": totals.bytes_out.value(),
+        "token_floor": totals.token_floor.value(),
+        "gemini_models": result.models.into_iter().map(|(model, totals)| json!({
+            "model": (!model.is_empty()).then_some(model),
+            "total": totals.records,
             "completed": totals.completed,
             "failed": totals.failed,
-            "estimated_tokens": totals.measures.estimated_tokens.value(),
-            "measured_tasks": totals.measures.estimates,
-            "active_seconds": totals.measures.active_seconds(),
-            "timed_tasks": totals.measures.timed_tasks,
+            "estimated_tokens": totals.estimated_tokens.value(),
+            "measured_tasks": totals.estimated_tokens.count,
+            "active_seconds": totals.active_seconds(),
+            "timed_tasks": totals.timed_tasks(),
         })).collect::<Vec<_>>(),
         "rows": rows,
     }))

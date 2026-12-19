@@ -145,3 +145,63 @@ async fn pending_lock_keeps_identity_and_six_followers_share_real_capacity() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn dot_reroute_blocks_near_expiry_cascade_and_caps_hops() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    for slot in ["dot_a", "dot_b"] {
+        call(
+            &app,
+            "pool_manage",
+            &json!({"action":"add_account","provider":"dot","principal_id":slot,
+                "queue":format!("{slot}-q"),"scopes":["work","read","subscribe"],
+                "models":["gpt-6.2-astra"],"soft_cap":2,"hard_cap":4}),
+        )
+        .await?;
+    }
+    let current = now();
+    let near_created = current.saturating_sub(898_000);
+    let fresh_created = current.saturating_sub(100_000);
+    app.write(|tx| {
+        tx.save_task(&json!({
+            "id":"near_expiry","task_id":"near_expiry","name":"near_expiry",
+            "provider":"dot","mode":Value::Null,"model":"gpt-6.2-astra",
+            "internal_phase":"queued","status":"queued","slot_id":"dot_a","queue":"dot_a-q",
+            "lease_generation":0,"message_seq":0,"revision":1,"created_at":near_created,
+            "claim_reminders":2,"last_claim_reminder_at":near_created + 240_000,
+            "manifest":[],"inbox_manifest":[]
+        }))?;
+        tx.save_task(&json!({
+            "id":"fresh_ok","task_id":"fresh_ok","name":"fresh_ok",
+            "provider":"dot","mode":Value::Null,"model":"gpt-6.2-astra",
+            "internal_phase":"queued","status":"queued","slot_id":"dot_a","queue":"dot_a-q",
+            "lease_generation":0,"message_seq":0,"revision":1,"created_at":fresh_created,
+            "claim_reminders":1,"last_claim_reminder_at":fresh_created + 90_000,
+            "manifest":[],"inbox_manifest":[]
+        }))?;
+        let mut acct_a = tx.require("acct:dot_a")?;
+        acct_a["cooldown_until"] = json!(current + 600_000);
+        tx.put("acct:dot_a", &acct_a)
+    })?;
+    let expected_fresh_deadline =
+        lifecycle::claim_deadline(&app, &app.read(|tx| tx.require("task:fresh_ok"))?);
+    lifecycle::maintain(&app)?;
+    let near = app.read(|tx| tx.require("task:near_expiry"))?;
+    assert_eq!(near["slot_id"], "dot_a");
+    assert_eq!(near["reroute_count"], Value::Null);
+    let moved = app.read(|tx| tx.require("task:fresh_ok"))?;
+    assert_eq!(moved["slot_id"], "dot_b");
+    assert_eq!(moved["queue"], "dot_b-q");
+    assert_eq!(moved["reroute_count"], 1);
+    assert_eq!(moved["claim_reminders"], 0);
+    assert_eq!(moved["defer_notify"], false);
+    assert!(moved["last_claim_reminder_at"].is_null());
+    assert_eq!(
+        lifecycle::claim_deadline(&app, &moved),
+        expected_fresh_deadline
+    );
+    let mut capped = moved.clone();
+    capped["reroute_count"] = json!(2);
+    assert!(fresh_slot(&capped).is_none());
+    Ok(())
+}

@@ -6,6 +6,7 @@ mod tests;
 
 use super::records::{GEMINI_STREAM, Load, gemini_effort_bucket, gemini_sample_mode};
 use crate::gemini;
+use crate::ledger::usage::{self, Calibration, Work};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -14,110 +15,6 @@ const PROVIDERS: [&str; 2] = ["dot", "gemini_web"];
 const SCENARIOS: [&str; 3] = ["unscaled", "fixed_work", "proportional"];
 const DISCLAIMER: &str =
     "基于本机同类型精确账本的离线迁移估算，仅用于量级参考，非官方用量或计费凭证。";
-
-#[derive(Default)]
-struct Work {
-    successful_tasks: u64,
-    timed_tasks: u64,
-    active_seconds: f64,
-}
-
-impl Work {
-    fn record(&mut self, record: &Value) {
-        self.successful_tasks += 1;
-        let seconds = record["active_agent_seconds"]
-            .as_f64()
-            .filter(|seconds| nonnegative(*seconds));
-        if let Some(seconds) = seconds {
-            self.timed_tasks += 1;
-            self.active_seconds += seconds;
-        }
-    }
-
-    fn seconds(&self) -> Option<f64> {
-        ((self.successful_tasks == 0 || self.timed_tasks != 0) && nonnegative(self.active_seconds))
-            .then_some(self.active_seconds)
-    }
-
-    fn complete(&self) -> bool {
-        self.timed_tasks == self.successful_tasks
-    }
-}
-
-#[derive(Default)]
-struct Gateway {
-    bytes_in: Option<u128>,
-    bytes_out: Option<u128>,
-    estimated_tokens: Option<u128>,
-    measured_tasks: u64,
-}
-
-fn add(total: &mut Option<u128>, value: Option<u64>) {
-    if let Some(value) = value {
-        *total.get_or_insert(0) += u128::from(value);
-    }
-}
-
-impl Gateway {
-    fn record(&mut self, record: &Value) {
-        add(
-            &mut self.bytes_in,
-            record["gateway_visible_bytes_in"].as_u64(),
-        );
-        add(
-            &mut self.bytes_out,
-            record["gateway_visible_bytes_out"].as_u64(),
-        );
-        let estimate = record["estimated_cloud_tokens"]["value"].as_u64();
-        add(&mut self.estimated_tokens, estimate);
-        self.measured_tasks += u64::from(estimate.is_some());
-    }
-
-    fn view(&self) -> Value {
-        let number = |total: Option<u128>| total.and_then(|value| u64::try_from(value).ok());
-        json!({
-            "bytes_in": number(self.bytes_in),
-            "bytes_out": number(self.bytes_out),
-            "estimated_tokens": number(self.estimated_tokens),
-            "measured_tasks": self.measured_tasks,
-        })
-    }
-}
-
-fn ledger(tx: &crate::Tx<'_>) -> Result<([Work; 2], Gateway)> {
-    let mut work: [Work; 2] = Default::default();
-    let mut gateway = Gateway::default();
-    let mut cursor = "usage:".to_owned();
-    loop {
-        let batch = tx.page("usage:", &cursor, 64)?;
-        if batch.is_empty() {
-            break;
-        }
-        for (key, record) in batch {
-            cursor = key;
-            let Some(provider) = PROVIDERS
-                .iter()
-                .position(|provider| record["provider"] == *provider)
-            else {
-                continue;
-            };
-            let status = record["status"].as_str();
-            if (!record["purpose"].is_null() && record["purpose"] != "business")
-                || !matches!(
-                    status,
-                    Some("completed" | "failed" | "cancelled" | "expired")
-                )
-            {
-                continue;
-            }
-            gateway.record(&record);
-            if status == Some("completed") {
-                work[provider].record(&record);
-            }
-        }
-    }
-    Ok((work, gateway))
-}
 
 #[derive(Clone, Copy, Default, Serialize)]
 struct Totals {
@@ -377,7 +274,7 @@ fn gemini_chat_sample(row: &Value) -> Option<Value> {
 pub(crate) fn view(app: &crate::App, tx: &crate::Tx<'_>, samples: &Value) -> Result<Value> {
     let profile = profile::load(app.root());
     let profile = profile.as_ref();
-    let (work, gateway) = ledger(tx)?;
+    let Calibration { work, gateway } = usage::calibration(tx)?;
     let mut data = json!({
         "available": profile.is_some(),
         "schema_version": profile.map(|_| "cal_v1"),

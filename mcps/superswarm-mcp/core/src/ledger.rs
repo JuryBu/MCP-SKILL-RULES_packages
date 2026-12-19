@@ -9,6 +9,8 @@ use std::{
 };
 mod browse;
 mod files;
+#[path = "local/collect/usage.rs"]
+pub(crate) mod usage;
 
 const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("records_v1");
 pub(crate) const ASSIGNMENT_COUNTER: &str = "counter:assignment_seq";
@@ -29,6 +31,8 @@ fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
 #[derive(Clone)]
 pub struct App {
     database: Arc<Database>,
+    pub(crate) oauth_rate: Arc<crate::auth::RateLimiter>,
+    pub(crate) workspace_reads: Arc<crate::lifecycle::ReadLedger>,
     pub(crate) sample_clock: Arc<crate::sampling::timing::Clock>,
     files: Arc<files::Lane>,
     browse_upgrade: Arc<Mutex<browse::Upgrade>>,
@@ -39,11 +43,13 @@ pub struct App {
 
 enum Scope<'db> {
     Reader(&'db ReadTransaction),
-    Writer(&'db WriteTransaction),
+    Writer(&'db WriteTransaction, Option<&'db files::Snapshot>),
+    Staged(&'db Database, &'db files::Snapshot),
 }
 
 pub struct Tx<'db> {
     scope: Scope<'db>,
+    pub(crate) workspace_reads: Option<&'db mut dyn crate::lifecycle::ReadChanges>,
     blocked: Option<String>,
     staged: Option<files::Changes>,
     changed: bool,
@@ -81,13 +87,15 @@ impl App {
             );
         }
         let mut builder = Database::builder();
-        builder.set_cache_size(4 * 1024 * 1024);
+        builder.set_cache_size(16 * 1024 * 1024);
         let file = root.join("state/ledger.redb");
         ensure!(!file.is_symlink(), "DATA_ROOT_UNSAFE");
         let key = platform::init(&root)?;
         let database = builder.create(file)?;
         let app = Self {
             database: Arc::new(database),
+            oauth_rate: Arc::default(),
+            workspace_reads: Arc::default(),
             sample_clock: Arc::default(),
             files: Arc::default(),
             browse_upgrade: Arc::default(),
@@ -102,8 +110,9 @@ impl App {
             } else {
                 tx.put("system:key_check", &json!(fingerprint))?;
             }
-            Ok(())
+            usage::rebuild(tx)
         })?;
+        crate::workspace::prepare(&app)?;
         Ok(app)
     }
 
@@ -121,9 +130,12 @@ impl App {
 
     fn write_transaction<T>(&self, op: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
         let writer = self.database.begin_write()?;
+        let snapshot = self.files.snapshot()?;
+        let mut reports = self.workspace_reads.begin_write();
         let mut transaction = Tx {
-            scope: Scope::Writer(&writer),
-            blocked: self.files.blocked()?,
+            scope: Scope::Writer(&writer, snapshot.as_deref()),
+            workspace_reads: Some(&mut reports),
+            blocked: snapshot.as_ref().and_then(|view| view.reserved.clone()),
             staged: None,
             changed: false,
         };
@@ -133,6 +145,7 @@ impl App {
         } else {
             writer.abort()?;
         }
+        reports.committed();
         Ok(result)
     }
 
@@ -141,6 +154,7 @@ impl App {
             let reader = self.database.begin_read()?;
             op(&mut Tx {
                 scope: Scope::Reader(&reader),
+                workspace_reads: None,
                 blocked: None,
                 staged: None,
                 changed: false,
@@ -205,8 +219,9 @@ impl Tx<'_> {
             return Ok(value.clone());
         }
         match self.scope {
-            Scope::Writer(writer) => read_one(&writer.open_table(RECORDS)?, key),
+            Scope::Writer(writer, _) => read_one(&writer.open_table(RECORDS)?, key),
             Scope::Reader(reader) => read_one(&reader.open_table(RECORDS)?, key),
+            Scope::Staged(database, snapshot) => snapshot.get(database, key),
         }
     }
 
@@ -223,11 +238,16 @@ impl Tx<'_> {
             return stage.record(key, Some(value.clone()));
         }
         ensure!(!self.reserved(key), "TASK_IO_BUSY");
-        let Scope::Writer(writer) = self.scope else {
+        let Scope::Writer(writer, snapshot) = self.scope else {
             bail!("READ_ONLY")
         };
         let bytes = serde_json::to_vec(value)?;
-        writer.open_table(RECORDS)?.insert(key, bytes.as_slice())?;
+        usage::update(writer, key, Some(&bytes))?;
+        let mut table = writer.open_table(RECORDS)?;
+        if let Some(snapshot) = snapshot {
+            snapshot.remember(&table, key)?;
+        }
+        table.insert(key, bytes.as_slice())?;
         self.changed = true;
         Ok(())
     }
@@ -237,10 +257,15 @@ impl Tx<'_> {
             return stage.record(key, None);
         }
         ensure!(!self.reserved(key), "TASK_IO_BUSY");
-        let Scope::Writer(writer) = self.scope else {
+        let Scope::Writer(writer, snapshot) = self.scope else {
             bail!("READ_ONLY")
         };
-        self.changed |= writer.open_table(RECORDS)?.remove(key)?.is_some();
+        usage::update(writer, key, None)?;
+        let mut table = writer.open_table(RECORDS)?;
+        if let Some(snapshot) = snapshot {
+            snapshot.remember(&table, key)?;
+        }
+        self.changed |= table.remove(key)?.is_some();
         Ok(())
     }
 
@@ -249,12 +274,16 @@ impl Tx<'_> {
     }
 
     pub fn page(&self, prefix: &str, after: &str, limit: usize) -> Result<Vec<(String, Value)>> {
-        if let (Scope::Reader(reader), Some(stage)) = (&self.scope, &self.staged) {
-            return stage.page(reader, prefix, after, limit);
-        }
         match self.scope {
-            Scope::Writer(writer) => read_range(&writer.open_table(RECORDS)?, prefix, after, limit),
+            Scope::Writer(writer, _) => {
+                read_range(&writer.open_table(RECORDS)?, prefix, after, limit)
+            }
             Scope::Reader(reader) => read_range(&reader.open_table(RECORDS)?, prefix, after, limit),
+            Scope::Staged(database, snapshot) => self
+                .staged
+                .as_ref()
+                .context("FILE_RESERVATION_LOST")?
+                .page(database, snapshot, prefix, after, limit),
         }
     }
 
@@ -350,6 +379,9 @@ impl Tx<'_> {
         if active(&task) {
             self.put(&format!("active:{id}"), &Value::Null)?;
         } else if was_active || previous.is_none() {
+            if let Some(reports) = self.workspace_reads.as_deref_mut() {
+                reports.merge_terminal(&mut task)?;
+            }
             self.del(&format!("active:{id}"))?;
             if !task["completed_at"].is_u64() {
                 task["completed_at"] = json!(now());
@@ -360,6 +392,10 @@ impl Tx<'_> {
                     .unwrap_or(start)
                     .saturating_sub(start);
                 task["active_agent_seconds"] = json!(duration as f64 / 1000.0);
+            }
+            crate::workspace::mark_terminal(self, &task)?;
+            if phase(&task) == "completed" {
+                crate::lifecycle::reset_stalled_on_activity(self, &task, now())?;
             }
             if !sample {
                 notice::finish(self, &task)?;

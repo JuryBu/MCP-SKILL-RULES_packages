@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::Runner;
 
 fn verified() -> Policy {
     Policy {
@@ -110,7 +111,7 @@ fn legacy_single_hold_reopens_and_obeys_five_second_fallback() -> Result<()> {
 }
 
 #[test]
-fn a_terminal_omission_needs_page_accounting_and_never_releases_the_next_task() -> Result<()> {
+fn a_closed_terminal_hold_is_released_despite_an_unreported_other_page() -> Result<()> {
     let (_directory, app) = crate::test_app()?;
     let (owner, session, first) = started(&app)?;
     begin(&app, &owner, session, &first, 0, "op_first", START + 3)?;
@@ -133,20 +134,29 @@ fn a_terminal_omission_needs_page_accounting_and_never_releases_the_next_task() 
     let second = next(&app, &owner, session, "second", START + 7)?;
     let second_live = ledger_entry(&second, true, false);
     authoritative_phase(&app, "completed")?;
+    app.write(|tx| {
+        let mut slot = presence::Slot::load(tx, SLOT)?;
+        slot.holds
+            .iter_mut()
+            .find(|hold| hold.lease.task_id == FIRST)
+            .unwrap()
+            .open_requested = true;
+        slot.save(tx, SLOT)
+    })?;
     let response = heartbeat(
         &app,
         &owner,
         session,
         3,
         START + 8,
-        vec![second_live.clone()],
+        vec![ledger_entry(&first, false, true), second_live.clone()],
     )?;
     assert_eq!(response["release_pages"].as_array().map(Vec::len), Some(1));
     assert_eq!(response["release_pages"][0]["task_id"], FIRST);
     beat(&app, &owner, session, 4, START + 9, 1, json!([]))?;
     assert_eq!(
         app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds.len()))?,
-        2
+        1
     );
     heartbeat(
         &app,
@@ -169,6 +179,210 @@ fn a_terminal_omission_needs_page_accounting_and_never_releases_the_next_task() 
     assert_eq!(remaining.holds.len(), 1);
     assert_eq!(remaining.holds[0].lease.task_id, "second");
     assert!(remaining.holds[0].page_open);
+    Ok(())
+}
+
+#[test]
+fn unchanged_heartbeat_keeps_legacy_slot_record_until_the_page_changes() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let (owner, session, assignment) = started(&app)?;
+    let key = format!("runner_slot:{SLOT}");
+    let raw = app.write(|tx| {
+        let mut slot = tx.require(&key)?;
+        let holds = slot.as_object_mut().unwrap().remove("holds").unwrap();
+        slot["hold"] = holds[0].clone();
+        tx.put(&key, &slot)?;
+        Ok(slot)
+    })?;
+    heartbeat(&app, &owner, session, 2, START + 3, vec![])?;
+    assert_eq!(app.read(|tx| tx.require(&key))?, raw);
+    heartbeat(
+        &app,
+        &owner,
+        session,
+        3,
+        START + 4,
+        vec![ledger_entry(&assignment, true, false)],
+    )?;
+    let saved = app.read(|tx| tx.require(&key))?;
+    assert!(saved.get("hold").is_none());
+    assert_eq!(saved["holds"][0]["page_open"], true);
+    Ok(())
+}
+
+#[test]
+fn orphan_cleanup_preserves_permitted_lease_and_reports_only_the_stale_lease() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let (owner, session, assignment) = started(&app)?;
+    assert_eq!(
+        begin(&app, &owner, session, &assignment, 0, "op_first", START + 3)?["permit_granted"],
+        true
+    );
+    let permitted = task(&app)?;
+    let stale_generation = assignment["lease_generation"].as_u64().unwrap() + 1;
+    app.write(|tx| {
+        let mut slot = presence::Slot::load(tx, SLOT)?;
+        let mut orphan = slot.holds[0].clone();
+        orphan.lease.lease_generation = stale_generation;
+        slot.holds.push(orphan);
+        slot.save(tx, SLOT)
+    })?;
+    let mut stale = ledger_entry(&assignment, true, true);
+    stale["lease_generation"] = json!(stale_generation);
+    let reply = heartbeat(
+        &app,
+        &owner,
+        session,
+        2,
+        START + 4,
+        vec![ledger_entry(&assignment, false, true), stale],
+    )?;
+    assert_eq!(reply["release_pages"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        reply["release_pages"][0]["lease_generation"],
+        stale_generation
+    );
+    assert_eq!(reply["release_pages"][0]["reason"], "stale_generation");
+    assert_eq!(task(&app)?, permitted);
+    let slot = app.read(|tx| presence::Slot::load(tx, SLOT))?;
+    assert_eq!(slot.holds.len(), 1);
+    assert_eq!(
+        json!(slot.holds[0].lease.lease_generation),
+        assignment["lease_generation"]
+    );
+    Ok(())
+}
+
+#[test]
+fn new_boot_clears_all_owned_page_flags_without_changing_unknown_send() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let (owner, session, assignment) = started(&app)?;
+    begin(&app, &owner, session, &assignment, 0, "op_first", START + 3)?;
+    heartbeat(
+        &app,
+        &owner,
+        session,
+        2,
+        START + 4,
+        vec![ledger_entry(&assignment, true, true)],
+    )?;
+    let at = START + 20_003;
+    app.write(|tx| lease::tick(tx, &policy(), at))?;
+    let unknown = task(&app)?;
+    assert_eq!(phase(&unknown), "unknown_needs_reconcile");
+    app.write(|tx| {
+        let slot = presence::Slot::load(tx, SLOT)?;
+        slot.save(tx, "owned_but_not_registered")?;
+        let mut unrelated = slot;
+        unrelated.active_owner_runner_id = Some("unrelated".to_owned());
+        unrelated.save(tx, "unrelated_slot")
+    })?;
+    assert_eq!(
+        register(&app, &owner, "training", "boot_first", at + 1)?,
+        session + 1
+    );
+    app.read(|tx| {
+        assert_eq!(
+            Runner::load(tx, &owner.runner_id)?
+                .unwrap()
+                .counters
+                .browser_active_pages,
+            1
+        );
+        assert!(presence::Slot::load(tx, SLOT)?.page_busy());
+        Ok(())
+    })?;
+    assert_eq!(
+        register(&app, &owner, "training", "fresh_boot", at + 2)?,
+        session + 2
+    );
+    app.read(|tx| {
+        assert_eq!(
+            Runner::load(tx, &owner.runner_id)?
+                .unwrap()
+                .counters
+                .browser_active_pages,
+            0
+        );
+        for slot_id in [SLOT, "owned_but_not_registered"] {
+            let slot = presence::Slot::load(tx, slot_id)?;
+            assert_eq!(slot.holds.len(), 1);
+            assert!(!slot.page_busy());
+            assert!(slot.holds[0].has_chat_url);
+        }
+        assert!(presence::Slot::load(tx, "unrelated_slot")?.page_busy());
+        Ok(())
+    })?;
+    assert_eq!(task(&app)?, unknown);
+    assert_eq!(
+        reconcile(
+            &app,
+            &owner,
+            session + 2,
+            ledger_entry(&assignment, false, true),
+            at + 3
+        )?["actions"][0]["action"],
+        "inspect_readonly_chat_url"
+    );
+    Ok(())
+}
+
+#[test]
+fn unpermitted_steer_failure_consumes_explicit_page_closed() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let (owner, session, assignment) = started(&app)?;
+    begin(&app, &owner, session, &assignment, 0, "op_first", START + 3)?;
+    authoritative_phase(&app, "claimed_by_model")?;
+    let open = ledger_entry(&assignment, true, true);
+    heartbeat(&app, &owner, session, 2, START + 5, vec![open.clone()])?;
+    steer(&app, 1, "op_follow", START + 6)?;
+    let dispatch = heartbeat(&app, &owner, session, 3, START + 7, vec![open])?;
+    assert_eq!(dispatch["steer_dispatches"][0]["op_id"], "op_follow");
+    app.write(|tx| {
+        let input = serde_json::from_value(json!({
+            "session_gen":session, "task_id":FIRST, "lease_generation":assignment["lease_generation"],
+            "stage":"dispatch_failed", "message_seq":1, "op_id":"op_follow", "page_open":false
+        }))?;
+        lease::progress(tx, &owner, input, START + 8)?;
+        Ok(())
+    })?;
+    assert!(!app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.page_busy()))?);
+    let current = task(&app)?;
+    assert_eq!(phase(&current), "claimed_by_model");
+    assert!(current["runner_gates"]["1"]["send_permitted_at"].is_null());
+    Ok(())
+}
+
+#[test]
+fn preflight_skips_idle_work_and_writer_reuses_the_updated_active_snapshot() -> Result<()> {
+    for permitted in [false, true] {
+        let (_directory, app) = crate::test_app()?;
+        let (owner, session, assignment) = started(&app)?;
+        let (when, expected) = if permitted {
+            begin(&app, &owner, session, &assignment, 0, "op_first", START + 3)?;
+            (START + 20_003, "unknown_needs_reconcile")
+        } else {
+            (START + 10_002, "queued")
+        };
+        let before = task(&app)?;
+        app.read(|tx| {
+            let active = tx.active_tasks()?;
+            assert!(!lease::needs_tick(tx, &policy(), &active, when - 1)?);
+            assert!(lease::needs_tick(tx, &policy(), &active, when)?);
+            assert_eq!(tx.require(&format!("task:{FIRST}"))?, before);
+            Ok(())
+        })?;
+        app.write(|tx| {
+            let mut active = tx.active_tasks()?;
+            lease::tick_with_tasks(tx, &policy(), &mut active, when)?;
+            assert_eq!(phase(&active[0]), expected);
+            assert_eq!(active[0], tx.require(&format!("task:{FIRST}"))?);
+            assert!(!lease::needs_tick(tx, &policy(), &active, when)?);
+            let slot = presence::Slot::load(tx, SLOT)?;
+            assert_eq!(slot.holds.len(), if permitted { 1 } else { 0 });
+            Ok(())
+        })?;
+    }
     Ok(())
 }
 

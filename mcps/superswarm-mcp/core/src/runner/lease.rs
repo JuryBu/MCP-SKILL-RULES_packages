@@ -10,7 +10,10 @@ use super::{
     Begin, Credentials, Device, LeaseRef, LeaseReport, MAX_ACTIVE_PER_SLOT, MAX_LEASE_REPORTS,
     MAX_PULL_RECEIPTS, Policy, Progress, Pull, Reconcile, Runner, attachment, check_id, deadline,
     device,
-    presence::{PageHold, Slot, account_ready, pull_receipt_key, reap_offline, should_drain},
+    presence::{
+        PageHold, Slot, account_ready, needs_offline_reap, pull_receipt_key, reap_offline,
+        should_drain,
+    },
     session,
 };
 
@@ -70,8 +73,23 @@ fn gate(task: &Value, sequence: u64) -> Result<Option<Gate>> {
     }
 }
 
-pub(super) fn dispatch_settled(task: &Value, sequence: u64) -> bool {
-    gate(task, sequence).is_ok_and(|operation| operation.is_some_and(|gate| gate.settled()))
+pub(super) fn gate_settled(task: &Value, sequence: u64) -> Result<bool> {
+    Ok(gate(task, sequence)?.is_some_and(|operation| operation.settled()))
+}
+
+pub(super) fn delayed_close_is_safe(
+    task: &Value,
+    hold: &PageHold,
+    latest: u64,
+    reported: u64,
+) -> Result<bool> {
+    Ok(reported < latest
+        && gate(task, latest)?.is_some_and(|operation| {
+            operation.settled()
+                && ((!hold.page_open && !hold.open_requested)
+                    || (hold.accepts_page_report(Some(reported))
+                        && (hold.page_sequence.is_some() || operation.route != "follow_up")))
+        }))
 }
 
 fn put_gate(task: &mut Value, sequence: u64, gate: &Gate) -> Result<()> {
@@ -114,10 +132,7 @@ pub(super) fn save(tx: &mut Tx<'_>, task: &mut Value) -> Result<()> {
 }
 
 pub(super) fn recover_unsent(tx: &mut Tx<'_>, task: &mut Value) -> Result<bool> {
-    if phase(task) != "lease_reserved"
-        || !task["send_permitted_at"].is_null()
-        || gate(task, 0)?.is_some_and(|gate| gate.send_permitted_at.is_some())
-    {
+    if !can_recover_unsent(task)? {
         return Ok(false);
     }
     let reference = task_lease(task)?;
@@ -134,6 +149,7 @@ pub(super) fn recover_unsent(tx: &mut Tx<'_>, task: &mut Value) -> Result<bool> 
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("GENERATION_EXHAUSTED"))?;
     task["internal_phase"] = json!("queued");
+    task["status"] = json!("queued");
     task["lease_generation"] = json!(generation);
     let fields = task
         .as_object_mut()
@@ -203,7 +219,7 @@ fn offerable(task: &Value, sequence: u64, route: &str, session_gen: u64, at: u64
     }))
 }
 
-pub(super) fn reopen_in_progress(task: &Value, session_gen: u64, at: u64) -> Result<bool> {
+pub(super) fn reopen_in_progress(task: &Value, runner: &Runner, at: u64) -> Result<bool> {
     let Some(sequence) = task["runner_last_dispatch_seq"]
         .as_u64()
         .filter(|sequence| *sequence > 0)
@@ -213,8 +229,11 @@ pub(super) fn reopen_in_progress(task: &Value, session_gen: u64, at: u64) -> Res
     Ok(gate(task, sequence)?.is_some_and(|gate| {
         gate.route == "follow_up"
             && !gate.settled()
-            && (gate.send_permitted_at.is_some()
-                || (gate.session_gen == session_gen && gate.expires_at > at))
+            && if gate.send_permitted_at.is_some() {
+                runner.same_boot(gate.session_gen)
+            } else {
+                gate.session_gen == runner.session_gen && gate.expires_at > at
+            }
     }))
 }
 
@@ -503,6 +522,7 @@ fn assign(
             page_open: false,
             has_chat_url: false,
             release_notice: None,
+            page_sequence: None,
         });
         Gate::new("new_chat", runner.session_gen, None, expires_at)
     } else {
@@ -514,6 +534,7 @@ fn assign(
             .find_mut(&task_lease(&task)?)
             .ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
         hold.open_requested = true;
+        hold.page_sequence = Some(sequence);
         task["approval_probe_pending"] = Value::Null;
         let steer = next_steer(&task)?.ok_or_else(|| anyhow::anyhow!("INVALID_TASK"))?;
         let op_id = text(steer, "op_id")?;
@@ -1115,13 +1136,19 @@ pub(super) fn progress(
         put_gate(&mut task, sequence, &operation)?;
         if task["runner_last_dispatch_seq"] == sequence {
             update_progress(&mut task, sequence, &operation.stage, at);
-            if let Some(hold) = slot.find_mut(target) {
+            if let Some(hold) = slot.find_mut(target)
+                && hold.accepts_page_report(Some(sequence))
+            {
+                let was_opening = hold.open_requested;
+                let was_open = hold.page_open;
                 hold.open_requested = false;
                 if request.page_open == false {
-                    hold.page_open = false;
+                    hold.close_page();
+                }
+                if was_opening || was_open != hold.page_open {
+                    slot.save(tx, &slot_id)?;
                 }
             }
-            slot.save(tx, &slot_id)?;
         }
         save(tx, &mut task)?;
         return Ok(json!({"ok": true}));
@@ -1258,11 +1285,21 @@ pub(super) fn progress(
     if unknown {
         return mark_unknown(tx, &mut task, sequence, at).map(|()| json!({"ok": true}));
     }
-    if sequence > 0 && !permitted && operation.settled() {
-        if let Some(hold) = slot.find_mut(target) {
-            hold.open_requested = false;
+    if sequence > 0
+        && !permitted
+        && operation.settled()
+        && let Some(hold) = slot.find_mut(target)
+        && hold.accepts_page_report(Some(sequence))
+    {
+        let was_opening = hold.open_requested;
+        let was_open = hold.page_open;
+        hold.open_requested = false;
+        if request.page_open == false {
+            hold.close_page();
         }
-        slot.save(tx, &slot_id)?;
+        if was_opening || was_open != hold.page_open {
+            slot.save(tx, &slot_id)?;
+        }
     }
     save(tx, &mut task)?;
     Ok(json!({"ok": true}))
@@ -1278,6 +1315,7 @@ fn mark_unknown(tx: &mut Tx<'_>, task: &mut Value, sequence: u64, at: u64) -> Re
     }
     task["runner_unknown_from"] = json!(phase(task));
     task["internal_phase"] = json!("unknown_needs_reconcile");
+    task["status"] = json!("failed");
     update_progress(task, sequence, "reconcile_unknown", at);
     save(tx, task)?;
     let task_id = text(task, "id")?;
@@ -1291,113 +1329,195 @@ fn mark_unknown(tx: &mut Tx<'_>, task: &mut Value, sequence: u64, at: u64) -> Re
     )
 }
 
-pub(super) fn tick(tx: &mut Tx<'_>, policy: &Policy, at: u64) -> Result<()> {
-    reap_offline(tx, at)?;
-    for mut task in tx.active_tasks()? {
-        if task["provider"] != "gemini_web" || tx.file_busy(&task) {
-            continue;
+fn can_recover_unsent(task: &Value) -> Result<bool> {
+    Ok(phase(task) == "lease_reserved"
+        && task["send_permitted_at"].is_null()
+        && gate(task, 0)?.is_none_or(|gate| gate.send_permitted_at.is_none()))
+}
+
+fn pristine_retired_task(task: &Value) -> bool {
+    task["model"].as_str().is_some_and(gemini::retired)
+        && task["message_seq"] == 0
+        && task["send_permitted_at"].is_null()
+        && task["claimed_at"].is_null()
+        && task["runner_id"].is_null()
+        && task["runner_last_dispatch_seq"].is_null()
+        && task["lease_hash"].is_null()
+        && task["runner_progress"].is_null()
+        && (task["runner_gates"].is_null()
+            || task["runner_gates"]
+                .as_object()
+                .is_some_and(|gates| gates.is_empty()))
+}
+
+fn grace_elapsed(permitted: Option<u64>, policy: &Policy, at: u64) -> bool {
+    permitted.is_some_and(|granted| deadline(granted, policy.grace_sec) <= at)
+}
+
+fn expired_follow_up(task: &Value, policy: &Policy, at: u64) -> Result<Option<(u64, Gate)>> {
+    let Some(sequence) = task["runner_last_dispatch_seq"]
+        .as_u64()
+        .filter(|seq| *seq > 0)
+    else {
+        return Ok(None);
+    };
+    Ok(gate(task, sequence)?
+        .filter(|operation| {
+            (!operation.settled() || operation.stage == "heartbeat_pending")
+                && (grace_elapsed(operation.send_permitted_at, policy, at)
+                    || (operation.send_permitted_at.is_none() && operation.expires_at <= at))
+        })
+        .map(|operation| (sequence, operation)))
+}
+
+#[derive(Clone, Copy)]
+enum TickAction {
+    Retire,
+    RecoverUnsent,
+    UnclaimedUnknown,
+    CheckClaimed,
+}
+
+fn tick_action(tx: &Tx<'_>, task: &Value, policy: &Policy, at: u64) -> Result<Option<TickAction>> {
+    if task["provider"] != "gemini_web" || tx.file_busy(task) {
+        return Ok(None);
+    }
+    Ok(match phase(task) {
+        "queued" if pristine_retired_task(task) => Some(TickAction::Retire),
+        "lease_reserved"
+            if task["runner_lease_expires_at"]
+                .as_u64()
+                .is_some_and(|expires| expires <= at)
+                && can_recover_unsent(task)? =>
+        {
+            Some(TickAction::RecoverUnsent)
         }
-        match phase(&task) {
-            "queued"
-                if task["model"].as_str().is_some_and(gemini::retired)
-                    && task["message_seq"] == 0
-                    && task["send_permitted_at"].is_null()
-                    && task["claimed_at"].is_null()
-                    && task["runner_id"].is_null()
-                    && task["runner_last_dispatch_seq"].is_null()
-                    && task["lease_hash"].is_null()
-                    && task["runner_progress"].is_null()
-                    && (task["runner_gates"].is_null()
-                        || task["runner_gates"]
-                            .as_object()
-                            .is_some_and(|gates| gates.is_empty())) =>
-            {
+        "send_permitted_unclaimed"
+            if grace_elapsed(task["send_permitted_at"].as_u64(), policy, at) =>
+        {
+            Some(TickAction::UnclaimedUnknown)
+        }
+        "claimed_by_model" => Some(TickAction::CheckClaimed),
+        _ => None,
+    })
+}
+
+pub(super) fn needs_tick(tx: &Tx<'_>, policy: &Policy, tasks: &[Value], at: u64) -> Result<bool> {
+    for (index, task) in tasks.iter().enumerate() {
+        match tick_action(tx, task, policy, at)? {
+            Some(TickAction::CheckClaimed) => {
+                if expired_follow_up(task, policy, at)?.is_some()
+                    || nudge_retry::prepare(
+                        tx,
+                        task,
+                        tasks[..index].iter().chain(&tasks[index + 1..]),
+                        at,
+                    )?
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Some(_) => return Ok(true),
+            None => {}
+        }
+    }
+    needs_offline_reap(tx, at)
+}
+
+pub(super) fn tick_with_tasks(
+    tx: &mut Tx<'_>,
+    policy: &Policy,
+    tasks: &mut [Value],
+    at: u64,
+) -> Result<()> {
+    reap_offline(tx, at)?;
+    for index in 0..tasks.len() {
+        let (before, remaining) = tasks.split_at_mut(index);
+        let (current, after) = remaining.split_at_mut(1);
+        let task = &mut current[0];
+        match tick_action(tx, task, policy, at)? {
+            Some(TickAction::Retire) => {
                 task["internal_phase"] = json!("failed");
+                task["status"] = json!("failed");
                 task["completed_at"] = json!(at);
                 task["error"] = json!({"code":"MODEL_UNAVAILABLE","message":gemini::RETIRED_HINT});
-                save(tx, &mut task)?;
+                save(tx, task)?;
             }
-            "lease_reserved"
-                if task["runner_lease_expires_at"]
-                    .as_u64()
-                    .is_some_and(|expires| expires <= at) =>
-            {
-                recover_unsent(tx, &mut task)?;
+            Some(TickAction::RecoverUnsent) => {
+                recover_unsent(tx, task)?;
             }
-            "send_permitted_unclaimed"
-                if task["send_permitted_at"]
-                    .as_u64()
-                    .is_some_and(|granted| deadline(granted, policy.grace_sec) <= at) =>
-            {
-                if let Some(mut operation) = gate(&task, 0)? {
+            Some(TickAction::UnclaimedUnknown) => {
+                if let Some(mut operation) = gate(task, 0)? {
                     operation.stage = "reconcile_unknown".to_owned();
-                    put_gate(&mut task, 0, &operation)?;
+                    put_gate(task, 0, &operation)?;
                 }
-                mark_unknown(tx, &mut task, 0, at)?;
+                mark_unknown(tx, task, 0, at)?;
             }
-            "claimed_by_model" => {
-                nudge_retry::advance(tx, &mut task, at)?;
-                let Some(sequence) = task["runner_last_dispatch_seq"]
-                    .as_u64()
-                    .filter(|sequence| *sequence > 0)
-                else {
-                    continue;
-                };
-                let Some(mut operation) = gate(&task, sequence)? else {
-                    continue;
-                };
-                if operation.settled() && operation.stage != "heartbeat_pending" {
-                    continue;
-                }
-                if operation
-                    .send_permitted_at
-                    .is_some_and(|granted| deadline(granted, policy.grace_sec) <= at)
+            Some(TickAction::CheckClaimed) => {
+                if let Some(updated) =
+                    nudge_retry::prepare(tx, task, before.iter().chain(after.iter()), at)?
                 {
-                    operation.stage = "reconcile_unknown".to_owned();
-                    put_gate(&mut task, sequence, &operation)?;
-                    mark_unknown(tx, &mut task, sequence, at)?;
-                } else if operation.send_permitted_at.is_none() && operation.expires_at <= at {
-                    let slot_id = text(&task, "slot_id")?;
-                    let mut slot = Slot::load(tx, slot_id)?;
-                    if slot.holds(text(&task, "runner_id")?, &task_lease(&task)?)
-                        && task["slot_fence_gen"] == slot.slot_fence_gen
-                    {
-                        if let Some(hold) = slot.find_mut(&task_lease(&task)?) {
-                            hold.open_requested = false;
-                        }
-                        slot.save(tx, slot_id)?;
-                    }
-                    let redirected = operation.stage == "heartbeat_pending";
-                    let auto = automatic(&task, sequence);
-                    if auto && !redirected {
-                        nudge_retry::record_unsent(
-                            &mut task,
-                            sequence,
-                            operation.session_gen,
-                            Some(&operation),
-                            at,
-                        );
-                        let op_id = operation
-                            .op_id
-                            .as_deref()
-                            .ok_or_else(|| anyhow::anyhow!("INVALID_TASK"))?;
-                        redirect_unpermitted(&mut task, sequence, op_id)?;
-                    }
-                    operation.stage = if redirected || auto {
-                        "busy_pending"
-                    } else {
-                        "dispatch_failed"
-                    }
-                    .to_owned();
-                    put_gate(&mut task, sequence, &operation)?;
-                    update_progress(&mut task, sequence, &operation.stage, at);
-                    save(tx, &mut task)?;
+                    *task = updated;
+                    save(tx, task)?;
+                }
+                if let Some((sequence, operation)) = expired_follow_up(task, policy, at)? {
+                    expire_follow_up(tx, task, sequence, operation, at)?;
                 }
             }
-            _ => {}
+            None => {}
         }
     }
     Ok(())
+}
+
+fn expire_follow_up(
+    tx: &mut Tx<'_>,
+    task: &mut Value,
+    sequence: u64,
+    mut operation: Gate,
+    at: u64,
+) -> Result<()> {
+    if operation.send_permitted_at.is_some() {
+        operation.stage = "reconcile_unknown".to_owned();
+        put_gate(task, sequence, &operation)?;
+        return mark_unknown(tx, task, sequence, at);
+    }
+    let slot_id = text(task, "slot_id")?;
+    let mut slot = Slot::load(tx, slot_id)?;
+    let reference = task_lease(task)?;
+    if slot.owned_by(text(task, "runner_id")?)
+        && task["slot_fence_gen"] == slot.slot_fence_gen
+        && let Some(hold) = slot.find_mut(&reference)
+        && hold.open_requested
+    {
+        hold.open_requested = false;
+        slot.save(tx, slot_id)?;
+    }
+    let redirected = operation.stage == "heartbeat_pending";
+    let auto = automatic(task, sequence);
+    if auto && !redirected {
+        nudge_retry::record_unsent(task, sequence, operation.session_gen, Some(&operation), at);
+        let op_id = operation
+            .op_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("INVALID_TASK"))?;
+        redirect_unpermitted(task, sequence, op_id)?;
+    }
+    operation.stage = if redirected || auto {
+        "busy_pending"
+    } else {
+        "dispatch_failed"
+    }
+    .to_owned();
+    put_gate(task, sequence, &operation)?;
+    update_progress(task, sequence, &operation.stage, at);
+    save(tx, task)
+}
+
+pub(super) fn tick(tx: &mut Tx<'_>, policy: &Policy, at: u64) -> Result<()> {
+    let mut tasks = tx.active_tasks()?;
+    tick_with_tasks(tx, policy, &mut tasks, at)
 }
 
 fn reconcile_entry(
@@ -1472,18 +1592,24 @@ fn reconcile_entry(
     let hold = slot
         .find_mut(&report.lease)
         .ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
-    let before = (hold.page_open, hold.open_requested, hold.has_chat_url);
+    let before = hold.clone();
     if runner.heartbeat_seq.is_none() {
         if let Some(available) = report.has_chat_url {
             hold.has_chat_url = available;
         }
-        if let Some(open) = report.page_open {
-            hold.page_open = open;
-            hold.open_requested = !open && reopen_in_progress(&task, runner.session_gen, at)?;
+        if let Some(open) = report.page_open
+            && hold.accepts_page_report(report.message_seq)
+        {
+            if open {
+                hold.observe_open(report.message_seq);
+            } else {
+                hold.close_page();
+                hold.open_requested = reopen_in_progress(&task, runner, at)?;
+            }
         }
     }
     let has_chat_url = hold.has_chat_url;
-    if before != (hold.page_open, hold.open_requested, hold.has_chat_url) {
+    if before != *hold {
         slot.save(tx, &slot_id)?;
     }
     if unknown {

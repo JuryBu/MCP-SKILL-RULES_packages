@@ -2,17 +2,20 @@ use super::{
     EventKind, Subscription, TENANT, account_allows, deactivate, network, opened_key,
     read_subscription, route_prefix, signature_headers, timestamp,
 };
-use crate::{App, Tx, ident, now, uid};
-use anyhow::{Result, anyhow, ensure};
+use crate::notice::paging::DuePage;
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::http::HeaderMap;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::task::{JoinSet, spawn_blocking};
 
 const DUE_PREFIX: &str = "event_due:";
 const LOCK_MS: u64 = 120_000;
 const MAX_ATTEMPTS: u32 = 8;
-const MAX_PER_PUMP: usize = 8;
+const PAGE_SIZE: usize = 64;
+const MAX_LANES: usize = 4;
+const MAX_PER_SUBSCRIPTION: usize = 2;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -399,34 +402,128 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
     save(tx, &delivery, last_action)
 }
 
-pub async fn pump(app: &App) -> Result<()> {
-    let stamp = now();
-    let due = app.read(|tx| {
-        let ready = tx.scan(DUE_PREFIX)?.into_iter().filter_map(|(key, _)| {
-            let (time, id) = key.strip_prefix(DUE_PREFIX)?.split_once(':')?;
-            Some((time.parse::<u64>().ok()?, id.to_owned()))
-        });
-        Ok(ready
-            .take_while(|(time, _)| *time <= stamp)
-            .take(MAX_PER_PUMP)
-            .collect::<Vec<_>>())
+struct Lane {
+    subscription: String,
+    ready: Vec<(u64, String)>,
+}
+
+fn select_due(app: &App, stamp: u64) -> Result<Vec<Lane>> {
+    let (page, lanes, stale) = app.read(|tx| {
+        let page = DuePage::read(tx, DUE_PREFIX, stamp, PAGE_SIZE)?;
+        let mut lanes = Vec::<Lane>::new();
+        let mut stale = Vec::new();
+        for (key, _) in &page.rows {
+            let Some((time, id)) = key
+                .strip_prefix(DUE_PREFIX)
+                .and_then(|key| key.split_once(':'))
+            else {
+                continue;
+            };
+            let Ok(at) = time.parse::<u64>() else {
+                continue;
+            };
+            let raw = tx.get(&delivery_key(id))?;
+            let Ok(delivery) = raw.map(serde_json::from_value::<Delivery>).transpose() else {
+                continue;
+            };
+            let Some(delivery) = delivery.filter(|delivery| delivery.next_action() == Some(at))
+            else {
+                stale.push((at, id.to_owned()));
+                continue;
+            };
+            if let Some(lane) = lanes
+                .iter_mut()
+                .find(|lane| lane.subscription == delivery.sub_id)
+            {
+                if lane.ready.len() < MAX_PER_SUBSCRIPTION {
+                    lane.ready.push((at, id.to_owned()));
+                }
+            } else if lanes.len() < MAX_LANES {
+                lanes.push(Lane {
+                    subscription: delivery.sub_id,
+                    ready: vec![(at, id.to_owned())],
+                });
+            }
+        }
+        Ok((page, lanes, stale))
     })?;
-    for (at, id) in due {
-        let Some((reserved, raw_url)) = app.write(|tx| reserve(tx, &id, at, now()))? else {
-            continue;
-        };
-        let wire_result = match network::callback_url(&raw_url) {
-            Ok(url) => network::deliver(app, url, || prepare(app, &reserved, &raw_url)).await,
-            Err(error) => Err(error),
-        };
-        let attempt = match wire_result {
-            Ok(Some(reply)) => Attempt::Http(reply.status.as_u16()),
-            Ok(None) => Attempt::Cancelled,
-            Err(error) => Attempt::Network(error),
-        };
-        app.write(|tx| settle(tx, &reserved, attempt, now()))?;
+    if page.moved() || !stale.is_empty() {
+        app.write(|tx| {
+            page.advance(tx)?;
+            for (at, id) in stale {
+                if load(tx, &id)?.is_none_or(|delivery| delivery.next_action() != Some(at)) {
+                    tx.del(&due_key(at, &id))?;
+                }
+            }
+            Ok(())
+        })?;
     }
-    Ok(())
+    Ok(lanes)
+}
+
+async fn send_delivery(app: App, reserved: Delivery, raw_url: String) -> (Delivery, Attempt) {
+    let wire_result = match network::callback_url(&raw_url) {
+        Ok(url) => network::deliver(&app, url, || prepare(&app, &reserved, &raw_url)).await,
+        Err(error) => Err(error),
+    };
+    let attempt = match wire_result {
+        Ok(Some(reply)) => Attempt::Http(reply.status.as_u16()),
+        Ok(None) => Attempt::Cancelled,
+        Err(error) => Attempt::Network(error),
+    };
+    (reserved, attempt)
+}
+
+async fn deliver_lanes<SendAttempt, AttemptFuture>(
+    app: &App,
+    lanes: Vec<Lane>,
+    send: SendAttempt,
+) -> Result<()>
+where
+    SendAttempt: Fn(App, Delivery, String) -> AttemptFuture + Clone + Send + 'static,
+    AttemptFuture: std::future::Future<Output = (Delivery, Attempt)> + Send + 'static,
+{
+    let mut jobs = JoinSet::new();
+    for lane in lanes {
+        let app = app.clone();
+        let send = send.clone();
+        jobs.spawn(async move {
+            for (at, id) in lane.ready {
+                let writer = app.clone();
+                let Some((reserved, raw_url)) =
+                    spawn_blocking(move || writer.write(|tx| reserve(tx, &id, at, now())))
+                        .await
+                        .context("EVENT_RESERVE_WORKER_FAILED")??
+                else {
+                    continue;
+                };
+                let (reserved, attempt) = send(app.clone(), reserved, raw_url).await;
+                let writer = app.clone();
+                spawn_blocking(move || writer.write(|tx| settle(tx, &reserved, attempt, now())))
+                    .await
+                    .context("EVENT_SETTLE_WORKER_FAILED")??;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+    }
+    let mut result = Ok(());
+    while let Some(job) = jobs.join_next().await {
+        let outcome = job
+            .context("EVENT_DELIVERY_WORKER_FAILED")
+            .and_then(|job| job);
+        if result.is_ok() {
+            result = outcome;
+        }
+    }
+    result
+}
+
+pub async fn pump(app: &App) -> Result<()> {
+    let reader = app.clone();
+    let lanes = spawn_blocking(move || select_due(&reader, now()))
+        .await
+        .context("EVENT_SCAN_WORKER_FAILED")??;
+    deliver_lanes(app, lanes, send_delivery).await
 }
 
 #[cfg(test)]
@@ -460,6 +557,166 @@ mod tests {
                 .map(|(_, row)| serde_json::from_value(row).map_err(Into::into))
                 .collect()
         })
+    }
+
+    #[test]
+    fn bounded_pages_rotate_past_a_dense_subscription_and_never_take_future_rows() -> Result<()> {
+        let (_directory, app) = crate::test_app()?;
+        let stamp = 1_000;
+        app.write(|tx| {
+            for ordinal in 0..(PAGE_SIZE + 300) {
+                let (subscription, due_at) = match ordinal {
+                    ordinal if ordinal < PAGE_SIZE + 1 => ("busy", 10 + ordinal as u64),
+                    ordinal if ordinal == PAGE_SIZE + 1 => ("healthy", 500),
+                    ordinal => ("future", stamp + 1 + ordinal as u64),
+                };
+                save(
+                    tx,
+                    &Delivery {
+                        id: format!("evt_{ordinal:04}"),
+                        sub_id: subscription.into(),
+                        generation: "test-generation".into(),
+                        task_id: "test_task".into(),
+                        body: String::new(),
+                        state: State::Pending,
+                        attempts: 0,
+                        due_at,
+                        lock_until: 0,
+                        last_reason: None,
+                    },
+                    None,
+                )?;
+            }
+            Ok(())
+        })?;
+        let first = select_due(&app, stamp)?;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].subscription, "busy");
+        assert_eq!(first[0].ready.len(), MAX_PER_SUBSCRIPTION);
+        let second = select_due(&app, stamp)?;
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].subscription, "busy");
+        assert_eq!(second[1].subscription, "healthy");
+        assert_eq!(
+            second[1].ready,
+            vec![(500, format!("evt_{:04}", PAGE_SIZE + 1))]
+        );
+        assert_eq!(select_due(&app, stamp)?[0].ready, first[0].ready);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blocked_callback_does_not_hold_another_subscription() -> Result<()> {
+        use std::{sync::Arc, time::Duration};
+        use tokio::{sync::Notify, time::timeout};
+
+        let (_directory, app) = crate::test_app()?;
+        let slow = account(&app, "dot-a")?;
+        let fast = account(&app, "dot-b")?;
+        subscribe(&app, &slow, &params(17), echo).await?;
+        subscribe(&app, &fast, &params(34), echo).await?;
+        app.write(|tx| {
+            tx.put(
+                &delivery_key("evt_incompatible"),
+                &json!({"state":"unrecognized"}),
+            )?;
+            tx.put(&due_key(1, "evt_incompatible"), &Value::Null)?;
+            tx.save_task(&task("slow_one", "dot-a", 1))?;
+            tx.save_task(&task("slow_two", "dot-a", 1))?;
+            tx.save_task(&task("fast_one", "dot-b", 1))
+        })?;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fast_wire = Arc::new(Notify::new());
+        let lanes = select_due(&app, now())?;
+        let sender = {
+            let started = started.clone();
+            let release = release.clone();
+            let fast_wire = fast_wire.clone();
+            move |app: App, delivery: Delivery, url: String| {
+                let started = started.clone();
+                let release = release.clone();
+                let fast_wire = fast_wire.clone();
+                async move {
+                    assert!(prepare(&app, &delivery, &url).unwrap().is_some());
+                    let status = if delivery.task_id.starts_with("slow_") {
+                        started.notify_one();
+                        release.notified().await;
+                        410
+                    } else {
+                        fast_wire.notify_one();
+                        200
+                    };
+                    (delivery, Attempt::Http(status))
+                }
+            }
+        };
+        let delivery_app = app.clone();
+        let mut work =
+            tokio::spawn(async move { deliver_lanes(&delivery_app, lanes, sender).await });
+        let observation = timeout(Duration::from_secs(5), async {
+            started.notified().await;
+            fast_wire.notified().await;
+            loop {
+                if app.read(|tx| {
+                    for (key, _) in tx.page("event_outbox:", "event_outbox:", 10)? {
+                        if key == delivery_key("evt_incompatible") {
+                            continue;
+                        }
+                        if let Some(id) = key.strip_prefix("event_outbox:")
+                            && load(tx, id)?.is_some_and(|row| {
+                                row.task_id == "fast_one" && row.state == State::Delivered
+                            })
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })? {
+                    break Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        release.notify_one();
+        match timeout(Duration::from_secs(5), &mut work).await {
+            Ok(result) => result.context("EVENT_TEST_WORKER_FAILED")??,
+            Err(_) => {
+                work.abort();
+                let _ = work.await;
+                anyhow::bail!("EVENT_TEST_WORKER_TIMEOUT");
+            }
+        }
+        observation.context("HEALTHY_SUBSCRIPTION_WAS_BLOCKED")??;
+        assert_eq!(
+            app.read(|tx| tx.require(&delivery_key("evt_incompatible")))?,
+            json!({"state":"unrecognized"})
+        );
+        app.write(|tx| tx.del(&delivery_key("evt_incompatible")))?;
+        let rows = records(&app)?;
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.state == State::Delivered)
+                .count(),
+            1
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.task_id == "fast_one" && row.state == State::Delivered)
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.task_id.starts_with("slow_") && row.attempts == 0)
+                .count(),
+            1
+        );
+        assert!(
+            rows.iter()
+                .filter(|row| row.task_id.starts_with("slow_"))
+                .all(|row| row.state == State::Dead)
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -792,3 +1049,4 @@ mod tests {
         Ok(())
     }
 }
+use crate::{App, Tx, ident, now, uid};

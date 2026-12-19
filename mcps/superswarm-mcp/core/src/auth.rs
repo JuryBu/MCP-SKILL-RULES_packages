@@ -9,7 +9,10 @@ use subtle::ConstantTimeEq;
 
 mod clients;
 mod grants;
+mod rate;
 mod web;
+
+pub(crate) use rate::RateLimiter;
 
 #[cfg(test)]
 mod tests;
@@ -214,6 +217,8 @@ enum Failure {
     UnsupportedGrantType,
     UnsupportedResponseType,
     AccessDenied,
+    ApprovalPageExpired,
+    ApprovalCodeExpired,
     UnsupportedMediaType,
     RateLimited,
     ServerError,

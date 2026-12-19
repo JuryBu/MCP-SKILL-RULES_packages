@@ -37,13 +37,33 @@ where
     })
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct PageHold {
     pub lease: LeaseRef,
     pub open_requested: bool,
     pub page_open: bool,
     pub has_chat_url: bool,
     pub release_notice: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_sequence: Option<u64>,
+}
+
+impl PageHold {
+    pub fn accepts_page_report(&self, sequence: Option<u64>) -> bool {
+        self.page_sequence
+            .is_none_or(|opened| sequence.unwrap_or(0) >= opened)
+    }
+
+    pub fn observe_open(&mut self, sequence: Option<u64>) {
+        self.page_open = true;
+        self.open_requested = false;
+        self.page_sequence = self.page_sequence.max(sequence);
+    }
+
+    pub fn close_page(&mut self) {
+        self.page_open = false;
+        self.open_requested = false;
+    }
 }
 
 impl Slot {
@@ -191,15 +211,27 @@ fn terminal(task: &Value) -> bool {
         )
 }
 
-pub(super) fn reap_offline(tx: &mut Tx<'_>, at: u64) -> Result<()> {
+fn offline_reaps(tx: &Tx<'_>, at: u64) -> Result<Vec<(String, Slot)>> {
+    let mut reaps = Vec::new();
     for (key, value) in tx.scan("runner_slot:")? {
         let Some(slot_id) = key.strip_prefix("runner_slot:") else {
             continue;
         };
         let mut slot: Slot = serde_json::from_value(value)?;
         if slot.reap_disconnected(tx, slot_id, at)? {
-            slot.save(tx, slot_id)?;
+            reaps.push((slot_id.to_owned(), slot));
         }
+    }
+    Ok(reaps)
+}
+
+pub(super) fn needs_offline_reap(tx: &Tx<'_>, at: u64) -> Result<bool> {
+    Ok(!offline_reaps(tx, at)?.is_empty())
+}
+
+pub(super) fn reap_offline(tx: &mut Tx<'_>, at: u64) -> Result<()> {
+    for (slot_id, slot) in offline_reaps(tx, at)? {
+        slot.save(tx, &slot_id)?;
     }
     Ok(())
 }
@@ -293,6 +325,32 @@ pub(super) fn pull_receipt_key(runner: &Runner, request_id: &str) -> String {
     )
 }
 
+fn reset_owned_slots(tx: &mut Tx<'_>, runner_id: &str) -> Result<()> {
+    for (key, value) in tx.scan("runner_slot:")? {
+        if value["active_owner_runner_id"] != runner_id {
+            continue;
+        }
+        let Some(slot_id) = key.strip_prefix("runner_slot:") else {
+            continue;
+        };
+        let mut slot: Slot = serde_json::from_value(value)?;
+        let mut dirty = false;
+        for hold in &mut slot.holds {
+            dirty |= hold.page_open
+                || hold.open_requested
+                || hold.page_sequence.is_some()
+                || hold.release_notice.is_some();
+            hold.close_page();
+            hold.page_sequence = None;
+            hold.release_notice = None;
+        }
+        if dirty {
+            slot.save(tx, slot_id)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn register(
     tx: &mut Tx<'_>,
     credentials: &Credentials,
@@ -318,16 +376,16 @@ pub(super) fn register(
         .map_or(0, |runner| runner.session_gen)
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("GENERATION_EXHAUSTED"))?;
-    let boot_first_session_gen = previous
+    let same_boot = previous
         .as_ref()
-        .filter(|runner| runner.boot_instance_id == request.boot_instance_id)
-        .map_or(session_gen, |runner| {
-            if runner.boot_first_session_gen == 0 {
-                runner.session_gen
-            } else {
-                runner.boot_first_session_gen
-            }
-        });
+        .filter(|runner| runner.boot_instance_id == request.boot_instance_id);
+    let boot_first_session_gen = same_boot.map_or(session_gen, |runner| {
+        if runner.boot_first_session_gen == 0 {
+            runner.session_gen
+        } else {
+            runner.boot_first_session_gen
+        }
+    });
     if let Some(previous) = &previous {
         for (key, _) in tx.scan(&pull_receipt_prefix(
             &previous.runner_id,
@@ -343,6 +401,8 @@ pub(super) fn register(
                     lease::recover_unsent(tx, &mut task)?;
                 }
             }
+            reset_owned_slots(tx, &previous.runner_id)?;
+            speed::runner_restarted(tx, &previous.runner_id, at)?;
         }
     }
     let runner = Runner {
@@ -362,9 +422,7 @@ pub(super) fn register(
         mem_load_pct: 0,
         admit_new_dispatch: false,
         admit_reason: None,
-        counters: previous
-            .as_ref()
-            .map_or_else(Default::default, |runner| runner.counters.clone()),
+        counters: same_boot.map_or_else(Default::default, |runner| runner.counters.clone()),
         drain: false,
         drained: false,
         pull_receipt_count: 0,
@@ -503,6 +561,7 @@ pub(super) fn heartbeat(
         if slot.holds.is_empty() {
             continue;
         }
+        let previous_holds = slot.holds.clone();
         let consider_probes = registered.state == "ready"
             && !speed_reservation
                 .as_ref()
@@ -514,7 +573,6 @@ pub(super) fn heartbeat(
         let mut inspecting = false;
         for index in (0..slot.holds.len()).rev() {
             let hold = &mut slot.holds[index];
-            known.insert((hold.lease.task_id.clone(), hold.lease.lease_generation));
             let lease_report = request
                 .active_leases
                 .iter()
@@ -534,25 +592,33 @@ pub(super) fn heartbeat(
                     lease::matches_task(task, &runner.runner_id, slot_id, fence, &hold.lease)
                 })
             else {
+                slot.holds.remove(index);
                 continue;
             };
+            known.insert((hold.lease.task_id.clone(), hold.lease.lease_generation));
             inspecting |= super::approval::holds_page(&current, &runner, at);
             let sequence = current["runner_last_dispatch_seq"].as_u64().unwrap_or(0);
+            let is_terminal = terminal(&current);
             if policy.early_close_verified
-                && !terminal(&current)
+                && !is_terminal
                 && let Some(entry) = report
                 && let Some(reported) = entry.message_seq
                 && reported != sequence
             {
-                if reported < sequence
-                    && consider_probes
-                    && entry.page_open == Some(false)
-                    && entry.has_chat_url != Some(false)
-                    && lease::dispatch_settled(&current, sequence)
+                if entry.page_open == Some(false)
+                    && lease::delayed_close_is_safe(&current, hold, sequence, reported)?
+                    && !lease::reopen_in_progress(&current, &runner, at)?
                 {
-                    probes::Candidate::consider(
-                        &mut probe, tx, &runner, &current, hold, slot_id, at,
-                    );
+                    hold.close_page();
+                    if hold.accepts_page_report(Some(reported)) && entry.has_chat_url == Some(true)
+                    {
+                        hold.has_chat_url = true;
+                    }
+                    if consider_probes && entry.has_chat_url != Some(false) {
+                        probes::Candidate::consider(
+                            &mut probe, tx, &runner, &current, hold, slot_id, at,
+                        );
+                    }
                 } else if reported < sequence
                     && hold.page_open
                     && entry.page_open == Some(true)
@@ -562,24 +628,43 @@ pub(super) fn heartbeat(
                 }
                 continue;
             }
-            if let Some(report) = report {
-                hold.page_open = report.page_open.unwrap_or(true);
-                if hold.page_open {
-                    hold.open_requested = false;
-                }
+            let page_report = report.filter(|entry| {
+                entry
+                    .message_seq
+                    .is_none_or(|reported| reported <= sequence)
+                    && (hold.accepts_page_report(entry.message_seq)
+                        || (!policy.early_close_verified
+                            && !is_terminal
+                            && hold.open_requested
+                            && entry.page_open == Some(true)))
+            });
+            if let Some(report) = page_report {
                 if let Some(available) = report.has_chat_url {
                     hold.has_chat_url = available;
                 }
+                if report.page_open.unwrap_or(true) {
+                    hold.observe_open(report.message_seq);
+                } else if is_terminal {
+                    hold.close_page();
+                } else {
+                    hold.page_open = false;
+                    let current_phase = crate::phase(&current);
+                    if current_phase == "claimed_by_model" {
+                        hold.open_requested = lease::reopen_in_progress(&current, &runner, at)?;
+                    } else if current_phase == "unknown_needs_reconcile"
+                        || (current_phase == "send_permitted_unclaimed"
+                            && lease::gate_settled(&current, sequence)?)
+                    {
+                        hold.open_requested = false;
+                    }
+                }
             }
-            if crate::phase(&current) == "claimed_by_model"
-                && report.is_some_and(|report| report.page_open == Some(false))
-            {
-                hold.open_requested = lease::reopen_in_progress(&current, runner.session_gen, at)?;
-            }
-            if terminal(&current) {
-                let explicit_closed = report.is_some_and(|report| report.page_open == Some(false));
-                let omitted_and_accounted =
-                    report.is_none() && runner.counters.browser_active_pages <= reported_pages;
+            if is_terminal {
+                let explicit_closed =
+                    page_report.is_some_and(|report| report.page_open == Some(false));
+                let omitted_and_accounted = lease_report.is_none()
+                    && ((!hold.page_open && !hold.open_requested)
+                        || runner.counters.browser_active_pages <= reported_pages);
                 if hold.release_notice.is_some_and(|(session_gen, sequence)| {
                     session_gen == runner.session_gen && sequence < request.heartbeat_seq
                 }) && (explicit_closed || omitted_and_accounted)
@@ -594,9 +679,9 @@ pub(super) fn heartbeat(
                         hold.release_notice = Some((runner.session_gen, request.heartbeat_seq));
                     }
                 }
-            } else if hold.page_open && report.is_some() {
+            } else if hold.page_open && page_report.is_some() {
                 if policy.early_close_verified
-                    && report.is_some_and(|report| report.page_open == Some(true))
+                    && page_report.is_some_and(|report| report.page_open == Some(true))
                     && current["mode"] == "task"
                     && crate::phase(&current) == "claimed_by_model"
                     && (hold.has_chat_url
@@ -612,7 +697,7 @@ pub(super) fn heartbeat(
                 {
                     steer_dispatches.push(steer);
                 }
-            } else if consider_probes && (lease_report.is_none() || report.is_some()) {
+            } else if consider_probes && (lease_report.is_none() || page_report.is_some()) {
                 probes::Candidate::consider(&mut probe, tx, &runner, &current, hold, slot_id, at);
             }
         }
@@ -622,25 +707,32 @@ pub(super) fn heartbeat(
         if !slot.holds.is_empty() {
             runner.drained = false;
         }
-        slot.save(tx, slot_id)?;
+        if slot.holds != previous_holds {
+            slot.save(tx, slot_id)?;
+        }
     }
     for report in &request.active_leases {
         if known.contains(&(report.lease.task_id.clone(), report.lease.lease_generation)) {
             continue;
         }
-        let mut slot_id = report.slot_id.clone();
-        if slot_id.is_none() {
-            slot_id = tx
-                .get(&format!("task:{}", report.lease.task_id))?
-                .and_then(|task| task["slot_id"].as_str().map(str::to_owned));
-        }
+        let task = tx.get(&format!("task:{}", report.lease.task_id))?;
+        let slot_id = report
+            .slot_id
+            .as_deref()
+            .or_else(|| task.as_ref().and_then(|task| task["slot_id"].as_str()));
         if let Some(slot_id) = slot_id.filter(|slot_id| paired.permits(slot_id)) {
             if report.page_open != Some(false)
                 && let Some(batch) = &mut probe_batch
             {
-                batch.exclude_slot(&slot_id);
+                batch.exclude_slot(slot_id);
             }
-            release_pages.push(release(&report.lease, &slot_id, "stale_generation"));
+            if !task.as_ref().is_some_and(|task| {
+                active(task)
+                    && task["runner_id"] == runner.runner_id.as_str()
+                    && task["lease_generation"] == report.lease.lease_generation
+            }) {
+                release_pages.push(release(&report.lease, slot_id, "stale_generation"));
+            }
         }
     }
     runner.save(tx)?;

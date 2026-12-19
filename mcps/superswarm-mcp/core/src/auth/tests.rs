@@ -491,8 +491,23 @@ async fn expired_approval_page_can_be_reopened_without_extending_the_code() -> R
     let later = expires - 1_200_000;
     assert!(matches!(
         submit(original, later)?,
-        Err(super::Failure::AccessDenied)
+        Err(super::Failure::ApprovalPageExpired)
     ));
+    let expired_page = open_page(expires - 2_400_000)?;
+    let raw_code = text(&issued, "otp")?;
+    let response = form_post(
+        &service(&app),
+        "/oauth/authorize",
+        &[("approval_id", &expired_page), ("otp", raw_code)],
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!response.headers().contains_key(header::LOCATION));
+    let rejected = response_json(response).await?;
+    assert_eq!(rejected["error"], "access_denied");
+    assert!(text(&rejected, "message")?.contains("重新发起连接"));
+    let record = app.read(|tx| tx.require(&format!("oauth:otp:{}", sha(raw_code))))?;
+    assert_eq!(record["expires_at"], expires);
     let fresh = open_page(later)?;
     assert!(submit(fresh.clone(), later)?.is_ok());
     assert!(matches!(
@@ -543,6 +558,7 @@ async fn approval_page_binds_otp_to_account_and_preserves_state() -> Result<()> 
     assert!(page.headers().get("content-security-policy").is_some());
     let html = String::from_utf8(to_bytes(page.into_body(), 32_768).await?.to_vec())?;
     assert!(html.contains("&lt;script&gt;示例&lt;/script&gt;"));
+    assert!(html.contains("审批页有效 10 分钟") && html.contains("审批码默认有效 30 分钟"));
     assert!(!html.contains("<script>") && !html.contains(&otp) && !html.contains(FIRST_ACCOUNT));
     let approval = html
         .split_once("name=\"approval_id\" value=\"")
@@ -986,11 +1002,15 @@ async fn expired_otp_and_disabled_accounts_fail_closed() -> Result<()> {
     })?;
     let mut fields = authorization_fields(client_id, CALLBACK, &challenge, FIRST_ACCOUNT).to_vec();
     fields.push(("otp", &expired));
-    assert_eq!(
-        form_post(&service, "/oauth/authorize", &fields)
-            .await?
-            .status(),
-        StatusCode::FORBIDDEN
+    let denied = form_post(&service, "/oauth/authorize", &fields).await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied = response_json(denied).await?;
+    assert_eq!(denied["error"], "access_denied");
+    assert!(text(&denied, "message")?.contains("一次性审批码已过期"));
+    assert!(text(&denied, "message")?.contains("请在本机重新签发"));
+    assert!(
+        app.read(|tx| tx.get(&format!("oauth:otp:{}", sha(&expired))))?
+            .is_none()
     );
     let valid = otp(&app, FIRST_ACCOUNT)?;
     let authorization = authorization_code(
@@ -1130,7 +1150,6 @@ fn static_credentials_are_hashed_scoped_and_disabled() -> Result<()> {
 async fn registration_throttles_the_peer_not_a_forwarded_header() -> Result<()> {
     let (directory, app) = test_app()?;
     let config = app.config.as_ref().clone();
-    app.write(|tx| tx.put("oauth:rate_window", &json!(now() / 60_000 + 1)))?;
     let get_request = |peer_octet, claimed_client| -> Result<Request<Body>> {
         let mut request = Request::new(Body::from(json!({"redirect_uris":[CALLBACK]}).to_string()));
         *request.method_mut() = Method::POST;
@@ -1160,8 +1179,6 @@ async fn registration_throttles_the_peer_not_a_forwarded_header() -> Result<()> 
         );
     }
     drop(router);
-    drop(app);
-    let app = App::open(directory.path(), config.clone())?;
     let router = service(&app);
     let denied = call(&router, get_request(20, 13)?).await;
     assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1179,6 +1196,15 @@ async fn registration_throttles_the_peer_not_a_forwarded_header() -> Result<()> 
     drop(router);
     drop(app);
 
+    let reopened = App::open(directory.path(), config.clone())?;
+    assert_eq!(
+        call(&service(&reopened), get_request(20, 13)?)
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    drop(reopened);
+
     let mut config = config;
     config["oauth_trusted_proxy_ips"] = json!(["192.0.2.20"]);
     config["oauth_forwarded_ip_header"] = json!("x-forwarded-for");
@@ -1188,6 +1214,14 @@ async fn registration_throttles_the_peer_not_a_forwarded_header() -> Result<()> 
         call(&router, get_request(20, 15)?).await.status(),
         StatusCode::CREATED
     );
+    for _ in 0..12 {
+        let mut direct_peer = get_request(20, 15)?;
+        direct_peer.headers_mut().remove("x-forwarded-for");
+        assert_eq!(
+            call(&router, direct_peer).await.status(),
+            StatusCode::CREATED
+        );
+    }
     let mut duplicate = get_request(20, 16)?;
     duplicate
         .headers_mut()
@@ -1196,5 +1230,100 @@ async fn registration_throttles_the_peer_not_a_forwarded_header() -> Result<()> 
         call(&router, duplicate).await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn authorization_get_and_post_share_an_app_budget_without_writing_counters() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    let (_separate_directory, separate) = test_app()?;
+    let router = service(&app);
+    let client = dynamic_client(&router, CALLBACK, "Approval").await?;
+    let challenge = pkce(&"v".repeat(43));
+    let fields = authorization_fields(
+        text(&client, "client_id")?,
+        CALLBACK,
+        &challenge,
+        FIRST_ACCOUNT,
+    );
+    let location = format!("/oauth/authorize?{}", encoded(&fields));
+    app.write(|tx| {
+        tx.put("oauth:rate_window", &json!(now() / 60_000 + 1))?;
+        tx.put("oauth:rate:authorize:global", &json!(240))
+    })?;
+    let before = app.read(|tx| tx.scan("oauth:"))?;
+    let new_get = || Request::get(location.as_str()).body(Body::empty());
+    for _ in 0..29 {
+        assert_eq!(call(&router, new_get()?).await.status(), StatusCode::OK);
+    }
+    let cloned = service(&app.clone());
+    assert_eq!(
+        form_post(&cloned, "/oauth/authorize", &fields)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&router, new_get()?).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let denied = form_post(&cloned, "/oauth/authorize", &fields).await?;
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        denied
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("60")
+    );
+    let separate_router = service(&separate);
+    assert_eq!(
+        call(
+            &separate_router,
+            Request::get("/oauth/authorize").body(Body::empty())?
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(app.read(|tx| tx.scan("oauth:"))?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_get_does_not_wait_for_a_ledger_writer() -> Result<()> {
+    use std::time::Duration;
+
+    let (_directory, app) = test_app()?;
+    let router = service(&app);
+    let client = dynamic_client(&router, CALLBACK, "Approval").await?;
+    let challenge = pkce(&"v".repeat(43));
+    let fields = authorization_fields(
+        text(&client, "client_id")?,
+        CALLBACK,
+        &challenge,
+        FIRST_ACCOUNT,
+    );
+    let request =
+        Request::get(format!("/oauth/authorize?{}", encoded(&fields))).body(Body::empty())?;
+    let (holding, started) = tokio::sync::oneshot::channel();
+    let (release, waiting_for_release) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(10);
+    let writer = std::thread::spawn(move || {
+        app.write(|_| {
+            holding.send(()).ok().context("approval read cancelled")?;
+            waiting_for_release.recv_timeout(timeout)?;
+            Ok(())
+        })
+    });
+
+    tokio::time::timeout(timeout, started).await??;
+    let page = call(&router, request).await;
+    let released = release.send(());
+    writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("ledger writer panicked"))??;
+    released.context("approval GET waited for the writer to stop")?;
+    assert_eq!(page.status(), StatusCode::OK);
     Ok(())
 }

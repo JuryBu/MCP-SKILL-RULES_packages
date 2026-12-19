@@ -1,20 +1,18 @@
-use super::ownership;
 use super::paths::{self, Dir, IO_ERROR, Root};
-use crate::{App, Tx, ident, now, phase, sha, text};
+use crate::{App, Tx, now, sha, text};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+#[cfg(unix)]
+use std::fs;
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
 pub(super) const CHUNK_BYTES: usize = 256 * 1024;
 pub(super) const FILE_BYTES: u64 = 64 * 1024 * 1024;
-const TASK_BYTES: u64 = 256 * 1024 * 1024;
-const MIB: u64 = 1024 * 1024;
-const HOUR_MS: u64 = 60 * 60 * 1000;
 
 pub(super) fn number(args: &Value, key: &str) -> Result<u64> {
     args[key]
@@ -289,185 +287,6 @@ pub(super) fn touch(tx: &mut Tx<'_>, id: &str) -> Result<()> {
     tx.put(&format!("workspace_seen:{id}"), &json!(now()))
 }
 
-fn bytes(dir: &Dir, depth: usize) -> Result<u64> {
-    ensure!(depth <= 54, "WORKSPACE_OUT_OF_BOUNDS");
-    let mut size = 0u64;
-    for entry in fs::read_dir(dir.path()).context(IO_ERROR)? {
-        let entry = entry.context(IO_ERROR)?;
-        let meta = fs::symlink_metadata(entry.path()).context(IO_ERROR)?;
-        ensure!(!paths::redirected(&meta), "WORKSPACE_OUT_OF_BOUNDS");
-        if meta.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_str().context("WORKSPACE_OUT_OF_BOUNDS")?;
-            let child = dir.child(name, false)?.context(IO_ERROR)?;
-            size = size.saturating_add(bytes(&child, depth + 1)?);
-        } else {
-            ensure!(meta.is_file(), "WORKSPACE_OUT_OF_BOUNDS");
-            size = size.saturating_add(meta.len());
-        }
-    }
-    Ok(size)
-}
-
-fn quota(app: &App) -> u64 {
-    app.config["max_workspaces_disk_mb"]
-        .as_u64()
-        .unwrap_or(4096)
-        .saturating_mul(MIB)
-}
-
-pub(super) fn check_growth(
-    app: &App,
-    tx: &mut Tx<'_>,
-    id: &str,
-    extra: u64,
-    folder: &str,
-) -> Result<()> {
-    reserve_growth(app, tx, id, extra, extra, folder)?;
-    Ok(())
-}
-
-pub(super) fn reserve_growth(
-    app: &App,
-    tx: &mut Tx<'_>,
-    id: &str,
-    required: u64,
-    preferred: u64,
-    folder: &str,
-) -> Result<u64> {
-    if required == 0 {
-        return Ok(0);
-    }
-    ensure!(
-        required <= TASK_BYTES,
-        "WORKSPACE_QUOTA_EXCEEDED 任务附件已达配额"
-    );
-    let ceiling = quota(app);
-    let maximum = ceiling
-        .checked_sub(required)
-        .context("WORKSPACES_DISK_LIMIT 新附件超出存储上限")?;
-    let root = paths::managed(app)?;
-    let mut task_room = TASK_BYTES;
-    if let Some(dir) = root.child(id, false)? {
-        let names: &[&str] = match folder {
-            "inbox" => &["inbox"],
-            "staging" | "outbox" => &["staging", "outbox"],
-            _ => &[],
-        };
-        let mut total = 0u64;
-        for name in names {
-            if let Some(child) = dir.child(name, false)? {
-                total = total.saturating_add(bytes(&child, 0)?);
-            }
-        }
-        task_room = TASK_BYTES.saturating_sub(total);
-        ensure!(
-            required <= task_room,
-            "WORKSPACE_QUOTA_EXCEEDED 任务附件已达配额"
-        );
-    }
-    let mut measured = bytes(&root, 0).context("WORKSPACES_DISK_LIMIT 无法安全核对附件存储占用")?;
-    if measured > maximum {
-        prune(app, tx, &root, maximum, Some(id), false)?;
-        measured = bytes(&root, 0).context("WORKSPACES_DISK_LIMIT 无法安全核对附件存储占用")?;
-        ensure!(
-            measured <= maximum,
-            "WORKSPACES_DISK_LIMIT 已保全正式产物和未确认文件，空间不足以接收新附件"
-        );
-    }
-    Ok(preferred
-        .max(required)
-        .min(task_room)
-        .min(ceiling - measured))
-}
-
 pub(super) fn file_name_for(id: &str) -> String {
     format!("{}.part", sha(id))
-}
-
-fn clean(tx: &mut Tx<'_>, root: &Dir, id: &str) -> Result<()> {
-    if let Some(task) = root.child(id, false)? {
-        ownership::clear_known(tx, &task, id, "inbox")?;
-        ownership::clear_known(tx, &task, id, "staging")?;
-    }
-    Ok(())
-}
-
-fn prune(
-    app: &App,
-    tx: &mut Tx<'_>,
-    root: &Dir,
-    maximum: u64,
-    skip: Option<&str>,
-    expire: bool,
-) -> Result<()> {
-    let current = now();
-    let ttl = app.config["workspace_ttl_hours"]
-        .as_u64()
-        .unwrap_or(7 * 24)
-        .saturating_mul(HOUR_MS);
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(root.path()).context(IO_ERROR)? {
-        let entry = entry.context(IO_ERROR)?;
-        let name = entry.file_name();
-        let Some(id) = name.to_str().filter(|id| ident(id) && Some(*id) != skip) else {
-            continue;
-        };
-        let Some(task) = tx.get(&format!("task:{id}"))? else {
-            continue;
-        };
-        if task["id"] != id
-            || !matches!(
-                phase(&task),
-                "completed" | "failed" | "cancelled" | "expired"
-            )
-        {
-            continue;
-        }
-        let Some(stamp) = task["completed_at"]
-            .as_u64()
-            .filter(|stamp| *stamp <= current)
-        else {
-            continue;
-        };
-        let meta = fs::symlink_metadata(entry.path()).context(IO_ERROR)?;
-        if !meta.is_dir() || paths::redirected(&meta) {
-            continue;
-        }
-        if expire && current - stamp >= ttl {
-            clean(tx, root, id)?;
-        } else {
-            let last_seen = tx
-                .get(&format!("workspace_seen:{id}"))?
-                .and_then(|when| when.as_u64())
-                .unwrap_or(stamp);
-            candidates.push((last_seen.max(stamp), id.to_owned()));
-        }
-    }
-    let Ok(mut used) = bytes(root, 0) else {
-        return Ok(());
-    };
-    if used <= maximum {
-        return Ok(());
-    }
-    candidates.sort_unstable();
-    for (_, id) in candidates {
-        if used <= maximum {
-            break;
-        }
-        let Some(dir) = root.child(&id, false)? else {
-            continue;
-        };
-        let before = bytes(&dir, 0)?;
-        clean(tx, root, &id)?;
-        used = used.saturating_sub(before.saturating_sub(bytes(&dir, 0)?));
-    }
-    Ok(())
-}
-
-pub fn sweep(app: &App) -> Result<()> {
-    app.file_write(None, |tx| {
-        prune(app, tx, &paths::managed(app)?, quota(app), None, true)?;
-        super::cache::expire(app, tx)
-    })
 }

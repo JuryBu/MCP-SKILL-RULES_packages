@@ -349,7 +349,6 @@ async fn registration_honors_only_the_trusted_tail_of_the_forwarding_chain() -> 
         }),
     )?;
     let gateway = crate::gateway::public(app.clone());
-    app.write(|tx| tx.put("oauth:rate_window", &json!(now() / 60_000 + 1)))?;
     let request = |peer: u8, chain: &str| -> Result<Request<Body>> {
         let mut request = Request::post("/oauth/register")
             .header(header::CONTENT_TYPE, "application/json")

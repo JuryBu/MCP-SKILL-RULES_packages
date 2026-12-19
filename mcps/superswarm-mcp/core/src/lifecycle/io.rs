@@ -3,8 +3,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod read_usage;
+pub(super) use read_usage::finish_read;
+pub(crate) use read_usage::{ReadChanges, ReadLedger};
+
 const MAX_WINDOW_MS: u64 = 300_000;
 const MAX_CREDIT_MS: u64 = 1_800_000;
+const READ_CHECKPOINT_MS: u64 = 30_000;
 
 #[derive(Deserialize, Serialize)]
 struct Budget {
@@ -85,9 +90,30 @@ pub(super) fn explicit_renew(task: &mut Value, at: u64, deadline: u64) {
     }
 }
 
-pub(super) fn record_read(task: &mut Value, at: u64) {
-    if let Some(deadline) = task["lease_expires_at"].as_u64()
-        && let Some(mut budget) = Budget::for_live_lease(task, at, deadline)
+fn read_checkpoint(task: &Value, at: u64) -> Option<Budget> {
+    let deadline = task["lease_expires_at"].as_u64()?;
+    let mut budget = Budget::for_live_lease(task, at, deadline)?;
+    if budget
+        .last_at
+        .is_some_and(|last_at| at.saturating_sub(last_at) < READ_CHECKPOINT_MS)
+    {
+        return None;
+    }
+    budget.touch(at);
+    Some(budget)
+}
+
+pub(super) fn record_read(task: &mut Value, at: u64) -> bool {
+    let Some(budget) = read_checkpoint(task, at) else {
+        return false;
+    };
+    task["ws_io"] = json!(budget);
+    true
+}
+
+fn merge_read_activity(task: &mut Value, generation: u64, at: u64) {
+    if let Some(mut budget) = Budget::stored(task)
+        && budget.generation == generation
     {
         budget.touch(at);
         task["ws_io"] = json!(budget);

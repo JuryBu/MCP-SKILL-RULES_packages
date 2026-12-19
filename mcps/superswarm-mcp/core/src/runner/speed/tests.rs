@@ -170,6 +170,7 @@ impl Fixture {
                     page_open: false,
                     open_requested: false,
                     release_notice: None,
+                    page_sequence: None,
                 });
                 slot.save(tx, slot_id)?;
             }
@@ -223,6 +224,41 @@ fn completed_report_keeps_unobserved_timings_null() -> Result<()> {
         let mut invalid = sample.clone();
         invalid[key] = Value::Null;
         assert!(decode(&invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn short_output_precedes_bursty_and_accepts_an_unavailable_regression() -> Result<()> {
+    for (tokens, target, quality) in [
+        (17, 3500, "short_output"),
+        (19, 3500, "short_output"),
+        (199, 400, "short_output"),
+        (200, 400, "bursty"),
+        (1224, 3500, "short_output"),
+        (1225, 3500, "bursty"),
+        (1225, 3501, "bursty"),
+    ] {
+        let mut sample = example();
+        sample["sample_quality"] = json!(quality);
+        sample["chunk_count"] = json!(3);
+        sample["answer_chars"] = json!(tokens * 4);
+        sample["chars_cjk"] = json!(0);
+        sample["chars_ascii"] = json!(tokens * 4);
+        sample["utf8_bytes"] = json!(tokens * 4);
+        sample["est_tokens"] = json!(tokens);
+        for key in ["ols_r2", "t_10_90_ms", "steady_cps", "steady_est_tps"] {
+            sample[key] = Value::Null;
+        }
+        assert_eq!(
+            decode(&sample)?.metrics(target, None)["sample_quality"],
+            quality
+        );
+        sample["sample_quality"] = json!("bursty");
+        assert_eq!(
+            decode(&sample)?.metrics(target, None)["sample_quality"],
+            quality
+        );
     }
     Ok(())
 }
@@ -335,8 +371,8 @@ fn recomputes_unicode_estimate_and_classifies_quality_for_health() -> Result<()>
     edges["render_lag_ms"] = json!(1500);
     edges["dup_ngram_ratio"] = json!(0.25);
     let report = decode(&edges)?;
-    assert_eq!(report.metrics(6750, None)["sample_quality"], "ok");
-    assert_eq!(report.metrics(6751, None)["sample_quality"], "short_output");
+    assert_eq!(report.metrics(7717, None)["sample_quality"], "ok");
+    assert_eq!(report.metrics(7718, None)["sample_quality"], "short_output");
     Ok(())
 }
 
@@ -790,7 +826,7 @@ fn timed_out_live_page_survives_same_boot_registration_but_not_disconnect() -> R
 }
 
 #[test]
-fn a_new_boot_releases_expired_slot_even_if_registration_inherits_open_page_count() -> Result<()> {
+fn a_new_boot_resets_the_page_count_and_settles_the_probe_once() -> Result<()> {
     for boot_at in [EXPIRES - 1, EXPIRES + 1] {
         let fixture = Fixture::new(START, 1)?;
         fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
@@ -810,9 +846,18 @@ fn a_new_boot_releases_expired_slot_even_if_registration_inherits_open_page_coun
         assert!(!fixture.submit(&late, EXPIRES + 3)?);
         fixture.app.read(|tx| {
             let runner = Runner::load(tx, RUNNER)?.unwrap();
-            assert_eq!(runner.counters.browser_active_pages, 1);
+            assert_eq!(runner.counters.browser_active_pages, 0);
             assert!(tx.get(PENDING)?.is_none());
             assert_eq!(tx.scan("sample:")?.len(), 1);
+            let record = tx.require(&format!("sample:{PROBE}"))?;
+            assert_eq!(
+                record["skip_or_error_reason"],
+                if boot_at > EXPIRES {
+                    "probe_expired"
+                } else {
+                    "runner_restarted"
+                }
+            );
             assert!(tx.require(&format!("acct:{SLOT}"))?["cooldown_until"].is_null());
             Ok(())
         })?;

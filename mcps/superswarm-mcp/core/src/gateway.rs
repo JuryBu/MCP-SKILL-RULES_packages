@@ -339,9 +339,10 @@ async fn local_rpc(State(app): State<App>, request: Request) -> Response {
 }
 
 async fn status(State(app): State<App>) -> Response {
-    local::pool_status(&app)
-        .map(|value| Json(value).into_response())
-        .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+    match tokio::task::spawn_blocking(move || local::pool_status(&app)).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 pub fn private(app: App, key: String) -> Router {
@@ -358,19 +359,11 @@ pub fn private(app: App, key: String) -> Router {
 }
 
 async fn maintenance(app: App) {
-    let mut next_sweep = 0;
     loop {
         let worker = app.clone();
-        let sweep = next_sweep <= crate::now();
-        if sweep {
-            next_sweep = crate::now() + 60_000;
-        }
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
             lifecycle::maintain(&worker)?;
             crate::sampling::flush(&worker)?;
-            if sweep {
-                workspace::sweep(&worker)?;
-            }
             Ok(())
         })
         .await;
@@ -378,6 +371,17 @@ async fn maintenance(app: App) {
             eprintln!("任务复查未完成，将在下一轮重试。");
         }
         sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn clean_workspaces(app: App) {
+    loop {
+        sleep(Duration::from_secs(600)).await;
+        let worker = app.clone();
+        let result = tokio::task::spawn_blocking(move || workspace::sweep(&worker)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            eprintln!("工作区清理未完成，将在下一轮复查。");
+        }
     }
 }
 
@@ -476,6 +480,7 @@ async fn serve(app: App) -> Result<()> {
     let private = private(app.clone(), key).merge(panel);
     let public = public(app.clone());
     tokio::spawn(maintenance(app.clone()));
+    tokio::spawn(clean_workspaces(app.clone()));
     tokio::spawn(deliveries(app.clone(), false));
     tokio::spawn(deliveries(app.clone(), true));
     eprintln!(
@@ -519,26 +524,64 @@ fn read_config(root: &Path) -> Result<Value> {
 
 async fn forward(
     client: &reqwest::Client,
-    root: &Path,
-    marker: &Path,
+    control: &stdio::control::ControlCache,
     body: Vec<u8>,
-) -> Result<Value> {
-    let endpoint: Value = serde_json::from_slice(&fs::read(marker)?)?;
-    let port = port(&endpoint, "port", 0)?;
-    ensure!(port != 0, "INVALID_PORT");
-    let secret = platform::read_control_key(root, crate::text(&endpoint, "secret")?)?;
-    let response = client
+) -> Result<Option<Value>> {
+    let endpoint = control.endpoint().await?;
+    let used = Arc::downgrade(&endpoint);
+    let port = endpoint.port;
+    let secret = zeroize::Zeroizing::new(format!("Bearer {}", endpoint.secret.as_str()));
+    let mut authorization = HeaderValue::from_str(&secret)?;
+    authorization.set_sensitive(true);
+    drop(secret);
+    drop(endpoint);
+    let response = match client
         .post(format!("http://127.0.0.1:{port}/v1/mcp"))
-        .bearer_auth(secret)
+        .header(header::AUTHORIZATION, authorization)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)
         .send()
-        .await?
-        .error_for_status()?;
-    if response.status() == StatusCode::ACCEPTED {
-        return Ok(Value::Null);
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            control.invalidate(&used).await;
+            let not_sent = error.is_connect() || error.is_builder();
+            let error = anyhow::Error::new(error);
+            return Err(if not_sent {
+                error
+            } else {
+                error.context(stdio::UnconfirmedForward)
+            });
+        }
+    };
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED {
+        control.invalidate(&used).await;
     }
-    Ok(response.json().await?)
+    let response = match response.error_for_status() {
+        Ok(response) => response,
+        Err(error) => {
+            let error = anyhow::Error::new(error);
+            return Err(if status.is_server_error() {
+                error.context(stdio::UnconfirmedForward)
+            } else {
+                error
+            });
+        }
+    };
+    if status == StatusCode::ACCEPTED {
+        return Ok(None);
+    }
+    match response.bytes().await {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| anyhow::Error::new(error).context(stdio::UnconfirmedForward)),
+        Err(error) => {
+            control.invalidate(&used).await;
+            Err(anyhow::Error::new(error).context(stdio::UnconfirmedForward))
+        }
+    }
 }
 
 pub fn entry() -> Result<()> {
@@ -578,8 +621,8 @@ pub fn entry() -> Result<()> {
         std::process::exit(platform::cli(&root, &args)?);
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(16)
+        .worker_threads(4)
+        .max_blocking_threads(64)
         .enable_all()
         .build()?;
     match cmd {

@@ -36,7 +36,7 @@ pub(super) fn directory(
 ) -> Result<Dir> {
     anyhow::ensure!(crate::ident(id), "INVALID_TASK_ID");
     let root = paths::managed(app)?;
-    let (task, created) = root.child_status(id, true)?.context(IO_ERROR)?;
+    let (task, created) = super::space::task_folder(&root, app, id)?;
     if created && folder == "inbox" {
         tx.put(
             &key(id, "inbox", "task", ""),
@@ -171,6 +171,9 @@ pub(crate) fn undo_inputs(app: &App, rows: &BTreeMap<String, Option<Value>>) {
         if undo_one(app, id, kind, rel, record).is_err() {
             eprintln!("有一项未入账的附件未能安全撤回，请核对工作区。");
         }
+        if kind == "file" {
+            super::space::invalidate(app);
+        }
     }
 }
 
@@ -230,32 +233,58 @@ fn safe_parent<'a>(dir: &Dir, rel: &'a str) -> Option<(Dir, &'a str)> {
     dir.parent_for(rel, false).ok().flatten()
 }
 
-pub(super) fn clear_known(tx: &mut Tx<'_>, task: &Dir, id: &str, folder: &str) -> Result<()> {
+pub(super) fn tracked(tx: &Tx<'_>, id: &str, folder: &str) -> Result<bool> {
+    Ok(tx.get(&key(id, folder, "dir", ""))?.is_some())
+}
+
+pub(super) fn clear_known(
+    app: &App,
+    tx: &mut Tx<'_>,
+    task: &Dir,
+    id: &str,
+    folder: &str,
+) -> Result<bool> {
     let Some(owner) = tx.get(&key(id, folder, "dir", ""))? else {
-        return Ok(());
+        return Ok(true);
     };
-    let Some(dir) = task.child(folder, false).ok().flatten() else {
-        return Ok(());
+    let Some(dir) = task.child(folder, false)? else {
+        return Ok(true);
     };
     if !owned_dir(&owner, task, &dir)? {
-        return Ok(());
+        return Ok(true);
     }
+    let mut pending = false;
     for (record_key, record) in tx.scan(&format!("workspace_owned:{id}:{folder}:file:"))? {
-        let Some((parent, name)) = safe_parent(&dir, text(&record, "rel_path")?) else {
+        let Some((parent, name)) = dir.parent_for(text(&record, "rel_path")?, false)? else {
             continue;
         };
         if record["parent_proof"] != parent.proof()? {
             continue;
         }
-        if let Ok(Some(file)) = paths::file_open(&parent, name, false, false) {
+        let handle = match paths::file_open(&parent, name, false, false) {
+            Ok(handle) => handle,
+            Err(_) => {
+                pending = true;
+                continue;
+            }
+        };
+        if let Some(file) = handle {
             if record["proof"] != paths::file_proof(&file)? {
                 continue;
             }
+            let size = file.metadata()?.len();
             drop(file);
-            paths::remove_file(&parent.path().join(name))?;
-            parent.sync()?;
-            tx.del(&record_key)?;
+            let removed = super::space::Change::new(app);
+            if paths::remove_owned(&parent, name, &record["proof"]).is_err() {
+                pending = true;
+                continue;
+            }
+            removed.apply(id, folder, size, 0);
         }
+        tx.del(&record_key)?;
+    }
+    if pending {
+        return Ok(false);
     }
     let mut directories = tx.scan(&format!("workspace_owned:{id}:{folder}:dir:"))?;
     directories.sort_by_key(|(_, record)| Reverse(record["rel_path"].as_str().map_or(0, str::len)));
@@ -293,5 +322,5 @@ pub(super) fn clear_known(tx: &mut Tx<'_>, task: &Dir, id: &str, folder: &str) -
             Err(_) => return Err(anyhow::anyhow!(IO_ERROR)),
         }
     }
-    Ok(())
+    Ok(true)
 }

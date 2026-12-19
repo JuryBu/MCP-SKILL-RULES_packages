@@ -326,7 +326,7 @@ fn four_expiries_only_cool_once_and_preserve_a_longer_existing_cutoff() -> Resul
     assert_eq!(cooled["consecutive_unclaimed"], 0);
     assert_eq!(cooled["unclaimed_reset_generation"], 1);
     assert_eq!(cooled["cooldown_until"], previous_cutoff);
-    assert_eq!(cooled["cooldown_reason"], AUTO_COOLDOWN_REASON);
+    assert!(cooled.get("cooldown_reason").is_none());
     tick(&app, previous_cutoff + 1)?;
     assert_eq!(account(&app)?, cooled);
     Ok(())

@@ -64,8 +64,7 @@ impl Candidate {
                 (due_at, Reverse(idle_ms), hold.lease.task_id.as_str()) >= candidate.priority()
             })
             || !lease::next_steer(task).is_ok_and(|next| next.is_none())
-            || !lease::reopen_in_progress(task, runner.session_gen, at)
-                .is_ok_and(|opening| !opening)
+            || !lease::reopen_in_progress(task, runner, at).is_ok_and(|opening| !opening)
         {
             return;
         }

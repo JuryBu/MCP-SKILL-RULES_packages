@@ -73,18 +73,26 @@ fn snapshot(app: &App) -> Result<Notice> {
 }
 
 fn assert_no_due(app: &App) -> Result<()> {
-    assert!(app.read(|tx| tx.scan(DUE_PREFIX))?.is_empty());
+    for prefix in [DUE_PREFIX, RECOVERY_PREFIX] {
+        assert!(app.read(|tx| tx.page(prefix, prefix, 1))?.is_empty());
+    }
     Ok(())
 }
 
 fn force_due(app: &App) -> Result<()> {
+    place_due_at(app, 0)
+}
+
+fn place_due_at(app: &App, stamp: u64) -> Result<()> {
     app.write(|tx| {
         let mut notice = load_notice(tx, TASK)?;
-        let old = notice.next_attempt_at.context("TEST_RETRY_NOT_SCHEDULED")?;
-        tx.del(&due_key(old, TASK))?;
-        notice.next_attempt_at = Some(0);
-        tx.put(&due_key(0, TASK), &json!(TASK))?;
-        save_notice(tx, &notice)
+        let previous = notice.scheduled_key().context("TEST_RETRY_NOT_SCHEDULED")?;
+        if let Some(flight) = notice.in_flight.as_mut() {
+            flight.lock_until = stamp;
+        } else {
+            notice.next_attempt_at = Some(stamp);
+        }
+        reschedule(tx, &notice, Some(&previous))
     })
 }
 
@@ -252,10 +260,47 @@ async fn unavailable_credentials_and_completion_log_do_not_stop_usage_projection
     Ok(())
 }
 
+#[test]
+fn notification_pages_rotate_past_one_recipient_with_a_dense_backlog() -> Result<()> {
+    let (directory, app) = crate::test_app()?;
+    let mut config = settings(&directory.path().join("profile.json"));
+    let mut another = recipient();
+    another["conversation_id"] = json!("other-owner");
+    config["communication"]["trusted_recipients"]
+        .as_array_mut()
+        .unwrap()
+        .push(another);
+    let policy = transport::Settings::from_config(&config).context("TEST_CONFIG")?;
+    app.write(|tx| {
+        for ordinal in 0..=PAGE_SIZE {
+            let id = format!("notice_{ordinal:04}");
+            let mut input = task();
+            input["id"] = json!(id);
+            if ordinal == PAGE_SIZE {
+                input["notify_caller"]["conversation_id"] = json!("other-owner");
+            }
+            finish(tx, &input)?;
+            let mut notice = load_notice(tx, &id)?;
+            let previous = notice.scheduled_key().context("TEST_INDEX")?;
+            notice.next_attempt_at = Some(1 + ordinal as u64);
+            reschedule(tx, &notice, Some(&previous))?;
+        }
+        Ok(())
+    })?;
+    let first = select_due(&app, &policy)?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].ready.len(), PER_ROUTE);
+    let second = select_due(&app, &policy)?;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].ready[0].1, format!("notice_{PAGE_SIZE:04}"));
+    Ok(())
+}
+
 #[tokio::test]
-async fn crash_after_reservation_leaves_no_automatic_replay() -> Result<()> {
+async fn crash_after_reservation_recovers_only_after_lock_with_original_key() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let config = settings(&directory.path().join("missing-profile.json"));
+    let fixture = Fixture::start(directory.path(), FixtureReply::Accepted).await?;
+    let config = settings(&fixture.profile);
     let app = App::open(directory.path(), config.clone())?;
     enqueue(&app)?;
     let notice = snapshot(&app)?;
@@ -264,16 +309,81 @@ async fn crash_after_reservation_leaves_no_automatic_replay() -> Result<()> {
         .route(notice.request.as_ref().context("TEST_TARGET")?)
         .context("TEST_ROUTE")?;
     let index = due_key(notice.next_attempt_at.context("TEST_SCHEDULE")?, TASK);
-    assert!(reserve(&app, &index, TASK, route, now())?.is_some());
+    let first = reserve(&app, &index, TASK, route.clone(), now())?.context("TEST_RESERVATION")?;
+    assert!(reserve(&app, &index, TASK, route, now())?.is_none());
+    let status = app.read(|tx| status(tx, TASK))?.context("TEST_STATUS")?;
+    assert_eq!(status["state"], "delivering");
+    assert!(status["last_failure"].is_null());
+    assert!(snapshot(&app)?.wire_text.is_some());
+    let stored = app.read(|tx| tx.require(&record_key(TASK)))?;
+    assert_eq!(stored["state"], "outcome_unknown");
+    assert_eq!(
+        stored["in_flight"]["lock_until"].as_u64(),
+        first.in_flight.map(|flight| flight.lock_until)
+    );
+    assert!(
+        app.read(|tx| tx.page(DUE_PREFIX, DUE_PREFIX, 1))?
+            .is_empty()
+    );
     drop(app);
 
     let reopened = App::open(directory.path(), config)?;
+    pump(&reopened).await?;
+    assert!(fixture.sent().is_empty());
+    force_due(&reopened)?;
     pump(&reopened).await?;
     let notice = snapshot(&reopened)?;
     assert_eq!(notice.state, State::OutcomeUnknown);
     assert_eq!(notice.dedupe_key, KEY);
     assert_eq!(notice.attempts, 1);
+    assert_eq!(notice.next_attempt_at, Some(RETRY_DELAYS_MS[0]));
+    assert!(notice.in_flight.is_none());
+    assert!(fixture.sent().is_empty());
+    pump(&reopened).await?;
+    let notice = snapshot(&reopened)?;
+    assert_eq!(notice.state, State::Accepted);
+    assert_eq!(notice.attempts, 2);
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["dedupe_key"], KEY);
+    assert_eq!(sent[0]["text"].as_str(), first.wire_text.as_deref());
     assert_no_due(&reopened)
+}
+
+#[tokio::test]
+async fn delayed_worker_does_not_start_a_request_outside_its_lock_window() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = Fixture::start(directory.path(), FixtureReply::Accepted).await?;
+    let config = settings(&fixture.profile);
+    let app = App::open(directory.path(), config.clone())?;
+    enqueue(&app)?;
+    let pending = snapshot(&app)?;
+    let settings = transport::Settings::from_config(&config).context("TEST_CONFIG")?;
+    let route = settings
+        .route(pending.request.as_ref().context("TEST_TARGET")?)
+        .context("TEST_ROUTE")?;
+    let mut attempted = reserve(
+        &app,
+        &pending.scheduled_key().context("TEST_INDEX")?,
+        TASK,
+        route,
+        now(),
+    )?
+    .context("TEST_RESERVATION")?;
+    let connection = transport::Connection::from_files(&settings)?;
+    let version = connection
+        .handshake()
+        .await
+        .map_err(|_| anyhow::anyhow!("TEST_HANDSHAKE"))?;
+    attempted.in_flight = Some(Flight {
+        lock_until: now() + 1_000,
+    });
+    assert!(matches!(
+        connection.send(&attempted, &version).await,
+        transport::Outcome::Retry("NOTICE_SEND_WINDOW_ELAPSED")
+    ));
+    assert!(fixture.sent().is_empty());
+    Ok(())
 }
 
 #[test]
@@ -310,8 +420,67 @@ fn safe_failures_retry_only_four_times_with_the_original_key() -> Result<()> {
     assert_no_due(&app)
 }
 
+#[test]
+fn late_settlement_cannot_overwrite_new_flight_and_exhaustion_preserves_uncertainty() -> Result<()>
+{
+    let (directory, app) = crate::test_app()?;
+    let policy =
+        transport::Settings::from_config(&settings(&directory.path().join("profile.json")))
+            .context("TEST_CONFIG")?;
+    enqueue(&app)?;
+    let pending = snapshot(&app)?;
+    let route = policy
+        .route(pending.request.as_ref().context("TEST_TARGET")?)
+        .context("TEST_ROUTE")?;
+    let first = reserve(
+        &app,
+        &pending.scheduled_key().context("TEST_INDEX")?,
+        TASK,
+        route.clone(),
+        pending.scheduled_at().context("TEST_SCHEDULE")?,
+    )?
+    .context("TEST_RESERVATION")?;
+    let expired = first.in_flight.context("TEST_LOCK")?.lock_until;
+    app.write(|tx| {
+        let mut current = load_notice(tx, TASK)?;
+        apply_outcome(tx, &mut current, &transport::Outcome::Unknown, expired)
+    })?;
+    for _ in 0..RETRY_DELAYS_MS.len() {
+        let pending = snapshot(&app)?;
+        let stamp = pending.scheduled_at().context("TEST_SCHEDULE")?;
+        let active = reserve(
+            &app,
+            &pending.scheduled_key().context("TEST_INDEX")?,
+            TASK,
+            route.clone(),
+            stamp,
+        )?
+        .context("TEST_RETRY")?;
+        settle(&app, &first, transport::Outcome::Blocked("LATE"), stamp)?;
+        assert_eq!(
+            snapshot(&app)?.in_flight.map(|entry| entry.lock_until),
+            Some(stamp + LOCK_MS)
+        );
+        assert_eq!(active.dedupe_key, first.dedupe_key);
+        assert_eq!(active.wire_text, first.wire_text);
+        settle(
+            &app,
+            &active,
+            transport::Outcome::Retry("NOTICE_CORE_BUSY"),
+            stamp,
+        )?;
+    }
+    let outcome = snapshot(&app)?;
+    assert_eq!(outcome.attempts, RETRY_DELAYS_MS.len() + 1);
+    assert_eq!(outcome.state, State::OutcomeUnknown);
+    assert!(outcome.receipt_unconfirmed);
+    assert!(outcome.next_attempt_at.is_none());
+    assert_no_due(&app)
+}
+
 #[derive(Clone, Copy)]
 enum FixtureReply {
+    Accepted,
     BusyDuringHandshake,
     BusyThenAccepted,
     LostAfterSubmit(StatusCode),
@@ -384,7 +553,13 @@ async fn fixture_handler(
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32000,"data":{"code":"busy"}}}))
                 ).into_response(),
-                FixtureReply::LostAfterSubmit(status) => status.into_response(),
+                FixtureReply::LostAfterSubmit(status) if call_count == 1 => status.into_response(),
+                FixtureReply::LostAfterSubmit(_) => Json(json!({
+                    "jsonrpc":"2.0","id":request_id,"result":{"structuredContent":{
+                        "message":{"message_id":"original-message","dedupe_key":request_id},
+                        "delivery":{"delivery_id":"original-delivery"},"duplicate":true
+                    }}
+                })).into_response(),
                 FixtureReply::SharedEvents | FixtureReply::TruncatedEvents => {
                     let other = json!({"jsonrpc":"2.0","id":"other","result":{"isError":true}});
                     let packet = json!({"jsonrpc":"2.0","id":request_id,"result":{"structuredContent":{
@@ -395,7 +570,7 @@ async fn fixture_handler(
                     ([("content-type", "text/event-stream; charset=utf-8")],
                         format!("data: {other}\n\nevent: message\r\ndata: {packet}{end}")).into_response()
                 }
-                FixtureReply::BusyThenAccepted | FixtureReply::BusyDuringHandshake => Json(json!({
+                FixtureReply::Accepted | FixtureReply::BusyThenAccepted | FixtureReply::BusyDuringHandshake => Json(json!({
                     "jsonrpc":"2.0","id":request_id,"result":{"structuredContent":{
                         "message":{"message_id":"test-message","dedupe_key":request_id},
                         "delivery":{"delivery_id":"test-delivery"},"duplicate":false
@@ -497,9 +672,15 @@ async fn unavailable_handshake_never_consumes_submission_attempts() -> Result<()
     let config = settings(&fixture.profile);
     let app = App::open(directory.path(), config.clone())?;
     enqueue(&app)?;
-    for _ in 0..6 {
+    for check in 0..6 {
+        let before = now();
         pump(&app).await?;
         let notice = snapshot(&app)?;
+        let delay = CONNECTION_RECHECK_MS[check.min(CONNECTION_RECHECK_MS.len() - 1)];
+        assert!(
+            (before + delay..=now() + delay)
+                .contains(&notice.next_attempt_at.context("TEST_RECHECK")?)
+        );
         assert_eq!(notice.attempts, 0);
         assert_eq!(notice.state, State::Pending);
         assert_eq!(notice.dedupe_key, KEY);
@@ -562,7 +743,8 @@ async fn real_loopback_wire_shape_keeps_payload_and_dedupe_key_on_known_busy() -
 }
 
 #[tokio::test]
-async fn unknown_wire_outcome_is_not_reposted_after_reopen() -> Result<()> {
+async fn unknown_wire_outcome_reposts_identical_arguments_and_accepts_duplicate_receipt()
+-> Result<()> {
     for status in [
         StatusCode::INTERNAL_SERVER_ERROR,
         StatusCode::GATEWAY_TIMEOUT,
@@ -580,6 +762,7 @@ async fn check_lost_reply(status: StatusCode) -> Result<()> {
     enqueue(&app)?;
     pump(&app).await?;
     assert_eq!(fixture.sent().len(), 1);
+    place_due_at(&app, now() + 60_000)?;
     drop(app);
     let reopened = App::open(directory.path(), config)?;
     pump(&reopened).await?;
@@ -593,6 +776,7 @@ async fn check_lost_reply(status: StatusCode) -> Result<()> {
         .context("TEST_NOTICE_MISSING")?;
     assert_eq!(local["state"], "outcome_unknown");
     assert_eq!(local["attempts"], 1);
+    assert!(local["next_attempt_at"].as_u64().is_some());
     assert!(local["receipt"].is_null());
     assert!(local.get("request").is_none() && local.get("route").is_none());
     assert!(
@@ -606,7 +790,65 @@ async fn check_lost_reply(status: StatusCode) -> Result<()> {
             .is_err()
     );
     assert_eq!(fixture.sent().len(), 1);
+    force_due(&reopened)?;
+    pump(&reopened).await?;
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+    let local = reopened
+        .read(|tx| status_by_key(tx, KEY))?
+        .context("TEST_NOTICE_MISSING")?;
+    assert_eq!(local["state"], "accepted");
+    assert_eq!(local["receipt"]["duplicate"], true);
+    assert_eq!(local["receipt"]["message_id"], "original-message");
     assert_no_due(&reopened)
+}
+
+#[tokio::test]
+async fn legacy_unknown_recovery_requires_the_original_trusted_route() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = Fixture::start(
+        directory.path(),
+        FixtureReply::LostAfterSubmit(StatusCode::GATEWAY_TIMEOUT),
+    )
+    .await?;
+    let config = settings(&fixture.profile);
+    let app = App::open(directory.path(), config.clone())?;
+    enqueue(&app)?;
+    pump(&app).await?;
+    app.write(|tx| {
+        let notice = load_notice(tx, TASK)?;
+        tx.del(&notice.scheduled_key().context("TEST_INDEX")?)?;
+        let mut legacy = serde_json::to_value(notice)?;
+        let fields = legacy.as_object_mut().context("TEST_RECORD")?;
+        for key in [
+            "in_flight",
+            "wire_text",
+            "receipt_unconfirmed",
+            "connection_failures",
+        ] {
+            fields.remove(key);
+        }
+        fields.insert("next_attempt_at".into(), Value::Null);
+        fields.insert("last_attempt_at".into(), json!(1));
+        tx.put(&record_key(TASK), &legacy)
+    })?;
+    drop(app);
+    let mut changed = config.clone();
+    changed["communication"]["trusted_recipients"][0]["machine_id"] = json!("different-machine");
+    let app = App::open(directory.path(), changed)?;
+    pump(&app).await?;
+    assert_eq!(fixture.sent().len(), 1);
+    assert_eq!(snapshot(&app)?.state, State::OutcomeUnknown);
+    assert_no_due(&app)?;
+    drop(app);
+    let app = App::open(directory.path(), config)?;
+    pump(&app).await?;
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(snapshot(&app)?.state, State::Accepted);
+    assert_no_due(&app)
 }
 
 fn local_scope() -> Value {
@@ -671,13 +913,14 @@ async fn local_opt_in_scope_and_shared_profile_reach_only_the_requested_new_conv
 }
 
 #[tokio::test]
-async fn missing_sse_terminator_keeps_original_key_without_automatic_replay() -> Result<()> {
+async fn missing_sse_terminator_persists_an_unknown_retry_not_a_receipt() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let fixture = Fixture::start(directory.path(), FixtureReply::TruncatedEvents).await?;
     let config = settings(&fixture.profile);
     let app = App::open(directory.path(), config.clone())?;
     enqueue(&app)?;
     pump(&app).await?;
+    place_due_at(&app, now() + 60_000)?;
     drop(app);
     let reopened = App::open(directory.path(), config)?;
     pump(&reopened).await?;
@@ -686,9 +929,15 @@ async fn missing_sse_terminator_keeps_original_key_without_automatic_replay() ->
         .context("TEST_NOTICE_MISSING")?;
     assert_eq!(result["state"], "outcome_unknown");
     assert!(result["receipt"].is_null());
-    assert!(result["next_attempt_at"].is_null());
+    assert!(result["next_attempt_at"].as_u64().is_some());
     assert_eq!(fixture.sent().len(), 1);
-    assert_no_due(&reopened)
+    force_due(&reopened)?;
+    pump(&reopened).await?;
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(snapshot(&reopened)?.state, State::OutcomeUnknown);
+    Ok(())
 }
 
 #[test]

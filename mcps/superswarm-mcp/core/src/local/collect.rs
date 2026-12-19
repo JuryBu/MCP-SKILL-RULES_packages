@@ -2,6 +2,7 @@ use super::{
     DEFAULT_BYTES, MAX_BATCH, excerpt, flag, optional_id, optional_text, required_id, size, task,
     uint,
 };
+use crate::ledger::usage;
 use crate::lifecycle::{
     GeminiParallelism, StopReason, compare_runtime, verified_value, visible_verification,
 };
@@ -252,106 +253,8 @@ fn has_confirmed_unsent_dispatch(task: &Value) -> bool {
         && task["claimed_at"].is_null()
 }
 
-#[derive(Default)]
-pub(super) struct KnownTotal(Option<u128>);
-
-impl KnownTotal {
-    pub(super) fn add(&mut self, value: Option<u64>) {
-        if let Some(value) = value {
-            *self.0.get_or_insert(0) += u128::from(value);
-        }
-    }
-
-    pub(super) fn value(&self) -> Option<u64> {
-        self.0.and_then(|total| u64::try_from(total).ok())
-    }
-}
-
-#[derive(Default)]
-pub(super) struct UsageMeasures {
-    pub(super) estimates: usize,
-    pub(super) timed_tasks: usize,
-    pub(super) estimated_tokens: KnownTotal,
-    pub(super) bytes_in: KnownTotal,
-    pub(super) bytes_out: KnownTotal,
-    pub(super) token_floor: KnownTotal,
-    claimed_millis: KnownTotal,
-}
-
-impl UsageMeasures {
-    pub(super) fn record(&mut self, record: &Value) {
-        let estimate = record["estimated_cloud_tokens"]["value"].as_u64();
-        self.estimates += usize::from(estimate.is_some());
-        self.estimated_tokens.add(estimate);
-        let claimed_millis = record["claimed_duration_ms"].as_u64().or_else(|| {
-            record["active_agent_seconds"]
-                .as_f64()
-                .filter(|seconds| *seconds >= 0.0)
-                .map(|seconds| (seconds * 1000.0).round())
-                .filter(|millis| (0.0..u64::MAX as f64).contains(millis))
-                .map(|millis| millis as u64)
-        });
-        self.timed_tasks += usize::from(claimed_millis.is_some());
-        self.claimed_millis.add(claimed_millis);
-        self.bytes_in
-            .add(record["gateway_visible_bytes_in"].as_u64());
-        self.bytes_out
-            .add(record["gateway_visible_bytes_out"].as_u64());
-        self.token_floor
-            .add(record["gateway_visible_tokens_floor"].as_u64());
-    }
-
-    pub(super) fn active_seconds(&self) -> Option<f64> {
-        self.claimed_millis
-            .value()
-            .map(|millis| millis as f64 / 1000.0)
-    }
-}
-
-#[derive(Default)]
-struct ProviderTotals {
-    records: usize,
-    completed: usize,
-    measures: UsageMeasures,
-}
-
-impl ProviderTotals {
-    fn view(&self) -> Value {
-        json!({
-            "records": self.records,
-            "completed": self.completed,
-            "gateway_visible_tokens_floor": self.measures.token_floor.value(),
-            "estimated_cloud_tokens": self.measures.estimated_tokens.value(),
-            "estimates": self.measures.estimates,
-            "active_agent_seconds": self.measures.active_seconds(),
-            "timed_tasks": self.measures.timed_tasks,
-            "provider_quota_observation": "unknown",
-        })
-    }
-}
-
 pub(super) fn usage_totals(tx: &Tx<'_>) -> Result<Value> {
-    let mut cursor = "usage:".to_owned();
-    let mut dot = ProviderTotals::default();
-    let mut gemini = ProviderTotals::default();
-    loop {
-        let records = tx.page("usage:", &cursor, 32)?;
-        if records.is_empty() {
-            break;
-        }
-        for (key, record) in records {
-            cursor = key;
-            let counter = match record["provider"].as_str() {
-                Some("dot") => &mut dot,
-                Some("gemini_web") => &mut gemini,
-                _ => continue,
-            };
-            counter.records += 1;
-            counter.completed += usize::from(record["status"] == "completed");
-            counter.measures.record(&record);
-        }
-    }
-    Ok(json!({ "dot": dot.view(), "gemini_web": gemini.view() }))
+    usage::pool_totals(tx)
 }
 
 pub(super) fn export_usage(app: &App, args: &Value) -> Result<Value> {
@@ -364,36 +267,25 @@ pub(super) fn export_usage(app: &App, args: &Value) -> Result<Value> {
     let since = uint(args, "since", 0, 0, u64::MAX)?;
     let limit = uint(args, "limit", 8, 1, 32)? as usize;
     app.read(|tx| {
-        let mut cursor = format!("usage:{}", after.unwrap_or_default());
         let mut rows = Vec::new();
         let mut used = 128usize;
         let mut previous = None;
-        loop {
-            let page = tx.page("usage:", &cursor, 32)?;
-            if page.is_empty() {
-                break;
+        for id in usage::export_keys(tx, provider, after, since, limit + 1)? {
+            if rows.len() >= limit {
+                return Ok(json!({ "ok": true, "records": rows, "next_cursor": previous }));
             }
-            for (key, record) in page {
-                let matches = record["completed_at"].as_u64().unwrap_or_default() >= since
-                    && provider.is_none_or(|choice| record["provider"] == choice);
-                if matches {
-                    let row = usage_view(&record);
-                    let item_size = size(&row).saturating_add(1);
-                    if rows.len() >= limit
-                        || (!rows.is_empty() && used.saturating_add(item_size) > DEFAULT_BYTES)
-                    {
-                        return Ok(json!({ "ok": true, "records": rows, "next_cursor": previous }));
-                    }
-                    ensure!(
-                        used.saturating_add(item_size) <= DEFAULT_BYTES,
-                        "USAGE_RECORD_TOO_LARGE 用量记录超出安全响应预算"
-                    );
-                    rows.push(row);
-                    used += item_size;
-                    previous = Some(key[6..].to_owned());
-                }
-                cursor = key;
+            let row = usage_view(&tx.require(&format!("{}{id}", usage::PREFIX))?);
+            let item_size = size(&row).saturating_add(1);
+            if !rows.is_empty() && used.saturating_add(item_size) > DEFAULT_BYTES {
+                return Ok(json!({ "ok": true, "records": rows, "next_cursor": previous }));
             }
+            ensure!(
+                used.saturating_add(item_size) <= DEFAULT_BYTES,
+                "USAGE_RECORD_TOO_LARGE 用量记录超出安全响应预算"
+            );
+            rows.push(row);
+            used += item_size;
+            previous = Some(id);
         }
         Ok(json!({ "ok": true, "records": rows, "next_cursor": null }))
     })

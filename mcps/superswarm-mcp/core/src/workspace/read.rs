@@ -172,6 +172,7 @@ pub(super) fn list(app: &App, task: &Value, args: &Value) -> Result<Value> {
 }
 
 const BLOCK_BYTES: usize = 32 * 1024;
+const VERIFIED_FILES: usize = 64;
 type BlockMap = Arc<Vec<[u8; 32]>>;
 static VERIFIED: Mutex<VecDeque<(String, BlockMap)>> = Mutex::new(VecDeque::new());
 
@@ -183,6 +184,17 @@ fn verified_blocks(digest: &str) -> Option<BlockMap> {
         .find(|(key, _)| key == digest)
         .map(|(_, blocks)| blocks.clone())
 }
+
+fn remember_blocks(cache: &mut VecDeque<(String, BlockMap)>, digest: String, blocks: BlockMap) {
+    cache.retain(|(key, _)| key != &digest);
+    if cache.len() == VERIFIED_FILES {
+        cache.pop_back();
+    }
+    cache.push_front((digest, blocks));
+}
+
+#[cfg(test)]
+mod cache_tests;
 
 pub(super) fn chunk(app: &App, task: &Value, args: &Value) -> Result<(Value, super::IoEffect)> {
     let root = Root::parse(text(args, "root")?)?;
@@ -268,9 +280,7 @@ pub(super) fn chunk(app: &App, task: &Value, args: &Value) -> Result<(Value, sup
         if let Some(expected) = expected {
             ensure!(digest == expected, "ARTIFACT_CHECKSUM_MISMATCH");
             if let Ok(mut cache) = VERIFIED.lock() {
-                cache.retain(|(key, _)| key != expected);
-                cache.push_front((digest.clone(), Arc::new(checksums)));
-                cache.truncate(8);
+                remember_blocks(&mut cache, digest.clone(), Arc::new(checksums));
             }
         }
         digest

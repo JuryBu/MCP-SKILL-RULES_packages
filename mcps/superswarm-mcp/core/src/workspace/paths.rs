@@ -371,7 +371,10 @@ pub(super) fn task_dir(app: &App, id: &str, create: bool) -> Result<Option<Dir>>
     let Some(root) = Dir::absolute(app.root())?.child("workspaces", create)? else {
         return Ok(None);
     };
-    root.child(id, create)
+    if create {
+        return super::space::task_folder(&root, app, id).map(|(task, _)| Some(task));
+    }
+    root.child(id, false)
 }
 
 pub(super) struct Grant {
@@ -437,7 +440,12 @@ impl Grant {
     }
 }
 
-pub(super) fn local_file(app: &App, task: &Value, path: &str) -> Result<(Dir, String)> {
+pub(super) fn local_file(
+    app: &App,
+    task: &Value,
+    path: &str,
+    previous: &mut Option<(PathBuf, Dir)>,
+) -> Result<(Dir, String)> {
     let path = Path::new(path);
     if path.is_absolute() {
         let name = path
@@ -445,8 +453,15 @@ pub(super) fn local_file(app: &App, task: &Value, path: &str) -> Result<(Dir, St
             .and_then(|name| name.to_str())
             .context(OUTSIDE)?;
         ensure!(component_ok(name), "{OUTSIDE}");
-        let parent = Dir::absolute(path.parent().context(OUTSIDE)?)?;
+        let directory = path.parent().context(OUTSIDE)?;
+        if let Some((prior, held)) = previous.as_ref()
+            && prior.as_os_str() == directory.as_os_str()
+        {
+            return Ok((held.clone(), name.to_owned()));
+        }
+        let parent = Dir::absolute(directory)?;
         ensure!(!Dir::absolute(app.root())?.contains(&parent), "{OUTSIDE}");
+        *previous = Some((directory.to_owned(), parent.clone()));
         Ok((parent, name.to_owned()))
     } else {
         let grant = Grant::open(app, task, false)?;

@@ -882,8 +882,13 @@ impl<'config> Pool<'config> {
             "soft_free": if available { soft.saturating_sub(used) } else { 0 },
             "hard_free": if available { hard.saturating_sub(used) } else { 0 },
         });
-        if until > self.time && account["cooldown_reason"] == "auto_unclaimed_cooldown" {
-            view["cooldown_reason"] = json!("auto_unclaimed_cooldown");
+        if until > self.time
+            && matches!(
+                account["cooldown_reason"].as_str(),
+                Some("auto_unclaimed_cooldown" | "auto_stalled_cooldown")
+            )
+        {
+            view["cooldown_reason"] = account["cooldown_reason"].clone();
         }
         view
     }

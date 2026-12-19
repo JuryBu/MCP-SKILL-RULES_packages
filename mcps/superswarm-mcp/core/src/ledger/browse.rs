@@ -99,7 +99,7 @@ impl Tx<'_> {
     pub(crate) fn ensure_slot_alias(&mut self, provider: &str, slot: &str) -> Result<()> {
         let prefix = alias_prefix(provider).context("INVALID_ARGUMENT provider")?;
         ensure!(ident(slot), "INVALID_ARGUMENT slot_id");
-        ensure!(matches!(self.scope, Scope::Writer(_)), "READ_ONLY");
+        ensure!(matches!(self.scope, Scope::Writer(..)), "READ_ONLY");
         let key = format!("slot_alias:{prefix}:{slot}");
         if let Some(value) = self.get(&key)? {
             ensure!(
@@ -212,7 +212,7 @@ impl Tx<'_> {
             };
         }
         if let Some(after) = &progress.task_after {
-            let Scope::Writer(writer) = self.scope else {
+            let Scope::Writer(writer, _) = self.scope else {
                 anyhow::bail!("READ_ONLY");
             };
             let tasks = task_order_page(&writer.open_table(RECORDS)?, after, BACKFILL_BATCH)?;
@@ -252,16 +252,47 @@ impl Tx<'_> {
             return self.browse_indexed(active_only, before, limit);
         }
         let keys = match self.scope {
-            Scope::Writer(writer) => {
+            Scope::Writer(writer, _) => {
                 legacy_task_keys(&writer.open_table(RECORDS)?, active_only, before, limit)?
             }
             Scope::Reader(reader) => {
                 legacy_task_keys(&reader.open_table(RECORDS)?, active_only, before, limit)?
             }
+            Scope::Staged(..) => self.legacy_snapshot_keys(active_only, before, limit)?,
         };
         keys.into_iter()
             .map(|(cursor, key)| Ok((cursor, self.require(&key)?)))
             .collect()
+    }
+
+    fn legacy_snapshot_keys(
+        &self,
+        active_only: bool,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(u64, String)>> {
+        let prefix = if active_only { "active:" } else { "task:" };
+        let mut after = prefix.to_owned();
+        let mut newest = BinaryHeap::new();
+        loop {
+            let page = self.page(prefix, &after, BACKFILL_BATCH)?;
+            let exhausted = page.len() < BACKFILL_BATCH;
+            for (key, value) in page {
+                let id = &key[prefix.len()..];
+                let task = if active_only {
+                    self.get(&format!("task:{id}"))?
+                        .context("CORRUPT_COLLECT_INDEX")?
+                } else {
+                    value
+                };
+                let order = serde_json::from_value(task).context("CORRUPT_TASK_CURSOR")?;
+                keep_legacy_key(&mut newest, id, order_cursor(order)?, before, limit);
+                after = key;
+            }
+            if exhausted {
+                return Ok(sorted_legacy_keys(newest));
+            }
+        }
     }
 
     fn browse_indexed(
@@ -303,7 +334,10 @@ impl Tx<'_> {
 }
 
 fn task_cursor(value: &[u8]) -> Result<Option<u64>> {
-    let order: TaskOrder = serde_json::from_slice(value).context("CORRUPT_TASK_CURSOR")?;
+    order_cursor(serde_json::from_slice(value).context("CORRUPT_TASK_CURSOR")?)
+}
+
+fn order_cursor(order: TaskOrder) -> Result<Option<u64>> {
     ensure!(order.cursor > 0, "CORRUPT_TASK_CURSOR");
     Ok((order.purpose.as_deref() != Some("speed_sample")).then_some(order.cursor))
 }
@@ -347,20 +381,34 @@ fn legacy_task_keys(
         } else {
             task_cursor(value.value())?
         };
-        let Some(cursor) = cursor else { continue };
-        if before.is_some_and(|anchor| cursor >= anchor) {
-            continue;
-        }
-        if newest.len() < limit || newest.peek().is_some_and(|entry| cursor > entry.0.0) {
-            if newest.len() == limit {
-                newest.pop();
-            }
-            newest.push(Reverse((cursor, format!("task:{id}"))));
-        }
+        keep_legacy_key(&mut newest, id, cursor, before, limit);
     }
-    Ok(newest
+    Ok(sorted_legacy_keys(newest))
+}
+
+fn keep_legacy_key(
+    newest: &mut BinaryHeap<Reverse<(u64, String)>>,
+    id: &str,
+    cursor: Option<u64>,
+    before: Option<u64>,
+    limit: usize,
+) {
+    let Some(cursor) = cursor else { return };
+    if before.is_some_and(|anchor| cursor >= anchor) {
+        return;
+    }
+    if newest.len() < limit || newest.peek().is_some_and(|entry| cursor > entry.0.0) {
+        if newest.len() == limit {
+            newest.pop();
+        }
+        newest.push(Reverse((cursor, format!("task:{id}"))));
+    }
+}
+
+fn sorted_legacy_keys(newest: BinaryHeap<Reverse<(u64, String)>>) -> Vec<(u64, String)> {
+    newest
         .into_sorted_vec()
         .into_iter()
         .map(|Reverse(entry)| entry)
-        .collect())
+        .collect()
 }

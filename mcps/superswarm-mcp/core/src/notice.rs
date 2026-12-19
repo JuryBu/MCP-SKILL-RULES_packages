@@ -3,8 +3,12 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::Metadata;
+use std::sync::Arc;
+use tokio::task::{JoinSet, spawn_blocking};
 
 mod journal;
+pub(crate) mod paging;
+mod recovery;
 mod reply;
 mod transport;
 mod usage;
@@ -15,9 +19,13 @@ pub(crate) use usage::account_aliases;
 mod tests;
 
 const DUE_PREFIX: &str = "notice-due:";
+const RECOVERY_PREFIX: &str = "notice-recovery-due:";
 const MAX_PER_PUMP: usize = 4;
-const CONNECTION_RECHECK_MS: u64 = 30_000;
-const RETRY_DELAYS_MS: [u64; 4] = [1_000, 5_000, 30_000, 120_000];
+const PER_ROUTE: usize = 2;
+const PAGE_SIZE: usize = 64;
+const LOCK_MS: u64 = 30_000;
+const CONNECTION_RECHECK_MS: [u64; 3] = [3_000, 10_000, 30_000];
+const RETRY_DELAYS_MS: [u64; 4] = [5_000, 15_000, 30_000, 120_000];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +35,11 @@ enum State {
     Accepted,
     Blocked,
     RetryExhausted,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+struct Flight {
+    lock_until: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -46,6 +59,14 @@ struct Notice {
     last_attempt_at: Option<u64>,
     last_failure: Option<String>,
     receipt: Option<transport::Receipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    in_flight: Option<Flight>,
+    #[serde(default)]
+    receipt_unconfirmed: bool,
+    #[serde(default)]
+    connection_failures: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wire_text: Option<String>,
 }
 
 fn record_key(task_id: &str) -> String {
@@ -56,12 +77,55 @@ fn due_key(timestamp: u64, task_id: &str) -> String {
     format!("{DUE_PREFIX}{timestamp:020}:{task_id}")
 }
 
+fn recovery_key(timestamp: u64, task_id: &str) -> String {
+    format!("{RECOVERY_PREFIX}{timestamp:020}:{task_id}")
+}
+
+impl Notice {
+    fn scheduled_at(&self) -> Option<u64> {
+        if let Some(flight) = self.in_flight {
+            Some(flight.lock_until)
+        } else if matches!(self.state, State::Pending | State::OutcomeUnknown) {
+            self.next_attempt_at
+        } else {
+            None
+        }
+    }
+
+    fn scheduled_key(&self) -> Option<String> {
+        let stamp = self.scheduled_at()?;
+        if self.in_flight.is_some() || self.state == State::OutcomeUnknown {
+            Some(recovery_key(stamp, &self.task_id))
+        } else {
+            Some(due_key(stamp, &self.task_id))
+        }
+    }
+
+    fn has_identity(&self, task_id: &str) -> bool {
+        self.task_id == task_id
+            && self.dedupe_key == format!("superswarm:done:{task_id}:{}", self.revision)
+    }
+}
+
 fn save_notice(tx: &mut Tx<'_>, notice: &Notice) -> Result<()> {
     tx.put(&record_key(&notice.task_id), &serde_json::to_value(notice)?)
 }
 
 fn load_notice(tx: &Tx<'_>, task_id: &str) -> Result<Notice> {
-    serde_json::from_value(tx.require(&record_key(task_id))?).context("NOTICE_RECORD_INVALID")
+    let notice: Notice = serde_json::from_value(tx.require(&record_key(task_id))?)
+        .context("NOTICE_RECORD_INVALID")?;
+    ensure!(notice.has_identity(task_id), "NOTICE_RECORD_INVALID");
+    Ok(notice)
+}
+
+fn reschedule(tx: &mut Tx<'_>, notice: &Notice, previous: Option<&str>) -> Result<()> {
+    if let Some(previous) = previous {
+        tx.del(previous)?;
+    }
+    if let Some(next) = notice.scheduled_key() {
+        tx.put(&next, &json!(notice.task_id))?;
+    }
+    save_notice(tx, notice)
 }
 
 pub fn status(tx: &Tx<'_>, task_id: &str) -> Result<Option<Value>> {
@@ -70,20 +134,29 @@ pub fn status(tx: &Tx<'_>, task_id: &str) -> Result<Option<Value>> {
         return Ok(None);
     };
     let notice: Notice = serde_json::from_value(record).context("NOTICE_RECORD_INVALID")?;
-    ensure!(
-        notice.task_id == task_id
-            && notice.dedupe_key == format!("superswarm:done:{task_id}:{}", notice.revision),
-        "NOTICE_RECORD_INVALID"
-    );
+    ensure!(notice.has_identity(task_id), "NOTICE_RECORD_INVALID");
+    let delivering = notice
+        .in_flight
+        .is_some_and(|flight| flight.lock_until > now());
+    let state = if delivering {
+        json!("delivering")
+    } else {
+        json!(notice.state)
+    };
+    let last_failure = if delivering {
+        None
+    } else {
+        notice.last_failure
+    };
     Ok(Some(json!({
         "task_id": task_id,
         "revision": notice.revision,
         "dedupe_key": notice.dedupe_key,
-        "state": notice.state,
+        "state": state,
         "attempts": notice.attempts,
         "last_attempt_at": notice.last_attempt_at,
         "next_attempt_at": notice.next_attempt_at,
-        "last_failure": notice.last_failure,
+        "last_failure": last_failure,
         "receipt": notice.receipt
     })))
 }
@@ -186,142 +259,242 @@ pub fn finish(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
             last_attempt_at: None,
             last_failure: failure.map(str::to_owned),
             receipt: None,
+            in_flight: None,
+            receipt_unconfirmed: false,
+            connection_failures: 0,
+            wire_text: None,
         };
-        save_notice(tx, &notice)?;
-        if let Some(timestamp) = next_attempt_at {
-            tx.put(&due_key(timestamp, task_id), &json!(task_id))?;
-        }
+        reschedule(tx, &notice, None)?;
     }
     Ok(())
 }
 
 pub async fn pump(app: &App) -> Result<()> {
     let journal_app = app.clone();
-    let audit = tokio::task::spawn_blocking(move || journal::flush(&journal_app))
-        .await
-        .context("NOTICE_LOG_WORKER_FAILED")
-        .and_then(|result| result);
-    let delivery = dispatch(app).await;
+    let audit = async {
+        spawn_blocking(move || journal::flush(&journal_app))
+            .await
+            .context("NOTICE_LOG_WORKER_FAILED")?
+    };
+    let (audit, delivery) = tokio::join!(audit, dispatch(app));
     audit.and(delivery)
+}
+
+struct Lane {
+    route: transport::Route,
+    ready: Vec<(String, String)>,
+}
+
+fn select_due(app: &App, settings: &transport::Settings) -> Result<Vec<Lane>> {
+    let stamp = now();
+    let (normal, recovery, expired, untrusted, mut lanes) = app.read(|tx| {
+        let normal = paging::DuePage::read(tx, DUE_PREFIX, stamp, PAGE_SIZE)?;
+        let recovery = paging::DuePage::read(tx, RECOVERY_PREFIX, stamp, PAGE_SIZE)?;
+        let mut rows = normal.rows.iter().chain(&recovery.rows).collect::<Vec<_>>();
+        rows.sort_by(|(left, _), (right, _)| {
+            let left = left.split_once(':').map(|(_, suffix)| suffix);
+            let right = right.split_once(':').map(|(_, suffix)| suffix);
+            left.cmp(&right)
+        });
+        let mut expired = Vec::new();
+        let mut untrusted = Vec::new();
+        let mut lanes = Vec::<Lane>::new();
+        for (index, value) in rows {
+            let Some(task_id) = value.as_str().filter(|task_id| ident(task_id)) else {
+                continue;
+            };
+            let Some(raw) = tx.get(&record_key(task_id))? else {
+                continue;
+            };
+            let Ok(notice) = serde_json::from_value::<Notice>(raw) else {
+                continue;
+            };
+            if !notice.has_identity(task_id) || !is_due(&notice, index, stamp) {
+                continue;
+            }
+            if notice.in_flight.is_some() {
+                expired.push((index.clone(), notice.task_id));
+                continue;
+            }
+            let Some(route) = notice
+                .request
+                .as_ref()
+                .and_then(|target| settings.route(target))
+                .filter(|route| {
+                    notice
+                        .route
+                        .as_ref()
+                        .is_none_or(|original| original == route)
+                })
+            else {
+                untrusted.push((index.clone(), notice.task_id));
+                continue;
+            };
+            if let Some(lane) = lanes.iter_mut().find(|lane| lane.route == route) {
+                if lane.ready.len() < PER_ROUTE {
+                    lane.ready.push((index.clone(), notice.task_id));
+                }
+            } else if lanes.len() < MAX_PER_PUMP {
+                lanes.push(Lane {
+                    route,
+                    ready: vec![(index.clone(), notice.task_id)],
+                });
+            }
+        }
+        Ok((normal, recovery, expired, untrusted, lanes))
+    })?;
+
+    if normal.moved() || recovery.moved() || !expired.is_empty() || !untrusted.is_empty() {
+        app.write(|tx| {
+            normal.advance(tx)?;
+            recovery.advance(tx)?;
+            for (index, task_id) in expired {
+                let mut notice = load_notice(tx, &task_id)?;
+                if is_due(&notice, &index, stamp)
+                    && let Some(flight) = notice.in_flight
+                {
+                    apply_outcome(
+                        tx,
+                        &mut notice,
+                        &transport::Outcome::Unknown,
+                        flight.lock_until,
+                    )?;
+                }
+            }
+            for (index, task_id) in untrusted {
+                let mut notice = load_notice(tx, &task_id)?;
+                if is_due(&notice, &index, stamp) && notice.in_flight.is_none() {
+                    block(&mut notice, "NOTICE_TARGET_NOT_TRUSTED");
+                    reschedule(tx, &notice, Some(&index))?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let mut spare = MAX_PER_PUMP - lanes.len();
+    for lane in &mut lanes {
+        let extra = spare.min(lane.ready.len() - 1);
+        lane.ready.truncate(1 + extra);
+        spare -= extra;
+    }
+    Ok(lanes)
 }
 
 async fn dispatch(app: &App) -> Result<()> {
     let Some(settings) = transport::Settings::from_config(&app.config) else {
         return Ok(());
     };
-    let timestamp = now();
-    let last_due = format!("{DUE_PREFIX}{timestamp:020};");
-    let candidates = app.read(|tx| {
-        tx.scan(DUE_PREFIX)?
-            .into_iter()
-            .take_while(|(key, _)| key < &last_due)
-            .take(MAX_PER_PUMP)
-            .map(|(key, value)| {
-                let task_id = value
-                    .as_str()
-                    .filter(|task_id| ident(task_id))
-                    .context("NOTICE_INDEX_INVALID")?;
-                Ok((key, load_notice(tx, task_id)?))
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
-    let mut ready = Vec::new();
-    for (index, notice) in candidates {
-        if let Some(route) = notice
-            .request
-            .as_ref()
-            .and_then(|target| settings.route(target))
-            && notice
-                .route
-                .as_ref()
-                .is_none_or(|original| *original == route)
-        {
-            ready.push((index, notice.task_id, route));
-        } else {
-            app.write(|tx| {
-                let mut current = load_notice(tx, &notice.task_id)?;
-                if is_due(&current, &index) {
-                    tx.del(&index)?;
-                    current.state = State::Blocked;
-                    current.next_attempt_at = None;
-                    current.last_failure = Some("NOTICE_TARGET_NOT_TRUSTED".into());
-                    save_notice(tx, &current)?;
-                }
-                Ok(())
-            })?;
-        }
-    }
+    let reader = app.clone();
+    let (settings, ready) = spawn_blocking(move || {
+        recovery::adopt_legacy(&reader, &settings)?;
+        let ready = select_due(&reader, &settings)?;
+        Ok::<_, anyhow::Error>((settings, ready))
+    })
+    .await
+    .context("NOTICE_SCAN_WORKER_FAILED")??;
     if ready.is_empty() {
         return Ok(());
     }
-
-    let connection =
-        tokio::task::spawn_blocking(move || transport::Connection::from_files(&settings))
-            .await
-            .context("NOTICE_CONNECTION_WORKER_FAILED")?;
+    let connection = spawn_blocking(move || transport::Connection::from_files(&settings))
+        .await
+        .context("NOTICE_CONNECTION_WORKER_FAILED")?;
     let connection = match connection {
         Ok(connection) => connection,
-        Err(error) => {
-            return defer_connection(app, &ready, &error.to_string());
-        }
+        Err(error) => return defer_connection(app, ready, error.to_string(), true).await,
     };
     let version = match connection.handshake().await {
         Ok(version) => version,
-        Err(transport::Outcome::Retry(code)) => return defer_connection(app, &ready, code),
-        Err(outcome) => {
-            app.write(|tx| {
-                for (index, task_id, route) in ready {
-                    let timestamp = now();
-                    if let Some(mut notice) = claim_due(tx, &index, &task_id, route, timestamp)? {
-                        apply_outcome(tx, &mut notice, &outcome, timestamp)?;
-                    }
-                }
-                Ok(())
-            })?;
-            return Ok(());
+        Err(transport::Outcome::Retry(code)) => {
+            return defer_connection(app, ready, code.into(), true).await;
         }
+        Err(transport::Outcome::Blocked(code)) => {
+            return defer_connection(app, ready, code.into(), false).await;
+        }
+        Err(_) => anyhow::bail!("NOTICE_HANDSHAKE_OUTCOME_INVALID"),
     };
-    for (index, task_id, route) in ready {
-        if let Some(notice) = reserve(app, &index, &task_id, route, now())? {
-            let outcome = connection.send(&notice, &version).await;
-            settle(app, &notice, outcome, now())?;
+    let session = Arc::new((connection, version));
+    let mut jobs = JoinSet::new();
+    for lane in ready {
+        jobs.spawn(deliver_lane(app.clone(), session.clone(), lane));
+    }
+    let mut result = Ok(());
+    while let Some(job) = jobs.join_next().await {
+        let outcome = job
+            .context("NOTICE_DELIVERY_WORKER_FAILED")
+            .and_then(|job| job);
+        if result.is_ok() {
+            result = outcome;
         }
+    }
+    result
+}
+
+async fn deliver_lane(
+    app: App,
+    session: Arc<(transport::Connection, String)>,
+    lane: Lane,
+) -> Result<()> {
+    for (index, task_id) in lane.ready {
+        let route = lane.route.clone();
+        let writer = app.clone();
+        let Some(notice) = spawn_blocking(move || reserve(&writer, &index, &task_id, route, now()))
+            .await
+            .context("NOTICE_RESERVE_WORKER_FAILED")??
+        else {
+            continue;
+        };
+        let outcome = session.0.send(&notice, &session.1).await;
+        let writer = app.clone();
+        spawn_blocking(move || settle(&writer, &notice, outcome, now()))
+            .await
+            .context("NOTICE_SETTLE_WORKER_FAILED")??;
     }
     Ok(())
 }
 
-fn defer_connection(
-    app: &App,
-    ready: &[(String, String, transport::Route)],
-    reason: &str,
-) -> Result<()> {
-    let next = now().saturating_add(CONNECTION_RECHECK_MS);
-    app.write(|tx| {
-        for (index, task_id, route) in ready {
-            let mut notice = load_notice(tx, task_id)?;
-            if is_due(&notice, index)
-                && notice
-                    .route
-                    .as_ref()
-                    .is_none_or(|original| original == route)
-            {
-                tx.del(index)?;
-                notice.route = Some(route.clone());
-                notice.next_attempt_at = Some(next);
-                notice.last_failure = Some(reason.to_owned());
-                tx.put(&due_key(next, task_id), &json!(task_id))?;
-                save_notice(tx, &notice)?;
+async fn defer_connection(app: &App, ready: Vec<Lane>, reason: String, retry: bool) -> Result<()> {
+    let writer = app.clone();
+    spawn_blocking(move || {
+        let stamp = now();
+        writer.write(|tx| {
+            for lane in ready {
+                for (index, task_id) in lane.ready {
+                    let mut notice = load_notice(tx, &task_id)?;
+                    if !is_due(&notice, &index, stamp)
+                        || notice.in_flight.is_some()
+                        || notice
+                            .route
+                            .as_ref()
+                            .is_some_and(|original| original != &lane.route)
+                    {
+                        continue;
+                    }
+                    notice.route = Some(lane.route.clone());
+                    if retry {
+                        let failures = notice
+                            .connection_failures
+                            .min(CONNECTION_RECHECK_MS.len() - 1);
+                        notice.connection_failures =
+                            (failures + 1).min(CONNECTION_RECHECK_MS.len() - 1);
+                        notice.next_attempt_at =
+                            Some(stamp.saturating_add(CONNECTION_RECHECK_MS[failures]));
+                        notice.last_failure = Some(reason.clone());
+                    } else {
+                        block(&mut notice, &reason);
+                    }
+                    reschedule(tx, &notice, Some(&index))?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     })
+    .await
+    .context("NOTICE_DEFER_WORKER_FAILED")?
 }
 
-fn is_due(notice: &Notice, index: &str) -> bool {
-    notice.state == State::Pending
-        && notice
-            .next_attempt_at
-            .is_some_and(|when| due_key(when, &notice.task_id) == index)
+fn is_due(notice: &Notice, index: &str, stamp: u64) -> bool {
+    notice.scheduled_at().is_some_and(|due| due <= stamp)
+        && notice.scheduled_key().as_deref() == Some(index)
 }
 
 fn reserve(
@@ -329,90 +502,112 @@ fn reserve(
     index: &str,
     task_id: &str,
     route: transport::Route,
-    timestamp: u64,
+    stamp: u64,
 ) -> Result<Option<Notice>> {
     app.write(|tx| {
-        let Some(notice) = claim_due(tx, index, task_id, route, timestamp)? else {
+        let mut notice = load_notice(tx, task_id)?;
+        if !is_due(&notice, index, stamp)
+            || notice.in_flight.is_some()
+            || notice
+                .route
+                .as_ref()
+                .is_some_and(|original| *original != route)
+        {
             return Ok(None);
-        };
-        save_notice(tx, &notice)?;
+        }
+        if notice.attempts > RETRY_DELAYS_MS.len() {
+            block(&mut notice, "NOTICE_RETRY_LIMIT_REACHED");
+            reschedule(tx, &notice, Some(index))?;
+            return Ok(None);
+        }
+        if notice.wire_text.is_none() {
+            match transport::message_text(&notice) {
+                Ok(body) => notice.wire_text = Some(body),
+                Err(_) => {
+                    block(&mut notice, "NOTICE_TASK_STATE_INVALID");
+                    reschedule(tx, &notice, Some(index))?;
+                    return Ok(None);
+                }
+            }
+        }
+        notice.route = Some(route);
+        notice.state = State::OutcomeUnknown;
+        notice.in_flight = Some(Flight {
+            lock_until: stamp.saturating_add(LOCK_MS),
+        });
+        notice.attempts += 1;
+        notice.connection_failures = 0;
+        notice.next_attempt_at = None;
+        notice.last_attempt_at = Some(stamp);
+        notice.last_failure = None;
+        reschedule(tx, &notice, Some(index))?;
         Ok(Some(notice))
     })
 }
 
-fn claim_due(
-    tx: &mut Tx<'_>,
-    index: &str,
-    task_id: &str,
-    route: transport::Route,
-    timestamp: u64,
-) -> Result<Option<Notice>> {
-    let mut notice = load_notice(tx, task_id)?;
-    if !is_due(&notice, index)
-        || notice.next_attempt_at.is_some_and(|when| when > timestamp)
-        || notice
-            .route
-            .as_ref()
-            .is_some_and(|original| *original != route)
-    {
-        return Ok(None);
-    }
-    tx.del(index)?;
-    notice.route = Some(route);
-    notice.state = State::OutcomeUnknown;
-    notice.attempts += 1;
-    notice.next_attempt_at = None;
-    notice.last_attempt_at = Some(timestamp);
-    notice.last_failure = Some("NOTICE_RECEIPT_UNCONFIRMED".into());
-    Ok(Some(notice))
-}
-
-fn settle(
-    app: &App,
-    attempted: &Notice,
-    outcome: transport::Outcome,
-    timestamp: u64,
-) -> Result<()> {
+fn settle(app: &App, attempted: &Notice, outcome: transport::Outcome, stamp: u64) -> Result<()> {
     app.write(|tx| {
         let mut notice = load_notice(tx, &attempted.task_id)?;
-        ensure!(
-            notice.state == State::OutcomeUnknown && notice.attempts == attempted.attempts,
-            "NOTICE_ATTEMPT_MISMATCH"
-        );
-        apply_outcome(tx, &mut notice, &outcome, timestamp)
+        if notice.in_flight.is_some()
+            && notice.in_flight == attempted.in_flight
+            && notice.attempts == attempted.attempts
+            && notice.dedupe_key == attempted.dedupe_key
+        {
+            apply_outcome(tx, &mut notice, &outcome, stamp)?;
+        }
+        Ok(())
     })
+}
+
+fn block(notice: &mut Notice, reason: &str) {
+    notice.state = if notice.receipt_unconfirmed {
+        State::OutcomeUnknown
+    } else {
+        State::Blocked
+    };
+    notice.next_attempt_at = None;
+    notice.last_failure = Some(reason.into());
 }
 
 fn apply_outcome(
     tx: &mut Tx<'_>,
     notice: &mut Notice,
     outcome: &transport::Outcome,
-    timestamp: u64,
+    stamp: u64,
 ) -> Result<()> {
+    let previous = notice.scheduled_key();
+    notice.in_flight = None;
+    notice.next_attempt_at = None;
     match outcome {
         transport::Outcome::Accepted(receipt) => {
             notice.state = State::Accepted;
+            notice.receipt_unconfirmed = false;
             notice.last_failure = None;
             notice.receipt = Some(receipt.clone());
         }
-        transport::Outcome::Retry(code) => {
-            notice.last_failure = Some((*code).into());
-            if let Some(delay) = RETRY_DELAYS_MS.get(notice.attempts.saturating_sub(1)) {
-                let next = timestamp.saturating_add(*delay);
-                notice.state = State::Pending;
-                notice.next_attempt_at = Some(next);
-                tx.put(&due_key(next, &notice.task_id), &json!(notice.task_id))?;
+        transport::Outcome::Blocked(code) => block(notice, code),
+        transport::Outcome::Retry(_) | transport::Outcome::Unknown => {
+            let code = match outcome {
+                transport::Outcome::Retry(code) => *code,
+                _ => {
+                    notice.receipt_unconfirmed = true;
+                    "NOTICE_RECEIPT_UNCONFIRMED"
+                }
+            };
+            notice.last_failure = Some(code.into());
+            notice.next_attempt_at = RETRY_DELAYS_MS
+                .get(notice.attempts.saturating_sub(1))
+                .map(|delay| stamp.saturating_add(*delay));
+            notice.state = if notice.receipt_unconfirmed {
+                State::OutcomeUnknown
+            } else if notice.next_attempt_at.is_some() {
+                State::Pending
             } else {
-                notice.state = State::RetryExhausted;
-            }
+                State::RetryExhausted
+            };
         }
-        transport::Outcome::Blocked(code) => {
-            notice.state = State::Blocked;
-            notice.last_failure = Some((*code).into());
-        }
-        transport::Outcome::Unknown => {}
     }
-    save_notice(tx, notice)
+    reschedule(tx, notice, previous.as_deref())
 }
 
 fn is_redirected(metadata: &Metadata) -> bool {

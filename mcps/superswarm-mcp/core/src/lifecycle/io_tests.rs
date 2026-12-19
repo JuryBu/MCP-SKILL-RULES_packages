@@ -461,7 +461,7 @@ fn valid_reads_update_activity_but_empty_reads_lists_and_failures_do_not() -> Re
             || instant,
         )?;
         assert_eq!(answer["length"], 2);
-        assert_eq!(last_activity_at(&state(&app)?), Some(instant));
+        assert_eq!(last_activity_at(&state(&app)?), Some(at));
     }
     send(
         &app,
@@ -472,7 +472,7 @@ fn valid_reads_update_activity_but_empty_reads_lists_and_failures_do_not() -> Re
         || at + 2,
     )?;
     let valid = state(&app)?;
-    assert_eq!(last_activity_at(&valid), Some(at + 2));
+    assert_eq!(last_activity_at(&valid), Some(at));
     assert_eq!(valid["lease_expires_at"], start + 30_000);
     assert_eq!(valid["ws_io"]["left_ms"], 30_000);
     assert_eq!(

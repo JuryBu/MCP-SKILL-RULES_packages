@@ -47,18 +47,22 @@ pub(crate) async fn call_with_budget(
 pub async fn call(app: &App, name: &str, args: &Value) -> Result<Value> {
     ensure!(args.is_object(), "INVALID_ARGUMENT 参数必须是对象");
     match name {
-        "pool_status" => pool::status(
-            app,
-            flag(args, "include_usage", true)?,
-            flag(args, "include_slots", false)?,
-        ),
+        "pool_status" => blocking(app, args, pool_status_tool).await,
         "swarm_spawn" => blocking(app, args, tasks::spawn).await,
         "swarm_send" => blocking(app, args, tasks::send).await,
         "swarm_collect" => collect::collect(app, args).await,
-        "swarm_release" => tasks::release(app, args),
+        "swarm_release" => blocking(app, args, tasks::release).await,
         "pool_manage" => manage::manage(app, args).await,
         _ => bail!("UNKNOWN_TOOL 未知本地工具"),
     }
+}
+
+fn pool_status_tool(app: &App, args: &Value) -> Result<Value> {
+    pool::status(
+        app,
+        flag(args, "include_usage", true)?,
+        flag(args, "include_slots", false)?,
+    )
 }
 
 async fn blocking(

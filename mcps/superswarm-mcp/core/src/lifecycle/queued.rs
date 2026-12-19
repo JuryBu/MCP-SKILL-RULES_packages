@@ -1,4 +1,7 @@
-use super::recovery::claimable_at;
+use super::{
+    io, lease_elapsed,
+    recovery::{StopReason, claimable_at},
+};
 use crate::{Tx, events, ident, text};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -8,6 +11,8 @@ const SECOND_REMINDER_MS: u64 = 240_000;
 const AUTO_COOLDOWN_MS: u64 = 900_000;
 const AUTO_COOLDOWN_REASON: &str = "auto_unclaimed_cooldown";
 const UNCLAIMED_LIMIT: u64 = 2;
+const STALLED_COOLDOWN_REASON: &str = "auto_stalled_cooldown";
+const STALLED_LIMIT: u64 = 2;
 
 #[cfg(test)]
 mod tests;
@@ -39,7 +44,10 @@ fn extend_cooldown(account: &mut Value, until: u64) -> bool {
 
 pub(crate) fn record_cooldown(account: &mut Value, until: u64) {
     if extend_cooldown(account, until)
-        && account["cooldown_reason"] == AUTO_COOLDOWN_REASON
+        && matches!(
+            account["cooldown_reason"].as_str(),
+            Some(AUTO_COOLDOWN_REASON | STALLED_COOLDOWN_REASON)
+        )
         && let Some(fields) = account.as_object_mut()
     {
         fields.remove("cooldown_reason");
@@ -51,6 +59,133 @@ pub(super) fn record_claim(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Result<
     let mut account = tx.require(&key)?;
     reset_unclaimed(&mut account, epoch);
     tx.put(&key, &account)
+}
+
+fn stalled_slot(task: &Value) -> Option<&str> {
+    if task["provider"] != "dot" || crate::sampling::is_sample(task) || !task["claimed_at"].is_u64()
+    {
+        return None;
+    }
+    task["slot_id"].as_str().filter(|slot| ident(slot))
+}
+
+fn stalled_key(slot: &str) -> String {
+    format!("stalled:dot:{slot}")
+}
+
+fn stalled_generation(record: &Value) -> u64 {
+    record["reset_generation"].as_u64().unwrap_or_default()
+}
+
+fn current_stalled_claim(record: &Value, task: &Value) -> bool {
+    if let Some(generation) = task.get("stalled_generation") {
+        return generation.as_u64() == Some(stalled_generation(record));
+    }
+    record["reset_at"]
+        .as_u64()
+        .is_none_or(|reset_at| task["claimed_at"].as_u64().is_some_and(|at| at > reset_at))
+}
+
+fn activity_since_manual_reset(record: &Value, task: &Value) -> bool {
+    if let Some(generation) = task.get("stalled_generation") {
+        let manual = record["manual_reset_generation"]
+            .as_u64()
+            .unwrap_or_default();
+        return generation
+            .as_u64()
+            .is_some_and(|generation| (manual..=stalled_generation(record)).contains(&generation));
+    }
+    record["manual_reset_at"]
+        .as_u64()
+        .is_none_or(|reset_at| task["claimed_at"].as_u64().is_some_and(|at| at > reset_at))
+}
+
+fn reset_stalled_record(record: &mut Value, epoch: u64) {
+    record["consecutive_stalled"] = json!(0);
+    record["reset_generation"] = json!(stalled_generation(record).saturating_add(1));
+    record["reset_at"] = json!(epoch);
+}
+
+pub(crate) fn reset_stalled(tx: &mut Tx<'_>, slot: &str, epoch: u64) -> Result<()> {
+    let key = stalled_key(slot);
+    let mut record = tx.get(&key)?.unwrap_or_else(|| json!({}));
+    reset_stalled_record(&mut record, epoch);
+    record["manual_reset_generation"] = json!(stalled_generation(&record));
+    record["manual_reset_at"] = json!(epoch);
+    tx.put(&key, &record)
+}
+
+pub(super) fn stamp_stalled_claim(tx: &Tx<'_>, task: &mut Value) -> Result<()> {
+    if let Some(slot) = stalled_slot(task) {
+        let record = tx.get(&stalled_key(slot))?.unwrap_or_default();
+        task["stalled_generation"] = json!(stalled_generation(&record));
+    }
+    Ok(())
+}
+
+pub(crate) fn reset_stalled_on_activity(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Result<()> {
+    let Some(slot) = stalled_slot(task) else {
+        return Ok(());
+    };
+    let key = stalled_key(slot);
+    let mut record = tx.get(&key)?.unwrap_or_else(|| json!({}));
+    if activity_since_manual_reset(&record, task) {
+        reset_stalled_record(&mut record, epoch);
+        tx.put(&key, &record)?;
+    }
+    Ok(())
+}
+
+fn has_lease_signal(value: &Value, stamp: Option<u64>, claimed_at: u64) -> bool {
+    !value.is_null() && stamp.is_none_or(|at| at >= claimed_at)
+}
+
+pub(super) fn record_stalled(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Result<()> {
+    let (Some(slot), Some(claimed_at)) = (stalled_slot(task), task["claimed_at"].as_u64()) else {
+        return Ok(());
+    };
+    if !lease_elapsed(task, epoch)
+        || has_lease_signal(
+            &task["last_heartbeat_at"],
+            task["last_heartbeat_at"].as_u64(),
+            claimed_at,
+        )
+        || has_lease_signal(
+            &task["progress"],
+            task["progress"]["at"].as_u64(),
+            claimed_at,
+        )
+        || io::last_activity_at(task).is_some()
+        || StopReason::has_release_output(task)
+    {
+        return Ok(());
+    }
+    let account_key = format!("acct:{slot}");
+    let Some(mut account) = tx
+        .get(&account_key)?
+        .filter(|account| account["provider"] == "dot")
+    else {
+        return Ok(());
+    };
+    let key = stalled_key(slot);
+    let mut record = tx.get(&key)?.unwrap_or_else(|| json!({}));
+    if !current_stalled_claim(&record, task) {
+        return Ok(());
+    }
+    let count = record["consecutive_stalled"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_add(1);
+    if count >= STALLED_LIMIT {
+        if extend_cooldown(&mut account, epoch.saturating_add(AUTO_COOLDOWN_MS)) {
+            account["cooldown_reason"] = json!(STALLED_COOLDOWN_REASON);
+            tx.put(&account_key, &account)?;
+        }
+        reset_stalled_record(&mut record, epoch);
+    } else {
+        record["consecutive_stalled"] = json!(count);
+    }
+    tx.put(&key, &record)
 }
 
 pub(super) fn record_retry(tx: &Tx<'_>, task: &mut Value, epoch: u64, delay: u64) -> Result<()> {
@@ -93,8 +228,9 @@ pub(super) fn record_unclaimed(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Res
         .unwrap_or_default()
         .saturating_add(1);
     if count >= UNCLAIMED_LIMIT {
-        extend_cooldown(&mut account, epoch.saturating_add(AUTO_COOLDOWN_MS));
-        account["cooldown_reason"] = json!(AUTO_COOLDOWN_REASON);
+        if extend_cooldown(&mut account, epoch.saturating_add(AUTO_COOLDOWN_MS)) {
+            account["cooldown_reason"] = json!(AUTO_COOLDOWN_REASON);
+        }
         reset_unclaimed(&mut account, epoch);
     } else {
         account["consecutive_unclaimed"] = json!(count);
@@ -116,16 +252,20 @@ fn reminder_tier(task: &Value, epoch: u64) -> u64 {
     }
 }
 
+pub(super) fn notification_due(task: &Value, epoch: u64) -> bool {
+    if task["defer_notify"] == true {
+        return task["available_at"].as_u64().unwrap_or_default() <= epoch;
+    }
+    reminder_tier(task, epoch) > task["claim_reminders"].as_u64().unwrap_or_default()
+}
+
 pub(super) fn notify_if_due(tx: &mut Tx<'_>, task: &mut Value, epoch: u64) -> Result<()> {
-    let deferred = task["defer_notify"] == true;
-    if deferred && task["available_at"].as_u64().unwrap_or_default() > epoch {
+    if !notification_due(task, epoch) {
         return Ok(());
     }
+    let deferred = task["defer_notify"] == true;
     let tier = reminder_tier(task, epoch);
     let previous = task["claim_reminders"].as_u64().unwrap_or_default();
-    if !deferred && tier <= previous {
-        return Ok(());
-    }
     if deferred {
         task["defer_notify"] = json!(false);
     }

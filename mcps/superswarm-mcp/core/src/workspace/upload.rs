@@ -362,11 +362,12 @@ pub(super) fn write(
             .min(FILE_BYTES)
             .saturating_sub(size)
     };
-    let reservation = storage::reserve_growth(app, tx, request.id, growth, preferred, "staging")?;
+    let reservation = super::space::reserve(app, tx, request.id, growth, preferred, "staging")?;
     guard(effect)?;
     let stage = ownership::directory(app, tx, request.id, "staging", "")?;
     let create_new = existing.is_none();
     let mut file = paths::staging_file(&stage, &name, create_new)?;
+    let change = super::space::Change::new(app);
     if create_new {
         let initial = InitialWrite {
             binding: request.binding(),
@@ -378,14 +379,20 @@ pub(super) fn write(
             checksum: checksum.to_owned(),
         };
         let encoded = journal::encode(app, &journal_name, &initial)?;
-        storage::check_growth(
+        if let Err(failure) = super::space::check(
             app,
             tx,
             request.id,
             end.saturating_add(encoded.len() as u64),
             "staging",
-        )?;
+        ) {
+            drop(file);
+            paths::remove_owned(&stage, &name, &initial.staged_file)?;
+            change.apply(request.id, "staging", 0, 0);
+            return Err(failure);
+        }
         let marker = journal::save(&stage, &journal_name, &encoded, None)?;
+        super::space::Change::new(app).apply(request.id, "staging", 0, encoded.len() as u64);
         ownership::remember_file(tx, request.id, "staging", &journal_name, &stage, &marker)?;
     } else {
         ensure!(
@@ -401,6 +408,7 @@ pub(super) fn write(
     guard(effect)?;
     file.write_all(&payload).context(IO_ERROR)?;
     file.sync_data().context(IO_ERROR)?;
+    change.apply(request.id, "staging", size, file.metadata()?.len());
     if create_new {
         ownership::remember_file(tx, request.id, "staging", &name, &stage, &file)?;
     }
@@ -562,7 +570,9 @@ fn install_outbox(
         guard(effect)?;
         let file = paths::staging_file(&stage, &staged_name, false)?;
         if meta.len() != total {
+            let change = super::space::Change::new(app);
             file.set_len(total).context(IO_ERROR)?;
+            change.apply(request.id, "staging", meta.len(), total);
         }
         paths::read_only(&file)?;
     }
@@ -604,7 +614,14 @@ fn snapshot(parent: &Dir, name: &str) -> Result<Option<Snapshot>> {
     }))
 }
 
-fn retire_stage(tx: &mut Tx<'_>, id: &str, stage: &Dir, name: &str, proof: &Value) -> Result<()> {
+fn retire_stage(
+    app: &App,
+    tx: &mut Tx<'_>,
+    id: &str,
+    stage: &Dir,
+    name: &str,
+    proof: &Value,
+) -> Result<()> {
     let file = paths::file_open(stage, name, false, true)?;
     if let Some(file) = file {
         ensure!(
@@ -612,8 +629,11 @@ fn retire_stage(tx: &mut Tx<'_>, id: &str, stage: &Dir, name: &str, proof: &Valu
                 && ownership::owns_file(tx, id, "staging", name, stage, &file)?,
             "{UNVERIFIED}"
         );
+        let size = file.metadata()?.len();
         drop(file);
+        let change = super::space::Change::new(app);
         paths::remove_file(&stage.path().join(name))?;
+        change.apply(id, "staging", size, 0);
         stage.sync()?;
     }
     ownership::forget_file(tx, id, "staging", name)
@@ -698,7 +718,14 @@ fn install_workspace(
                 &stage,
                 prior.proof.clone(),
             )?;
-            retire_stage(tx, request.id, &stage, &staged_name, &receipt.staged_file)?;
+            retire_stage(
+                app,
+                tx,
+                request.id,
+                &stage,
+                &staged_name,
+                &receipt.staged_file,
+            )?;
             return Ok(entry);
         }
         ensure!(
@@ -763,19 +790,15 @@ fn install_workspace(
     let encoded = journal::encode(app, &journal_name, &receipt)?;
     let before_bytes =
         paths::regular_meta(&stage.path().join(&journal_name))?.map_or(0, |meta| meta.len());
-    storage::check_growth(
-        app,
-        tx,
-        request.id,
-        (encoded.len() as u64).saturating_sub(before_bytes),
-        "staging",
-    )?;
+    super::space::check(app, tx, request.id, encoded.len() as u64, "staging")?;
+    let change = super::space::Change::new(app);
     let marker = journal::save(
         &stage,
         &journal_name,
         &encoded,
         prior.as_ref().map(|prior| &prior.proof),
     )?;
+    change.apply(request.id, "staging", before_bytes, encoded.len() as u64);
     ownership::remember_file(tx, request.id, "staging", &journal_name, &stage, &marker)?;
     drop(marker);
     ensure!(
@@ -806,7 +829,14 @@ fn install_workspace(
             && present.checksum == checksum,
         "{UNVERIFIED}"
     );
-    retire_stage(tx, request.id, &stage, &staged_name, &receipt.staged_file)?;
+    retire_stage(
+        app,
+        tx,
+        request.id,
+        &stage,
+        &staged_name,
+        &receipt.staged_file,
+    )?;
     Ok(entry)
 }
 

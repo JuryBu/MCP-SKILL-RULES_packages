@@ -539,6 +539,7 @@ fn occupied_slot_blocks_a_late_report_without_counting_a_nudge() -> Result<()> {
             page_open: false,
             has_chat_url: false,
             release_notice: None,
+            page_sequence: None,
         });
         slot.save(tx, SLOT)
     })?;
