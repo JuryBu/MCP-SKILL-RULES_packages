@@ -540,19 +540,25 @@ pub(super) fn heartbeat(
             let sequence = current["runner_last_dispatch_seq"].as_u64().unwrap_or(0);
             if policy.early_close_verified
                 && !terminal(&current)
-                && report
-                    .and_then(|entry| entry.message_seq)
-                    .is_some_and(|value| value != sequence)
+                && let Some(entry) = report
+                && let Some(reported) = entry.message_seq
+                && reported != sequence
             {
-                if hold.page_open
-                    && report.is_some_and(|entry| {
-                        entry.page_open == Some(true)
-                            && entry.message_seq.is_some_and(|value| value < sequence)
-                    })
+                if reported < sequence
+                    && consider_probes
+                    && entry.page_open == Some(false)
+                    && entry.has_chat_url != Some(false)
+                    && lease::dispatch_settled(&current, sequence)
                 {
-                    if let Some(steer) = lease::retry_steer(tx, current, &runner, policy, at)? {
-                        steer_dispatches.push(steer);
-                    }
+                    probes::Candidate::consider(
+                        &mut probe, tx, &runner, &current, hold, slot_id, at,
+                    );
+                } else if reported < sequence
+                    && hold.page_open
+                    && entry.page_open == Some(true)
+                    && let Some(steer) = lease::retry_steer(tx, current, &runner, policy, at)?
+                {
+                    steer_dispatches.push(steer);
                 }
                 continue;
             }

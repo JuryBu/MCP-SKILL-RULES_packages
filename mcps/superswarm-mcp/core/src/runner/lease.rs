@@ -70,6 +70,10 @@ fn gate(task: &Value, sequence: u64) -> Result<Option<Gate>> {
     }
 }
 
+pub(super) fn dispatch_settled(task: &Value, sequence: u64) -> bool {
+    gate(task, sequence).is_ok_and(|operation| operation.is_some_and(|gate| gate.settled()))
+}
+
 fn put_gate(task: &mut Value, sequence: u64, gate: &Gate) -> Result<()> {
     task["runner_gates"][sequence.to_string().as_str()] = serde_json::to_value(gate)?;
     Ok(())

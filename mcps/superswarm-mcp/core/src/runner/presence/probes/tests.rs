@@ -160,6 +160,109 @@ impl Fixture {
 }
 
 #[test]
+fn probe_sequence_lag_after_heartbeat_delivery_does_not_hide_an_idle_task() -> Result<()> {
+    for (dispatched, gates) in [
+        (0, json!({})),
+        (
+            1,
+            json!({"1":{
+                "route":"follow_up", "session_gen":1, "op_id":"deferred",
+                "stage":"busy_pending", "expires_at":NOW-1, "send_permitted_at":null
+            }}),
+        ),
+    ] {
+        let fixture = Fixture::new(1)?;
+        fixture.task(
+            SLOTS[0],
+            "idle",
+            json!({
+                "message_seq":1, "runner_last_dispatch_seq":dispatched, "runner_gates":gates,
+                "steers":[{"message_seq":1, "delivery_route":"pending_steers"}]
+            }),
+        )?;
+        let report = json!({"active_leases":[{
+            "task_id":"idle", "lease_generation":LEASE, "slot_id":SLOTS[0],
+            "message_seq":0, "page_open":false, "has_chat_url":true
+        }]});
+        let reply = fixture.beat(1, NOW, report.clone())?;
+        assert_eq!(reply["approval_probes"][0]["task_id"], "idle");
+        let saved = fixture.saved_task("idle")?;
+        assert_eq!(saved["approval_probe_pending"]["message_seq"], 1);
+        assert_eq!(saved["runner_last_dispatch_seq"], dispatched);
+        assert_eq!(saved["runner_gates"], gates);
+        assert!(fixture.beat(2, NOW + 5_000, report)?["approval_probes"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_sequence_lag_respects_open_pages_and_unsettled_dispatches() -> Result<()> {
+    for (stage, permitted) in [
+        ("reserved", Value::Null),
+        ("dispatching", Value::Null),
+        ("send_permitted", json!(NOW - 40_000)),
+        ("reconcile_unknown", json!(NOW - 40_000)),
+    ] {
+        let fixture = Fixture::new(1)?;
+        fixture.task(
+            SLOTS[0],
+            "busy",
+            json!({
+                "message_seq":1, "runner_last_dispatch_seq":1,
+                "runner_gates":{"1":{"route":"follow_up","session_gen":fixture.session_gen,
+                    "expires_at":NOW-1,"send_permitted_at":permitted,"stage":stage}},
+                "steers":[{"message_seq":1,"delivery_route":"pending_steers"}]
+            }),
+        )?;
+        let reply = fixture.beat(
+            1,
+            NOW,
+            json!({"active_leases":[{
+                "task_id":"busy", "lease_generation":LEASE, "message_seq":0,"page_open":false
+            }]}),
+        )?;
+        assert!(reply["approval_probes"].is_null(), "{stage}");
+    }
+    for (sequence, open, requested, has_gate) in [
+        (2, false, false, true),
+        (0, true, false, true),
+        (0, false, true, true),
+        (0, false, false, false),
+    ] {
+        let fixture = Fixture::new(1)?;
+        let gates = if has_gate {
+            json!({"1":{"route":"follow_up", "session_gen":fixture.session_gen,
+                       "stage":"dispatch_failed", "expires_at":NOW-1}})
+        } else {
+            json!({})
+        };
+        fixture.task(
+            SLOTS[0],
+            "protected",
+            json!({
+                "message_seq":1,"runner_last_dispatch_seq":1,"runner_gates":gates,
+                "steers":[{"message_seq":1, "delivery_route":"pending_steers"}]
+            }),
+        )?;
+        fixture.edit_hold(SLOTS[0], "protected", |hold| {
+            hold.page_open = open;
+            hold.open_requested = requested;
+        })?;
+        let reply = fixture.beat(1, NOW, json!({"active_leases":[{
+            "task_id":"protected", "lease_generation":LEASE,"message_seq":sequence,"page_open":false
+        }]}))?;
+        assert!(reply["approval_probes"].is_null());
+        fixture.app.read(|tx| {
+            let slot = Slot::load(tx, SLOTS[0])?;
+            assert_eq!(slot.holds[0].page_open, open);
+            assert_eq!(slot.holds[0].open_requested, requested);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn probe_payload_is_small_and_same_slot_holds_take_turns() -> Result<()> {
     let fixture = Fixture::new(3)?;
     fixture.task(SLOTS[0], "first", json!({"claimed_at":NOW - 150_000}))?;

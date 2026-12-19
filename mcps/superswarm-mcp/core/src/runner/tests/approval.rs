@@ -482,6 +482,42 @@ fn slow_probe_report_and_page_reservation_use_the_same_deadline() -> Result<()> 
 }
 
 #[test]
+fn busy_follow_up_allows_a_probe_after_settlement_without_forging_activity() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let mut claim = ApprovalClaim::single(&app, 1800)?;
+    let claimed = claim.claimed_at;
+    let due = claimed + 90_000;
+    claim.heartbeat(due - 3)?;
+    steer(&app, 1, "busy_follow_up", due - 2)?;
+    let follow = claim.runner.pull("busy_follow_up_pull", due - 1)?;
+    assert_eq!(follow["message_seq"], 1);
+    assert_eq!(claim.ledger["message_seq"], 0);
+    assert!(probes(&claim.heartbeat(due)?).is_empty());
+    app.write(|tx| {
+        lease::progress(
+            tx,
+            &claim.runner.credentials,
+            serde_json::from_value(json!({
+                "session_gen":claim.runner.session_gen, "task_id":FIRST,
+                "lease_generation":follow["lease_generation"], "message_seq":1,
+                "op_id":"busy_follow_up", "phase":"dispatch_failed",
+                "reason_code":"page_generating_busy", "retryable":true, "page_open":false
+            }))?,
+            due + 1,
+        )
+    })?;
+    let before = task(&app)?;
+    assert_eq!(before["steers"][0]["delivery_route"], "pending_steers");
+    assert_eq!(before["runner_last_dispatch_seq"], 1);
+    claim.expect_probe(due + 2, claimed)?;
+    let after = task(&app)?;
+    assert_eq!(after["steers"], before["steers"]);
+    assert_eq!(after["runner_gates"], before["runner_gates"]);
+    assert_eq!(after["lease_expires_at"], before["lease_expires_at"]);
+    Ok(())
+}
+
+#[test]
 fn approval_probe_is_fenced_by_follow_up_and_its_report_does_not_permit_send() -> Result<()> {
     let (_directory, app) = crate::test_app()?;
     let mut claim = ApprovalClaim::single(&app, 1800)?;

@@ -80,17 +80,23 @@ fn permitted_account(tx: &Tx<'_>, principal: &Value) -> Result<Value> {
 }
 
 fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
+    const BATCH: usize = 256;
+    const BUDGET: usize = 384 * 1024;
+
     let prefix = format!("queue:{}:", text(account, "principal_id")?);
     ensure!(args["queue"] == account["queue"], "FORBIDDEN");
     let after = args["after"].as_u64().unwrap_or_default();
     let limit = args["limit"].as_u64().unwrap_or(25) as usize;
-    let mut found = Vec::new();
-    let mut cursor = Value::Null;
-    let mut bytes = 0;
-    if after != u64::MAX {
-        let keys = tx.page(&prefix, &format!("{prefix}{after:020}"), 256)?;
-        let count = keys.len();
-        for (index, (_, id)) in keys.into_iter().enumerate() {
+    let at = now();
+    let mut position = format!("{prefix}{after:020}");
+    let mut found = Vec::<Value>::new();
+    let mut bytes = serde_json::to_vec(&json!({"tasks":[],"next_cursor":u64::MAX}))?.len();
+    let cursor = 'scan: loop {
+        let keys = tx.page(&prefix, &position, BATCH)?;
+        let exhausted = keys.len() < BATCH;
+        for (key, id) in keys {
+            ensure!(key > position, "CORRUPT_TASK_CURSOR");
+            position = key;
             let Some(id) = id.as_str() else {
                 bail!("INVALID_TASK_ID")
             };
@@ -100,22 +106,23 @@ fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
                 && args
                     .get("status")
                     .is_none_or(|status| status == &task["status"])
-                && task["available_at"].as_u64().unwrap_or(0) <= now();
-            if visible {
-                let view = external(&task);
-                bytes += serde_json::to_vec(&view)?.len();
-                if !found.is_empty() && (found.len() >= limit || bytes > 384 * 1024) {
-                    break;
-                }
-                found.push(view);
+                && task["available_at"].as_u64().unwrap_or(0) <= at;
+            if !visible {
+                continue;
             }
-            cursor = if index + 1 == count && count < 256 {
-                Value::Null
-            } else {
-                task["cursor"].clone()
-            };
+            let view = external(&task);
+            bytes += serde_json::to_vec(&view)?.len() + usize::from(!found.is_empty());
+            if let Some(previous) = found.last()
+                && (found.len() >= limit || bytes > BUDGET)
+            {
+                break 'scan previous["cursor"].clone();
+            }
+            found.push(view);
         }
-    }
+        if exhausted {
+            break Value::Null;
+        }
+    };
     Ok(json!({"tasks":found,"next_cursor":cursor}))
 }
 
