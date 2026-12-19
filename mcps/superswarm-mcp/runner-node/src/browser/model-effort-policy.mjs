@@ -24,6 +24,14 @@ import {
 export const MATERIAL_ICON_LIGATURE_PATTERN =
   /(?:keyboard[\s_-]*arrow[\s_-]*(?:down|up|left|right)|arrow[\s_-]*drop[\s_-]*(?:down|up)|arrow[\s_-]*(?:right|left)|expand[\s_-]*(?:more|less)|chevron[\s_-]*(?:right|left)|unfold[\s_-]*more|check[\s_-]*(?:circle|small))/gi;
 
+// 中文元素译名严格边界：兼容标点/引号/空格/换行分隔，严防「氦气」「低碳」「氖灯」「氢键」等普通中文词误撞
+const ZH_BOUNDARY_PREFIX = '(?:^|[\\s:：·•/()（）「」“”"\'\\[\\]【】,，—-])';
+const ZH_BOUNDARY_SUFFIX = '(?:$|[\\s:：·•/()（）「」“”"\'\\[\\]【】,，—-])';
+const ZH_HELIUM_PATTERN = new RegExp(`${ZH_BOUNDARY_PREFIX}氦${ZH_BOUNDARY_SUFFIX}`);
+const ZH_NEON_PATTERN = new RegExp(`${ZH_BOUNDARY_PREFIX}氖${ZH_BOUNDARY_SUFFIX}`);
+const ZH_CARBON_PATTERN = new RegExp(`${ZH_BOUNDARY_PREFIX}碳${ZH_BOUNDARY_SUFFIX}`);
+const ZH_HYDROGEN_PATTERN = new RegExp(`${ZH_BOUNDARY_PREFIX}(?:氢|氫)${ZH_BOUNDARY_SUFFIX}`);
+
 export const VALID_GEMINI_MODELS = Object.freeze(new Set(Object.values(GEMINI_MODELS)));
 export const VALID_GEMINI_MODES = Object.freeze(new Set(Object.values(GEMINI_MODES)));
 export const VALID_GEMINI_CHAT_EFFORTS = Object.freeze(new Set(Object.values(GEMINI_CHAT_EFFORTS)));
@@ -71,8 +79,12 @@ export function isDeprecatedGeminiModel(raw) {
   const stripped = String(raw).replace(MATERIAL_ICON_LIGATURE_PATTERN, ' ');
   const cleaned = stripped.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
   if (!cleaned) return false;
-  const hasHydrogen = /\bhydrogen\b/.test(cleaned);
-  const hasActiveModel = /\b(?:helium|neon|carbon)\b/.test(cleaned);
+  const hasHydrogen = /\bhydrogen\b/.test(cleaned) || ZH_HYDROGEN_PATTERN.test(cleaned);
+  const hasActiveModel =
+    /\b(?:helium|neon|carbon)\b/.test(cleaned) ||
+    ZH_HELIUM_PATTERN.test(cleaned) ||
+    ZH_NEON_PATTERN.test(cleaned) ||
+    ZH_CARBON_PATTERN.test(cleaned);
   return hasHydrogen && !hasActiveModel;
 }
 
@@ -123,13 +135,13 @@ export function normalizeModelLabel(raw) {
   const cleaned = stripped.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
   if (!cleaned) return null;
 
-  if (/\bhydrogen\b/.test(cleaned)) {
+  if (/\bhydrogen\b/.test(cleaned) || ZH_HYDROGEN_PATTERN.test(cleaned)) {
     return null;
   }
 
-  const hasHelium = /\bhelium\b/.test(cleaned);
-  const hasNeon = /\bneon\b/.test(cleaned);
-  const hasCarbon = /\bcarbon\b/.test(cleaned);
+  const hasHelium = /\bhelium\b/.test(cleaned) || ZH_HELIUM_PATTERN.test(cleaned);
+  const hasNeon = /\bneon\b/.test(cleaned) || ZH_NEON_PATTERN.test(cleaned);
+  const hasCarbon = /\bcarbon\b/.test(cleaned) || ZH_CARBON_PATTERN.test(cleaned);
   const matchedCount = Number(hasHelium) + Number(hasNeon) + Number(hasCarbon);
   if (matchedCount !== 1) {
     return null;
@@ -317,13 +329,13 @@ export function buildModelCandidates(expectedModel) {
   const resolved = resolveRequestedGeminiModel(expectedModel);
   if (!resolved.ok) return [];
   if (resolved.model === GEMINI_MODELS.HELIUM) {
-    return ['Helium'];
+    return ['Helium', '氦'];
   }
   if (resolved.model === GEMINI_MODELS.NEON) {
-    return ['Neon', '4 Neon'];
+    return ['Neon', '4 Neon', '氖'];
   }
   if (resolved.model === GEMINI_MODELS.CARBON) {
-    return ['Carbon', '4 Carbon'];
+    return ['Carbon', '4 Carbon', '碳'];
   }
   return [];
 }

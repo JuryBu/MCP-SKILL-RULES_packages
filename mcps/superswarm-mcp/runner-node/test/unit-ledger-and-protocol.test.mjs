@@ -6346,6 +6346,41 @@ test('V2.2.4 纯策略与契约必红：正式目录 helium/neon/carbon、双读
   assert.equal(isDeprecatedGeminiModel('hydrogen'), true);
   assert.equal(isDeprecatedGeminiModel('helium'), false);
 
+  // 2b. Google zh-CN 中文元素译名适配（「氦」真机实证 + 防御性「氖」「碳」，严防「氦气/低碳/氢」误撞与偷换）
+  assert.equal(normalizeModelLabel('氦'), 'helium');
+  assert.equal(normalizeModelLabel('氦 keyboard_arrow_down'), 'helium');
+  assert.equal(normalizeModelLabel('氦keyboard_arrow_down'), 'helium');
+  assert.equal(normalizeModelLabel('已选模型：氦'), 'helium');
+  assert.equal(normalizeModelLabel('打开模式选择器，当前模式为“氦”'), 'helium');
+  assert.equal(normalizeModelLabel('check_small\n日常帮助\n氦'), 'helium');
+  assert.equal(normalizeModelLabel('Helium (氦)'), 'helium');
+  assert.equal(normalizeModelLabel('氖'), 'neon');
+  assert.equal(normalizeModelLabel('已选模型：氖'), 'neon');
+  assert.equal(normalizeModelLabel('碳'), 'carbon');
+  assert.equal(normalizeModelLabel('已选模型：碳'), 'carbon');
+  assert.equal(normalizeModelLabel('氦气球'), null);
+  assert.equal(normalizeModelLabel('低碳环保'), null);
+  assert.equal(normalizeModelLabel('氖灯'), null);
+  assert.equal(normalizeModelLabel('氦 Neon'), null);
+  assert.equal(normalizeModelLabel('氦 碳'), null);
+  assert.equal(normalizeModelLabel('已选模型：氢'), null);
+  assert.equal(normalizeModelLabel('氫'), null);
+  assert.equal(normalizeModelLabel('4 氢'), null);
+  assert.equal(normalizeModelLabel('4 氫'), null);
+  assert.equal(isDeprecatedGeminiModel('已选模型：氢'), true);
+  assert.equal(isDeprecatedGeminiModel('氫'), true);
+  assert.equal(isDeprecatedGeminiModel('4 氢'), true);
+  assert.equal(isDeprecatedGeminiModel('氢致开裂'), false);
+  assert.equal(isDeprecatedGeminiModel('氦'), false);
+  assert.equal(normalizeModelLabel('已选模型：氦 低'), 'helium');
+  assert.equal(normalizeModelLabel('氦 高'), 'helium');
+  assert.equal(normalizeModelLabel('碳 中'), 'carbon');
+  assert.equal(normalizeModelLabel('氖 高'), 'neon');
+  assert.deepEqual(buildObservedRuntime({ mode: '任务', model: '氦' }), { model: 'helium', mode: 'task' });
+  assert.deepEqual(buildObservedRuntime({ mode: '对话', model: '已选模型：氦 低', effort: 'low' }), { model: 'helium', mode: 'chat', effort: 'low' });
+  assert.deepEqual(buildObservedRuntime({ mode: '对话', model: '碳 中', effort: 'medium' }), { model: 'carbon', mode: 'chat', effort: 'medium' });
+  assert.deepEqual(buildObservedRuntime({ mode: '对话', model: '氖 高', effort: 'high' }), { model: 'neon', mode: 'chat', effort: 'high' });
+
   assert.deepEqual(resolveRequestedGeminiModel('helium'), { ok: true, model: 'helium', deprecated: false, legacyAlias: false });
   assert.deepEqual(resolveRequestedGeminiModel('4_carbon'), { ok: true, model: 'carbon', deprecated: false, legacyAlias: true });
   assert.deepEqual(resolveRequestedGeminiModel('4_neon'), { ok: true, model: 'neon', deprecated: false, legacyAlias: true });
@@ -6363,7 +6398,9 @@ test('V2.2.4 纯策略与契约必红：正式目录 helium/neon/carbon、双读
   assert.equal(heliumSpec.dataTestId, 'bard-mode-option-56fdd199312815e2');
   assert.equal(heliumSpec.dataModeId, '56fdd199312815e2');
   assert.deepEqual(heliumSpec.excludedDataTestIds, ['bard-mode-option-1d44b34bcaa1c04d']);
-  assert.deepEqual(buildModelCandidates('helium'), ['Helium']);
+  assert.deepEqual(buildModelCandidates('helium'), ['Helium', '氦']);
+  assert.deepEqual(buildModelCandidates('neon'), ['Neon', '4 Neon', '氖']);
+  assert.deepEqual(buildModelCandidates('carbon'), ['Carbon', '4 Carbon', '碳']);
   assert.deepEqual(buildModelCandidates('4_hydrogen'), []);
   assert.equal(buildModelSelectorSpec('4_hydrogen'), null);
 
