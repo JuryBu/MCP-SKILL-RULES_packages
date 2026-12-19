@@ -52,6 +52,8 @@ struct QueueContents {
     skipped_invalid: u64,
     expired_bundles: u64,
     scan_failures: u64,
+    last_attachment_error: Option<Value>,
+    last_project_error: Option<Value>,
 }
 
 pub(super) struct InboundQueue {
@@ -84,6 +86,8 @@ impl InboundQueue {
                 skipped_invalid: 0,
                 expired_bundles: 0,
                 scan_failures: 0,
+                last_attachment_error: None,
+                last_project_error: None,
             }),
         })
     }
@@ -168,45 +172,68 @@ impl InboundQueue {
     }
 
     fn index(&self, relay: &CloudRelayTransport) -> RelayResult<Vec<(String, bool)>> {
-        let mut queue = self.contents.lock().map_err(|_| queue_error())?;
-        let limit = MAX_PENDING_MESSAGES.saturating_sub(queue.messages.len());
-        let mut announcements = Vec::new();
-        if limit > 0 {
-            let rows = {
-                let store = lock_ring(relay.pool.ring_store())?;
-                store
-                    .list_envelopes_after(queue.scanned, limit)?
-                    .into_iter()
-                    .map(|row| {
-                        let confirmed = store
-                            .get_meta_json(&self.ack_key(row.local_cursor_seq))?
-                            .as_ref()
-                            .is_some_and(|value| value == &row.envelope["msg_id"]);
-                        Ok((row, confirmed))
-                    })
-                    .collect::<RelayResult<Vec<_>>>()?
-            };
-            for (row, confirmed) in rows {
-                let seq = row.local_cursor_seq;
-                queue.scanned = seq;
-                if confirmed {
-                    continue;
-                }
-                match self.project(relay, row, &mut announcements) {
-                    Ok(Some(pending)) => {
-                        if pending.reference.is_none() {
-                            let _ = relay.published.send(pending.event.clone());
-                        }
-                        queue.messages.insert(seq, pending);
+        let mut skipped_logs: Vec<Value> = Vec::new();
+        let announcements = {
+            let mut queue = self.contents.lock().map_err(|_| queue_error())?;
+            let limit = MAX_PENDING_MESSAGES.saturating_sub(queue.messages.len());
+            let mut announcements = Vec::new();
+            if limit > 0 {
+                let rows = {
+                    let store = lock_ring(relay.pool.ring_store())?;
+                    store
+                        .list_envelopes_after(queue.scanned, limit)?
+                        .into_iter()
+                        .map(|row| {
+                            let confirmed = store
+                                .get_meta_json(&self.ack_key(row.local_cursor_seq))?
+                                .as_ref()
+                                .is_some_and(|value| value == &row.envelope["msg_id"]);
+                            Ok((row, confirmed))
+                        })
+                        .collect::<RelayResult<Vec<_>>>()?
+                };
+                for (row, confirmed) in rows {
+                    let seq = row.local_cursor_seq;
+                    queue.scanned = seq;
+                    if confirmed {
+                        continue;
                     }
-                    Ok(None) => {}
-                    Err(_) => {
-                        queue.skipped_invalid = queue.skipped_invalid.saturating_add(1);
+                    match self.project(relay, row, &mut announcements) {
+                        Ok(Some(pending)) => {
+                            if pending.reference.is_none() {
+                                let _ = relay.published.send(pending.event.clone());
+                            }
+                            queue.messages.insert(seq, pending);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            queue.skipped_invalid = queue.skipped_invalid.saturating_add(1);
+                            let count = queue.skipped_invalid;
+                            let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                            queue.last_project_error = Some(json!({
+                                "seq": seq,
+                                "code": err.code,
+                                "at": at,
+                                "skipped_invalid": count,
+                            }));
+                            if count <= 3 || count.is_power_of_two() {
+                                skipped_logs.push(json!({
+                                    "event": "relay_inbound_project_skipped",
+                                    "seq": seq,
+                                    "code": err.code,
+                                    "skipped_invalid": count,
+                                }));
+                            }
+                        }
                     }
                 }
             }
+            self.persist_prefix(&mut queue, relay.pool.ring_store(), None)?;
+            announcements
+        };
+        for log_entry in skipped_logs {
+            write_stderr_json_line(&log_entry);
         }
-        self.persist_prefix(&mut queue, relay.pool.ring_store(), None)?;
         Ok(announcements)
     }
 
@@ -440,25 +467,52 @@ impl InboundQueue {
         result: RelayResult<IncomingArchive>,
         sender: &broadcast::Sender<RelayInboundEvent>,
     ) {
-        let Ok(mut queue) = self.contents.lock() else {
-            return;
-        };
-        let Some(pending) = queue.messages.get_mut(&seq) else {
-            return;
-        };
-        pending.fetching = false;
-        match result {
-            Ok(archive) => {
-                pending.event.attachments = archive.attachments.clone();
-                pending.reference = None;
-                pending.archive = Some(archive);
-                let _ = sender.send(pending.event.clone());
+        let mut error_log: Option<Value> = None;
+        {
+            let Ok(mut queue) = self.contents.lock() else {
+                return;
+            };
+            let Some(pending) = queue.messages.get_mut(&seq) else {
+                return;
+            };
+            pending.fetching = false;
+            match result {
+                Ok(archive) => {
+                    pending.event.attachments = archive.attachments.clone();
+                    pending.reference = None;
+                    pending.archive = Some(archive);
+                    let _ = sender.send(pending.event.clone());
+                }
+                Err(err) => {
+                    pending.failures = pending.failures.saturating_add(1);
+                    let delay = 2_u64.saturating_pow(pending.failures.min(6)).min(60);
+                    pending.retry_after = Instant::now() + Duration::from_secs(delay);
+                    let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    let relay_id = pending.event.relay_id.clone();
+                    let failures = pending.failures;
+                    queue.last_attachment_error = Some(json!({
+                        "seq": seq,
+                        "relay_id": relay_id,
+                        "code": err.code,
+                        "failures": failures,
+                        "next_retry_sec": delay,
+                        "at": at,
+                    }));
+                    if failures <= 2 || failures.is_power_of_two() {
+                        error_log = Some(json!({
+                            "event": "relay_inbound_attachment_failed",
+                            "seq": seq,
+                            "relay_id": relay_id,
+                            "code": err.code,
+                            "failures": failures,
+                            "next_retry_sec": delay,
+                        }));
+                    }
+                }
             }
-            Err(_) => {
-                pending.failures = pending.failures.saturating_add(1);
-                let delay = 2_u64.saturating_pow(pending.failures.min(6)).min(60);
-                pending.retry_after = Instant::now() + Duration::from_secs(delay);
-            }
+        }
+        if let Some(log_entry) = error_log {
+            write_stderr_json_line(&log_entry);
         }
     }
 
@@ -485,6 +539,8 @@ impl InboundQueue {
             "awaiting_attachments":queue.messages.values().filter(|value| value.reference.is_some()).count(),
             "pending_states":queue.states.len(),"skipped_invalid":queue.skipped_invalid,
             "expired_bundles":queue.expired_bundles,"scan_failures":queue.scan_failures,
+            "last_attachment_error":queue.last_attachment_error,
+            "last_project_error":queue.last_project_error,
         })
     }
 
@@ -665,6 +721,12 @@ fn state_key(event: &RelayInboundEvent) -> StateKey {
 
 fn queue_error() -> RelayError {
     RelayError::new("relay_inbound_queue", "cloud relay inbox is unavailable")
+}
+
+fn write_stderr_json_line(payload: &Value) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr();
+    let _ = writeln!(stderr, "{payload}");
 }
 
 fn ack_error() -> RelayError {

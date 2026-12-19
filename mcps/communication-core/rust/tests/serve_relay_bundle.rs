@@ -941,3 +941,101 @@ fn windows_pack_does_not_read_through_an_active_writer() {
     .unwrap();
     assert!(published.bundle_path.is_file());
 }
+
+#[test]
+fn extract_allows_staging_dir_under_gemini_private_while_pack_still_blocks_it() {
+    let fixture = Fixture::new();
+    let payload_root = fixture.dir("normal-source");
+    let source = put_file(
+        &payload_root,
+        "audit_380_axioms.txt",
+        b"training to dev cross-machine attachment payload\n",
+    );
+    let pack_work = fixture.dir("pack-work");
+    let limits = BundleLimits::default();
+    let packed = pack_bundle(
+        &pack_work,
+        std::slice::from_ref(&source),
+        &[],
+        BundleCompression::Deflate,
+        &limits,
+    )
+    .expect("pack_bundle with empty roots should accept ordinary source file");
+
+    // Simulate development host stagingRoot located inside `.gemini/private/cloud-relay/dev-cloud-staging/inbound-...`
+    let staging_inbound = fixture
+        .0
+        .join(".gemini")
+        .join("private")
+        .join("cloud-relay")
+        .join("dev-cloud-staging")
+        .join("inbound-live-repro");
+    fs::create_dir_all(&staging_inbound).unwrap();
+    let downloaded_archive = staging_inbound.join("bundle.v2");
+    fs::copy(&packed.bundle_path, &downloaded_archive).unwrap();
+
+    // Positive: extract_bundle MUST succeed when caller explicitly anchors allowed_roots to its staging dir,
+    // even if an ancestor matches `.gemini/private`.
+    let out_dir = staging_inbound.join("files");
+    let extracted = extract_bundle(
+        &downloaded_archive,
+        &out_dir,
+        std::slice::from_ref(&staging_inbound),
+        Some(&packed.expectation()),
+        &limits,
+    )
+    .expect("extract_bundle must not self-block staging_root under .gemini/private");
+    assert_eq!(extracted.files.len(), 1);
+    assert_eq!(
+        fs::read(&extracted.files[0].file_path).unwrap(),
+        b"training to dev cross-machine attachment payload\n"
+    );
+
+    // Negative 1: pack_bundle MUST STILL block user source files under `.gemini/private`
+    // both with empty roots and with explicit roots containing that private dir!
+    let private_secret = put_file(
+        &staging_inbound,
+        "cluster-secret-note.txt",
+        b"private-secret-material",
+    );
+    let err_empty = pack_bundle(
+        &pack_work,
+        std::slice::from_ref(&private_secret),
+        &[],
+        BundleCompression::None,
+        &limits,
+    )
+    .unwrap_err();
+    assert_eq!(err_empty.code, "relay_attachment_path_not_allowed");
+
+    let err_explicit = pack_bundle(
+        &pack_work,
+        std::slice::from_ref(&private_secret),
+        std::slice::from_ref(&staging_inbound),
+        BundleCompression::None,
+        &limits,
+    )
+    .unwrap_err();
+    assert_eq!(err_explicit.code, "relay_attachment_path_not_allowed");
+
+    // Negative 2: extract_bundle MUST STILL reject empty allowed_roots and out-of-root archives.
+    let err_extract_empty = extract_bundle(
+        &downloaded_archive,
+        &staging_inbound.join("out-empty"),
+        &[],
+        Some(&packed.expectation()),
+        &limits,
+    )
+    .unwrap_err();
+    assert_eq!(err_extract_empty.code, "relay_attachment_path_not_allowed");
+
+    let err_extract_outside = extract_bundle(
+        &downloaded_archive,
+        &staging_inbound.join("out-outside"),
+        std::slice::from_ref(&payload_root),
+        Some(&packed.expectation()),
+        &limits,
+    )
+    .unwrap_err();
+    assert_eq!(err_extract_outside.code, "relay_attachment_path_not_allowed");
+}

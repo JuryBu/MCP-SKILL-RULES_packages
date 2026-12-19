@@ -169,6 +169,7 @@ impl HeldDir {
 pub(super) struct AuthorizedRoots {
     roots: Vec<(PathBuf, HeldDir)>,
     unrestricted_local: bool,
+    check_sensitive: bool,
 }
 
 impl AuthorizedRoots {
@@ -183,6 +184,7 @@ impl AuthorizedRoots {
         Ok(Self {
             roots: opened,
             unrestricted_local: false,
+            check_sensitive: true,
         })
     }
 
@@ -194,9 +196,22 @@ impl AuthorizedRoots {
             return Ok(Self {
                 roots: Vec::new(),
                 unrestricted_local: true,
+                check_sensitive: true,
             });
         }
         Self::open(roots)
+    }
+
+    /// For inbound archive extraction: callers must always supply non-empty `roots` anchored to
+    /// the controlled staging directory holding the downloaded archive. Skips user-file
+    /// `is_sensitive_path` heuristics so host-managed staging directories placed under e.g.
+    /// `.gemini/private/...` do not self-block inbound bundle extraction, while still enforcing
+    /// absolute local path, no network/UNC drive, no symlink/reparse ancestors, single hard link,
+    /// strict root containment, and same-handle TOCTOU checks.
+    pub(super) fn open_for_extract(roots: &[PathBuf]) -> RelayResult<Self> {
+        let mut opened = Self::open(roots)?;
+        opened.check_sensitive = false;
+        Ok(opened)
     }
 
     pub(super) fn open_file(&self, path: &Path) -> RelayResult<CheckedFile> {
@@ -224,7 +239,7 @@ impl AuthorizedRoots {
             return Err(not_authorized());
         }
         let path = parent.canonical.join(name);
-        if crate::serve::engine::auth::is_sensitive_path(&path) {
+        if self.check_sensitive && crate::serve::engine::auth::is_sensitive_path(&path) {
             return Err(error(
                 "relay_attachment_path_not_allowed",
                 "bundle input matches sensitive credential protection rules",
@@ -258,7 +273,7 @@ impl AuthorizedRoots {
             if crate::serve::engine::auth::is_remote_or_network_drive(&final_path) {
                 return Err(unsafe_path());
             }
-            if crate::serve::engine::auth::is_sensitive_path(&final_path) {
+            if self.check_sensitive && crate::serve::engine::auth::is_sensitive_path(&final_path) {
                 return Err(error(
                     "relay_attachment_path_not_allowed",
                     "bundle input matches sensitive credential protection rules",

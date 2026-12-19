@@ -397,7 +397,7 @@ fn extract_inner(
     {
         return Err(format::auth_error());
     }
-    let roots = AuthorizedRoots::open(allowed_roots)?;
+    let roots = AuthorizedRoots::open_for_extract(allowed_roots)?;
     let mut input = roots.open_file(bundle_path)?;
     let total_bytes = input.bytes();
     if total_bytes > limits.max_bundle_bytes {
