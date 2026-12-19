@@ -53,6 +53,25 @@ export const MCP_CARD_HARD_EXCLUSION_PATTERNS = Object.freeze([
 const GENERIC_CONFIRM_BODY_PATTERN =
   /^(?:您确定要继续执行此操作吗[？?]?|Are you sure you want to continue\??|This action has been flagged as potentially unsafe\.?|请审核你认为可能敏感的操作和信息.*|Please review.*)$/i;
 
+export const NON_ACTION_CONFIRMATION_BTN_PATTERN =
+  /^(?:keyboard_arrow_(?:down|up|left|right)|expand_(?:more|less)|chevron_(?:left|right)|content_copy|more_(?:vert|horiz))$/i;
+
+export const NON_ACTION_CONFIRMATION_TEST_ID_PATTERN = /(?:expand|collapse|toggle|detail|copy)/i;
+
+/**
+ * 识别确认卡内的非动作辅助/折叠/复制图标按钮（如 Island Details 折叠箭头 keyboard_arrow_down），
+ * 防止已批复历史卡仅残留展开/复制按钮时逃过 inactive_or_history_card 校验造成假阳误报。
+ */
+export function isNonActionConfirmationButton(btn = {}) {
+  if (!btn || typeof btn !== 'object') return true;
+  if (btn.isNonActionUtility === true || btn.hasAriaExpanded === true) return true;
+  const dtid = String(btn.dataTestId || btn.testId || '').trim();
+  if (dtid && NON_ACTION_CONFIRMATION_TEST_ID_PATTERN.test(dtid)) return true;
+  const text = String(btn.text || '').replace(/\s+/g, ' ').trim();
+  if (!text) return true;
+  return NON_ACTION_CONFIRMATION_BTN_PATTERN.test(text);
+}
+
 export function normalizeMcpToolName(raw) {
   return String(raw ?? '')
     .trim()
@@ -169,7 +188,7 @@ export function classifySuperswarmMcpApprovalCard(card = {}) {
   const visible = card.visible !== false;
   const rawButtons = Array.isArray(card.buttons) ? card.buttons : [];
   const activeButtons = rawButtons
-    .filter((b) => b && b.visible !== false && !b.disabled)
+    .filter((b) => b && b.visible !== false && !b.disabled && !isNonActionConfirmationButton(b))
     .map((b) => ({
       text: String(b.text || '').replace(/\s+/g, ' ').trim(),
       isPrimary: Boolean(b.isPrimary),
@@ -360,7 +379,7 @@ export function classifyBlacklistCloudToolCard(card = {}) {
   const visible = card.visible !== false;
   const rawButtons = Array.isArray(card.buttons) ? card.buttons : [];
   const activeButtons = rawButtons
-    .filter((b) => b && b.visible !== false && !b.disabled)
+    .filter((b) => b && b.visible !== false && !b.disabled && !isNonActionConfirmationButton(b))
     .map((b) => ({
       text: String(b.text || '').replace(/\s+/g, ' ').trim(),
       isPrimary: Boolean(b.isPrimary),

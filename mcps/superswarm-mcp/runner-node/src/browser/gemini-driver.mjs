@@ -45,12 +45,14 @@ import {
   BLACKLIST_HARD_GUARD_RULES,
   MCP_APPROVE_ONCE_BTN_PATTERN,
   MCP_CARD_HARD_EXCLUSION_PATTERNS,
+  NON_ACTION_CONFIRMATION_BTN_PATTERN,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   SUPERSWARM_MCP_APP_NAME_PATTERN,
   classifyBlacklistCloudToolCard,
   classifyIdleWithoutComplete,
   classifySuperswarmMcpApprovalCard,
   extractSuperswarmMcpToolName,
+  isNonActionConfirmationButton,
   matchBlacklistHardGuard,
   normalizeMcpToolName,
 } from './approval-policy.mjs';
@@ -62,6 +64,7 @@ export {
   MATERIAL_ICON_LIGATURE_PATTERN,
   MCP_APPROVE_ONCE_BTN_PATTERN,
   ModelUnavailableError,
+  NON_ACTION_CONFIRMATION_BTN_PATTERN,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   SUPERSWARM_MCP_APP_NAME_PATTERN,
   buildModeCandidates,
@@ -73,6 +76,7 @@ export {
   classifySuperswarmMcpApprovalCard,
   extractSuperswarmMcpToolName,
   isDeprecatedGeminiModel,
+  isNonActionConfirmationButton,
   matchBlacklistHardGuard,
   normalizeEffortLabel,
   normalizeEffortRequest,
@@ -910,7 +914,7 @@ export function classifySandboxApprovalCard(card = {}) {
   const visible = card.visible !== false;
   const rawButtons = Array.isArray(card.buttons) ? card.buttons : [];
   const activeButtons = rawButtons
-    .filter((b) => b && b.visible !== false && !b.disabled)
+    .filter((b) => b && b.visible !== false && !b.disabled && !isNonActionConfirmationButton(b))
     .map((b) => ({
       text: String(b.text || '').replace(/\s+/g, ' ').trim(),
       isPrimary: Boolean(b.isPrimary),
@@ -1033,7 +1037,7 @@ export function evaluateApprovalCards(cards = [], { blacklistMode = false } = {}
         canAutoApprove: false,
         approveButtonText: null,
         toolName: mcp.toolName || null,
-        reason: bl.reason || (mcp.isSuperswarmMcpCard ? mcp.reason : sandbox.reason),
+        reason: mcp.isSuperswarmMcpCard && mcp.reason ? mcp.reason : (bl.reason || sandbox.reason),
         cardIndex,
       });
       continue;
@@ -3532,8 +3536,18 @@ class PlaywrightPageAdapter {
           };
           const detailsText = preserveHeadTailAndCwd(detailsRaw, 1000, 600);
           const fullText = preserveHeadTailAndCwd(cardFullRaw, 1600, 800);
+          const nonActionTestIdRe = /(?:expand|collapse|toggle|detail|copy)/i;
+          const nonActionIconTextRe =
+            /^(?:keyboard_arrow_(?:down|up|left|right)|expand_(?:more|less)|chevron_(?:left|right)|content_copy|more_(?:vert|horiz))$/i;
+          const actionRowContainer = card.querySelector(
+            '[data-test-id="confirmation-buttons-row"], .button-row, .button-group',
+          );
           const btnNodes = Array.from(
-            card.querySelectorAll('[data-test-id="confirmation-buttons-row"] button, .button-row button, .button-group button, button'),
+            actionRowContainer
+              ? card.querySelectorAll(
+                  '[data-test-id="confirmation-buttons-row"] button, .button-row button, .button-group button',
+                )
+              : card.querySelectorAll('button'),
           );
           const seenBtns = new Set();
           const buttons = [];
@@ -3543,6 +3557,13 @@ class PlaywrightPageAdapter {
             const text = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
             if (!text) continue;
             const dtid = String(b.getAttribute('data-test-id') || '');
+            if (
+              b.hasAttribute('aria-expanded') ||
+              (dtid && nonActionTestIdRe.test(dtid)) ||
+              nonActionIconTextRe.test(text)
+            ) {
+              continue;
+            }
             buttons.push({
               text,
               visible: isVis(b),

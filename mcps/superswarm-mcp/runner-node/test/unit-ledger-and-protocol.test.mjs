@@ -90,6 +90,7 @@ import {
   isAllowedSandboxCwdPath,
   isDeprecatedGeminiModel,
   isExactSuperswarmMcpMentionLabel,
+  isNonActionConfirmationButton,
   isRelevantApprovalPostRequest,
   isSpecificChatUrl,
   isTaskOnboardingDialog,
@@ -7515,4 +7516,87 @@ test('follow_up 预发送退回单调保留 message_seq 与启动对账同代合
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('已批复 Island 历史确认卡残留折叠/复制按钮判为 inactive_or_history_card 不误报不毒化同页新卡，且 L1036 保留原始 mcp.reason', () => {
+  // 1) 非动作折叠/复制按钮精准过滤，真实允许/拒绝/始终允许动作按钮绝不误过滤
+  assert.equal(isNonActionConfirmationButton({ text: 'keyboard_arrow_down' }), true);
+  assert.equal(isNonActionConfirmationButton({ text: 'keyboard_arrow_up' }), true);
+  assert.equal(isNonActionConfirmationButton({ text: 'expand_more' }), true);
+  assert.equal(isNonActionConfirmationButton({ text: 'content_copy' }), true);
+  assert.equal(isNonActionConfirmationButton({ text: '详情', hasAriaExpanded: true }), true);
+  assert.equal(isNonActionConfirmationButton({ text: 'Details', dataTestId: 'confirmation-details-toggle' }), true);
+  for (const realBtn of ['允许', '允许一次', '始终允许', '拒绝', '不允许', 'Allow', 'Allow once', 'Always allow', 'Deny']) {
+    assert.equal(isNonActionConfirmationButton({ text: realBtn }), false, `真实动作按钮不可误滤: ${realBtn}`);
+  }
+
+  // 2) 已批复历史 Island 卡：拒绝/允许已消失或置灰，仅残存可见可点的 keyboard_arrow_down 折叠箭头与复制图标
+  const approvedHistoryCard = {
+    cardIndex: 0,
+    isIslandConfirmationCard: true,
+    isRemyConfirmationCard: false,
+    visible: true,
+    inSidenav: false,
+    titleText: 'Superswarm Mcp',
+    bodyRowText: 'Let Gemini use "workspace write chunk" from Superswarm Mcp',
+    detailsText: 'Tool: workspace write chunk',
+    buttons: [
+      { text: 'keyboard_arrow_down', visible: true, disabled: false, isPrimary: false },
+      { text: 'content_copy', visible: true, disabled: false, isPrimary: false },
+      { text: '拒绝', visible: true, disabled: true, isPrimary: false },
+      { text: '允许', visible: true, disabled: true, isPrimary: true },
+    ],
+  };
+  assert.equal(classifySandboxApprovalCard(approvedHistoryCard).isActive, false);
+  assert.equal(classifySuperswarmMcpApprovalCard(approvedHistoryCard).isActive, false);
+  assert.equal(classifySuperswarmMcpApprovalCard(approvedHistoryCard).reason, 'inactive_or_history_card');
+  assert.equal(classifyBlacklistCloudToolCard(approvedHistoryCard).isActive, false);
+
+  const onlyHistoryEval = evaluateApprovalCards([approvedHistoryCard], { blacklistMode: true });
+  assert.equal(onlyHistoryEval.hasActiveApproval, false, '仅剩已批复历史卡折叠按钮绝不可误报 waiting_approval');
+  assert.equal(onlyHistoryEval.outcome, APPROVAL_OUTCOMES.CLEAR);
+
+  // 3) 同页混合正例：第 0 张为已批复历史卡，第 1 张为新活跃白名单卡 -> 历史卡被静默跳过，绝不按 L1066 毒化阻断新卡
+  const liveNewCard = {
+    cardIndex: 1,
+    isIslandConfirmationCard: true,
+    isRemyConfirmationCard: false,
+    visible: true,
+    inSidenav: false,
+    titleText: 'Superswarm Mcp',
+    bodyRowText: 'Let Gemini use "workspace write chunk" from Superswarm Mcp',
+    detailsText: 'Tool: workspace write chunk',
+    buttons: [
+      { text: 'keyboard_arrow_down', visible: true, disabled: false, isPrimary: false },
+      { text: '拒绝', visible: true, disabled: false, isPrimary: false },
+      { text: '允许', visible: true, disabled: false, isPrimary: true },
+    ],
+  };
+  const mixedEval = evaluateApprovalCards([approvedHistoryCard, liveNewCard], { blacklistMode: true });
+  assert.equal(mixedEval.hasActiveApproval, true);
+  assert.equal(mixedEval.canAutoApprove, true, '历史卡折叠按钮绝不可毒化同页新卡自动放行');
+  assert.equal(mixedEval.approvalKind, APPROVAL_KINDS.SUPERSWARM_MCP_TOOL);
+  assert.equal(mixedEval.targetCardIndex, 1);
+  assert.equal(mixedEval.toolName, 'workspace_write_chunk');
+  assert.equal(mixedEval.approveButtonText, '允许');
+
+  // 4) L1036 诊断保真正反例：自家白名单卡真缺拒绝按钮时，严守拦截且保留原始 mcp_allow_once_or_deny_button_missing（不被笼统黑名单覆盖）
+  const missingDenyCard = {
+    ...liveNewCard,
+    buttons: [{ text: '允许', visible: true, disabled: false, isPrimary: true }],
+  };
+  const missingDenyEval = evaluateApprovalCards([missingDenyCard], { blacklistMode: true });
+  assert.equal(missingDenyEval.canAutoApprove, false);
+  assert.equal(missingDenyEval.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+  assert.equal(missingDenyEval.toolName, 'workspace_write_chunk');
+  assert.equal(missingDenyEval.reason, 'mcp_allow_once_or_deny_button_missing');
+
+  // 非法工具伪造卡仍保留 blacklist_unverified_superswarm_mcp_tool
+  const unverifiedToolCard = {
+    ...liveNewCard,
+    bodyRowText: 'Let Gemini use "delete everything" from Superswarm Mcp',
+  };
+  const unverifiedEval = evaluateApprovalCards([unverifiedToolCard], { blacklistMode: true });
+  assert.equal(unverifiedEval.canAutoApprove, false);
+  assert.equal(unverifiedEval.reason, 'blacklist_unverified_superswarm_mcp_tool');
 });
