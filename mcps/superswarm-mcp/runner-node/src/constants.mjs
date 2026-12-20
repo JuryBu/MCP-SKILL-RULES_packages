@@ -179,13 +179,15 @@ export const DEFAULTS = Object.freeze({
 });
 
 /**
- * V2.1.2 / V2.2.1-B 审批与停笔巡检上报（POST /runner/v1/approval_report）严格白名单枚举。
+ * V2.1.2 / V2.2.1-B / V2.2.9 审批、停笔与平台异常短句巡检上报（POST /runner/v1/approval_report）严格白名单枚举。
  */
 export const APPROVAL_OUTCOMES = Object.freeze({
   CLEAR: 'clear',
   AUTO_APPROVED: 'auto_approved',
   WAITING_APPROVAL: 'waiting_approval',
   FINISHED_WITHOUT_COMPLETE: 'finished_without_complete',
+  PLATFORM_TRANSIENT_ERROR: 'platform_transient_error',
+  POLICY_REFUSAL: 'policy_refusal',
 });
 
 export const APPROVAL_KINDS = Object.freeze({

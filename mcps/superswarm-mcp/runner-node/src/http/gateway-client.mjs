@@ -285,7 +285,9 @@ export function assertApprovalReportContract(payload, currentPath = '$') {
   }
   if (
     payload.outcome === APPROVAL_OUTCOMES.CLEAR ||
-    payload.outcome === APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE
+    payload.outcome === APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE ||
+    payload.outcome === APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR ||
+    payload.outcome === APPROVAL_OUTCOMES.POLICY_REFUSAL
   ) {
     if (payload.approval_kind !== null) {
       throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 approval_kind 必须为 null，收到：${String(payload.approval_kind)}`);

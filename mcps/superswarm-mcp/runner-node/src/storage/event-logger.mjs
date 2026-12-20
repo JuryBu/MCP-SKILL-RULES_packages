@@ -57,11 +57,12 @@ function isSensitiveKey(key, value) {
 }
 
 /**
- * 清洗字符串正文中的本机会话 URL、Bearer 令牌、个人路径与邮箱，防止异常消息带出隐私。
+ * 清洗字符串正文中的本机会话 URL、Bearer 令牌、一次性 claim_token_hint、个人路径与邮箱，防止异常消息带出隐私。
  */
 export function sanitizeStringValue(str) {
   return String(str)
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/(["']?claim_token_hint["']?\s*[:=]\s*["']?)[A-Za-z0-9_-]{16,}(["']?)/gi, '$1[REDACTED]$2')
     .replace(/https?:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{6,}/gi, '[REDACTED_CHAT_URL]')
     .replace(/[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9._-]+(?:[/\\][^\s"'`<>|]*)?/gi, '[REDACTED_PATH]')
     .replace(/\/(?:home|Users)\/[A-Za-z0-9._-]+(?:\/[^\s"'`<>|]*)?/g, '[REDACTED_PATH]')

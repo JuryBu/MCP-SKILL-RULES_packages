@@ -478,39 +478,105 @@ export function classifyBlacklistCloudToolCard(card = {}) {
   };
 }
 
+export const MAX_TRANSIENT_OR_REFUSAL_RESPONSE_CHARS = 160;
+
 /**
- * 静默巡检双拍稳态防「网页已停笔/只写 Canvas 忘调 complete_task」纯函数判定：
- * 严守零误报底线——必须同时满足：
- * 1. 两拍均无活跃确认卡、无登录/风控/报错/限流横幅；
- * 2. 两拍均非生成中（无可见 Stop 按钮且无可见加载/进度/思考运行中指示器）；
- * 3. 页面已水合正常会话（hasComposer=true、modelResponseCount > 0，且当存在 userQueryCount 时 modelResponseCount >= userQueryCount 防止续聊未出回复误看上轮）；
- * 4. 双拍间隔期间（默认 2.5s）回合数、末条回答净字数与 Canvas 字数均严格稳定不变（既防增长也防重绘缩水）；
- * 5. 具备明确完工/实质输出证据：两拍均有可见 Canvas（hasCanvas）或末轮 planPillDone 或可见回答操作栏 hasResponseToolbar（搭配非空正文 >=20 字）或稳态长文 >=80 字；
+ * V2.2.9 末轮纯短句安全指南拒答严格整句白名单（仅针对已剥离思考头与底栏、且无 Canvas/代码/工具卡的末轮短句）。
+ * - 中英文均强制要求包含明确安全策略/指南/政策语义（guidelines / policies / policy / 指南 / 准则 / 政策 / 规范 / 规则），
+ *   严禁把普通缺信息自谦（「抱歉，我无法回答这个问题」「I'm sorry, I can't help with that」）误杀终结任务；
+ * - 统一兼容 ASCII 撇号 ' 与英文弯引号 ’（U+2019）、常见分句逗号/句号与官方高频变体。
+ */
+export const POLICY_REFUSAL_EXACT_PATTERNS = Object.freeze([
+  /^(?:很)?抱歉[，,。\s]*(?:我)?(?:似乎|好像|可能|目前|暂时|暫時)?(?:无法|無法|不能)(?:处理|處理|完成|满足|滿足|回答|协助|協助|协助处理|協助處理)(?:这个|這個|此|该|該|这项|這項|你的|您的)?(?:请求|請求|问题|問題)[，,。\s]*(?:因为|因為)(?:它|这|這)?(?:可能)?(?:违反|違反)(?:了)?(?:我的|我们的|我們的)?(?:安全|内容|內容|使用)?(?:指南|准则|準則|政策|使用政策|规范|規範|规则|規則)[。.!！]?$/i,
+  /^(?:我)?(?:似乎|好像|目前|暂时|暫時)?(?:无法|無法|不能)(?:处理|處理|完成|满足|滿足|协助|協助|协助处理|協助處理)(?:这个|這個|此|该|該|这项|這項|你的|您的)?(?:请求|請求)[，,。\s]*(?:因为|因為)(?:它|这|這)?(?:可能)?(?:违反|違反)(?:了)?(?:我的|我们的|我們的)?(?:安全|内容|內容|使用)?(?:指南|准则|準則|政策|使用政策|规范|規範|规则|規則)[。.!！]?$/i,
+  /^(?:(?:I(?:['’]m|\s+am)\s+)?sorry[,\s]+)?(?:it\s+looks\s+like\s+)?I\s+(?:can(?:['’]t|not)|am\s+(?:unable|not\s+able)\s+to)\s+(?:help|assist|handle|process|fulfill|complete|respond\s+to|answer)\s+(?:with\s+)?(?:that|this|your|the)(?:\s+request)?[,\s]+(?:as|because|since)\s+it\s+(?:may|might|could)?\s*violate(?:s)?\s+(?:my|our)\s+(?:(?:safety|content|usage)\s+)?(?:guidelines|policies|policy|terms)[.!]?$/i,
+  /^This\s+request\s+(?:may|might|could)?\s*violate(?:s)?\s+(?:my|our)\s+(?:(?:safety|content|usage)\s+)?(?:guidelines|policies|policy)[.!]?$/i,
+]);
+
+/**
+ * V2.2.9 末轮纯短句平台临时报错严格整句白名单（命中后由核心签发一次性恢复码自动续聊自愈）。
+ * 严格整句 ^...$ 锚定，彻底杜绝正文中引用/讨论「Gemini 目前无法回答」等文案时被误判；兼容弯引号 ’ 与中英高频官方短句。
+ */
+export const PLATFORM_TRANSIENT_ERROR_EXACT_PATTERNS = Object.freeze([
+  /^Gemini\s*(?:目前|当前|當前|现在|現在|暂时|暫時)?(?:无法|無法)(?:回答|响应|響應|回复|回覆|生成回复|生成回覆|处理(?:此|该|这个|這個|你的|您的)?请求|處理(?:此|該|這個|你的|您的)?請求)(?:[。.,，!\s]*(?:请|請)(?:稍后|稍後|稍候)?(?:重试|重試|再试|再試))?[。.!！]?$/i,
+  /^(?:(?:目前|当前|當前|暂时|暫時)?(?:无法|無法)(?:回答|响应|響應|回复|回覆|生成回复|生成回覆|处理(?:此|该|这个|這個|你的|您的)?请求|處理(?:此|該|這個|你的|您的)?請求))[。.,，!\s]+(?:请|請)(?:稍后|稍後|稍候)(?:重试|重試|再试|再試)[。.!！]?$/i,
+  /^(?:(?:出了点|出了點)?(?:问题|問題)|(?:发生|發生)(?:了)?(?:未知|临时|臨時)?(?:错误|錯誤)|(?:出错了|出錯了)|(?:系统繁忙|系統繁忙)|(?:服务|服務)(?:暂时|暫時)?不可用|(?:请求|請求)(?:失败|失敗))[。.,，!\s]+(?:请|請)(?:稍后|稍後|稍候)?(?:重试|重試|再试|再試)[。.!！]?$/i,
+  /^(?:出了点问题|出了點問題|发生了错误|發生了錯誤|发生未知错误|發生未知錯誤|服务暂时不可用|服務暫時不可用)[。.!！]?$/i,
+  /^(?:Something\s+went\s+wrong|An\s+(?:unknown\s+|unexpected\s+)?error\s+occurred|There\s+was\s+(?:an\s+error|a\s+problem(?:\s+generating\s+a\s+response)?)|Gemini\s+(?:can(?:['’]t|not)\s+(?:answer|respond)|is\s+(?:currently\s+)?unable\s+to\s+(?:answer|respond))(?:\s+right\s+now)?|Unable\s+to\s+(?:generate\s+a\s+response|respond)(?:\s+right\s+now)?|Service\s+(?:is\s+)?(?:temporarily\s+)?unavailable)(?:[.,!\s]+(?:Please\s+)?try\s+again(?:\s+later)?)?[.!]?$/i,
+]);
+
+export function normalizeShortResponseText(rawText) {
+  return String(rawText || '')
+    .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * 纯函数判定末轮净正文是否严格命中平台安全拒答或平台临时报错短句。
+ * 优先级：policy_refusal > platform_transient_error（防止拒答被误送入自动重试循环）。
+ */
+export function classifyLastResponseErrorOrRefusal(
+  rawText,
+  {
+    rawLength = null,
+    maxChars = MAX_TRANSIENT_OR_REFUSAL_RESPONSE_CHARS,
+  } = {},
+) {
+  const normalized = normalizeShortResponseText(rawText);
+  if (!normalized) return null;
+  if (normalized.length > maxChars) return null;
+  if (Number.isFinite(Number(rawLength)) && Number(rawLength) > maxChars) return null;
+  if (normalized.includes('```')) return null;
+
+  for (const re of POLICY_REFUSAL_EXACT_PATTERNS) {
+    if (re.test(normalized)) {
+      return {
+        outcome: APPROVAL_OUTCOMES.POLICY_REFUSAL,
+        reason: 'page_idle_policy_refusal',
+      };
+    }
+  }
+  for (const re of PLATFORM_TRANSIENT_ERROR_EXACT_PATTERNS) {
+    if (re.test(normalized)) {
+      return {
+        outcome: APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR,
+        reason: 'page_idle_platform_transient_error',
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * 静默巡检双拍稳态判定（V2.2.9 统一覆盖平台临时报错、安全指南拒答与停笔忘交卷）：
+ * 严守零误报底线与严格优先级（approval > policy_refusal/platform_transient_error > finished_without_complete > clear）：
+ * 1. 两拍均无活跃确认卡、均非生成中（无可见 Stop 按钮且无可见加载/进度/思考运行中指示器）；
+ * 2. 页面已水合正常会话（hasComposer=true、modelResponseCount > 0，且当存在 userQueryCount 时 modelResponseCount >= userQueryCount 防续聊未出回复误看上轮）；
+ * 3. 双拍间隔期间（默认 2.5s）回合数、末条回答净字数、Canvas 字数及末轮短正文均严格稳定不变；
+ * 4. 平台报错/拒答 4 重硬护栏：仅查末轮且两拍末轮无 Canvas/代码/工具卡片，剥离思考头与底栏后净正文 <= 160 字且严格整句匹配白名单；
+ *    若严格命中平台报错/拒答但因末轮代码/工具卡护栏保守拦截，亦严禁反转滑落为 finished_without_complete（统一保守退回 clear）；
+ * 5. 停笔忘交卷仍严格要求无报错横幅（hasErrorBanner=false）且具备实质完工证据（hasCanvas || planPillDone || (hasResponseToolbar && len2 >= 20) || len2 >= 80），一毫米不放宽；
  * 任一条件不满足一律保守退回 outcome="clear"。
  */
 export function classifyIdleWithoutComplete({
   firstSnap = null,
   secondSnap = null,
 } = {}) {
+  const clearResult = (reason) => ({
+    finishedWithoutComplete: false,
+    platformTransientError: false,
+    policyRefusal: false,
+    outcome: APPROVAL_OUTCOMES.CLEAR,
+    reason,
+  });
+
   if (!firstSnap || !secondSnap) {
-    return {
-      finishedWithoutComplete: false,
-      outcome: APPROVAL_OUTCOMES.CLEAR,
-      reason: 'missing_two_phase_snapshots',
-    };
+    return clearResult('missing_two_phase_snapshots');
   }
 
-  if (
-    firstSnap.hasActiveApproval ||
-    secondSnap.hasActiveApproval ||
-    firstSnap.hasErrorBanner ||
-    secondSnap.hasErrorBanner
-  ) {
-    return {
-      finishedWithoutComplete: false,
-      outcome: APPROVAL_OUTCOMES.CLEAR,
-      reason: 'approval_or_error_banner_present',
-    };
+  if (firstSnap.hasActiveApproval || secondSnap.hasActiveApproval) {
+    return clearResult('approval_or_error_banner_present');
   }
 
   if (
@@ -519,11 +585,7 @@ export function classifyIdleWithoutComplete({
     firstSnap.hasPendingActivityIndicator ||
     secondSnap.hasPendingActivityIndicator
   ) {
-    return {
-      finishedWithoutComplete: false,
-      outcome: APPROVAL_OUTCOMES.CLEAR,
-      reason: 'page_still_generating_or_busy',
-    };
+    return clearResult('page_still_generating_or_busy');
   }
 
   const hasComposer = Boolean(firstSnap.hasComposer && secondSnap.hasComposer);
@@ -536,36 +598,64 @@ export function classifyIdleWithoutComplete({
   const canvasLen1 = Number(firstSnap.canvasTextLen || 0);
   const canvasLen2 = Number(secondSnap.canvasTextLen || 0);
   const hasCanvas = Boolean(firstSnap.hasCanvas && secondSnap.hasCanvas);
+  const anyCanvas = Boolean(firstSnap.hasCanvas || secondSnap.hasCanvas);
   const planPillDone = Boolean(firstSnap.planPillDone && secondSnap.planPillDone);
   const hasResponseToolbar = Boolean(firstSnap.hasResponseToolbar && secondSnap.hasResponseToolbar);
+  const hasTextField =
+    typeof firstSnap.lastResponseText === 'string' && typeof secondSnap.lastResponseText === 'string';
+  const normText1 = hasTextField ? normalizeShortResponseText(firstSnap.lastResponseText) : null;
+  const normText2 = hasTextField ? normalizeShortResponseText(secondSnap.lastResponseText) : null;
 
   if (!hasComposer || respCount1 <= 0 || respCount2 <= 0) {
-    return {
-      finishedWithoutComplete: false,
-      outcome: APPROVAL_OUTCOMES.CLEAR,
-      reason: 'conversation_not_hydrated',
-    };
+    return clearResult('conversation_not_hydrated');
   }
 
   if ((userQueryCount1 > 0 && respCount1 < userQueryCount1) || (userQueryCount2 > 0 && respCount2 < userQueryCount2)) {
-    return {
-      finishedWithoutComplete: false,
-      outcome: APPROVAL_OUTCOMES.CLEAR,
-      reason: 'latest_turn_response_pending',
-    };
+    return clearResult('latest_turn_response_pending');
   }
 
   if (
     userQueryCount2 !== userQueryCount1 ||
     respCount2 !== respCount1 ||
     len2 !== len1 ||
-    canvasLen2 !== canvasLen1
+    canvasLen2 !== canvasLen1 ||
+    (hasTextField && normText1 !== normText2)
   ) {
-    return {
-      finishedWithoutComplete: false,
-      outcome: APPROVAL_OUTCOMES.CLEAR,
-      reason: 'response_or_canvas_not_stable',
-    };
+    return clearResult('response_or_canvas_not_stable');
+  }
+
+  // V2.2.9：优先识别末轮纯短句平台安全拒答与平台临时报错
+  // 严格限定末轮自身无代码/Canvas 与工具卡片（跨轮历史 Canvas 不应污染末轮报错检测；旧调用方未传 lastResponseHasCodeOrCanvas 时保守回退全局 anyCanvas）
+  const hasExplicitLastCodeField =
+    typeof firstSnap.lastResponseHasCodeOrCanvas === 'boolean' ||
+    typeof secondSnap.lastResponseHasCodeOrCanvas === 'boolean';
+  const lastTurnCodeOrCanvas = hasExplicitLastCodeField
+    ? Boolean(firstSnap.lastResponseHasCodeOrCanvas || secondSnap.lastResponseHasCodeOrCanvas)
+    : Boolean(anyCanvas || canvasLen1 > 0 || canvasLen2 > 0);
+  const lastTurnToolCard = Boolean(firstSnap.lastResponseHasToolCard || secondSnap.lastResponseHasToolCard);
+
+  if (hasTextField) {
+    const errOrRefusal = classifyLastResponseErrorOrRefusal(normText2, {
+      rawLength: Math.max(len1, len2),
+    });
+    if (errOrRefusal) {
+      if (!lastTurnCodeOrCanvas && !lastTurnToolCard) {
+        return {
+          finishedWithoutComplete: false,
+          platformTransientError: errOrRefusal.outcome === APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR,
+          policyRefusal: errOrRefusal.outcome === APPROVAL_OUTCOMES.POLICY_REFUSAL,
+          outcome: errOrRefusal.outcome,
+          reason: errOrRefusal.reason,
+        };
+      }
+      // 防状态机反转保险丝：末轮净正文已严格命中报错/拒答短句但被代码/工具卡护栏拦截时，绝不可向下滑落误报为 finished_without_complete
+      return clearResult('error_or_refusal_guarded_by_tool_or_code');
+    }
+  }
+
+  // 停笔忘交卷严禁在存在页面报错横幅时误判为正常完工
+  if (firstSnap.hasErrorBanner || secondSnap.hasErrorBanner) {
+    return clearResult('approval_or_error_banner_present');
   }
 
   const hasSubstantialCompletionEvidence =
@@ -574,15 +664,13 @@ export function classifyIdleWithoutComplete({
     (hasResponseToolbar && len2 >= 20) ||
     len2 >= 80;
   if (!hasSubstantialCompletionEvidence) {
-    return {
-      finishedWithoutComplete: false,
-      outcome: APPROVAL_OUTCOMES.CLEAR,
-      reason: 'insufficient_completion_evidence',
-    };
+    return clearResult('insufficient_completion_evidence');
   }
 
   return {
     finishedWithoutComplete: true,
+    platformTransientError: false,
+    policyRefusal: false,
     outcome: APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE,
     reason: hasCanvas
       ? 'page_idle_canvas_without_complete'

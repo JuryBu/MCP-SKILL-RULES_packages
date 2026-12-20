@@ -46,10 +46,13 @@ import {
   MCP_APPROVE_ONCE_BTN_PATTERN,
   MCP_CARD_HARD_EXCLUSION_PATTERNS,
   NON_ACTION_CONFIRMATION_BTN_PATTERN,
+  PLATFORM_TRANSIENT_ERROR_EXACT_PATTERNS,
+  POLICY_REFUSAL_EXACT_PATTERNS,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   SUPERSWARM_MCP_APP_NAME_PATTERN,
   classifyBlacklistCloudToolCard,
   classifyIdleWithoutComplete,
+  classifyLastResponseErrorOrRefusal,
   classifySuperswarmMcpApprovalCard,
   extractSuperswarmMcpToolName,
   isNonActionConfirmationButton,
@@ -65,6 +68,8 @@ export {
   MCP_APPROVE_ONCE_BTN_PATTERN,
   ModelUnavailableError,
   NON_ACTION_CONFIRMATION_BTN_PATTERN,
+  PLATFORM_TRANSIENT_ERROR_EXACT_PATTERNS,
+  POLICY_REFUSAL_EXACT_PATTERNS,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   SUPERSWARM_MCP_APP_NAME_PATTERN,
   buildModeCandidates,
@@ -73,6 +78,7 @@ export {
   buildObservedRuntime,
   classifyBlacklistCloudToolCard,
   classifyIdleWithoutComplete,
+  classifyLastResponseErrorOrRefusal,
   classifySuperswarmMcpApprovalCard,
   extractSuperswarmMcpToolName,
   isDeprecatedGeminiModel,
@@ -4370,12 +4376,18 @@ export class PlaywrightPageAdapter {
   /**
    * 采集单拍页面「是否已停笔且产出实质内容但未调 complete_task」的脱敏结构快照（仅布尔与数字，零正文外泄）。
    */
+  /**
+   * 静默巡检专用只读单拍快照（内存态供 classifyIdleWithoutComplete 双拍稳态判定；
+   * 含最多 240 字符的内存态 lastResponseText，严禁写入事件日志或随任何接口出站）。
+   */
   async _probeCompletionSnapshotOnce(page) {
     const gen = await this._probeGeneratingOnce(page);
     const cards = await this.inspectApprovalCards(page, { settleWaitMs: 0 });
     const evalCards = evaluateApprovalCards(cards);
     const domState = await page
-      .evaluate(({ cardSel, composerSelectors }) => {
+      .evaluate(({ cardSel, composerSelectors, promoPosSrc, promoExclSrc }) => {
+        const SIDENAV_SELECTOR =
+          'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
         const isHiddenSelf = (el) => {
           if (!el || el.nodeType !== 1) return true;
           if (
@@ -4412,15 +4424,15 @@ export class PlaywrightPageAdapter {
         }
         const hasComposer = Boolean(composerEl);
 
-        const errRe = /(?:something went wrong|failed to send|message not sent|could(?:n't| not) send|conversation not found|chat not found|unable to load|unable to process|error sending|too many requests|rate limit|quota exceeded|network error|\b429\b|发送失败|消息未发送|无法加载对话|对话不存在|出了点问题|出错了|发生错误|请求过于频繁|达到.*上限|暂时无法处理|网络错误)/i;
-        const promoPosRe = new RegExp(promoPosSrc, 'i');
-        const promoExclRe = new RegExp(promoExclSrc, 'i');
+        const errRe = /(?:something went wrong|failed to send|message not sent|could(?:n't| not) send|conversation not found|chat not found|unable to load|unable to process|error sending|too many requests|rate limit|quota exceeded|network error|\b429\b|发送失败|消息未发送|无法加载对话|对话不存在|出了点问题|出错了|发生错误|请求过于频繁|达到.*上限|暂时无法处理|目前无法回答|请稍后重试|网络错误)/i;
+        const promoPosRe = promoPosSrc ? new RegExp(promoPosSrc, 'i') : null;
+        const promoExclRe = promoExclSrc ? new RegExp(promoExclSrc, 'i') : null;
         let hasErrorBanner = false;
         for (const el of document.querySelectorAll('[role="alert"], .error-banner, [data-test-id*="error"]')) {
-          if (!isVis(el)) continue;
+          if (!isVis(el) || (el.closest && el.closest(SIDENAV_SELECTOR))) continue;
           const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
           if (!t) continue;
-          if (promoPosRe.test(t) && !promoExclRe.test(t)) continue;
+          if (promoPosRe && promoPosRe.test(t) && (!promoExclRe || !promoExclRe.test(t))) continue;
           if (errRe.test(t)) {
             hasErrorBanner = true;
             break;
@@ -4442,21 +4454,30 @@ export class PlaywrightPageAdapter {
         ];
         let hasPendingActivityIndicator = false;
         for (const el of document.querySelectorAll(pendingSelectors.join(', '))) {
-          if (isVis(el)) {
+          if (isVis(el) && !(el.closest && el.closest(SIDENAV_SELECTOR))) {
             hasPendingActivityIndicator = true;
             break;
           }
         }
 
-        const pendingTextRe = /(?:思考中|运行中|正在执行|正在运行|正在处理|进行中|生成中|调用中|加载中|Thinking|Working|Running|In progress|Generating|Calling|Loading)/i;
+        const pendingTextRe = /(?:思考中|运行中|正在执行|正在运行|正在处理|进行中|生成中|调用中|加载中|正在深入思考|Thinking|Working|Running|In progress|Generating|Calling|Loading)/i;
         const donePillRe = /^(?:已完成|完成|Done|Completed|Finished)$/i;
         const donePillPhraseRe = /(?:已完成任务|任务已完成|Task\s+completed|Plan\s+completed)/i;
         const pillSelector = 'remy-plan-pill, [data-test-id*="plan-pill"], [data-test-id*="task-status"], [data-test-id*="tool-status"]';
         for (const pill of document.querySelectorAll(pillSelector)) {
-          if (!isVis(pill)) continue;
+          if (!isVis(pill) || (pill.closest && pill.closest(SIDENAV_SELECTOR))) continue;
           const txt = (pill.innerText || pill.textContent || '').replace(/\s+/g, ' ').trim();
           if (txt && pendingTextRe.test(txt)) {
             hasPendingActivityIndicator = true;
+          }
+        }
+        // 同步检查非侧边栏可见 role="status" 是否处于「正在深入思考…」等生成中提示（严禁跨会话被侧边栏并发任务污染）
+        for (const statusEl of document.querySelectorAll('[role="status"]')) {
+          if (!isVis(statusEl) || (statusEl.closest && statusEl.closest(SIDENAV_SELECTOR))) continue;
+          const stTxt = (statusEl.innerText || statusEl.textContent || '').replace(/\s+/g, ' ').trim();
+          if (stTxt && pendingTextRe.test(stTxt)) {
+            hasPendingActivityIndicator = true;
+            break;
           }
         }
 
@@ -4474,7 +4495,7 @@ export class PlaywrightPageAdapter {
         let canvasTextLen = 0;
         const seenCanvas = new Set();
         for (const el of document.querySelectorAll(canvasSelectors.join(', '))) {
-          if (!isVis(el)) continue;
+          if (!isVis(el) || (el.closest && el.closest(SIDENAV_SELECTOR))) continue;
           let nested = false;
           let p = el.parentElement;
           while (p) {
@@ -4491,6 +4512,7 @@ export class PlaywrightPageAdapter {
         const userQuerySelector = 'user-query, [data-test-id="user-query"]';
         const rawUserNodes = Array.from(document.querySelectorAll(userQuerySelector));
         const topUserNodes = rawUserNodes.filter((node) => {
+          if (node.closest && node.closest(SIDENAV_SELECTOR)) return false;
           let p = node.parentElement;
           while (p) {
             if (p.matches && p.matches(userQuerySelector)) return false;
@@ -4503,6 +4525,7 @@ export class PlaywrightPageAdapter {
           'model-response, section[data-test-id="model-response"], [data-test-id="model-response"], message-content, [data-message-author-role="model"]';
         const rawRespNodes = Array.from(document.querySelectorAll(respSelector));
         const topRespNodes = rawRespNodes.filter((node) => {
+          if (node.closest && node.closest(SIDENAV_SELECTOR)) return false;
           let p = node.parentElement;
           while (p) {
             if (p.matches && p.matches(respSelector)) return false;
@@ -4511,22 +4534,178 @@ export class PlaywrightPageAdapter {
           return true;
         });
 
-        const thoughtHintRe = /(?:思考|思路|推理|thought|thinking|reason)/i;
-        const isIslandThoughtBlock = (el) => {
+        // 严禁把常规英文单词 spark 纳入全局正则替换（防误删 Apache Spark）；独立混淆类名图标叶子节点由 soloIconWordRe 单独跳过
+        const stripIconWords = (raw) =>
+          String(raw || '')
+            .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+            .replace(/\b(?:keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down|arrow_drop_up|more_horiz|more_vert|content_copy|thumb_up|thumb_down|auto_awesome|progress_activity|chevron_right|chevron_left|cloud_done|check_circle|volume_up)\b/gi, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        const soloIconWordRe =
+          /^(?:spark|keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down|arrow_drop_up|more_horiz|more_vert|content_copy|thumb_up|thumb_down|auto_awesome|progress_activity|chevron_right|chevron_left|cloud_done|check_circle|refresh|share|edit|flag|volume_up)$/i;
+
+        const explicitThoughtLabelRe = /(?:思考|思路|推理|\bthoughts?\b|\bthinking\b|\breasoning\b|show\s+thinking|hide\s+thinking)/i;
+        const thoughtHintRe = /(?:思考|思路|推理|\bthoughts?\b|\bthinking\b|\breasoning\b|finished\s+the\s+(?:requested\s+)?task|completed\s+the\s+(?:requested\s+)?task|task\s+completed|show\s+thinking|hide\s+thinking)/i;
+        const collapseIconRe = /(?:keyboard_arrow_(?:down|up)|expand_(?:more|less)|arrow_drop_(?:down|up)|chevron_(?:right|left))/i;
+        const collapseAriaRe = /(?:思考|展开|收起|显示|隐藏|thought|thinking|expand|collapse|show|hide|detail)/i;
+        const codeOrCanvasSelector =
+          'pre, code, canvas, immersive-panel, code-immersive-panel, response-container-canvas, deep-research-immersive-panel, immersive-entry-chip, [data-test-id*="canvas"], [data-test-id*="immersive"], [data-test-id="artifact-card"]';
+        const nonCodeCanvasSelector =
+          'canvas, immersive-panel, code-immersive-panel, response-container-canvas, deep-research-immersive-panel, immersive-entry-chip, [data-test-id*="canvas"], [data-test-id*="immersive"], [data-test-id="artifact-card"]';
+        const toolCardSelector =
+          'remy-confirmation-card-v2, [data-test-id="confirmation-action-card"], [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-plan-pill"], [data-test-id*="tool-call"], [data-test-id*="tool-status"]';
+        const iconClassNames = ['mat-icon', 'google-symbols', 'material-icons', 'material-symbols-outlined', 'material-symbols-rounded'];
+        const isIconEl = (el) => {
           if (!el || el.nodeType !== 1) return false;
           const tag = el.tagName.toLowerCase();
-          if (tag === 'model-thoughts') return true;
-          const dtid = (el.getAttribute('data-test-id') || '').toLowerCase();
-          if (dtid.includes('thought')) return true;
-          const expBtn = el.querySelector(':scope > button[aria-expanded], :scope > div > button[aria-expanded]');
-          if (expBtn) {
-            const label = `${expBtn.textContent || ''} ${expBtn.getAttribute('aria-label') || ''}`;
-            if (thoughtHintRe.test(label)) return true;
+          if (tag === 'mat-icon' || tag === 'gem-icon' || tag === 'svg') return true;
+          if (iconClassNames.some((c) => el.classList?.contains(c))) return true;
+          // 兼容 StyleX 混淆类名单字形图标叶子节点（如 <span class="x123">spark</span>），绝不触及含其他文字的普通段落
+          if ((tag === 'span' || tag === 'i') && (el.children || []).length === 0) {
+            const ownTxt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (ownTxt && soloIconWordRe.test(ownTxt)) return true;
           }
           return false;
         };
 
+        const isToolbarOrMetaSib = (el) => {
+          if (!el || el.nodeType !== 1) return true;
+          const role = (el.getAttribute('role') || '').toLowerCase();
+          if (role === 'toolbar' || role === 'status' || role === 'tooltip' || role === 'progressbar') return true;
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'button' || isIconEl(el)) return true;
+          return false;
+        };
+
+        // 沿祖先链（严格限定在 rootNode 内）检查 el 之后是否仍有可见正文兄弟节点
+        const hasFollowingVisibleProseIn = (el, rootNode) => {
+          let cur = el;
+          while (cur && cur !== rootNode) {
+            let nextSib = cur.nextElementSibling;
+            while (nextSib) {
+              if (isVis(nextSib) && !isToolbarOrMetaSib(nextSib)) {
+                const nText = stripIconWords(nextSib.innerText || nextSib.textContent || '');
+                if (nText.length > 0) return true;
+              }
+              nextSib = nextSib.nextElementSibling;
+            }
+            cur = cur.parentElement;
+          }
+          return false;
+        };
+
+        const blockElemTags = new Set(['p', 'div', 'li', 'pre', 'table', 'article', 'section', 'blockquote', 'ul', 'ol', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+
+        const isIslandThoughtBlock = (el, rootNode) => {
+          if (!el || el.nodeType !== 1 || el === rootNode) return false;
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'model-thoughts') return true;
+          const dtid = (el.getAttribute('data-test-id') || '').toLowerCase();
+          if (dtid.includes('thought')) return true;
+          const role = (el.getAttribute('role') || '').toLowerCase();
+          if (role === 'toolbar' || role === 'status') return false;
+          if (el.matches && (el.matches(cardSel) || el.matches(codeOrCanvasSelector) || el.matches(toolCardSelector))) {
+            return false;
+          }
+          // 最多向下看 2 层，绝不跨多层外层 wrapper 穿透
+          const expBtn = el.querySelector
+            ? el.querySelector(':scope > button[aria-expanded], :scope > div > button[aria-expanded]')
+            : null;
+          if (!expBtn) return false;
+
+          // 在任何 expBtn 分支放行前，先检查容器内不得包含可见确认卡、Canvas、工具卡、代码块 <pre> 或回复操作栏 [role="toolbar"]
+          const forbiddenInsideSel = `${nonCodeCanvasSelector}, ${cardSel}, ${toolCardSelector}, pre, [role="toolbar"]`;
+          if (el.querySelector && Array.from(el.querySelectorAll(forbiddenInsideSel)).some((n) => isVis(n))) {
+            return false;
+          }
+
+          const expanded = expBtn.getAttribute('aria-expanded') === 'true';
+          const btnLabel = `${expBtn.textContent || ''} ${expBtn.getAttribute('aria-label') || ''}`;
+          const hasFollowingProse = hasFollowingVisibleProseIn(el, rootNode);
+
+          if (!expanded) {
+            // 折叠态护栏：沿 expBtn 向上回溯到 el 的每一级中间祖先，检查全部兄弟元素与直接文本节点
+            // 仅允许与 expBtn 直属同一父层的简短行内标题 <span>（<=160 字、无子块级元素）；任何其他块级/正文兄弟均视为外层 wrapper，返回 false 继续下钻
+            let childBranch = expBtn;
+            let parent = expBtn.parentElement;
+            while (parent) {
+              const isDirectBtnParent = parent === expBtn.parentElement;
+              // 检查直接非空文本节点
+              for (let cn = parent.firstChild; cn; cn = cn.nextSibling) {
+                if (cn.nodeType === 3) {
+                  const t = stripIconWords(cn.nodeValue || '');
+                  if (t.length > 0 && !(isDirectBtnParent && t.length <= 160 && hasFollowingProse)) {
+                    return false;
+                  }
+                }
+              }
+              for (const sib of Array.from(parent.children || [])) {
+                if (sib === childBranch || !isVis(sib) || isToolbarOrMetaSib(sib)) continue;
+                const sibTag = sib.tagName.toLowerCase();
+                if (blockElemTags.has(sibTag)) return false;
+                if (sib.querySelector && sib.querySelector('p, div, li, pre, table, h1, h2, h3, h4, h5, h6')) {
+                  return false;
+                }
+                const sibText = stripIconWords(sib.innerText || sib.textContent || '');
+                if (!isDirectBtnParent || sibText.length > 160) {
+                  return false;
+                }
+              }
+              if (parent === el) break;
+              childBranch = parent;
+              parent = parent.parentElement;
+            }
+
+            if (explicitThoughtLabelRe.test(btnLabel)) {
+              return true;
+            }
+            // 非显式思考词（如 Finished the requested task successfully. / 任务标题摘要 + 折叠箭头）：
+            // 强制要求后续存在可见回复正文兄弟，彻底杜绝误吞唯一可折叠业务结果卡片
+            if (!hasFollowingProse) return false;
+            const selfHeaderText = stripIconWords(el.textContent || '');
+            const hasCollapseCue =
+              collapseIconRe.test(expBtn.textContent || '') ||
+              collapseAriaRe.test(expBtn.getAttribute('aria-label') || '') ||
+              Boolean(expBtn.querySelector && expBtn.querySelector('svg'));
+            if ((thoughtHintRe.test(btnLabel) || thoughtHintRe.test(selfHeaderText)) && selfHeaderText.length <= 200) {
+              return true;
+            }
+            if (hasCollapseCue && selfHeaderText.length <= 200) {
+              return true;
+            }
+            return false;
+          }
+
+          // 展开态思考面板（aria-expanded="true"）：仅当按钮文本明确命中显式思考标签，且不是外层混合 wrapper
+          if (!explicitThoughtLabelRe.test(btnLabel)) return false;
+          let btnDirectChild = expBtn;
+          while (btnDirectChild && btnDirectChild.parentElement && btnDirectChild.parentElement !== el) {
+            btnDirectChild = btnDirectChild.parentElement;
+          }
+          // 若 expBtn 在子容器内且该子容器自身已含思考正文块（说明 el 是更外层 wrapper），返回 false 下钻到真正思考子容器
+          if (btnDirectChild !== expBtn) {
+            const subBlocks = Array.from(btnDirectChild.children || []).filter(
+              (c) => c !== expBtn && isVis(c) && !isToolbarOrMetaSib(c) && stripIconWords(c.innerText || c.textContent || '').length > 0,
+            );
+            if (subBlocks.length > 0) return false;
+          }
+          // 防外层 wrapper：若 el 是 rootNode 唯一的非 toolbar 直接子容器且其后无其他可见正文兄弟，保守仅在确认直接子块数 <= 2（header + body）且不含独立正文段落容器时剥离
+          if (!hasFollowingProse && el.parentElement === rootNode) {
+            const rootContentSibs = Array.from(rootNode.children || []).filter(
+              (c) => c !== el && isVis(c) && !isToolbarOrMetaSib(c),
+            );
+            if (rootContentSibs.length === 0) {
+              const elContentChildren = Array.from(el.children || []).filter((c) => isVis(c) && !isToolbarOrMetaSib(c));
+              if (elContentChildren.length > 1) return false;
+            }
+          }
+          return true;
+        };
+
         let lastResponseTextLen = 0;
+        let lastResponseText = '';
+        let lastResponseHasCodeOrCanvas = false;
+        let lastResponseHasToolCard = false;
         let planPillDone = false;
         let hasResponseToolbar = false;
         if (topRespNodes.length > 0) {
@@ -4547,10 +4726,44 @@ export class PlaywrightPageAdapter {
             }
           }
 
-          // 原 DOM 可见性遍历，彻底排除不可见节点、sr-only、确认卡、Island 折叠思考块、胶囊、按钮、状态栏与工具栏
+          // 判定节点是否处于思考块内部（防止 <model-thoughts> 或展开思考面板里的行内 <code> 污染末轮代码判定）
+          const isInsideThoughtBlock = (el) => {
+            let cur = el;
+            while (cur && cur !== lastNode) {
+              if (isIslandThoughtBlock(cur, lastNode)) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          };
+
+          // 末轮代码/Canvas/内联 cloud_done 卡片与工具卡片独立检测（严格限定末轮容器且排除思考块内部）
+          for (const cc of lastNode.querySelectorAll(codeOrCanvasSelector)) {
+            if (isVis(cc) && !isInsideThoughtBlock(cc)) {
+              lastResponseHasCodeOrCanvas = true;
+              break;
+            }
+          }
+          if (!lastResponseHasCodeOrCanvas) {
+            for (const stEl of lastNode.querySelectorAll('[role="status"]')) {
+              if (!isVis(stEl) || isInsideThoughtBlock(stEl)) continue;
+              if (/\bcloud_done\b/i.test(stEl.textContent || '')) {
+                lastResponseHasCodeOrCanvas = true;
+                break;
+              }
+            }
+          }
+          for (const tc of lastNode.querySelectorAll(toolCardSelector)) {
+            if (isVis(tc) && !isInsideThoughtBlock(tc)) {
+              lastResponseHasToolCard = true;
+              break;
+            }
+          }
+
+          // 原 DOM 可见性遍历，彻底排除不可见节点、sr-only、图标、确认卡、Island 折叠/展开思考块、胶囊、按钮、状态栏与工具栏
           const skipTags = new Set(['script', 'style', 'svg', 'button', 'mat-icon', 'gem-icon', 'model-thoughts', 'remy-confirmation-card-v2', 'remy-plan-pill', 'noscript']);
+          const blockTags = new Set(['p', 'div', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'article', 'blockquote', 'tr', 'br']);
           const pieces = [];
-          const walkVisible = (node) => {
+          const walkVisible = (node, isRoot = false) => {
             if (!node) return;
             if (node.nodeType === 3) {
               const v = node.nodeValue || '';
@@ -4559,18 +4772,25 @@ export class PlaywrightPageAdapter {
             }
             if (node.nodeType !== 1) return;
             const tag = node.tagName.toLowerCase();
-            if (skipTags.has(tag)) return;
-            if (node.matches && (node.matches(cardSel) || node.matches(pillSelector))) return;
-            const role = (node.getAttribute('role') || '').toLowerCase();
-            if (role === 'toolbar' || role === 'status' || role === 'tooltip' || role === 'button' || role === 'progressbar') return;
-            if (isIslandThoughtBlock(node)) return;
-            if (isHiddenSelf(node)) return;
-            for (let c = node.firstChild; c; c = c.nextSibling) {
-              walkVisible(c);
+            if (!isRoot) {
+              if (skipTags.has(tag) || isIconEl(node)) return;
+              if (node.matches && (node.matches(cardSel) || node.matches(pillSelector))) return;
+              const role = (node.getAttribute('role') || '').toLowerCase();
+              if (role === 'toolbar' || role === 'status' || role === 'tooltip' || role === 'button' || role === 'progressbar') return;
+              if (isIslandThoughtBlock(node, lastNode)) return;
             }
+            if (isHiddenSelf(node)) return;
+            if (!isRoot && blockTags.has(tag) && pieces.length > 0) pieces.push(' ');
+            for (let c = node.firstChild; c; c = c.nextSibling) {
+              walkVisible(c, false);
+            }
+            if (!isRoot && blockTags.has(tag) && pieces.length > 0) pieces.push(' ');
           };
-          walkVisible(lastNode);
-          lastResponseTextLen = pieces.join('').replace(/\s+/g, ' ').trim().length;
+          walkVisible(lastNode, true);
+          const cleanLastResponseText = stripIconWords(pieces.join(''));
+          lastResponseTextLen = cleanLastResponseText.length;
+          // 仅内存保留前 240 字符供纯函数做 <=160 字白名单短句判定，严禁写入日志或出站上报
+          lastResponseText = cleanLastResponseText.slice(0, 240);
         }
 
         return {
@@ -4584,8 +4804,16 @@ export class PlaywrightPageAdapter {
           userQueryCount: topUserNodes.length,
           modelResponseCount: topRespNodes.length,
           lastResponseTextLen,
+          lastResponseText,
+          lastResponseHasCodeOrCanvas,
+          lastResponseHasToolCard,
         };
-      }, { cardSel: CONFIRMATION_CARD_SELECTOR, composerSelectors: PROMPT_EDITOR_TIER_SELECTORS })
+      }, {
+        cardSel: CONFIRMATION_CARD_SELECTOR,
+        composerSelectors: PROMPT_EDITOR_TIER_SELECTORS,
+        promoPosSrc: PROMO_BANNER_POSITIVE_PATTERN.source,
+        promoExclSrc: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+      })
       .catch(() => ({
         hasComposer: false,
         hasErrorBanner: false,
@@ -4597,6 +4825,9 @@ export class PlaywrightPageAdapter {
         userQueryCount: 0,
         modelResponseCount: 0,
         lastResponseTextLen: 0,
+        lastResponseText: '',
+        lastResponseHasCodeOrCanvas: false,
+        lastResponseHasToolCard: false,
       }));
 
     return {
@@ -4607,15 +4838,15 @@ export class PlaywrightPageAdapter {
   }
 
   /**
-   * 静默巡检专用双拍稳态检测：确认页面已停笔且存在实质内容/Canvas（两拍间隔 idleVerifyWaitMs 无生成且字数不增长）。
-   * 若第 1 拍即发现仍在生成/有确认卡/有报错/未水合，立刻保守返回 clear，不浪费等待。
+   * 静默巡检专用双拍稳态检测：确认页面已停笔且命中平台临时报错、安全指南拒答或实质内容/Canvas 未交卷（两拍间隔 idleVerifyWaitMs 严格稳定）。
+   * 若第 1 拍即返回 clear（仍在生成/有确认卡/未水合/证据不足），立刻保守快退，不浪费等待。
    */
   async inspectCompletionReadiness(page, {
     idleVerifyWaitMs = DEFAULTS.APPROVAL_IDLE_VERIFY_WAIT_MS,
   } = {}) {
     const firstSnap = await this._probeCompletionSnapshotOnce(page);
     const firstQuick = classifyIdleWithoutComplete({ firstSnap, secondSnap: firstSnap });
-    if (!firstQuick.finishedWithoutComplete) {
+    if (firstQuick.outcome === APPROVAL_OUTCOMES.CLEAR) {
       return firstQuick;
     }
 
@@ -4635,7 +4866,7 @@ export class PlaywrightPageAdapter {
     }
 
     const snap = await page
-      .evaluate(() => {
+      .evaluate(({ promoPosSrc, promoExclSrc }) => {
         const SIDENAV_SELECTOR =
           'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
         const isVis = (el) => {
@@ -4685,14 +4916,14 @@ export class PlaywrightPageAdapter {
           };
         });
 
-        const promoPosRe = new RegExp(promoPosSrc, 'i');
-        const promoExclRe = new RegExp(promoExclSrc, 'i');
+        const promoPosRe = promoPosSrc ? new RegExp(promoPosSrc, 'i') : null;
+        const promoExclRe = promoExclSrc ? new RegExp(promoExclSrc, 'i') : null;
         const alertNodes = Array.from(
           document.querySelectorAll('[role="alert"], .error-banner, [data-test-id*="error"], mat-snack-bar-container, simple-snack-bar'),
         ).filter((el) => !el.closest(SIDENAV_SELECTOR) && isVis(el));
         const alerts = alertNodes
           .map((el) => String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300))
-          .filter((txt) => Boolean(txt) && !(promoPosRe.test(txt) && !promoExclRe.test(txt)));
+          .filter((txt) => Boolean(txt) && !(promoPosRe && promoPosRe.test(txt) && (!promoExclRe || !promoExclRe.test(txt))));
 
         return {
           title: String(document.title || ''),
@@ -6013,15 +6244,22 @@ export class GeminiDriver {
           });
         } else if (snapshot && snapshot.completionReadiness && typeof snapshot.completionReadiness === 'object') {
           const cr = snapshot.completionReadiness;
-          idleDecision = classifyIdleWithoutComplete({
-            firstSnap: cr.firstSnap || cr,
-            secondSnap: cr.secondSnap || cr,
-          });
+          const hasPairFields = Object.prototype.hasOwnProperty.call(cr, 'firstSnap') || Object.prototype.hasOwnProperty.call(cr, 'secondSnap');
+          idleDecision = classifyIdleWithoutComplete(
+            hasPairFields
+              ? { firstSnap: cr.firstSnap ?? null, secondSnap: cr.secondSnap ?? null }
+              : { firstSnap: cr, secondSnap: cr },
+          );
         }
-        if (idleDecision?.finishedWithoutComplete === true) {
+        if (
+          idleDecision &&
+          (idleDecision.outcome === APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE ||
+            idleDecision.outcome === APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR ||
+            idleDecision.outcome === APPROVAL_OUTCOMES.POLICY_REFUSAL)
+        ) {
           return {
             probed: true,
-            outcome: APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE,
+            outcome: idleDecision.outcome,
             approvalKind: null,
             toolName: null,
             clicked: false,

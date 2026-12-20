@@ -1732,7 +1732,12 @@ export class RunnerEngine {
         reported: Boolean(reportRes.reported),
         applied: Boolean(reportRes.applied),
         reason: probeRes.reason || null,
-      }, (probeRes.outcome === APPROVAL_OUTCOMES.WAITING_APPROVAL || probeRes.outcome === APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE) ? 'warn' : 'info');
+      }, (
+        probeRes.outcome === APPROVAL_OUTCOMES.WAITING_APPROVAL ||
+        probeRes.outcome === APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE ||
+        probeRes.outcome === APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR ||
+        probeRes.outcome === APPROVAL_OUTCOMES.POLICY_REFUSAL
+      ) ? 'warn' : 'info');
 
       return {
         probed: true,

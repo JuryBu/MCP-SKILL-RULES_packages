@@ -18,6 +18,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import vm from 'node:vm';
 
 import { loadConfig, parseSimpleToml, validatePortInRange } from '../src/config.mjs';
 import {
@@ -69,7 +70,7 @@ import {
   isRetryableDownloadError,
   LogicalIngressHttpClient,
 } from '../src/http/ipv4-client.mjs';
-import { EventLogger, sanitizeEventPayload } from '../src/storage/event-logger.mjs';
+import { EventLogger, sanitizeEventPayload, sanitizeStringValue } from '../src/storage/event-logger.mjs';
 import { RunnerLedger } from '../src/storage/runner-ledger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
 import { buildChromeLaunchArgs, ChromePool } from '../src/browser/chrome-pool.mjs';
@@ -82,6 +83,7 @@ import {
   classifyBlacklistCloudToolCard,
   classifyGeneratingControls,
   classifyIdleWithoutComplete,
+  classifyLastResponseErrorOrRefusal,
   classifyPlatformTaskLimitSnapshot,
   classifyPromoBanner,
   classifyPromoModalDialog,
@@ -9557,5 +9559,850 @@ test('V2.2.8 审查B必红回归：防短一元protobuf伪造render_lag、8条�
     globalThis.window = savedW;
     globalThis.document = savedD;
     globalThis.MutationObserver = savedM;
+  }
+});
+
+test('V2.2.9 必红根修：PlaywrightPageAdapter._probeCompletionSnapshotOnce 与 _probePlatformTaskLimitOnce 隔离 vm 真 evaluate 直跑（防漏参 ReferenceError）', async () => {
+  // 构造轻量真实 DOM 树与隔离 vm.runInNewContext 执行器，100% 物理阻断 Node 闭包变量（漏传 promoPosSrc/promoExclSrc 必炸 ReferenceError）
+  const createEl = (tag, attrs = {}, text = '', children = [], opts = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const clsSet = new Set(String(attrs.class || '').split(/\s+/).filter(Boolean));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [],
+      firstChild: null,
+      nextSibling: null,
+      nextElementSibling: null,
+      _style: { display: 'block', visibility: 'visible', opacity: '1', ...(opts.style || {}) },
+      _rect: opts.rect || { width: 120, height: 28 },
+      _clsSet: clsSet,
+      classList: { contains: (c) => clsSet.has(c) },
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+      getBoundingClientRect: () => el._rect,
+      matches(sel) {
+        const matchSimple = (node, simple) => {
+          let rest = String(simple || '').trim();
+          if (!rest || rest === '*') return true;
+          // 剥离并校验全部 :not(...) 伪类（支持 :not(A) 与 :not(A *)）
+          const notArgs = [];
+          rest = rest.replace(/:not\(([^()]+)\)/g, (_, inner) => {
+            notArgs.push(inner.trim());
+            return '';
+          });
+          // 若还含空格后代选择器（如 form div[...]），拆为末段 + 祖先段
+          const descParts = rest.trim().split(/\s+/).filter(Boolean);
+          if (descParts.length > 1) {
+            const tail = descParts[descParts.length - 1];
+            const anc = descParts.slice(0, -1).join(' ');
+            if (!matchSimple(node, tail)) return false;
+            let p = node.parentElement;
+            let foundAnc = false;
+            while (p) {
+              if (matchSimple(p, anc)) { foundAnc = true; break; }
+              p = p.parentElement;
+            }
+            if (!foundAnc) return false;
+          } else if (descParts.length === 1) {
+            let core = descParts[0];
+            const tagM = core.match(/^([a-z0-9-]+)/i);
+            if (tagM) {
+              if (node.tagName.toLowerCase() !== tagM[1].toLowerCase()) return false;
+              core = core.slice(tagM[0].length);
+            }
+            const clsRe = /\.([a-z0-9_-]+)/gi;
+            let cm;
+            while ((cm = clsRe.exec(core)) !== null) {
+              if (!node._clsSet.has(cm[1])) return false;
+            }
+            const attrRe = /\[([a-z0-9_-]+)(?:(\*?=)"([^"]*)"(?:\s+i)?)?\]/gi;
+            let am;
+            while ((am = attrRe.exec(core)) !== null) {
+              const [, k, op, val] = am;
+              const got = node.getAttribute(k);
+              if (got === null) return false;
+              const ci = /\s+i\]$/i.test(am[0]);
+              const gCmp = ci ? got.toLowerCase() : got;
+              const vCmp = ci ? val.toLowerCase() : val;
+              if (op === '=' && gCmp !== vCmp) return false;
+              if (op === '*=' && !gCmp.includes(vCmp)) return false;
+            }
+          }
+          for (const na of notArgs) {
+            if (na.endsWith(' *')) {
+              const ancSel = na.slice(0, -2).trim();
+              let p = node.parentElement;
+              while (p) {
+                if (matchSimple(p, ancSel)) return false;
+                p = p.parentElement;
+              }
+            } else if (matchSimple(node, na)) {
+              return false;
+            }
+          }
+          return true;
+        };
+        return String(sel)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .some((part) => {
+            if (part.startsWith(':scope > ')) return false;
+            return matchSimple(el, part);
+          });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      cloneNode() {
+        const clonedChildren = el.children.map((c) => (c.nodeType === 1 ? c.cloneNode(true) : { ...c }));
+        const clone = createEl(tag, Object.fromEntries(attrMap.entries()), '', clonedChildren, opts);
+        if (text && el.children.length === 0) {
+          clone._rawText = text;
+        }
+        return clone;
+      },
+      remove() {
+        if (!el.parentElement) return;
+        const p = el.parentElement;
+        p._nodes = (p._nodes || p.children).filter((c) => c !== el);
+        p._relink();
+        el.parentElement = null;
+      },
+      _relink() {
+        const allNodes = el._nodes || el.children;
+        el.firstChild = allNodes[0] || null;
+        for (let i = 0; i < allNodes.length; i += 1) {
+          allNodes[i].nextSibling = allNodes[i + 1] || null;
+        }
+        const elemOnly = allNodes.filter((n) => n.nodeType === 1);
+        el.children = elemOnly;
+        for (let i = 0; i < elemOnly.length; i += 1) {
+          elemOnly[i].nextElementSibling = elemOnly[i + 1] || null;
+        }
+      },
+      querySelectorAll(sel) {
+        const parts = String(sel).split(',').map((s) => s.trim()).filter(Boolean);
+        const out = [];
+        const matchPart = (cand, part) => {
+          if (part.startsWith(':scope > ')) {
+            const chain = part.slice(':scope > '.length).split('>').map((s) => s.trim());
+            if (chain.length === 1) return cand.parentElement === el && cand.matches(chain[0]);
+            if (chain.length === 2) {
+              return (
+                cand.parentElement &&
+                cand.parentElement.parentElement === el &&
+                cand.parentElement.matches(chain[0]) &&
+                cand.matches(chain[1])
+              );
+            }
+            if (chain.length === 3) {
+              return (
+                cand.parentElement &&
+                cand.parentElement.parentElement &&
+                cand.parentElement.parentElement.parentElement === el &&
+                cand.parentElement.parentElement.matches(chain[0]) &&
+                cand.parentElement.matches(chain[1]) &&
+                cand.matches(chain[2])
+              );
+            }
+            return false;
+          }
+          return cand.matches(part);
+        };
+        const walk = (node) => {
+          for (const ch of node.children) {
+            if (parts.some((p) => matchPart(ch, p))) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] || null;
+      },
+      get textContent() {
+        if (el._nodes && el._nodes.length > 0) {
+          return el._nodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join('');
+        }
+        return el._rawText || '';
+      },
+      get innerText() {
+        return el.textContent;
+      },
+    };
+    const nodes = [];
+    if (text) {
+      nodes.push({ nodeType: 3, nodeValue: text, parentElement: el, nextSibling: null });
+    }
+    for (const ch of children) {
+      if (typeof ch === 'string') {
+        nodes.push({ nodeType: 3, nodeValue: ch, parentElement: el, nextSibling: null });
+      } else if (ch) {
+        ch.parentElement = el;
+        nodes.push(ch);
+      }
+    }
+    el._nodes = nodes;
+    el._relink();
+    return el;
+  };
+
+  const makeIsolatedPage = (rootBody, { title = 'Gemini' } = {}) => {
+    const evalErrors = [];
+    const doc = {
+      title,
+      body: rootBody,
+      querySelectorAll: (sel) => rootBody.querySelectorAll(sel),
+      querySelector: (sel) => rootBody.querySelector(sel),
+    };
+    const win = {
+      getComputedStyle: (node) => node._style || { display: 'block', visibility: 'visible', opacity: '1' },
+    };
+    let waitCount = 0;
+    const page = {
+      _evalErrors: evalErrors,
+      _getWaitCount: () => waitCount,
+      async waitForTimeout() {
+        waitCount += 1;
+      },
+      async evaluate(fn, arg) {
+        try {
+          const sandbox = {
+            window: win,
+            document: doc,
+            __arg: arg,
+            RegExp,
+            Set,
+            Array,
+            String,
+            Number,
+            Boolean,
+            Object,
+          };
+          return vm.runInNewContext(`(${fn.toString()})(__arg)`, sandbox);
+        } catch (err) {
+          evalErrors.push(err);
+          throw err;
+        }
+      },
+    };
+    return page;
+  };
+
+  const adapter = new PlaywrightPageAdapter();
+  adapter._probeGeneratingOnce = async () => ({ isGenerating: false });
+  adapter.inspectApprovalCards = async () => [];
+
+  // 尺子验红：确认隔离 vm 对漏解构外部变量的函数体必然抛 ReferenceError（绝不靠闭包蒙混）
+  {
+    const probePage = makeIsolatedPage(createEl('body'));
+    await assert.rejects(
+      () => probePage.evaluate(() => new RegExp(promoPosSrc, 'i'), { promoPosSrc: 'abc' }),
+      /promoPosSrc is not defined/,
+      '隔离 vm 必须真实捕获漏解构参数导致的 ReferenceError',
+    );
+  }
+
+  // 场景 1：真机样本 task_ba3a9b9c（思考完毕折叠头 + 报错短句 + 真实正向促销横幅放行 vs 含限流词真错误拦截）
+  {
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const benignPromoAlert = createEl('div', { role: 'alert' }, '限时畅享更高用量限额');
+    const uq = createEl('section', { 'data-test-id': 'user-query' }, '请先通过 SuperSwarm 调用 claim_task');
+    const thoughtHead = createEl('div', {}, '', [
+      createEl('button', { 'aria-expanded': 'false' }, '思考完毕 keyboard_arrow_down'),
+    ]);
+    const bodyP = createEl('p', {}, 'Gemini 目前无法回答。请稍后重试。');
+    const toolbar = createEl('div', { role: 'toolbar' }, '', [
+      createEl('button', { 'aria-label': '答得好' }, 'thumb_up'),
+      createEl('button', { 'aria-label': '复制' }, 'content_copy'),
+    ]);
+    const resp = createEl('section', { 'data-test-id': 'model-response' }, '', [thoughtHead, bodyP, toolbar]);
+    const body = createEl('body', {}, '', [benignPromoAlert, uq, resp, composer]);
+    const page = makeIsolatedPage(body);
+
+    assert.equal(PROMO_BANNER_POSITIVE_PATTERN.test('限时畅享更高用量限额'), true, '确认样本真命中促销白名单');
+    const snap = await adapter._probeCompletionSnapshotOnce(page);
+    assert.equal(page._evalErrors.length, 0, '_probeCompletionSnapshotOnce 严禁因漏传参数抛 ReferenceError');
+    assert.equal(snap.hasComposer, true);
+    assert.equal(snap.hasErrorBanner, false, '良性促销横幅应被正确过滤');
+    assert.equal(snap.lastResponseText, 'Gemini 目前无法回答。请稍后重试。');
+
+    const decision = await adapter.inspectCompletionReadiness(page, { idleVerifyWaitMs: 200 });
+    assert.equal(decision.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR);
+    assert.equal(decision.reason, 'page_idle_platform_transient_error');
+    assert.equal(page._getWaitCount(), 1, '命中短报错必须执行双拍稳态等待');
+
+    // 反例：叠加促销词的真限流 [role="alert"] 必须被 promoExclRe 拦截，hasErrorBanner === true
+    const realLimitPromoAlert = createEl('div', { role: 'alert' }, '限时畅享更高用量限额 · 您已达到使用上限，请稍后重试');
+    const pageLimit = makeIsolatedPage(createEl('body', {}, '', [realLimitPromoAlert, uq, resp, composer]));
+    const snapLimit = await adapter._probeCompletionSnapshotOnce(pageLimit);
+    assert.equal(pageLimit._evalErrors.length, 0);
+    assert.equal(snapLimit.hasErrorBanner, true, '含真限流词的促销告警必须真实触发 hasErrorBanner=true');
+  }
+
+  // 场景 2：真机样本 task_62a82d6c（按钮外 span 折叠摘要头 Finished the requested task successfully. + 安全拒答短句）
+  {
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const uq = createEl('section', { 'data-test-id': 'user-query' }, '请继续交卷');
+    const thoughtHead = createEl('div', {}, '', [
+      createEl('span', {}, 'Finished the requested task successfully.'),
+      createEl('button', { 'aria-expanded': 'false' }, 'keyboard_arrow_down'),
+    ]);
+    const refusalP = createEl('p', {}, '抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。');
+    const toolbar = createEl('div', { role: 'toolbar' }, '', [
+      createEl('button', { 'aria-label': 'Good response' }, 'thumb_up'),
+    ]);
+    const resp = createEl('section', { 'data-test-id': 'model-response' }, '', [thoughtHead, refusalP, toolbar]);
+    const body = createEl('body', {}, '', [uq, resp, composer]);
+    const page = makeIsolatedPage(body);
+
+    const decision = await adapter.inspectCompletionReadiness(page, { idleVerifyWaitMs: 200 });
+    assert.equal(page._evalErrors.length, 0);
+    assert.equal(decision.outcome, APPROVAL_OUTCOMES.POLICY_REFUSAL);
+    assert.equal(decision.reason, 'page_idle_policy_refusal');
+    assert.equal(decision.finishedWithoutComplete, false, '安全拒答必须优先于 26 字 + toolbar 的 finished_without_complete');
+  }
+
+  // 场景 3：真机样本 task_797abc34（前置任务标题摘要头「编排西海角 S6_17 微区块景观数据」+ 平台临时报错）
+  {
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const uq = createEl('section', { 'data-test-id': 'user-query' }, '编排任务');
+    const titleThoughtHead = createEl('div', {}, '', [
+      createEl('span', {}, '编排西海角 S6_17 微区块景观数据'),
+      createEl('button', { 'aria-expanded': 'false' }, 'keyboard_arrow_down'),
+    ]);
+    const errP = createEl('p', {}, 'Gemini 目前无法回答。请稍后重试。');
+    const resp = createEl('section', { 'data-test-id': 'model-response' }, '', [titleThoughtHead, errP]);
+    const body = createEl('body', {}, '', [uq, resp, composer]);
+    const page = makeIsolatedPage(body);
+
+    const decision = await adapter.inspectCompletionReadiness(page, { idleVerifyWaitMs: 200 });
+    assert.equal(page._evalErrors.length, 0);
+    assert.equal(decision.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR);
+  }
+
+  // 场景 4：真机样本 S6_05（第 1 轮曾报临时错，第 2 轮已恢复并写完 Canvas cloud_done + 代码停笔 -> 绝不被第 1 轮报错污染）
+  {
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const uq1 = createEl('section', { 'data-test-id': 'user-query' }, '首轮派发');
+    const resp1 = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('p', {}, 'Gemini 目前无法回答。请稍后重试。'),
+    ]);
+    const uq2 = createEl('section', { 'data-test-id': 'user-query' }, '续聊恢复');
+    const resp2 = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('div', {}, '', [
+        createEl('span', {}, '编写并验证了 S6_05 静态地形造景数据。'),
+        createEl('button', { 'aria-expanded': 'false' }, 'keyboard_arrow_down'),
+      ]),
+      createEl('div', { role: 'status' }, 'cloud_done'),
+      createEl('pre', {}, 'export default { sectorId: "S6_05", entries: [] };'),
+      createEl('p', {}, '已完成 S6_05 纯静态造景数据与验收报告并实测全部硬指标达标，请确认交卷。'),
+      createEl('div', { role: 'toolbar' }, '', [createEl('button', { 'aria-label': '复制' }, 'content_copy')]),
+    ]);
+    const body = createEl('body', {}, '', [uq1, resp1, uq2, resp2, composer]);
+    const page = makeIsolatedPage(body);
+
+    const snap = await adapter._probeCompletionSnapshotOnce(page);
+    assert.equal(page._evalErrors.length, 0);
+    assert.equal(snap.lastResponseHasCodeOrCanvas, true);
+    const decision = await adapter.inspectCompletionReadiness(page, { idleVerifyWaitMs: 200 });
+    assert.equal(decision.outcome, APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE);
+  }
+
+  // 场景 5：审查 A/B P0+P1+P2 全套 DOM 必红回归（单层/双层 wrapper、按钮同层 div 短错、展开态思考面板、深层嵌套中文头、唯一业务卡、侧边栏 status、Apache Spark 与 StyleX spark 图标）
+  {
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const uq = createEl('section', { 'data-test-id': 'user-query' }, '问题');
+
+    // 5A：单层 & 双层 wrapper 包裹 [thoughtDiv, proseDiv] 绝不误吞正文（含裸 <div> 含 reason/思考 正文）
+    const innerWrapper = createEl('div', {}, '', [
+      createEl('div', {}, '', [createEl('button', { 'aria-expanded': 'false' }, 'Show thinking keyboard_arrow_down')]),
+      createEl('div', {}, '', [createEl('p', {}, '在排查日志时发现系统曾返回 Gemini 目前无法回答。请稍后重试。并已完成根因定位与测试验证。')]),
+    ]);
+    const outerWrapper = createEl('div', {}, '', [innerWrapper]);
+    const resp5A = createEl('section', { 'data-test-id': 'model-response' }, '', [outerWrapper]);
+    const page5A = makeIsolatedPage(createEl('body', {}, '', [uq, resp5A, composer]));
+    const snap5A = await adapter._probeCompletionSnapshotOnce(page5A);
+    assert.equal(page5A._evalErrors.length, 0);
+    assert.ok(snap5A.lastResponseText.includes('在排查日志时发现'), '双层 wrapper 内的合法正文绝不可被误吞');
+    const dec5A = await adapter.inspectCompletionReadiness(page5A, { idleVerifyWaitMs: 200 });
+    assert.notEqual(dec5A.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR, '讨论报错文案的长正文绝不可误判平台报错');
+
+    // 5B：审查 B P0-1 反例 2（按钮与纯 <div> 报错直属 model-response 同层）
+    const resp5B = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('button', { 'aria-expanded': 'false' }, '思考完毕 keyboard_arrow_down'),
+      createEl('div', {}, 'Gemini 目前无法回答。请稍后重试。'),
+    ]);
+    const dec5B = await adapter.inspectCompletionReadiness(
+      makeIsolatedPage(createEl('body', {}, '', [uq, resp5B, composer])),
+      { idleVerifyWaitMs: 200 },
+    );
+    assert.equal(dec5B.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR);
+
+    // 5C：审查 B P0-2（展开态思考面板 aria-expanded="true" 含 <p> 长思考 + 末轮安全拒答 -> 绝不错判成 finished_without_complete）
+    const expandedThought = createEl('div', {}, '', [
+      createEl('button', { 'aria-expanded': 'true' }, '隐藏思考过程 keyboard_arrow_up'),
+      createEl('div', {}, '', [
+        createEl('p', {}, '首先检查这个请求是否涉及敏感边界，我需要按照安全规范评估风险并决定拒绝该请求，这里有一段超过八十字的内部思考推理过程用来模拟真实展开态思考内容。'),
+      ]),
+    ]);
+    const resp5C = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      expandedThought,
+      createEl('p', {}, '抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。'),
+      createEl('div', { role: 'toolbar' }, '', [createEl('button', { 'aria-label': '复制' }, 'content_copy')]),
+    ]);
+    const dec5C = await adapter.inspectCompletionReadiness(
+      makeIsolatedPage(createEl('body', {}, '', [uq, resp5C, composer])),
+      { idleVerifyWaitMs: 200 },
+    );
+    assert.equal(dec5C.outcome, APPROVAL_OUTCOMES.POLICY_REFUSAL, '展开态思考面板必须被完整剥离并命中 policy_refusal');
+
+    // 5D：审查 B P1-4 #1（4 层嵌套中文标题思考头 + 外部独立 body div 报错）
+    const deepHead = createEl('div', {}, '', [
+      createEl('div', {}, '', [
+        createEl('div', {}, '', [
+          createEl('span', {}, '编排西海角 S6_17 微区块景观数据'),
+          createEl('button', { 'aria-expanded': 'false' }, 'keyboard_arrow_down'),
+        ]),
+      ]),
+    ]);
+    const resp5D = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      deepHead,
+      createEl('div', {}, '', [createEl('p', {}, 'Gemini 目前无法回答。请稍后重试。')]),
+      createEl('div', { role: 'toolbar' }, '', [createEl('button', { 'aria-label': '复制' }, 'content_copy')]),
+    ]);
+    const dec5D = await adapter.inspectCompletionReadiness(
+      makeIsolatedPage(createEl('body', {}, '', [uq, resp5D, composer])),
+      { idleVerifyWaitMs: 200 },
+    );
+    assert.equal(dec5D.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR, '深层嵌套中文思考头必须剥离并命中平台报错');
+
+    // 5E：审查 B P1-4 #3（唯一可折叠正常卡片含 reason 不被误吞）& P2-2（Apache Spark 不被删、StyleX 独立 spark 图标不粘连英文报错）
+    const uniqueCard = createEl('div', { class: 'card' }, '', [
+      createEl('span', {}, 'Reason for migration & Apache Spark summary (ready for review)'),
+      createEl('button', { 'aria-expanded': 'false' }, 'keyboard_arrow_down'),
+    ]);
+    const snap5E = await adapter._probeCompletionSnapshotOnce(
+      makeIsolatedPage(createEl('body', {}, '', [uq, createEl('section', { 'data-test-id': 'model-response' }, '', [uniqueCard]), composer])),
+    );
+    assert.ok(snap5E.lastResponseText.includes('Apache Spark'), '唯一可折叠卡片与 Apache Spark 绝不可被误吞或误删');
+
+    const stylexSparkResp = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('span', { class: 'x12345' }, 'spark'),
+      createEl('span', {}, 'Something went wrong. Please try again later.'),
+      createEl('div', { role: 'toolbar' }, '', [createEl('button', { 'aria-label': 'Copy' }, 'content_copy')]),
+    ]);
+    const dec5E2 = await adapter.inspectCompletionReadiness(
+      makeIsolatedPage(createEl('body', {}, '', [uq, stylexSparkResp, composer])),
+      { idleVerifyWaitMs: 200 },
+    );
+    assert.equal(dec5E2.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR, 'StyleX 独立 spark 图标不可粘连英文报错');
+
+    // 5F：审查 B P1-3（Turn 1 有 Canvas + Turn 2 临时报错；<model-thoughts> 内含 <code> + 末轮拒答）
+    const turn1CanvasResp = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('div', { 'data-test-id': 'canvas-card' }, 'previous turn canvas content'),
+    ]);
+    const turn2ErrResp = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('p', {}, 'Gemini 目前无法回答。请稍后重试。'),
+    ]);
+    const dec5F1 = await adapter.inspectCompletionReadiness(
+      makeIsolatedPage(createEl('body', {}, '', [uq, turn1CanvasResp, createEl('section', { 'data-test-id': 'user-query' }, '续聊'), turn2ErrResp, composer])),
+      { idleVerifyWaitMs: 200 },
+    );
+    assert.equal(dec5F1.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR, '历史轮 Canvas 绝不可掩盖末轮平台报错');
+
+    const thoughtWithCodeResp = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('model-thoughts', {}, '', [createEl('code', {}, 'claim_task')]),
+      createEl('p', {}, '抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。'),
+      createEl('div', { role: 'toolbar' }, '', [createEl('button', { 'aria-label': '复制' }, 'content_copy')]),
+    ]);
+    const dec5F2 = await adapter.inspectCompletionReadiness(
+      makeIsolatedPage(createEl('body', {}, '', [uq, thoughtWithCodeResp, composer])),
+      { idleVerifyWaitMs: 200 },
+    );
+    assert.equal(dec5F2.outcome, APPROVAL_OUTCOMES.POLICY_REFUSAL, '<model-thoughts> 内 <code> 绝不可污染末轮拒答');
+
+    // 5G：审查 A P2-1（主会话 role="status" 正在深入思考拦截 vs 侧边栏 bard-sidenav 内 role="status" 不误阻断主会话）
+    const activeStatus = createEl('div', { role: 'status' }, '正在深入思考…');
+    const dec5G1 = await adapter.inspectCompletionReadiness(
+      makeIsolatedPage(createEl('body', {}, '', [uq, turn2ErrResp, activeStatus, composer])),
+      { idleVerifyWaitMs: 200 },
+    );
+    assert.equal(dec5G1.outcome, APPROVAL_OUTCOMES.CLEAR, '主会话可见「正在深入思考…」必须拦成 clear');
+
+    const sidenavStatus = createEl('bard-sidenav', {}, '', [createEl('div', { role: 'status' }, '正在运行')]);
+    const dec5G2 = await adapter.inspectCompletionReadiness(
+      makeIsolatedPage(createEl('body', {}, '', [sidenavStatus, uq, turn2ErrResp, composer])),
+      { idleVerifyWaitMs: 200 },
+    );
+    assert.equal(dec5G2.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR, '侧边栏其他并发任务 status 绝不可阻断主会话');
+  }
+
+  // 场景 6：_probePlatformTaskLimitOnce 隔离 vm 真 evaluate 直跑（根修 L4638 漏解构 promoPosSrc/promoExclSrc + 验证 remove() 清理）
+  {
+    const promoAlert = createEl('div', { role: 'alert' }, '限时畅享更高用量限额');
+    const limitResp = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('p', {}, '您当前正在运行的任务过多。请等待部分任务完成后再启动新任务。（上限：15 个）'),
+      createEl('div', { role: 'toolbar' }, 'thumb_up content_copy'),
+    ]);
+    const body = createEl('body', {}, '', [promoAlert, limitResp]);
+    const page = makeIsolatedPage(body, { title: '超出任务数量上限 - Google Gemini' });
+
+    const limitRes = await adapter._probePlatformTaskLimitOnce(page);
+    assert.equal(page._evalErrors.length, 0, '_probePlatformTaskLimitOnce 严禁因漏解构 promoPosSrc/promoExclSrc 抛 ReferenceError');
+    assert.equal(limitRes.detected, true, '官方 15 并发上限拒单必须真实检出');
+  }
+});
+
+test('V2.2.9 4重误判护栏与优先级矩阵：classifyLastResponseErrorOrRefusal 与 classifyIdleWithoutComplete 全正反例', () => {
+  // 正例：中/繁/英安全指南拒答（含弯引号 ’、逗号、your request、分句句号、这项、内容政策）与平台临时报错
+  for (const sample of [
+    '抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。',
+    '抱歉，我似乎無法處理這個請求，因為它可能違反我的指南。',
+    '抱歉，我似乎无法处理这个请求。因为它可能违反我的指南。',
+    '抱歉，我无法处理这项请求，因为它可能违反我的指南。',
+    '抱歉，我无法协助处理此请求，因为它违反了我们的内容政策。',
+    "Sorry, it looks like I can't handle this request because it may violate my guidelines.",
+    "Sorry, it looks like I can’t handle this request, as it may violate my guidelines.",
+    "I'm sorry, I can't handle this request, because it may violate my guidelines.",
+    "I’m sorry, I can’t fulfill your request because it violates my safety guidelines.",
+  ]) {
+    const r = classifyLastResponseErrorOrRefusal(sample);
+    assert.equal(r?.outcome, APPROVAL_OUTCOMES.POLICY_REFUSAL, `应命中 policy_refusal: ${sample}`);
+  }
+  for (const sample of [
+    'Gemini 目前无法回答。请稍后重试。',
+    'Gemini 目前無法回答。請稍後重試。',
+    'Gemini 目前无法处理您的请求。请稍后重试。',
+    '出了点问题。请稍后重试。',
+    '出错了，请重试。',
+    'Something went wrong. Please try again later.',
+    'Something went wrong. Try again.',
+    "Gemini can't answer right now. Please try again later.",
+    "Gemini can’t answer right now. Please try again later.",
+  ]) {
+    const r = classifyLastResponseErrorOrRefusal(sample);
+    assert.equal(r?.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR, `应命中 platform_transient_error: ${sample}`);
+  }
+
+  // 反例：讨论报错文案、无安全政策词的通用中/英自谦拒答、无主语合规句、过长正文、含代码块一律不误判
+  for (const bad of [
+    '我们在日志中看到 Gemini 目前无法回答。请稍后重试。',
+    '关于「抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。」的复现分析如下：',
+    '抱歉，我无法回答这个问题。',
+    "I'm sorry, I can't assist with that.",
+    "I'm sorry, I can't help with that.",
+    'Violates our policy.',
+    '无法回答',
+    'Something went wrong in test_case_3 when parsing input.',
+    '```js\nconsole.log("Something went wrong.");\n```',
+  ]) {
+    assert.equal(classifyLastResponseErrorOrRefusal(bad), null, `反例绝不可误判: ${bad}`);
+  }
+  // 截断保护：rawLength > 160 时哪怕前缀恰好是短句也不判短报错
+  assert.equal(
+    classifyLastResponseErrorOrRefusal('Gemini 目前无法回答。请稍后重试。', { rawLength: 500 }),
+    null,
+    '长文截断前缀绝不可误判平台短报错',
+  );
+
+  const baseSnap = (overrides = {}) => ({
+    isGenerating: false,
+    hasActiveApproval: false,
+    hasComposer: true,
+    hasErrorBanner: false,
+    hasPendingActivityIndicator: false,
+    hasCanvas: false,
+    canvasTextLen: 0,
+    planPillDone: false,
+    hasResponseToolbar: true,
+    userQueryCount: 1,
+    modelResponseCount: 1,
+    lastResponseTextLen: 18,
+    lastResponseText: 'Gemini 目前无法回答。请稍后重试。',
+    lastResponseHasCodeOrCanvas: false,
+    lastResponseHasToolCard: false,
+    ...overrides,
+  });
+
+  // 护栏 1：活跃确认卡绝对优先（退回 clear 交外层审批流程，绝不越权报短错）
+  assert.equal(
+    classifyIdleWithoutComplete({ firstSnap: baseSnap({ hasActiveApproval: true }), secondSnap: baseSnap() }).outcome,
+    APPROVAL_OUTCOMES.CLEAR,
+  );
+  // 护栏 2：正在生成或加载态退回 clear
+  assert.equal(
+    classifyIdleWithoutComplete({ firstSnap: baseSnap(), secondSnap: baseSnap({ isGenerating: true }) }).outcome,
+    APPROVAL_OUTCOMES.CLEAR,
+  );
+  // 护栏 3：续聊未出新回复（respCount < userQueryCount）绝不误看上轮报错
+  assert.equal(
+    classifyIdleWithoutComplete({
+      firstSnap: baseSnap({ userQueryCount: 2, modelResponseCount: 1 }),
+      secondSnap: baseSnap({ userQueryCount: 2, modelResponseCount: 1 }),
+    }).outcome,
+    APPROVAL_OUTCOMES.CLEAR,
+  );
+  // 护栏 4：含代码/Canvas/工具卡片时绝不判短报错或拒答，且哪怕 26 字拒答 + toolbar 也严禁反转落入 finished_without_complete（审查 A P1-1）
+  assert.equal(
+    classifyIdleWithoutComplete({
+      firstSnap: baseSnap({ lastResponseHasCodeOrCanvas: true }),
+      secondSnap: baseSnap({ lastResponseHasCodeOrCanvas: true }),
+    }).outcome,
+    APPROVAL_OUTCOMES.CLEAR,
+  );
+  assert.equal(
+    classifyIdleWithoutComplete({
+      firstSnap: baseSnap({
+        lastResponseHasToolCard: true,
+        lastResponseTextLen: 26,
+        lastResponseText: '抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。',
+      }),
+      secondSnap: baseSnap({
+        lastResponseHasToolCard: true,
+        lastResponseTextLen: 26,
+        lastResponseText: '抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。',
+      }),
+    }).outcome,
+    APPROVAL_OUTCOMES.CLEAR,
+    '带历史工具卡 + 26 字安全拒答绝不可状态机反转落入 finished_without_complete',
+  );
+  // 护栏 5：双拍文本不一致退回 clear
+  assert.equal(
+    classifyIdleWithoutComplete({
+      firstSnap: baseSnap({ lastResponseText: 'Gemini 目前无法回答。请稍后重试。' }),
+      secondSnap: baseSnap({ lastResponseText: '正在输出中请稍候……' }),
+    }).outcome,
+    APPROVAL_OUTCOMES.CLEAR,
+  );
+  // 页面同时带报错横幅时，末轮纯平台短报错仍应准确报 platform_transient_error（而普通长文仍被 hasErrorBanner 拦成 clear）
+  assert.equal(
+    classifyIdleWithoutComplete({
+      firstSnap: baseSnap({ hasErrorBanner: true }),
+      secondSnap: baseSnap({ hasErrorBanner: true }),
+    }).outcome,
+    APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR,
+  );
+  assert.equal(
+    classifyIdleWithoutComplete({
+      firstSnap: baseSnap({ hasErrorBanner: true, lastResponseTextLen: 120, lastResponseText: '这是一段正常很长的业务正文内容用于验证存在错误横幅时不被误判成正常停笔忘交卷。'.repeat(2) }),
+      secondSnap: baseSnap({ hasErrorBanner: true, lastResponseTextLen: 120, lastResponseText: '这是一段正常很长的业务正文内容用于验证存在错误横幅时不被误判成正常停笔忘交卷。'.repeat(2) }),
+    }).outcome,
+    APPROVAL_OUTCOMES.CLEAR,
+  );
+});
+
+test('V2.2.9 契约白名单与 RunnerEngine.handleApprovalProbe 端到端闭环（零正文入日志、不增 auto_approval_count）', async () => {
+  // 1. assertApprovalReportContract 严格校验 6 键与 approval_kind=null
+  for (const outcome of [APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR, APPROVAL_OUTCOMES.POLICY_REFUSAL]) {
+    assert.doesNotThrow(() =>
+      assertApprovalReportContract({
+        session_gen: 10,
+        task_id: 'task_v229_contract',
+        lease_generation: 1,
+        slot_id: 'gemini-3',
+        outcome,
+        approval_kind: null,
+      }),
+    );
+    assert.throws(
+      () =>
+        assertApprovalReportContract({
+          session_gen: 10,
+          task_id: 'task_v229_contract',
+          lease_generation: 1,
+          slot_id: 'gemini-3',
+          outcome,
+          approval_kind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+        }),
+      /approval_kind 必须为 null/,
+    );
+    assert.throws(
+      () =>
+        assertApprovalReportContract({
+          session_gen: 10,
+          task_id: 'task_v229_contract',
+          lease_generation: 1,
+          slot_id: 'gemini-3',
+          outcome,
+          approval_kind: null,
+          response_text: '绝不可出站的原文',
+        }),
+      /未授权字段/,
+    );
+  }
+
+  // 2. GeminiDriver.probeTaskApproval + RunnerEngine.handleApprovalProbe 端到端走通两类新 outcome
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-v229-probe-'));
+  try {
+    const ledger = new RunnerLedger({ ledgerPath: path.join(tmpDir, 'ledger.json') });
+    ledger.recordIntent({
+      taskId: 'task_v229_err',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      opId: 'op_err',
+      slotId: 'gemini-3',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+    });
+    ledger.setChatUrl('task_v229_err', 'https://gemini.google.com/app/test_v229_err');
+    ledger.recordIntent({
+      taskId: 'task_v229_refusal',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      opId: 'op_refusal',
+      slotId: 'gemini-3',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+    });
+    ledger.setChatUrl('task_v229_refusal', 'https://gemini.google.com/app/test_v229_refusal');
+
+    const eventLogger = new EventLogger({ filePath: path.join(tmpDir, 'events.jsonl') });
+    const reportedCalls = [];
+    const gateway = {
+      async reportApproval(payload) {
+        assertApprovalReportContract({
+          session_gen: payload.sessionGen,
+          task_id: payload.taskId,
+          lease_generation: payload.leaseGeneration,
+          slot_id: payload.slotId,
+          outcome: payload.outcome,
+          approval_kind: payload.approvalKind,
+        });
+        reportedCalls.push(payload);
+        return { ok: true, applied: true };
+      },
+    };
+    const chromePool = {
+      getSlot: () => ({ slot_id: 'gemini-3', state: SLOT_STATES.READY, keepWarm: false, manualLoginActive: false }),
+      isSlotAvailable: () => true,
+      getExistingSlotCdp: async () => ({ cdpPort: 19999, wsEndpoint: 'ws://127.0.0.1:19999/mock', reused: true }),
+      acquireReadonly: () => {},
+      releaseReadonly: () => {},
+    };
+
+    const makeMockAdapter = (responseText) => ({
+      async openPage() {
+        return { page: { closed: false }, browser: null };
+      },
+      async closePage() {
+        return true;
+      },
+      async inspectPage() {
+        return {
+          url: 'https://gemini.google.com/app/mock',
+          title: 'Gemini',
+          bodyText: '',
+          hasComposer: true,
+          completionReadiness: {
+            isGenerating: false,
+            hasActiveApproval: false,
+            hasComposer: true,
+            hasErrorBanner: false,
+            hasPendingActivityIndicator: false,
+            hasCanvas: false,
+            canvasTextLen: 0,
+            planPillDone: false,
+            hasResponseToolbar: true,
+            userQueryCount: 1,
+            modelResponseCount: 1,
+            lastResponseTextLen: responseText.length,
+            lastResponseText: responseText,
+            lastResponseHasCodeOrCanvas: false,
+            lastResponseHasToolCard: false,
+          },
+        };
+      },
+      async inspectApprovalCards() {
+        return [];
+      },
+    });
+
+    const driver = new GeminiDriver({
+      config: { autoApproveSandboxRunCommand: true, autoApproveSuperswarmMcpTool: true, autoApproveBlacklistMode: true },
+      chromePool,
+      pageAdapter: makeMockAdapter('Gemini 目前无法回答。请稍后重试。'),
+    });
+    const engine = new RunnerEngine({
+      config: {
+        runnerId: 'runner-v229-test',
+        autoApproveSandboxRunCommand: true,
+        autoApproveSuperswarmMcpTool: true,
+        autoApproveBlacklistMode: true,
+        maxAutoApprovalsPerTask: 16,
+        minAvailRamMb: 128,
+      },
+      gateway,
+      ledger,
+      chromePool,
+      driver,
+      eventLogger,
+    });
+    engine.sessionGen = 10;
+    engine.running = true;
+    engine.evaluateAdmission = () => ({ admitNewDispatch: true, reason: ADMIT_REASONS.OK });
+
+    const r1 = await engine.handleApprovalProbe(
+      { task_id: 'task_v229_err', lease_generation: 1, slot_id: 'gemini-3' },
+      { heartbeatSeq: 901 },
+    );
+    assert.equal(r1.probed, true);
+    assert.equal(r1.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR);
+    assert.equal(r1.approvalKind, null);
+    assert.equal(r1.autoApprovalCount, 0, '平台报错绝不可自增 auto_approval_count');
+
+    driver.pageAdapter = makeMockAdapter('抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。');
+    const r2 = await engine.handleApprovalProbe(
+      { task_id: 'task_v229_refusal', lease_generation: 1, slot_id: 'gemini-3' },
+      { heartbeatSeq: 902 },
+    );
+    assert.equal(r2.probed, true);
+    assert.equal(r2.outcome, APPROVAL_OUTCOMES.POLICY_REFUSAL);
+    assert.equal(r2.approvalKind, null);
+    assert.equal(r2.autoApprovalCount, 0, '安全拒答绝不可自增 auto_approval_count');
+
+    assert.equal(reportedCalls.length, 2);
+    assert.equal(reportedCalls[0].approvalRef, 'probe:901');
+    assert.equal(reportedCalls[1].approvalRef, 'probe:902');
+
+    // 强隐私断言：events.jsonl 必须标 warn 且严禁含任何页面回复原文
+    const rawLog = fs.readFileSync(path.join(tmpDir, 'events.jsonl'), 'utf8');
+    assert.ok(!rawLog.includes('目前无法回答'), '日志严禁泄露平台报错回复原文');
+    assert.ok(!rawLog.includes('违反我的指南'), '日志严禁泄露安全拒答回复原文');
+    const parsedEvents = rawLog.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(parsedEvents.length, 2);
+    assert.equal(parsedEvents[0].severity, 'warn');
+    assert.equal(parsedEvents[0].details.outcome, APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR);
+    assert.equal(parsedEvents[1].severity, 'warn');
+    assert.equal(parsedEvents[1].details.outcome, APPROVAL_OUTCOMES.POLICY_REFUSAL);
+
+    // 纵深脱敏：若任意错误或提示文本意外携带一次性 claim_token_hint，EventLogger 必须剥离口令值且保留说明字段名
+    const fakeHexHintA = ['01234567', '89abcdef', '01234567', '89abcdef'].join('');
+    const fakeHexHintB = ['deadbeef', 'cafebabe', '12345678', '90abcdef'].join('');
+    assert.equal(
+      sanitizeStringValue(`传入 task_id=task_1 和 claim_token_hint=${fakeHexHintA}。`),
+      '传入 task_id=task_1 和 claim_token_hint=[REDACTED]。',
+    );
+    assert.equal(
+      sanitizeStringValue('{"claim_token_hint":"AbCdEf0123456789_xyZ-9876543210"}'),
+      '{"claim_token_hint":"[REDACTED]"}',
+    );
+    assert.equal(
+      sanitizeStringValue('claim_token_hint=hint'),
+      'claim_token_hint=hint',
+    );
+    const sanitizedNested = sanitizeEventPayload({
+      error: `failed with claim_token_hint=${fakeHexHintB}.`,
+    });
+    assert.equal(sanitizedNested.error, 'failed with claim_token_hint=[REDACTED].');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
