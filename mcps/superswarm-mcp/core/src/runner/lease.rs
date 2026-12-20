@@ -27,6 +27,8 @@ struct Gate {
     op_id: Option<String>,
     expires_at: u64,
     send_permitted_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_received_at: Option<u64>,
     stage: String,
 }
 
@@ -38,20 +40,22 @@ impl Gate {
             op_id,
             expires_at,
             send_permitted_at: None,
+            recovery_received_at: None,
             stage: "reserved".to_owned(),
         }
     }
 
     fn settled(&self) -> bool {
-        matches!(
-            self.stage.as_str(),
-            "prompt_sent_unconfirmed"
-                | "busy_pending"
-                | "heartbeat_pending"
-                | "dispatch_failed"
-                | "reconcile_confirmed_failed"
-                | "slot_paused"
-        )
+        self.recovery_received_at.is_some()
+            || matches!(
+                self.stage.as_str(),
+                "prompt_sent_unconfirmed"
+                    | "busy_pending"
+                    | "heartbeat_pending"
+                    | "dispatch_failed"
+                    | "reconcile_confirmed_failed"
+                    | "slot_paused"
+            )
     }
 
     fn bind(&mut self, requested: &str) -> bool {
@@ -554,7 +558,7 @@ fn assign(
         lease: task_lease(&task)?,
         message_seq: sequence,
     };
-    let response = lease_payload(&task, &receipt, &operation, policy, runner)?;
+    let response = lease_payload(tx, &task, &receipt, &operation, policy, runner, at)?;
     Ok((receipt, response))
 }
 
@@ -611,16 +615,18 @@ fn replay(
         return Ok(None);
     }
     Ok(Some(lease_payload(
-        &task, receipt, &operation, policy, runner,
+        tx, &task, receipt, &operation, policy, runner, at,
     )?))
 }
 
 fn lease_payload(
+    tx: &Tx<'_>,
     task: &Value,
     receipt: &Receipt,
     operation: &Gate,
     policy: &Policy,
     runner: &Runner,
+    at: u64,
 ) -> Result<Value> {
     let model = if operation.route == "new_chat" {
         json!(delivery_model(task, runner).ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?)
@@ -655,11 +661,17 @@ fn lease_payload(
             steer["message_seq"] == receipt.message_seq,
             "STALE_GENERATION"
         );
-        (
-            text(steer, "prompt")?.to_owned(),
-            None,
-            &steer["fallback_attachments"],
-        )
+        let mut prompt = text(steer, "prompt")?.to_owned();
+        if operation.route == "follow_up" && steer["delivery_mode"] == "auto" {
+            tx.recovery.append_hint(
+                task,
+                receipt.message_seq,
+                text(steer, "op_id")?,
+                at,
+                &mut prompt,
+            )?;
+        }
+        (prompt, None, &steer["fallback_attachments"])
     };
     let mut result = json!({
         "task_id": receipt.lease.task_id,
@@ -936,6 +948,9 @@ pub(super) fn begin(
     if sequence > 0 && task["last_auto_nudge_seq"] == sequence {
         if !nudge_retry::is_current(&task, sequence)
             || !nudge_retry::allows_send(&task, sequence, runner.session_gen)
+            || !tx
+                .recovery
+                .permits_dispatch(&task, sequence, &request.attempt.op_id, at)
             || tx.file_busy(&task)
         {
             return Ok(deny("stale_generation"));
@@ -948,9 +963,7 @@ pub(super) fn begin(
         task["internal_phase"] = json!("send_permitted_unclaimed");
         task["send_permitted_at"] = json!(at);
         crate::lifecycle::record_observed(&mut task, &request.observed_runtime);
-    } else if task["last_auto_nudge_seq"] == sequence
-        && task["runner_approval"]["outcome"] == "finished_without_complete"
-    {
+    } else if task["last_auto_nudge_seq"] == sequence && super::approval::nudge_outcome(&task) {
         task["runner_approval"]["nudge_status"] = json!("awaiting_result");
     }
     save(tx, &mut task)?;
@@ -981,7 +994,7 @@ fn route_automatic_steers(task: &mut Value, model_heartbeat: bool) -> Result<()>
             || !model_heartbeat && task["last_auto_nudge_seq"] == sequence
         {
             steer["delivery_route"] = json!("nudge_withdrawn");
-            if task["runner_approval"]["outcome"] == "finished_without_complete" {
+            if super::approval::nudge_outcome(task) {
                 task["runner_approval"]["nudge_status"] = json!("not_sent");
             }
         } else {
@@ -1006,7 +1019,7 @@ fn redirect_unpermitted(task: &mut Value, sequence: u64, op_id: &str) -> Result<
             nudge_retry::withdraw(task, sequence, Some(op_id)),
             "STALE_GENERATION"
         );
-        if task["runner_approval"]["outcome"] == "finished_without_complete" {
+        if super::approval::nudge_outcome(task) {
             task["runner_approval"]["nudge_status"] = json!("not_sent");
         }
         return Ok(());
@@ -1101,6 +1114,9 @@ pub(super) fn progress(
         "STALE_GENERATION"
     );
     let initial_sequence_failure = sequence == 0 && stage == "dispatch_failed";
+    if operation.recovery_received_at.is_some() {
+        return Ok(json!({"ok":true}));
+    }
     let permitted = operation.send_permitted_at.is_some();
     let permit_evidence =
         permitted || (initial_sequence_failure && !task["send_permitted_at"].is_null());
@@ -1570,6 +1586,7 @@ fn reconcile_entry(
     let unknown = phase(&task) == "unknown_needs_reconcile";
     let claimed = phase(&task) == "claimed_by_model"
         && (sequence == 0
+            || operation.recovery_received_at.is_some()
             || matches!(
                 operation.stage.as_str(),
                 "busy_pending" | "heartbeat_pending"

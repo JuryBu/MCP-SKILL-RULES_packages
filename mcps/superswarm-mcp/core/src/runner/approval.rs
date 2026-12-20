@@ -39,6 +39,8 @@ enum Outcome {
     WaitingApproval,
     AutoApproved,
     FinishedWithoutComplete,
+    PlatformTransientError,
+    PolicyRefusal,
 }
 
 #[derive(Deserialize)]
@@ -57,7 +59,10 @@ impl Report {
         check_id(&self.task_id)?;
         check_id(&self.slot_id)?;
         let valid = match self.outcome {
-            Outcome::Clear | Outcome::FinishedWithoutComplete => self.approval_kind.is_null(),
+            Outcome::Clear
+            | Outcome::FinishedWithoutComplete
+            | Outcome::PlatformTransientError
+            | Outcome::PolicyRefusal => self.approval_kind.is_null(),
             Outcome::WaitingApproval if self.approval_kind == "other_confirmation" => true,
             Outcome::AutoApproved | Outcome::WaitingApproval => matches!(
                 self.approval_kind.as_str(),
@@ -136,6 +141,13 @@ fn ignored() -> Value {
     json!({"ok":true,"applied":false})
 }
 
+pub(super) fn nudge_outcome(task: &Value) -> bool {
+    matches!(
+        task["runner_approval"]["outcome"].as_str(),
+        Some("finished_without_complete" | "platform_transient_error")
+    )
+}
+
 pub(super) fn nudge(tx: &Tx<'_>, task: &mut Value, at: u64, retry: bool) -> Result<&'static str> {
     let count = task["auto_nudge_count"].as_u64().unwrap_or_default();
     if count >= NUDGE_LIMIT {
@@ -151,15 +163,77 @@ pub(super) fn nudge(tx: &Tx<'_>, task: &mut Value, at: u64, retry: bool) -> Resu
     if lease::next_steer(task)?.is_some() || lease::check_follow_up(tx, task, at).is_err() {
         return Ok("deferred");
     }
-    let Some((sequence, _)) =
-        crate::local::tasks::append_steer(task, NUDGE, Vec::new(), "follow_up", "auto")?
+    let prompt = if task["runner_approval"]["outcome"] == "platform_transient_error" {
+        "网页刚才出现临时错误。请在本对话继续原任务，检查已有进度与补充消息，保留已有文件和 Canvas 成果。完成后调用 complete_task 交卷，不要重复提交。"
+    } else {
+        NUDGE
+    };
+    let Some((sequence, operation)) =
+        crate::local::tasks::append_steer(task, prompt, Vec::new(), "follow_up", "auto")?
     else {
         return Ok("manual_review");
     };
     task["auto_nudge_count"] = json!(count + 1);
     task["last_auto_nudge_at"] = json!(at);
     task["last_auto_nudge_seq"] = json!(sequence);
+    tx.recovery.issue(task, sequence, &operation, at)?;
     Ok("queued")
+}
+
+fn unresolved_input(task: &Value) -> bool {
+    let acknowledged = task["acknowledged_steer_seq"].as_u64().unwrap_or_default();
+    let through = if !task["recovery_steers_through"].is_u64()
+        && task["lease_generation"].is_u64()
+        && task["steer_lease_generation"] == task["lease_generation"]
+    {
+        task["delivered_steer_seq"].as_u64().unwrap_or(acknowledged)
+    } else {
+        acknowledged
+    };
+    let Some(steers) = task["steers"].as_array() else {
+        return false;
+    };
+    if steers.iter().any(|steer| {
+        steer["delivery_route"] == "pending_steers"
+            && steer
+                .get("heartbeat_seq")
+                .unwrap_or(&steer["message_seq"])
+                .as_u64()
+                .is_some_and(|seq| seq > through)
+    }) {
+        return true;
+    }
+    let Some(latest) = steers
+        .iter()
+        .rev()
+        .find(|entry| entry["delivery_route"] != "nudge_withdrawn")
+    else {
+        return false;
+    };
+    if latest["delivery_route"] != "follow_up" {
+        return false;
+    }
+    let Some(sequence) = latest["message_seq"].as_u64() else {
+        return true;
+    };
+    let gate = &task["runner_gates"][sequence.to_string().as_str()];
+    gate["op_id"] != latest["op_id"]
+        || !gate["send_permitted_at"].is_u64()
+        || (gate["stage"] != "prompt_sent_unconfirmed" && !gate["recovery_received_at"].is_u64())
+}
+
+fn refusal_confirmed(task: &Value, session: u64, sequence: u64) -> bool {
+    let previous = &task["runner_approval"];
+    previous["outcome"] == "policy_refusal"
+        && previous["input_unconfirmed"] != true
+        && task["policy_refusal_count"] == 1
+        && previous["session_gen"] == session
+        && previous["heartbeat_seq"]
+            .as_u64()
+            .is_some_and(|last| last < sequence)
+        && previous["message_seq"] == task["message_seq"]
+        && previous["lease_generation"] == task["lease_generation"]
+        && previous["activity_at"].as_u64() == crate::lifecycle::last_activity_at(task)
 }
 
 pub(super) fn report(
@@ -202,12 +276,19 @@ pub(super) fn report(
         return Ok(ignored());
     };
     let follow_up = lease::inspecting_follow_up(&task, runner.session_gen, at)?;
-    let finished = request.outcome == Outcome::FinishedWithoutComplete;
-    if finished
+    let stopped = matches!(
+        request.outcome,
+        Outcome::FinishedWithoutComplete | Outcome::PlatformTransientError | Outcome::PolicyRefusal
+    );
+    if stopped
         && (follow_up.is_some()
             || reference.is_none()
             || task["provider"] != "gemini_web"
+            || crate::sampling::is_sample(&task)
             || slot.page_busy()
+            || !crate::lifecycle::last_activity_at(&task)
+                .zip(task["approval_probe_pending"]["at"].as_u64())
+                .is_some_and(|(activity, issued)| activity < issued)
             || !slot.find(&target).is_some_and(|hold| hold.has_chat_url))
     {
         return Ok(ignored());
@@ -231,6 +312,13 @@ pub(super) fn report(
         return Ok(ignored());
     }
     ensure!(!tx.file_busy(&task), "TASK_IO_BUSY");
+    let probe_seq = task["approval_probe_pending"]["heartbeat_seq"]
+        .as_u64()
+        .unwrap_or_default();
+    let unconfirmed = request.outcome == Outcome::PolicyRefusal && unresolved_input(&task);
+    let confirmed = request.outcome == Outcome::PolicyRefusal
+        && !unconfirmed
+        && refusal_confirmed(&task, request.session_gen, probe_seq);
     task["approval_probe_pending"] = Value::Null;
     task["last_approval_probe_at"] = json!(at);
     if follow_up.is_none() && !task["manual_follow_up"].is_null() {
@@ -240,9 +328,26 @@ pub(super) fn report(
         "lease_generation": request.lease_generation, "at": at,
         "outcome": request.outcome, "approval_kind": request.approval_kind
     });
-    if request.outcome == Outcome::AutoApproved {
+    if request.outcome != Outcome::PolicyRefusal && !task["policy_refusal_count"].is_null() {
+        task["policy_refusal_count"] = json!(0);
+    }
+    if request.outcome == Outcome::PolicyRefusal {
+        task["policy_refusal_count"] = json!(if confirmed { 2 } else { 1 });
+        task["runner_approval"]["session_gen"] = json!(request.session_gen);
+        task["runner_approval"]["input_unconfirmed"] = json!(unconfirmed);
+        task["runner_approval"]["heartbeat_seq"] = json!(probe_seq);
+        task["runner_approval"]["message_seq"] = task["message_seq"].clone();
+        task["runner_approval"]["activity_at"] = json!(crate::lifecycle::last_activity_at(&task));
+        crate::lifecycle::web_recovery::revoke(&mut task);
+        if confirmed {
+            task["internal_phase"] = json!("failed");
+            task["status"] = json!("failed");
+            task["completed_at"] = json!(at);
+            task["error"] = json!({"code":"TASK_FAILED","stage":"approval_probe","reason_code":"POLICY_REFUSAL"});
+        }
+    } else if request.outcome == Outcome::AutoApproved {
         record_auto(&mut task, request.lease_generation, at, expires);
-    } else if finished {
+    } else if stopped {
         let status = nudge(tx, &mut task, at, false)?;
         task["runner_approval"]["nudge_status"] = json!(status);
         if status == "queued" {

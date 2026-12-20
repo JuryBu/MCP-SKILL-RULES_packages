@@ -206,6 +206,11 @@ impl<'reports> Batch<'reports> {
             let key = format!("task:{}", candidate.lease.task_id);
             let mut task = tx.require(&key)?;
             let first = task["last_approval_probe_at"].is_null();
+            if task["policy_refusal_count"] == 1
+                && task["last_approval_probe_at"] != task["runner_approval"]["at"]
+            {
+                task["policy_refusal_count"] = json!(0);
+            }
             task["last_approval_probe_at"] = json!(at);
             task["approval_probe_pending"] = json!({
                 "session_gen": session_gen,

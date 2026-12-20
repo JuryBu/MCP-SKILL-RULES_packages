@@ -147,9 +147,9 @@ fn project(tx: &Tx<'_>, task: &Value, at: u64) -> Result<Value> {
     let expires_at = task["lease_expires_at"].as_u64();
     let progress = collect::progress_preview(task, at);
     let failure = (internal_phase == Some("failed")).then(|| collect::task_error(task));
-    let release = failure
-        .as_ref()
-        .filter(|error| error["stage"] == lifecycle::StopReason::RELEASE_STAGE);
+    let release = failure.as_ref().filter(|error| {
+        error["stage"] == lifecycle::StopReason::RELEASE_STAGE || error["stage"] == "approval_probe"
+    });
     let release_summary = release.and_then(|error| error["message"].as_str());
     let summary = release_summary.or(progress);
     let artifact_count = task["manifest"].as_array().map_or(0, Vec::len);
@@ -168,6 +168,12 @@ fn project(tx: &Tx<'_>, task: &Value, at: u64) -> Result<Value> {
 }
 
 fn classified_error_input(task: &Value) -> Option<&str> {
+    if matches!(
+        lifecycle::StopReason::from_task(task),
+        Some(lifecycle::StopReason::PolicyRefusal)
+    ) {
+        return Some("TASK_FAILED");
+    }
     if task["error"]["code"] == 429 || task["error"] == "429" {
         return Some("RATE_LIMITED");
     }

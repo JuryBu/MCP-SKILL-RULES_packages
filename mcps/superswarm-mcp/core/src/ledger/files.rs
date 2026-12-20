@@ -421,6 +421,7 @@ impl App {
             }
             let mut staged = Tx {
                 scope: Scope::Staged(&self.database, &snapshot),
+                recovery: &self.recovery,
                 workspace_reads: None,
                 blocked: None,
                 staged: Some(Changes::default()),

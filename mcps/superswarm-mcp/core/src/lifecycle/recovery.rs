@@ -31,6 +31,7 @@ pub(crate) fn claim_deadline(app: &App, task: &Value) -> Option<u64> {
 pub(crate) enum StopReason {
     Unclaimed,
     Refused,
+    PolicyRefusal,
     Blocked,
     LeaseExpired,
     LeaseExpiredWithArtifacts,
@@ -58,6 +59,14 @@ impl StopReason {
         match phase(task) {
             "expired" if task["error"]["code"] == "DOT_UNCLAIMED" => Some(Self::Unclaimed),
             "expired" => Some(Self::expiry(task)),
+            "failed"
+                if task["provider"] == "gemini_web"
+                    && task["error"]["code"] == "TASK_FAILED"
+                    && task["error"]["stage"] == "approval_probe"
+                    && task["error"]["reason_code"] == "POLICY_REFUSAL" =>
+            {
+                Some(Self::PolicyRefusal)
+            }
             "failed" => Self::returned(&task["error"]),
             _ => None,
         }
@@ -149,6 +158,10 @@ impl StopReason {
             Self::Refused => (
                 "WORKER_REFUSED",
                 "执行方拒绝了任务，已退回。请查看进度说明和已提交文件。",
+            ),
+            Self::PolicyRefusal => (
+                "TASK_FAILED",
+                "两次巡检均确认网页拒答，自动催交已停止。请核对任务要求后再决定是否另派。",
             ),
             Self::Blocked => (
                 "WORKER_BLOCKED",

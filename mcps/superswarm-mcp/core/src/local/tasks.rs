@@ -724,7 +724,7 @@ fn record_manual_follow_up(task: &mut Value, sequence: u64) {
         return;
     }
     let observed = match report["outcome"].as_str() {
-        Some("finished_without_complete") => report["at"].as_u64(),
+        Some("finished_without_complete" | "platform_transient_error") => report["at"].as_u64(),
         Some("clear") if task["manual_follow_up"]["lease_generation"] == *generation => {
             task["manual_follow_up"]["observed_at"].as_u64()
         }

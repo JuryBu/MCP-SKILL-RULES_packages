@@ -12,6 +12,7 @@ mod recovery;
 mod runtime;
 #[cfg(test)]
 mod tests;
+pub(crate) mod web_recovery;
 pub(crate) const MAX_LEASE_SECONDS: u64 = 7200;
 const PLATFORM_TRANSIENT_COOLDOWN_MS: u64 = 240_000;
 pub(crate) use queued::record_cooldown as record_rate_limit;
@@ -254,14 +255,17 @@ fn lease_deadline(start: u64, task: &Value, args: &Value) -> u64 {
 }
 
 fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value> {
-    let recovering = task["provider"] == "dot"
+    let recovering = matches!(task["provider"].as_str(), Some("dot" | "gemini_web"))
         && phase(task) == "claimed_by_model"
         && !crate::sampling::is_sample(task);
+    let web_rotation = recovering && task["provider"] == "gemini_web";
     ensure!(
         task["available_at"].as_u64().unwrap_or(0) <= epoch,
         "NOT_READY"
     );
-    if task["provider"] == "gemini_web" {
+    if web_rotation {
+        app.recovery.consume(task, args, epoch)?;
+    } else if task["provider"] == "gemini_web" {
         ensure!(phase(task) == "send_permitted_unclaimed", "NOT_PERMITTED");
         ensure!(
             bool::from(
@@ -309,13 +313,15 @@ fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value>
     }
     task["internal_phase"] = json!("claimed_by_model");
     task["status"] = json!("running");
-    let mut deadline = lease_deadline(epoch, task, args);
-    if recovering && args["lease_seconds"].is_null() {
-        deadline = deadline.max(task["lease_expires_at"].as_u64().unwrap_or_default());
+    if !web_rotation {
+        let mut deadline = lease_deadline(epoch, task, args);
+        if recovering && args["lease_seconds"].is_null() {
+            deadline = deadline.max(task["lease_expires_at"].as_u64().unwrap_or_default());
+        }
+        task["lease_expires_at"] = json!(deadline);
+        io::grant(task, epoch, deadline);
+        task["reminders"] = json!(0);
     }
-    task["lease_expires_at"] = json!(deadline);
-    io::grant(task, epoch, deadline);
-    task["reminders"] = json!(0);
     let mut policy = json!({
         "access":task["workspace"]["access"].as_str().unwrap_or("none"),
         "applies_to":"workspace",
@@ -341,13 +347,13 @@ fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value>
         response["recovered"] = json!(true);
         response["artifact_count"] = json!(task["manifest"].as_array().map_or(0, Vec::len));
         response["recovery_note"] = json!(
-            "已换发本任务凭证，旧凭证失效。用 workspace_list 查看已提交文件，未完成的分块请用新 file_id 从头上传；用 heartbeat_task 核对未确认的补充消息。"
+            "已换发本任务凭证，旧凭证失效。用 workspace_list 查看已提交文件，未完成的分块请用新 file_id 从头上传；先用 heartbeat_task 核对补充消息，按 op_id 去重，处理后用 ack_steer_seq 确认连续序号。"
         );
     }
     Ok(response)
 }
 
-fn pending(task: &mut Value, args: &Value) -> Result<Vec<Value>> {
+fn pending(task: &mut Value, args: &Value, heartbeat: bool) -> Result<Vec<Value>> {
     let dot = task["provider"] == "dot";
     if !dot {
         runner::prefer_heartbeat(task)?;
@@ -369,6 +375,9 @@ fn pending(task: &mut Value, args: &Value) -> Result<Vec<Value>> {
         (ack..=delivered).contains(&after),
         "INVALID_ARGUMENT steers_after"
     );
+    let through = task["recovery_steers_through"].as_u64();
+    let replay = heartbeat && !dot && through.is_some_and(|limit| limit == 0 || ack < limit);
+    let after = if replay { ack } else { after };
     task["acknowledged_steer_seq"] = json!(ack);
     task["steer_lease_generation"] = task["lease_generation"].clone();
     let mut messages: Vec<_> = task["steers"]
@@ -393,7 +402,38 @@ fn pending(task: &mut Value, args: &Value) -> Result<Vec<Value>> {
         .collect();
     messages.sort_by_key(|message| message["message_seq"].as_u64());
     if let Some(last) = messages.last() {
-        task["delivered_steer_seq"] = last["message_seq"].clone();
+        task["delivered_steer_seq"] =
+            json!(delivered.max(last["message_seq"].as_u64().unwrap_or_default()));
+    }
+    if replay {
+        let mut operations = std::collections::HashSet::new();
+        for steer in task["steers"].as_array().into_iter().flatten() {
+            let Some(sequence) = steer["message_seq"].as_u64() else {
+                continue;
+            };
+            let gate = &task["runner_gates"][sequence.to_string().as_str()];
+            let acknowledged = steer["delivery_route"] == "pending_steers"
+                && steer["heartbeat_seq"].as_u64().unwrap_or(sequence) <= ack;
+            let on_page = gate["send_permitted_at"].is_u64() && gate["op_id"] == steer["op_id"];
+            if (acknowledged || on_page)
+                && let Some(id) = steer["op_id"].as_str()
+            {
+                operations.insert(id.to_owned());
+            }
+        }
+        messages.retain(|message| {
+            message["op_id"]
+                .as_str()
+                .is_none_or(|id| operations.insert(id.to_owned()))
+        });
+        if through == Some(0) || messages.is_empty() {
+            task["recovery_steers_through"] = messages
+                .last()
+                .map(|message| message["message_seq"].clone())
+                .unwrap_or(Value::Null);
+        }
+    } else if through.is_some_and(|limit| limit > 0 && ack >= limit) {
+        task["recovery_steers_through"] = Value::Null;
     }
     Ok(messages)
 }
@@ -500,6 +540,12 @@ fn call_at(
             task["slot_id"] == account["principal_id"] && task["queue"] == account["queue"],
             "TASK_NOT_FOUND"
         );
+        if name == "claim_task"
+            && phase(&task) == "claimed_by_model"
+            && task["provider"] == "gemini_web"
+        {
+            web_recovery::authorize(tx, principal, &account, &task)?;
+        }
         if name == "claim_task" && phase(&task) == "claimed_by_model" && task["provider"] == "dot" {
             ensure!(
                 account["provider"] == "dot"
@@ -601,7 +647,7 @@ fn call_at(
                 }
                 task["lease_expires_at"] = json!(deadline);
                 task["reminders"] = json!(0);
-                let mut report = json!({"ok":true,"pending_steers":pending(&mut task,args)?,"lease_expires_at":task["lease_expires_at"]});
+                let mut report = json!({"ok":true,"pending_steers":pending(&mut task,args,name == "heartbeat_task")?,"lease_expires_at":task["lease_expires_at"]});
                 if name == "heartbeat_task" {
                     report["task"] = external(&task);
                 }

@@ -10,6 +10,8 @@ enum Observation {
     ToolApproved,
     CloudToolApproved,
     Finished(&'static str, u64),
+    Transient(&'static str, u64),
+    Refusal(bool),
     Manual {
         outcome: &'static str,
         status: &'static str,
@@ -111,13 +113,25 @@ impl ApprovalState {
         let kind = report.get("approval_kind")?;
         let count = task["auto_nudge_count"].as_u64().unwrap_or_default();
         let observation = match (report["outcome"].as_str()?, kind.as_str()) {
-            (outcome @ ("finished_without_complete" | "clear"), None) if kind.is_null() => {
+            ("policy_refusal", None)
+                if kind.is_null()
+                    && task["policy_refusal_count"] == 1
+                    && report["message_seq"] == task["message_seq"]
+                    && report["activity_at"].as_u64()
+                        == crate::lifecycle::last_activity_at(task) =>
+            {
+                Observation::Refusal(report["input_unconfirmed"] == true)
+            }
+            (
+                outcome @ ("finished_without_complete" | "platform_transient_error" | "clear"),
+                None,
+            ) if kind.is_null() => {
                 if let Some((status, sequence)) = manual_follow_up(task, generation, observed) {
                     Observation::Manual {
-                        outcome: if outcome == "clear" {
-                            "clear"
-                        } else {
-                            "finished_without_complete"
+                        outcome: match outcome {
+                            "clear" => "clear",
+                            "platform_transient_error" => "platform_transient_error",
+                            _ => "finished_without_complete",
                         },
                         status,
                         sequence,
@@ -138,7 +152,11 @@ impl ApprovalState {
                         "deferred" => "deferred",
                         _ => return None,
                     };
-                    Observation::Finished(status, count)
+                    if outcome == "platform_transient_error" {
+                        Observation::Transient(status, count)
+                    } else {
+                        Observation::Finished(status, count)
+                    }
                 }
             }
             ("waiting_approval", Some("sandbox_run_command")) => Observation::WaitingForCommand,
@@ -159,6 +177,19 @@ impl ApprovalState {
 
     pub(super) fn as_json(&self) -> Value {
         let (outcome, kind) = match self.observation {
+            Observation::Refusal(unconfirmed) => {
+                return json!({
+                    "outcome":"policy_refusal", "approval_kind":null, "at":self.at,
+                    "auto_count":self.auto_count,"policy_refusal_count":1,"input_unconfirmed":unconfirmed
+                });
+            }
+            Observation::Transient(status, count) => {
+                return json!({
+                    "outcome":"platform_transient_error", "approval_kind":null,
+                    "at":self.at, "auto_count":self.auto_count, "nudge_status":status,
+                    "auto_nudge_count":count
+                });
+            }
             Observation::Finished(status, count) => {
                 return json!({
                     "outcome":"finished_without_complete", "approval_kind":null,
@@ -195,6 +226,17 @@ impl ApprovalState {
 
     pub(super) fn preview(&self, task: &Value, progress: Option<&str>) -> Option<&'static str> {
         match self.observation {
+            Observation::Refusal(false) => Some("网页首次提示拒答，等待独立复核"),
+            Observation::Refusal(true) => Some("网页提示拒答，补充消息尚未确认送达"),
+            Observation::Transient("queued", _) => Some("网页临时报错，恢复提醒已排队"),
+            Observation::Transient("not_sent", _) => Some("网页临时报错，恢复提醒未发出"),
+            Observation::Transient("manual_review", _) => {
+                Some("网页临时报错，自动恢复已达上限，请人工核查")
+            }
+            Observation::Transient("awaiting_result", _) => {
+                Some("网页临时报错，恢复提醒已获发送许可")
+            }
+            Observation::Transient(_, _) => Some("网页临时报错，等待恢复"),
             Observation::Finished("queued", _) => Some("网页已停笔，补交提醒已排队"),
             Observation::Finished("not_sent", _) => Some("网页已停笔，补交提醒未发出"),
             Observation::Finished("awaiting_result", _) => Some("补交提醒已获发送许可，等待交卷"),

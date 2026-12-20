@@ -100,7 +100,7 @@ pub(super) fn record_unsent(
         || !task["auto_nudge_count"]
             .as_u64()
             .is_some_and(|count| count > 0 && count < approval::NUDGE_LIMIT)
-        || task["runner_approval"]["outcome"] != "finished_without_complete"
+        || !approval::nudge_outcome(task)
         || task["approval_blocked_follow_up"] == sequence
     {
         return;
@@ -140,7 +140,7 @@ pub(super) fn prepare<'task>(
         {
             let mut updated = task.clone();
             if withdraw(&mut updated, sequence, None) {
-                if updated["runner_approval"]["outcome"] == "finished_without_complete" {
+                if approval::nudge_outcome(&updated) {
                     updated["runner_approval"]["nudge_status"] = json!("not_sent");
                 }
                 return Ok(Some(updated));
@@ -166,7 +166,7 @@ pub(super) fn prepare<'task>(
     if !same_live_lease
         || !still_unsent
         || !is_current(task, source)
-        || task["runner_approval"]["outcome"] != "finished_without_complete"
+        || !approval::nudge_outcome(task)
         || task["runner_approval"]["nudge_status"] != "not_sent"
     {
         let mut updated = task.clone();

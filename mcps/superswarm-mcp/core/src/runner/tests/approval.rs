@@ -8,6 +8,7 @@ use super::super::approval::PAGE_RESERVATION_MS;
 
 mod manual;
 mod nudge;
+mod resilience;
 
 struct ApprovalRunner<'app> {
     app: &'app App,

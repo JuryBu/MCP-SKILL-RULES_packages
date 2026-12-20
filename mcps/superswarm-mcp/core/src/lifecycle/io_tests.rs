@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{cell::Cell, fs};
 
 mod reissue;
+mod web_reissue;
 
 const TASK_ID: &str = "io_test";
 const TASK_KEY: &str = "task:io_test";

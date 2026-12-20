@@ -147,7 +147,19 @@ fn runtime_comparison(task: &Value, verified: &Value) -> (Option<bool>, Map<Stri
     (mismatch, metadata)
 }
 
+fn policy_refused(task: &Value) -> bool {
+    matches!(StopReason::from_task(task), Some(StopReason::PolicyRefusal))
+}
+
 pub(super) fn task_error(task: &Value) -> Value {
+    if policy_refused(task) {
+        let message = if StopReason::has_artifacts(task) {
+            "两次巡检均确认网页拒答。已提交的文件可取回，请核对任务要求后再决定是否另派。"
+        } else {
+            "两次巡检均确认网页拒答，未提交文件。请核对任务要求后再决定是否另派。"
+        };
+        return json!({"code":"TASK_FAILED","stage":"approval_probe","reason_code":"POLICY_REFUSAL","message":message});
+    }
     if phase(task) == "failed" && (task["error"]["code"] == 429 || task["error"] == "429") {
         return json!({"code":"ACCOUNT_COOLDOWN","message":"任务因账号限额结束。","cooldown_until":task["cooldown_until"]});
     }
@@ -437,6 +449,9 @@ fn cancelled_release_reason(task: &Value) -> Option<&str> {
 }
 
 pub(super) fn progress_preview(task: &Value, at: u64) -> Option<&str> {
+    if policy_refused(task) {
+        return Some("已两次确认网页拒答，停止自动催交");
+    }
     if phase(task) == "unknown_needs_reconcile"
         && let Some(hint) = task["blocked_hint"].as_str()
     {

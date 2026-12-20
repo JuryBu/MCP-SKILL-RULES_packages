@@ -31,6 +31,7 @@ fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
 #[derive(Clone)]
 pub struct App {
     database: Arc<Database>,
+    pub(crate) recovery: crate::lifecycle::web_recovery::Signer,
     pub(crate) oauth_rate: Arc<crate::auth::RateLimiter>,
     pub(crate) workspace_reads: Arc<crate::lifecycle::ReadLedger>,
     pub(crate) sample_clock: Arc<crate::sampling::timing::Clock>,
@@ -49,6 +50,7 @@ enum Scope<'db> {
 
 pub struct Tx<'db> {
     scope: Scope<'db>,
+    pub(crate) recovery: &'db crate::lifecycle::web_recovery::Signer,
     pub(crate) workspace_reads: Option<&'db mut dyn crate::lifecycle::ReadChanges>,
     blocked: Option<String>,
     staged: Option<files::Changes>,
@@ -94,6 +96,7 @@ impl App {
         let database = builder.create(file)?;
         let app = Self {
             database: Arc::new(database),
+            recovery: crate::lifecycle::web_recovery::Signer::new(&key)?,
             oauth_rate: Arc::default(),
             workspace_reads: Arc::default(),
             sample_clock: Arc::default(),
@@ -134,6 +137,7 @@ impl App {
         let mut reports = self.workspace_reads.begin_write();
         let mut transaction = Tx {
             scope: Scope::Writer(&writer, snapshot.as_deref()),
+            recovery: &self.recovery,
             workspace_reads: Some(&mut reports),
             blocked: snapshot.as_ref().and_then(|view| view.reserved.clone()),
             staged: None,
@@ -154,6 +158,7 @@ impl App {
             let reader = self.database.begin_read()?;
             op(&mut Tx {
                 scope: Scope::Reader(&reader),
+                recovery: &self.recovery,
                 workspace_reads: None,
                 blocked: None,
                 staged: None,
@@ -303,6 +308,9 @@ impl Tx<'_> {
         }
         ensure!(!self.file_busy(input), "TASK_IO_BUSY");
         let mut task = input.clone();
+        if crate::phase(&task) != "claimed_by_model" {
+            crate::lifecycle::web_recovery::revoke(&mut task);
+        }
         let key = format!("task:{id}");
         let previous = self.get(&key)?;
         let sample = crate::sampling::is_sample(&task);

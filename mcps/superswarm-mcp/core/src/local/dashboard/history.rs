@@ -121,6 +121,7 @@ fn reason(status: &str, task: &Value) -> &'static str {
         match StopReason::from_task(task) {
             Some(StopReason::Unclaimed) => return "等待领取超时",
             Some(StopReason::Refused) => return "执行方拒绝任务",
+            Some(StopReason::PolicyRefusal) => return "网页两次确认拒答",
             Some(StopReason::Blocked) => return "执行方遇到阻塞",
             Some(StopReason::LeaseExpired) => return "领取后超时",
             Some(reason @ StopReason::LeaseExpiredWithArtifacts) => return reason.description().1,

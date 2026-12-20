@@ -109,7 +109,7 @@ impl<'a> Request<'a> {
             }
             None
         };
-        let generation = task["lease_generation"].as_u64().unwrap_or_default();
+        let generation = crate::lifecycle::web_recovery::upload_generation(task)?;
         Ok(Self {
             id,
             file_id,
@@ -138,7 +138,7 @@ impl<'a> Request<'a> {
         format!("{kind}-{}.json", sha(self.file_id))
     }
 
-    fn upload(&self, tx: &Tx<'_>) -> Result<Option<Upload>> {
+    fn upload(&self, tx: &Tx<'_>, replay_sealed: bool) -> Result<Option<Upload>> {
         let upload = tx
             .get(&self.key())?
             .map(serde_json::from_value::<Upload>)
@@ -152,7 +152,8 @@ impl<'a> Request<'a> {
             ensure!(
                 existing
                     .lease_generation
-                    .is_none_or(|generation| generation == self.generation),
+                    .is_none_or(|generation| generation == self.generation
+                        || (replay_sealed && existing.sealed && generation < self.generation)),
                 "CHUNK_CONFLICT 此文件标识属于上一代租约，请更换 file_id"
             );
         }
@@ -257,7 +258,7 @@ pub(super) fn write(
         .filter(|end| *end <= FILE_BYTES)
         .context("FILE_TOO_LARGE")?;
     ensure!(length != 0 || offset == 0, "INVALID_ARGUMENT offset");
-    let known = request.upload(tx)?;
+    let known = request.upload(tx, false)?;
     let first = known.is_none();
     let mut upload = known.unwrap_or_else(|| Upload {
         root: request.root,
@@ -852,7 +853,24 @@ pub(super) fn commit(
     let total = storage::number(args, "total_bytes")?;
     ensure!(total <= FILE_BYTES, "FILE_TOO_LARGE");
     let mime = storage::mime(args)?;
-    let mut upload = request.upload(tx)?;
+    let mut upload = request.upload(
+        tx,
+        task["provider"] == "gemini_web" && task["upload_generation"].is_u64(),
+    )?;
+    if upload.as_ref().is_some_and(|state| {
+        state.sealed
+            && state
+                .lease_generation
+                .is_some_and(|generation| generation != request.generation)
+    }) {
+        let existing = storage::record(task, request.root, request.path)?.context(UNVERIFIED)?;
+        ensure!(
+            existing["file_id"] == request.file_id
+                && existing["sha256"] == checksum
+                && existing["total_bytes"].as_u64() == Some(total),
+            "ARTIFACT_CONFLICT"
+        );
+    }
     let mut entry = result_entry(&request, total, checksum, mime);
     match request.root {
         Root::Outbox => {
@@ -904,7 +922,7 @@ pub(super) fn commit(
     if effect == IoEffect::None
         && upload
             .as_ref()
-            .is_some_and(|upload| upload.lease_generation.is_none())
+            .is_some_and(|upload| upload.lease_generation != Some(request.generation))
     {
         return Ok((entry, effect));
     }
