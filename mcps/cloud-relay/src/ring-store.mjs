@@ -14,10 +14,10 @@ const DEFAULT_MAX_ENTRIES = 4096;
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_MAX_SYSTEM_CONTROL_ENTRIES = 512;
 const DEFAULT_MAX_SYSTEM_CONTROL_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap for any residual system_control rows
-const IGNORED_EPHEMERAL_TTL_MS = 8 * 24 * 60 * 60 * 1000; // 8 days (> 7d cloud RangeSync window)
+const IGNORED_EPHEMERAL_TTL_MS = 16 * 24 * 60 * 60 * 1000; // 16 days (> 7d owner & 14d tenant cloud retention)
 const IGNORED_EPHEMERAL_MAX_ROWS = 16_384;
 const EPHEMERAL_ENV_SQL_WHERE =
-  "(origin_kind = 'system_control' OR target_entity = 'L_catlink_rpc' OR target_entity LIKE 'L_catlink_rpc:%')";
+  "(origin_kind = 'system_control' OR target_entity = 'L_catlink_rpc' OR target_entity LIKE 'L_catlink_rpc:%' OR (target_entity = 'L_catlink_owner_sync' AND msg_id LIKE 'msg_thumb_%'))";
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000; // Prevent future-clock LWW lockouts
 const PROFILE_HISTORY_META_KEY = "catlink_owner_profile_history";
 const MAX_PROFILE_HISTORY_ENTRIES = 5;

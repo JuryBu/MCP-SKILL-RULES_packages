@@ -611,8 +611,40 @@ export function formatStateEntry(st) {
   };
 }
 
+const MIN_CLIENT_CREATED_AT_MS = Date.UTC(2020, 0, 1);
+const MAX_CLIENT_CREATED_FUTURE_SKEW_MS = 5 * 60 * 1000;
+const STRICT_DECIMAL_TS_RE = /^\d{10,16}(?:\.\d+)?$/;
+
+export function parseValidClientCreatedAtMs(raw, maxMs = Date.now()) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  let parsed;
+  if (typeof raw === "number") {
+    parsed = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!STRICT_DECIMAL_TS_RE.test(trimmed)) return null;
+    parsed = Number(trimmed);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(parsed)) return null;
+  const ts = Math.floor(parsed);
+  const safeMax = Number.isFinite(Number(maxMs)) && Number(maxMs) > 0 ? Math.floor(Number(maxMs)) : Date.now();
+  if (ts < MIN_CLIENT_CREATED_AT_MS || ts > safeMax + MAX_CLIENT_CREATED_FUTURE_SKEW_MS) {
+    return null;
+  }
+  return Math.min(ts, safeMax);
+}
+
 export function formatCleanMessage(record) {
   const payload = record.payload && typeof record.payload === "object" ? record.payload : {};
+  const meta = payload.meta && typeof payload.meta === "object" ? payload.meta : {};
+  const ceilingMs = Number.isFinite(Number(record.created_at_ms)) && Number(record.created_at_ms) > 0
+    ? Number(record.created_at_ms)
+    : Date.now();
+  const clientCreatedAtMs = record.external_untrusted
+    ? null
+    : parseValidClientCreatedAtMs(meta.client_created_at_ms, ceilingMs);
   return {
     msg_id: record.msg_id,
     dedupe_key: record.dedupe_key,
@@ -622,6 +654,7 @@ export function formatCleanMessage(record) {
     origin_kind: record.origin_kind,
     external_event_id: record.external_event_id ?? null,
     created_at_ms: record.created_at_ms,
+    ...(clientCreatedAtMs !== null ? { client_created_at_ms: clientCreatedAtMs } : {}),
     local_cursor_seq: record.local_cursor_seq ?? null,
     plain_sha256: record.plain_sha256 ?? null,
     op: payload.op ?? "message",
@@ -630,7 +663,7 @@ export function formatCleanMessage(record) {
     in_reply_to: payload.in_reply_to ?? null,
     floor_number: record.floor_number ?? null,
     body: typeof payload.body === "string" ? payload.body : "",
-    meta: payload.meta && typeof payload.meta === "object" ? payload.meta : {},
+    meta,
     bundle_ref: payload.bundle_ref ?? null,
     sender_display: payload.sender_display ?? {
       title: record.from_peer,

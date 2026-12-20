@@ -406,7 +406,7 @@ export class CatLinkMediaRoutes {
       "image/webp";
     const stored = await this.#mediaStore.storeChatThumb(fileId, rawBuf, rawMime);
     const linked = this.#mediaStore.getUploadedFile(fileId);
-    if (this.#peerSync && linked && normalizeUploadScope(linked.scope) === "transfer") {
+    if (this.#peerSync && linked) {
       void this.#peerSync.broadcastTransferThumb(fileId, rawBuf, stored.mime_type).catch(() => {});
     }
     return { status: 200, body: { ok: true, data: stored } };
@@ -417,6 +417,10 @@ export class CatLinkMediaRoutes {
     const variant = String(payload.variant ?? getParam("variant") ?? "").trim().toLowerCase();
     const directOnly =
       payload.direct_only === true || getParam("direct_only") === "1" || getParam("direct_only") === "true";
+    const sourceMachineHint =
+      typeof payload.source_machine === "string" && payload.source_machine.trim()
+        ? payload.source_machine.trim()
+        : String(getParam("source_machine") ?? "").trim();
 
     if (this.#pool.isTransferFileTombstoned(fileId)) {
       return { status: 404, body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `Transfer file deleted: ${fileId}` } };
@@ -424,8 +428,27 @@ export class CatLinkMediaRoutes {
 
     if (variant === "thumb") {
       let thumb = this.#mediaStore.getChatThumb(fileId);
+      let remoteThumbErr = null;
       if (!thumb && !directOnly && this.#peerSync) {
-        thumb = await this.#peerSync.ensureRemoteTransferFile(fileId, { variant: "thumb" }).catch(() => null);
+        try {
+          thumb = await this.#peerSync.ensureRemoteTransferFile(fileId, {
+            variant: "thumb",
+            sourceMachineHint,
+          });
+        } catch (err) {
+          const code = err?.code;
+          if (
+            code === "SOURCE_MACHINE_OFFLINE" ||
+            code === "PEER_RPC_TIMEOUT" ||
+            code === "NO_ACTIVE_CLOUD_NODES" ||
+            code === "ALL_CLOUD_NODES_FAILED" ||
+            code === "CONNECTION_CLOSED"
+          ) {
+            remoteThumbErr = err;
+          } else {
+            thumb = null;
+          }
+        }
       }
       if (thumb) {
         this.#mediaStore.pinThumb(fileId);
@@ -459,8 +482,15 @@ export class CatLinkMediaRoutes {
           this.#mediaStore.unpinThumb(fileId);
         }
       }
-      // Never fall back to uploading full original CBIN-V1 bundles for cross-Bridge direct thumb probes
+      // Never fall back to fetching remote full originals or uploading CBIN bundles for thumb requests.
       if (directOnly) {
+        return { status: 404, body: { ok: false, error_code: "THUMB_NOT_FOUND", error_message: `Thumbnail not available: ${fileId}` } };
+      }
+      const localOrig = this.#mediaStore.getUploadedFile(fileId);
+      const localOrigStat = localOrig ? await fs.stat(localOrig.filePath).catch(() => null) : null;
+      if (!localOrigStat || !localOrigStat.isFile()) {
+        if (localOrig) this.#mediaStore.dropStaleUpload(fileId);
+        if (remoteThumbErr) throw remoteThumbErr;
         return { status: 404, body: { ok: false, error_code: "THUMB_NOT_FOUND", error_message: `Thumbnail not available: ${fileId}` } };
       }
     }
@@ -474,7 +504,10 @@ export class CatLinkMediaRoutes {
       }
     }
     if (!meta && !directOnly && this.#peerSync) {
-      meta = await this.#peerSync.ensureRemoteTransferFile(fileId, { variant: "original" });
+      meta = await this.#peerSync.ensureRemoteTransferFile(fileId, {
+        variant: "original",
+        sourceMachineHint,
+      });
     }
     if (!meta) {
       if (variant !== "thumb" && (await this.#mediaStore.hasLiveThumbOnDisk(fileId))) {
@@ -776,7 +809,7 @@ export class CatLinkMediaRoutes {
     if (hardRejected || rawBuf === null) return;
     const stored = await this.#mediaStore.storeChatThumb(fileId, rawBuf, explicitHeaderMime || contentType);
     const linked = this.#mediaStore.getUploadedFile(fileId);
-    if (this.#peerSync && linked && normalizeUploadScope(linked.scope) === "transfer") {
+    if (this.#peerSync && linked) {
       void this.#peerSync.broadcastTransferThumb(fileId, rawBuf, stored.mime_type).catch(() => {});
     }
     writeJson(res, 200, { ok: true, data: stored });
@@ -785,14 +818,34 @@ export class CatLinkMediaRoutes {
   async handleHttpFileGet(req, res, urlObj, fileId) {
     const variant = String(urlObj.searchParams.get("variant") ?? "").trim().toLowerCase();
     const directOnly = urlObj.searchParams.get("direct_only") === "1" || urlObj.searchParams.get("direct_only") === "true";
+    const sourceMachineHint = String(urlObj.searchParams.get("source_machine") ?? "").trim();
     if (this.#pool.isTransferFileTombstoned(fileId)) {
       writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "Transfer file has been deleted" });
       return;
     }
     if (variant === "thumb") {
       let thumb = this.#mediaStore.getChatThumb(fileId);
+      let remoteThumbErr = null;
       if (!thumb && !directOnly && this.#peerSync) {
-        thumb = await this.#peerSync.ensureRemoteTransferFile(fileId, { variant: "thumb" }).catch(() => null);
+        try {
+          thumb = await this.#peerSync.ensureRemoteTransferFile(fileId, {
+            variant: "thumb",
+            sourceMachineHint,
+          });
+        } catch (err) {
+          const code = err?.code;
+          if (
+            code === "SOURCE_MACHINE_OFFLINE" ||
+            code === "PEER_RPC_TIMEOUT" ||
+            code === "NO_ACTIVE_CLOUD_NODES" ||
+            code === "ALL_CLOUD_NODES_FAILED" ||
+            code === "CONNECTION_CLOSED"
+          ) {
+            remoteThumbErr = err;
+          } else {
+            thumb = null;
+          }
+        }
       }
       if (thumb) {
         this.#mediaStore.pinThumb(fileId);
@@ -817,12 +870,14 @@ export class CatLinkMediaRoutes {
       }
       const fallbackMeta = this.#mediaStore.getUploadedFile(fileId);
       if (!fallbackMeta) {
+        if (remoteThumbErr) throw remoteThumbErr;
         writeJson(res, 404, { ok: false, error_code: "THUMB_NOT_FOUND", error_message: "Thumbnail not available" });
         return;
       }
       const fbStat = await fs.stat(fallbackMeta.filePath).catch(() => null);
       if (!fbStat || !fbStat.isFile()) {
         this.#mediaStore.dropStaleUpload(fileId);
+        if (remoteThumbErr) throw remoteThumbErr;
         writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
         return;
       }
@@ -845,7 +900,10 @@ export class CatLinkMediaRoutes {
       origStat = null;
     }
     if (!meta && !directOnly && this.#peerSync) {
-      meta = await this.#peerSync.ensureRemoteTransferFile(fileId, { variant: "original" });
+      meta = await this.#peerSync.ensureRemoteTransferFile(fileId, {
+        variant: "original",
+        sourceMachineHint,
+      });
       if (meta) {
         origStat = await fs.stat(meta.filePath).catch(() => null);
       }

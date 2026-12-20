@@ -118,6 +118,7 @@ export class CloudRelayPool extends EventEmitter {
   #manifest = null;
   #entries = new Map(); // nodeId -> { desc, epSig, conn, failures, successCount, lastSelectedAtMs, lastFailureAtMs, reconnectTimer, connecting }
   #retiringConnections = new Set();
+  #inflightThumbSyncIds = new Map(); // msgId -> tsMs (dedupe dual-cloud fanout while async thumb write settles)
   #presenceTracker;
   #started = false;
   #closed = false;
@@ -223,6 +224,10 @@ export class CloudRelayPool extends EventEmitter {
         this.#emitMachinePresenceDiffs(this.#presenceTracker.applyPresence(nodeId, presence));
       }
     }
+    const entry = this.#entries.get(nodeId);
+    if (entry && entry.conn === conn) {
+      entry.presenceAuthoritative = Boolean(hasCap);
+    }
   }
 
   #mergeEndpointOverrides(nodeDesc) {
@@ -319,6 +324,29 @@ export class CloudRelayPool extends EventEmitter {
 
   getOnlinePresenceSnapshot() {
     return this.#presenceTracker.getSnapshot();
+  }
+
+  /**
+   * Returns true only when every configured ACTIVE cloud node is currently authenticated
+   * and has seeded authoritative online_peers presence (v1 AUTH_OK.online_peers or v2 `presence_online_peers_v1`),
+   * and NO node is mid-drain (DRAINING), so missing remote machines are known offline in 0ms without false positives.
+   */
+  hasAuthoritativeCloudPresence() {
+    let configuredActive = 0;
+    let authenticatedWithPresence = 0;
+    for (const entry of this.#entries.values()) {
+      const state = entry.desc?.state ?? NODE_STATES.ACTIVE;
+      if (state === NODE_STATES.DRAINING) {
+        return false;
+      }
+      if (state !== NODE_STATES.ACTIVE) continue;
+      configuredActive += 1;
+      const conn = entry.conn;
+      if (conn && conn.isAuthenticated && entry.presenceAuthoritative === true) {
+        authenticatedWithPresence += 1;
+      }
+    }
+    return configuredActive > 0 && authenticatedWithPresence === configuredActive;
   }
 
   /**
@@ -597,6 +625,7 @@ export class CloudRelayPool extends EventEmitter {
       if (entry.conn) {
         const c = entry.conn;
         entry.conn = null;
+        entry.presenceAuthoritative = false;
         c.removeAllListeners?.();
         closePromises.push(c.close().catch(() => {}));
       }
@@ -635,6 +664,7 @@ export class CloudRelayPool extends EventEmitter {
         this.#clearReconnectTimer(entry);
         entry.connectAttemptId += 1;
         entry.connecting = false;
+        entry.presenceAuthoritative = false;
         this.#entries.delete(nodeId);
         this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
         if (entry.probingConn) {
@@ -646,6 +676,7 @@ export class CloudRelayPool extends EventEmitter {
         if (entry.conn) {
           const retiringConn = entry.conn;
           entry.conn = null;
+          entry.presenceAuthoritative = false;
           retiringConn.removeAllListeners?.("peer_presence");
           retiringConn.removeAllListeners?.("disconnected");
           if (retiringConn.pendingRequestCount > 0) {
@@ -702,6 +733,7 @@ export class CloudRelayPool extends EventEmitter {
         lastPrimaryProbeAtMs: 0,
         lastPrimaryProbeErrorCode: null,
         lastPrimaryProbeErrorMessage: null,
+        presenceAuthoritative: false,
       };
       this.#entries.set(nodeId, entry);
       addedEntries.push([nodeId, entry]);
@@ -860,6 +892,7 @@ export class CloudRelayPool extends EventEmitter {
     const attemptId = ++entry.connectAttemptId;
     entry.connecting = true;
     entry.connectingStartedAtMs = Date.now();
+    entry.presenceAuthoritative = false;
     this.#clearReconnectTimer(entry);
 
     const isStillCurrentAttempt = () =>
@@ -881,6 +914,7 @@ export class CloudRelayPool extends EventEmitter {
       const previousConn = entry.conn;
       if (previousConn) {
         entry.conn = null;
+        entry.presenceAuthoritative = false;
         previousConn.removeAllListeners?.();
         this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
         await previousConn.close().catch(() => {});
@@ -1296,6 +1330,7 @@ export class CloudRelayPool extends EventEmitter {
       if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       entry.failures += 1;
       entry.lastFailureAtMs = Date.now();
+      entry.presenceAuthoritative = false;
       this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
       this.emit("node_disconnected", { nodeId, reason: info?.reason ?? null });
       this.#scheduleReconnect(nodeId, entry);
@@ -1332,6 +1367,57 @@ export class CloudRelayPool extends EventEmitter {
       }
       // Ephemeral system_control envelopes (e.g., LAN endpoint announcements) never pollute ringStore
       // or generate stage-2 MACHINE_RECEIVED state tracks.
+      this.emit("message", {
+        msg_id: envelope.msg_id,
+        dedupe_key: envelope.dedupe_key,
+        from_peer: envelope.from_peer,
+        from_machine: envelope.from_machine,
+        target_entity: envelope.target_entity,
+        origin_kind: envelope.origin_kind,
+        external_event_id: envelope.external_event_id ?? null,
+        created_at_ms: envelope.created_at_ms,
+        local_cursor_seq: 0,
+        node_id: nodeId,
+        payload: decrypted.payload,
+        plain_sha256: envelope.plain_sha256,
+        enc_scheme: decrypted.encScheme ?? "v1",
+        historical_read_only: false,
+        external_untrusted: false,
+      });
+      return;
+    }
+
+    // Durable 48h bridge-to-bridge thumbnail sync on L_catlink_owner_sync:
+    // persists on cloud for offline shift recovery via RangeSync without ever bloating local ringStore `envelopes`.
+    // Downstream `catlink-rpc.mjs` marks `ignored_ephemeral_ids` ONLY after disk persistence succeeds (or deterministic rejection).
+    if (
+      envelope.target_entity === CATLINK_PEER_SYNC_ENTITY &&
+      decrypted.payload?.op === "catlink_thumb_sync"
+    ) {
+      if (isHistoricalReadOnly || isExternalUntrusted || envelope.from_peer === this.#peerId) {
+        try {
+          this.#ringStore.markIgnoredEphemeralBatch?.([envelope.msg_id], Date.now());
+        } catch {}
+        return;
+      }
+      if (this.#ringStore.isIgnoredEphemeral?.(envelope.msg_id)) {
+        return;
+      }
+      const nowThumbMs = Date.now();
+      const prevTs = this.#inflightThumbSyncIds.get(envelope.msg_id);
+      if (prevTs && nowThumbMs - prevTs < 30_000) {
+        return;
+      }
+      this.#inflightThumbSyncIds.set(envelope.msg_id, nowThumbMs);
+      if (this.#inflightThumbSyncIds.size > 512) {
+        for (const [k, ts] of this.#inflightThumbSyncIds.entries()) {
+          if (nowThumbMs - ts >= 30_000 || this.#inflightThumbSyncIds.size > 512) {
+            this.#inflightThumbSyncIds.delete(k);
+          } else {
+            break;
+          }
+        }
+      }
       this.emit("message", {
         msg_id: envelope.msg_id,
         dedupe_key: envelope.dedupe_key,
@@ -2257,6 +2343,7 @@ export class CloudRelayPool extends EventEmitter {
       this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
       entry.connectAttemptId += 1;
       entry.connecting = false;
+      entry.presenceAuthoritative = false;
       const oldConn = entry.conn;
       entry.conn = null;
       if (oldConn) {
@@ -2511,6 +2598,7 @@ export class CloudRelayPool extends EventEmitter {
         this.#clearReconnectTimer(entry);
         entry.connectAttemptId += 1;
         entry.connecting = false;
+        entry.presenceAuthoritative = false;
         this.#entries.delete(nodeId);
         this.#emitMachinePresenceDiffs(this.#presenceTracker.clearNode(nodeId));
         if (entry.probingConn) {
@@ -2871,6 +2959,40 @@ export class CloudRelayPool extends EventEmitter {
         } catch {
           payload = null;
         }
+        const bodyStr = typeof payload?.body === "string" ? payload.body : "";
+        const hasBundle = Boolean(payload?.bundle_ref);
+        const rawAtts = Array.isArray(payload?.meta?.attachments) ? payload.meta.attachments : [];
+        const liveAtts = rawAtts.filter((a) => {
+          const fid = typeof a?.file_id === "string" ? a.file_id.trim() : "";
+          return !fid || !this.isTransferFileTombstoned(fid);
+        });
+        const attachmentCount = liveAtts.length;
+        let mediaKind = null;
+        if (attachmentCount > 0) {
+          const mimes = liveAtts.map((a) => String(a?.mime_type || "").toLowerCase());
+          if (mimes.every((m) => m.startsWith("image/"))) mediaKind = "image";
+          else if (mimes.every((m) => m.startsWith("audio/"))) mediaKind = "voice";
+          else if (mimes.every((m) => m.startsWith("video/"))) mediaKind = "video";
+          else mediaKind = "file";
+        }
+        let lastPreview = null;
+        if (!bodyStr.trim()) {
+          if (attachmentCount > 0) {
+            if (mediaKind === "image") {
+              lastPreview = attachmentCount === 1 ? "[图片]" : `[${attachmentCount} 张图片]`;
+            } else if (mediaKind === "voice") {
+              lastPreview = attachmentCount === 1 ? "[语音]" : `[${attachmentCount} 条语音]`;
+            } else if (mediaKind === "video") {
+              lastPreview = attachmentCount === 1 ? "[视频]" : `[${attachmentCount} 个视频]`;
+            } else {
+              const firstName = typeof liveAtts[0]?.name === "string" ? liveAtts[0].name.trim() : "";
+              lastPreview =
+                attachmentCount === 1 && firstName ? `[文件] ${firstName.slice(0, 64)}` : `[${attachmentCount} 个文件]`;
+            }
+          } else if (hasBundle) {
+            lastPreview = "[附件]";
+          }
+        }
         lastMessage = {
           msg_id: env.msg_id,
           from_peer: env.from_peer,
@@ -2878,9 +3000,11 @@ export class CloudRelayPool extends EventEmitter {
           origin_kind: env.origin_kind,
           created_at_ms: env.created_at_ms,
           local_cursor_seq: item.max_cursor_seq,
-          body: typeof payload?.body === "string" ? payload.body : "",
+          body: bodyStr,
           sender_display: payload?.sender_display ?? null,
-          has_bundle: Boolean(payload?.bundle_ref),
+          has_bundle: hasBundle,
+          ...(attachmentCount > 0 ? { attachment_count: attachmentCount, media_kind: mediaKind } : {}),
+          ...(lastPreview ? { last_preview: lastPreview } : {}),
         };
       }
       return {
@@ -2990,6 +3114,7 @@ export class CloudRelayPool extends EventEmitter {
     this.#closed = true;
     this.#started = false;
     this.#stopWatchdog();
+    this.#inflightThumbSyncIds.clear();
 
     this.#closingPromise = (async () => {
       const closePromises = [];

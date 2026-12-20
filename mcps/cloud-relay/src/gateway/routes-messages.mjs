@@ -10,9 +10,19 @@ import {
   TRANSFER_ENTITY_ID,
   formatCleanMessage,
   isPathInsideRoot,
+  parseValidClientCreatedAtMs,
   safeDecodeURIComponent,
   sanitizeSafeFileName,
 } from "./http-utils.mjs";
+
+function normalizeClientCreatedAtMs(payload, nowMs) {
+  const rawMetaVal =
+    payload?.meta && typeof payload.meta === "object" ? payload.meta.client_created_at_ms : undefined;
+  const raw = rawMetaVal !== undefined && rawMetaVal !== null && rawMetaVal !== ""
+    ? rawMetaVal
+    : payload?.client_created_at_ms;
+  return parseValidClientCreatedAtMs(raw, nowMs);
+}
 
 function normalizeBoardMemberInputs(rawMembers, { defaultMachineId, directoryService }) {
   if (!Array.isArray(rawMembers)) return [];
@@ -513,12 +523,21 @@ export async function handleMessageAndBoardRoutes({
             throw err;
           }
         }
+        const boardClientCreatedAtMs = normalizeClientCreatedAtMs(payload, Date.now());
         return {
           status: 200,
           body: {
             ok: true,
             data: {
               ...res,
+              ...(boardClientCreatedAtMs !== null
+                ? {
+                    client_created_at_ms: boardClientCreatedAtMs,
+                    ...(res?.post && typeof res.post === "object"
+                      ? { post: { ...res.post, client_created_at_ms: boardClientCreatedAtMs } }
+                      : {}),
+                  }
+                : {}),
               ...(ctxResolved.previewList.length > 0
                 ? { context_refs: ctxResolved.previewList, context_refs_preview: ctxResolved.previewList }
                 : {}),
@@ -1272,14 +1291,16 @@ export async function handleMessageAndBoardRoutes({
         }
         const rawBoardBody = typeof payload.body === "string" ? payload.body : "";
         const floor = Number(boardPostRes?.post?.seq ?? boardPostRes?.seq ?? 0);
+        const boardNowMs = Date.now();
+        const boardClientCreatedAtMs = normalizeClientCreatedAtMs(payload, boardNowMs);
         const cleanBoardMsg = formatCleanMessage({
-          msg_id: boardPostRes?.post?.post_id ?? `board_${boardMatch[2]}_${floor || Date.now()}`,
+          msg_id: boardPostRes?.post?.post_id ?? `board_${boardMatch[2]}_${floor || boardNowMs}`,
           dedupe_key: payload.dedupe_key ?? null,
           target_entity: targetEntity,
           from_peer: pool.peerId,
           from_machine: pool.machineId,
           origin_kind: ORIGIN_KINDS.HUMAN_OWNER,
-          created_at_ms: Date.now(),
+          created_at_ms: boardNowMs,
           local_cursor_seq: floor || null,
           floor_number: floor || null,
           payload: {
@@ -1287,6 +1308,7 @@ export async function handleMessageAndBoardRoutes({
             body: rawBoardBody,
             recipients: [targetEntity],
             meta: {
+              ...(boardClientCreatedAtMs !== null ? { client_created_at_ms: boardClientCreatedAtMs } : {}),
               ...(attachmentMetaList.length > 0 ? { attachments: attachmentMetaList } : {}),
               ...(ctxResolved.previewList.length > 0
                 ? { context_refs: ctxResolved.previewList, context_refs_preview: ctxResolved.previewList }
@@ -1362,6 +1384,11 @@ export async function handleMessageAndBoardRoutes({
         }
       }
 
+      const rawMetaRest =
+        payload.meta && typeof payload.meta === "object" ? { ...payload.meta } : {};
+      delete rawMetaRest.client_created_at_ms;
+      const clientCreatedAtMs = normalizeClientCreatedAtMs(payload, Date.now());
+
       const plainPayload = {
         op: payload.op ?? (isTransferTarget ? "owner_transfer" : "message"),
         source: payload.source ?? pool.peerId,
@@ -1369,7 +1396,8 @@ export async function handleMessageAndBoardRoutes({
         in_reply_to: payload.in_reply_to ?? null,
         body: typeof payload.body === "string" ? payload.body : "",
         meta: {
-          ...(payload.meta && typeof payload.meta === "object" ? payload.meta : {}),
+          ...rawMetaRest,
+          ...(clientCreatedAtMs !== null ? { client_created_at_ms: clientCreatedAtMs } : {}),
           ...(isTransferTarget ? { conversation_entity: TRANSFER_ENTITY_ID } : {}),
           ...(mirrorConvOnOwnerChannel ? { conversation_entity: targetEntity } : {}),
           ...(attachmentMetaList.length > 0 ? { attachments: attachmentMetaList } : {}),

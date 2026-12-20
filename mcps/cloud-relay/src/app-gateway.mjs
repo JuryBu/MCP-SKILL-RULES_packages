@@ -396,6 +396,7 @@ export class LocalAppGateway {
       mediaStore: this.#mediaStore,
       deliveryTracker: this.#deliveryTracker,
       broadcastWs,
+      peerSync: this.#peerSync,
       internalToken: this.#internalToken,
       ownerSyncEntity: this.#ownerSyncEntity,
       bundleWorkDir,

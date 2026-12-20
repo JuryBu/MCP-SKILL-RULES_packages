@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { DEFAULT_RING_TTL_MS, ORIGIN_KINDS, resolveOwnerLogicalEntity, shouldAdvanceStateTrack } from "./protocol.mjs";
+import { CATLINK_PEER_SYNC_ENTITY, DEFAULT_RING_TTL_MS, ORIGIN_KINDS, resolveOwnerLogicalEntity, shouldAdvanceStateTrack } from "./protocol.mjs";
 import { decryptRelayPayload } from "./crypto.mjs";
 
 // Bounded fetch batch keeps cloud-node peak serialization RAM tiny even on cold-start sync of large messages
@@ -69,27 +69,34 @@ async function runWithConcurrency(items, limit, worker, signal) {
 }
 
 function inspectInboundEnvelopeBeforeStore(clusterSecret, env, envelopeCryptoProvider = null) {
-  if (!env || typeof env !== "object" || !env.msg_id) return { ok: false, logicalEntity: null };
+  if (!env || typeof env !== "object" || !env.msg_id) return { ok: false, logicalEntity: null, isDurableThumbSync: false };
   if (envelopeCryptoProvider && typeof envelopeCryptoProvider.decryptEnvelope === "function") {
     try {
       const dec = envelopeCryptoProvider.decryptEnvelope({ envelope: env, parseJson: true });
+      const isThumbOp = dec.payload?.op === "catlink_thumb_sync";
+      if (isThumbOp && (dec.historicalReadOnly || dec.externalUntrusted)) {
+        return { ok: false, logicalEntity: null, isDurableThumbSync: false };
+      }
+      const isDurableThumbSync = isThumbOp && env.target_entity === CATLINK_PEER_SYNC_ENTITY;
       const logicalEntity = resolveOwnerLogicalEntity(dec.payload);
-      return { ok: true, logicalEntity };
+      return { ok: true, logicalEntity, isDurableThumbSync };
     } catch {
-      return { ok: false, logicalEntity: null };
+      return { ok: false, logicalEntity: null, isDurableThumbSync: false };
     }
   }
-  if (!clusterSecret) return { ok: false, logicalEntity: null };
+  if (!clusterSecret) return { ok: false, logicalEntity: null, isDurableThumbSync: false };
   try {
     const dec = decryptRelayPayload({
       clusterSecret,
       envelope: env,
       parseJson: true,
     });
+    const isDurableThumbSync =
+      dec.payload?.op === "catlink_thumb_sync" && env.target_entity === CATLINK_PEER_SYNC_ENTITY;
     const logicalEntity = resolveOwnerLogicalEntity(dec.payload);
-    return { ok: true, logicalEntity };
+    return { ok: true, logicalEntity, isDurableThumbSync };
   } catch {
-    return { ok: false, logicalEntity: null };
+    return { ok: false, logicalEntity: null, isDurableThumbSync: false };
   }
 }
 
@@ -157,6 +164,17 @@ export async function runRangeSync({
       }
       const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env, envelopeCryptoProvider);
       if (!inspected.ok) continue;
+      if (inspected.isDurableThumbSync) {
+        // Defer marking `ignored_ephemeral_ids` until downstream `ingestTransferThumb` finishes
+        // persisting to disk (or deterministically rejects), so crashes/transient I/O never lose thumbs.
+        if (!ringStore.isIgnoredEphemeral?.(env.msg_id)) {
+          fetchedEnvelopes += 1;
+          if (onEnvelopeFetched) {
+            await onEnvelopeFetched(env, { inserted: true, localCursorSeq: 0, fromRangeSync: true, ephemeralThumbSync: true });
+          }
+        }
+        continue;
+      }
       const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
       if (stored.inserted) {
         fetchedEnvelopes += 1;
@@ -241,6 +259,16 @@ export async function runRangeSync({
           }
           const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env, envelopeCryptoProvider);
           if (!inspected.ok) continue;
+          if (inspected.isDurableThumbSync) {
+            if (env.msg_id) ignoredBatch.push(env.msg_id);
+            if (!ringStore.isIgnoredEphemeral?.(env.msg_id)) {
+              fetchedEnvelopes += 1;
+              if (onEnvelopeFetched) {
+                await onEnvelopeFetched(env, { inserted: true, localCursorSeq: 0, fromRangeSync: true, ephemeralThumbSync: true });
+              }
+            }
+            continue;
+          }
           const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
           if (stored.inserted) {
             fetchedEnvelopes += 1;
@@ -269,7 +297,11 @@ export async function runRangeSync({
         envelopesToBackfill,
         BACKFILL_CONCURRENCY,
         async (env) => {
-          if (isEphemeralControlEnvelope(env) || ringStore.isTombstoned(env.msg_id, env.target_entity)) return;
+          if (
+            isEphemeralControlEnvelope(env) ||
+            (env.target_entity === CATLINK_PEER_SYNC_ENTITY && typeof env.msg_id === "string" && env.msg_id.startsWith("msg_thumb_")) ||
+            ringStore.isTombstoned(env.msg_id, env.target_entity)
+          ) return;
           try {
             const ack = await connection.sendEnvelope(
               {
@@ -361,7 +393,11 @@ export async function runRangeSync({
               candidateEnvs,
               BACKFILL_CONCURRENCY,
               async (env) => {
-                if (isEphemeralControlEnvelope(env) || ringStore.isTombstoned(env.msg_id, env.target_entity)) return;
+                if (
+            isEphemeralControlEnvelope(env) ||
+            (env.target_entity === CATLINK_PEER_SYNC_ENTITY && typeof env.msg_id === "string" && env.msg_id.startsWith("msg_thumb_")) ||
+            ringStore.isTombstoned(env.msg_id, env.target_entity)
+          ) return;
                 try {
                   const ack = await connection.sendEnvelope(
                     {

@@ -1053,32 +1053,54 @@ export class CatLinkRpcResponder {
       return;
     }
 
-    // Cross-machine lightweight transfer thumbnail sync (<= 32 KiB, V2 authenticated)
+    // Cross-machine persistent thumbnail sync (<= 64 KiB raw -> <= 96 KiB base64, V2 authenticated;
+    // delivered over durable 48h L_catlink_owner_sync or legacy P_owner channel)
     if (
       payload.op === CATLINK_OP_THUMB_SYNC &&
       record.from_peer !== this.#pool.peerId &&
-      record.target_entity === this.#ownerEntity &&
+      (record.target_entity === this.#ownerEntity || record.target_entity === CATLINK_PEER_SYNC_ENTITY) &&
       typeof payload.body === "string"
     ) {
-      if (Buffer.byteLength(payload.body, "utf8") > 64 * 1024) return;
+      const markThumbIgnored = () => {
+        if (record.target_entity === CATLINK_PEER_SYNC_ENTITY && record.msg_id) {
+          try {
+            this.#pool.ringStore?.markIgnoredEphemeralBatch?.([record.msg_id], Date.now());
+          } catch {}
+        }
+      };
+      if (Buffer.byteLength(payload.body, "utf8") > 96 * 1024) {
+        markThumbIgnored();
+        return;
+      }
       const meta = payload.meta ?? {};
       const fileId = typeof meta.file_id === "string" ? meta.file_id.trim() : "";
       const mimeType = typeof meta.mime_type === "string" ? meta.mime_type.trim() : "image/webp";
       const expectedSha = typeof meta.sha256 === "string" ? meta.sha256.trim().toLowerCase() : "";
       const updatedAtMs = Number(meta.updated_at_ms ?? 0);
-      if (!fileId || !expectedSha || !Number.isFinite(updatedAtMs) || updatedAtMs <= 0) return;
+      if (!fileId || !expectedSha || !Number.isFinite(updatedAtMs) || updatedAtMs <= 0) {
+        markThumbIgnored();
+        return;
+      }
       const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_THUMB_SYNC, fileId, String(updatedAtMs), {
         mime_type: mimeType,
         sha256: expectedSha,
       });
       const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
-      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
-      await this.#gateway.peerSync?.ingestTransferThumb?.({
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) {
+        markThumbIgnored();
+        return;
+      }
+      const outcome = await this.#gateway.peerSync?.ingestTransferThumb?.({
         fileId,
         dataB64: payload.body,
         mimeType,
         expectedSha256: expectedSha,
       });
+      // Mark ignored ONLY after confirmed disk persistence or deterministic rejection (tombstoned/invalid),
+      // so transient I/O errors or mid-write restarts still recover on the next RangeSync.
+      if (outcome === true || outcome === "tombstoned" || outcome === "invalid") {
+        markThumbIgnored();
+      }
       return;
     }
 

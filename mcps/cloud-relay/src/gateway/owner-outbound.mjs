@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import { ORIGIN_KINDS } from "../protocol.mjs";
 import { CATLINK_OWNER_ENTITY } from "../catlink-rpc.mjs";
 import { normalizeMetadataHost } from "../catlink-metadata-bridge.mjs";
@@ -18,6 +19,7 @@ const OWNER_OUTBOUND_BUNDLE_IDLE_TIMEOUT_MS = 8_000;
 const OWNER_OUTBOUND_RECONCILE_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000];
 const OWNER_OUTBOUND_MAX_PENDING_RECONCILES = 256;
 const OWNER_OUTBOUND_FALLBACK_RSYNC_COOLDOWN_MS = 30_000;
+const OWNER_OUTBOUND_MAX_SYNC_THUMB_BYTES = 64 * 1024;
 const TRANSIENT_ATTEMPT_CODES = new Set([
   "NO_ACTIVE_CLOUD_NODES",
   "REQUEST_TIMEOUT",
@@ -49,6 +51,7 @@ export class CatLinkOwnerOutboundBridge {
   #mediaStore;
   #deliveryTracker;
   #broadcastWs;
+  #peerSync;
   #internalToken;
   #ownerSyncEntity;
   #bundleWorkDir;
@@ -64,6 +67,7 @@ export class CatLinkOwnerOutboundBridge {
     mediaStore,
     deliveryTracker,
     broadcastWs,
+    peerSync = null,
     internalToken = null,
     ownerSyncEntity = null,
     bundleWorkDir,
@@ -73,6 +77,7 @@ export class CatLinkOwnerOutboundBridge {
     this.#mediaStore = mediaStore;
     this.#deliveryTracker = deliveryTracker;
     this.#broadcastWs = broadcastWs;
+    this.#peerSync = peerSync;
     this.#internalToken = internalToken;
     this.#ownerSyncEntity = ownerSyncEntity;
     this.#bundleWorkDir = bundleWorkDir;
@@ -112,7 +117,7 @@ export class CatLinkOwnerOutboundBridge {
     this.#pool.triggerRangeSyncAll().catch(() => {});
   }
 
-  #scheduleCloudReconcile(msgId, attempt = 0) {
+  #scheduleCloudReconcile(msgId, attempt = 0, thumbFileIds = []) {
     if (this.#closed || !msgId || this.#reconcileTimers.has(msgId)) return;
     if (typeof this.#pool.repushStoredEnvelope !== "function") return;
     if (attempt >= OWNER_OUTBOUND_RECONCILE_BACKOFF_MS.length) {
@@ -143,17 +148,40 @@ export class CatLinkOwnerOutboundBridge {
           }
           const hasTransientFailures = Array.isArray(res.failedTransientNodes) && res.failedTransientNodes.length > 0;
           if (!res.ok || hasTransientFailures) {
-            this.#scheduleCloudReconcile(msgId, attempt + 1);
+            this.#scheduleCloudReconcile(msgId, attempt + 1, thumbFileIds);
+          } else if (thumbFileIds.length > 0) {
+            this.#broadcastOutboundThumbs(thumbFileIds);
           }
         })
         .catch(() => {
           if (!this.#closed) {
-            this.#scheduleCloudReconcile(msgId, attempt + 1);
+            this.#scheduleCloudReconcile(msgId, attempt + 1, thumbFileIds);
           }
         });
     }, delayMs);
     timer.unref?.();
     this.#reconcileTimers.set(msgId, timer);
+  }
+
+  #broadcastOutboundThumbs(thumbFileIds) {
+    if (!this.#peerSync || !Array.isArray(thumbFileIds) || thumbFileIds.length === 0 || this.#closed) return;
+    for (const fid of thumbFileIds) {
+      const thumbEntry = this.#mediaStore.getChatThumb(fid);
+      if (!thumbEntry?.filePath || Number(thumbEntry.bytes ?? 0) > OWNER_OUTBOUND_MAX_SYNC_THUMB_BYTES) continue;
+      this.#mediaStore.pinThumb(fid);
+      void fs
+        .readFile(thumbEntry.filePath)
+        .then((rawBuf) => {
+          if (!this.#closed) {
+            return this.#peerSync.broadcastTransferThumb(fid, rawBuf, thumbEntry.mime_type);
+          }
+          return false;
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.#mediaStore.unpinThumb(fid);
+        });
+    }
   }
 
   #checkAuth(req, res) {
@@ -240,6 +268,7 @@ export class CatLinkOwnerOutboundBridge {
     const stagedFilesForBundle = [];
     const safeAttachmentsMeta = [];
     const storedFileIdsForRollback = [];
+    const thumbFileIdsToBroadcast = [];
 
     try {
       if (Array.isArray(body.attachments)) {
@@ -256,6 +285,9 @@ export class CatLinkOwnerOutboundBridge {
               .generateChatThumbFromFile(stored.file_id, storedRecord.filePath, stored.mime_type)
               .catch(() => null);
             if (generated) hasThumb = true;
+          }
+          if (hasThumb) {
+            thumbFileIdsToBroadcast.push(stored.file_id);
           }
           safeAttachmentsMeta.push({
             file_id: stored.file_id,
@@ -416,7 +448,9 @@ export class CatLinkOwnerOutboundBridge {
       }
 
       if (cloudSync === "pending_local" && this.#pool.getAuthenticatedNodeIds().length > 0) {
-        this.#scheduleCloudReconcile(persistedMsgId);
+        this.#scheduleCloudReconcile(persistedMsgId, 0, thumbFileIdsToBroadcast);
+      } else if (cloudSync === "synced") {
+        this.#broadcastOutboundThumbs(thumbFileIdsToBroadcast);
       }
 
       return receiptObj;
