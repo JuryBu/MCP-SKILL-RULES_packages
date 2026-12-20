@@ -73,7 +73,12 @@ import {
 import { EventLogger, sanitizeEventPayload, sanitizeStringValue } from '../src/storage/event-logger.mjs';
 import { RunnerLedger } from '../src/storage/runner-ledger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
-import { buildChromeLaunchArgs, ChromePool } from '../src/browser/chrome-pool.mjs';
+import {
+  buildChromeLaunchArgs,
+  ChromePool,
+  ensureProfileWindowOnScreen,
+  sanitizeOffscreenWindowPlacement,
+} from '../src/browser/chrome-pool.mjs';
 import {
   buildModelCandidates,
   buildModelSelectorSpec,
@@ -10404,5 +10409,154 @@ test('V2.2.9 契约白名单与 RunnerEngine.handleApprovalProbe 端到端闭环
     assert.equal(sanitizedNested.error, 'failed with claim_token_hint=[REDACTED].');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('防窗口遮挡降频根修：Chrome 三防遮挡启动标志、离屏坐标原子归位正反例与 openPage 生命周期激活兜底', async () => {
+  // 1. 启动参数必含三大防遮挡/防后台降频开关，且仍严禁 --headless
+  const args = buildChromeLaunchArgs({
+    profileDir: path.join(os.tmpdir(), 'ss-prof-occlusion-test'),
+    cdpPort: 19231,
+  });
+  assert.ok(args.includes('--disable-backgrounding-occluded-windows'));
+  assert.ok(args.includes('--disable-renderer-backgrounding'));
+  assert.ok(args.includes('--disable-background-timer-throttling'));
+  assert.equal(args.some((a) => a.includes('--headless')), false);
+
+  // 2. 离屏窗口坐标纯函数与原子文件自愈正反例
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-window-pos-'));
+  try {
+    const defDir = path.join(tmpDir, 'Default');
+    fs.mkdirSync(defDir, { recursive: true });
+    const prefPath = path.join(defDir, 'Preferences');
+
+    // 复现 97.7% 离屏（x=-1250..30）：必须精准移回屏内并完整保留其他字段
+    const offscreenPref = {
+      intl: { selected_languages: 'zh-CN,zh' },
+      browser: {
+        window_placement: {
+          left: -1250,
+          top: 0,
+          right: 30,
+          bottom: 900,
+          maximized: false,
+          work_area_left: 0,
+          work_area_top: 0,
+          work_area_right: 2560,
+          work_area_bottom: 1392,
+        },
+      },
+    };
+    fs.writeFileSync(prefPath, JSON.stringify(offscreenPref), 'utf8');
+    const rOff = ensureProfileWindowOnScreen(tmpDir);
+    assert.equal(rOff.repaired, true);
+    assert.deepEqual(rOff.previousRect, { left: -1250, top: 0, right: 30, bottom: 900 });
+    assert.ok(rOff.repairedRect.left >= 0 && rOff.repairedRect.right <= 2560);
+    assert.ok(rOff.repairedRect.top >= 0 && rOff.repairedRect.bottom <= 1392);
+    assert.ok(rOff.repairedRect.right - rOff.repairedRect.left >= 1024);
+    const saved = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+    assert.deepEqual(saved.intl, { selected_languages: 'zh-CN,zh' }, '绝不可损伤原有配置与语言键');
+    assert.equal(fs.readdirSync(defDir).some((n) => n.includes('.tmp.')), false, '原子替换后不得残留临时文件');
+
+    // 已在屏内再次调用：幂等不改盘
+    const rAgain = ensureProfileWindowOnScreen(tmpDir);
+    assert.equal(rAgain.repaired, false);
+    assert.equal(rAgain.reason, 'on_screen');
+
+    // 最大化窗口保持原样不动
+    const maxPref = {
+      browser: {
+        window_placement: {
+          left: -2000,
+          top: 0,
+          right: -1000,
+          bottom: 800,
+          maximized: true,
+          work_area_left: 0,
+          work_area_top: 0,
+          work_area_right: 2560,
+          work_area_bottom: 1392,
+        },
+      },
+    };
+    assert.equal(sanitizeOffscreenWindowPlacement(maxPref).changed, false);
+
+    // 小屏工作区离屏归位不越界
+    const smallWork = {
+      browser: {
+        window_placement: {
+          left: -900,
+          top: 0,
+          right: 20,
+          bottom: 900,
+          maximized: false,
+          work_area_left: 0,
+          work_area_top: 0,
+          work_area_right: 800,
+          work_area_bottom: 600,
+        },
+      },
+    };
+    const rSmall = sanitizeOffscreenWindowPlacement(smallWork);
+    assert.equal(rSmall.changed, true);
+    assert.ok(rSmall.repairedRect.left >= 0 && rSmall.repairedRect.right <= 800);
+    assert.ok(rSmall.repairedRect.top >= 0 && rSmall.repairedRect.bottom <= 600);
+
+    // 损坏 JSON 与缺失文件静默容错不抛错
+    fs.writeFileSync(prefPath, '{broken json', 'utf8');
+    assert.equal(ensureProfileWindowOnScreen(tmpDir).repaired, false);
+    assert.equal(ensureProfileWindowOnScreen(path.join(tmpDir, 'nonexistent')).repaired, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. openPage 自动激活 Page.setWebLifecycleState('active') 且不支持该命令时静默兜底不中断
+  for (const rejectLifecycle of [false, true]) {
+    const sentCmds = [];
+    let detached = false;
+    const fakePage = {
+      goto: async () => {},
+      waitForSelector: async () => {},
+      waitForTimeout: async () => {},
+      close: async () => {},
+      isClosed: () => false,
+    };
+    const fakeBrowser = {
+      contexts: () => [
+        {
+          newPage: async () => fakePage,
+          newCDPSession: async () => ({
+            send: async (method, params) => {
+              sentCmds.push({ method, params });
+              if (method === 'Target.getTargetInfo') {
+                return { targetInfo: { targetId: 'tgt_occ_1' } };
+              }
+              if (method === 'Page.setWebLifecycleState' && rejectLifecycle) {
+                throw new Error('Protocol error: Method not found');
+              }
+              return {};
+            },
+            detach: async () => {
+              detached = true;
+            },
+          }),
+        },
+      ],
+      close: async () => {},
+    };
+    const adapter = new PlaywrightPageAdapter(async () => ({
+      chromium: { connectOverCDP: async () => fakeBrowser },
+    }));
+    const opened = await adapter.openPage({
+      cdpPort: 19231,
+      url: 'https://gemini.google.com/app',
+      skipComposerWait: true,
+    });
+    assert.equal(opened.page.__superswarmTargetId, 'tgt_occ_1');
+    assert.equal(detached, true, '无论生命周期激活是否成功，CDP session 必须正常 detach');
+    assert.ok(
+      sentCmds.some((c) => c.method === 'Page.setWebLifecycleState' && c.params?.state === 'active'),
+      'openPage 必须调用 Page.setWebLifecycleState({ state: "active" })',
+    );
   }
 });

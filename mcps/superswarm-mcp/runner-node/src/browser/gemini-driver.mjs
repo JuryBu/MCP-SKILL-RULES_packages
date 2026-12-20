@@ -1464,6 +1464,11 @@ export class PlaywrightPageAdapter {
           if (tid) {
             page.__superswarmTargetId = tid;
           }
+          // 显式激活页面生命周期，配合防遮挡启动标志防止窗口被前景遮盖时 SPA 水合停滞（不支持时静默兜底）
+          await withCloseTimeout(
+            Promise.resolve().then(() => initCdp.send('Page.setWebLifecycleState', { state: 'active' })),
+            PAGE_CLOSE_STEP_TIMEOUT_MS,
+          );
           await withCloseTimeout(initCdp.detach(), PAGE_CLOSE_STEP_TIMEOUT_MS);
         }
       }

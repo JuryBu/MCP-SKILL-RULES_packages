@@ -9,6 +9,7 @@
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   DEFAULTS,
   PORT_RANGES,
@@ -62,6 +63,9 @@ export function buildChromeLaunchArgs({
     '--no-default-browser-check',
     '--disable-background-networking',
     '--disable-popup-blocking',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-background-timer-throttling',
   ];
 
   const trimmedProxy = proxyUrl ? String(proxyUrl).trim() : '';
@@ -76,6 +80,108 @@ export function buildChromeLaunchArgs({
   args.push(trimmedStartUrl || 'about:blank');
 
   return args;
+}
+
+/**
+ * 纯函数：检查 Chrome Default/Preferences 中的 browser.window_placement 是否离屏或近乎完全离屏
+ * （例如历史窗口被拖到 x=-1250..30 仅剩 30px 露在屏内，易被前景窗口完全遮挡触发渲染降频）。
+ * 若离屏则就地修正回 work_area 内部合理区域并返回变化明细；在屏内或最大化窗口保持原样不触碰。
+ */
+export function sanitizeOffscreenWindowPlacement(prefData) {
+  const wp = prefData?.browser?.window_placement;
+  if (!wp || typeof wp !== 'object') {
+    return { changed: false, reason: 'missing_placement' };
+  }
+  if (wp.maximized === true) {
+    return { changed: false, reason: 'maximized' };
+  }
+  const workLeft = Number(wp.work_area_left);
+  const workTop = Number(wp.work_area_top);
+  const workRight = Number(wp.work_area_right);
+  const workBottom = Number(wp.work_area_bottom);
+  const left = Number(wp.left);
+  const top = Number(wp.top);
+  const right = Number(wp.right);
+  const bottom = Number(wp.bottom);
+  if (
+    ![workLeft, workTop, workRight, workBottom, left, top, right, bottom].every(Number.isFinite) ||
+    workRight <= workLeft ||
+    workBottom <= workTop
+  ) {
+    return { changed: false, reason: 'invalid_bounds' };
+  }
+
+  const origW = Math.max(1, right - left);
+  const origH = Math.max(1, bottom - top);
+  const visW = Math.max(0, Math.min(right, workRight) - Math.max(left, workLeft));
+  const visH = Math.max(0, Math.min(bottom, workBottom) - Math.max(top, workTop));
+  const visibleRatio = (visW * visH) / (origW * origH);
+
+  if (visW >= 300 && visH >= 240 && visibleRatio >= 0.5) {
+    return { changed: false, reason: 'on_screen' };
+  }
+
+  const workW = workRight - workLeft;
+  const workH = workBottom - workTop;
+  const marginX = workW > 160 ? 80 : 0;
+  const marginY = workH > 120 ? 40 : 0;
+  const maxW = Math.max(1, workW - marginX * 2);
+  const maxH = Math.max(1, workH - marginY * 2);
+  const targetW = Math.min(maxW, Math.max(Math.min(1024, maxW), origW));
+  const targetH = Math.min(maxH, Math.max(Math.min(720, maxH), origH));
+  const newLeft = Math.round(workLeft + marginX);
+  const newTop = Math.round(workTop + marginY);
+  const newRight = Math.round(newLeft + targetW);
+  const newBottom = Math.round(newTop + targetH);
+
+  const previousRect = { left, top, right, bottom };
+  wp.left = newLeft;
+  wp.top = newTop;
+  wp.right = newRight;
+  wp.bottom = newBottom;
+  return {
+    changed: true,
+    reason: 'offscreen_repaired',
+    previousRect,
+    repairedRect: { left: newLeft, top: newTop, right: newRight, bottom: newBottom },
+  };
+}
+
+/**
+ * 启动 Chrome 进程前检查并原子修复离屏的 Default/Preferences 窗口坐标（仅在无运行实例时调用）。
+ * 任何读/解析/写盘异常一律静默容错，绝不阻断浏览器启动或损伤原有登录态与配置。
+ */
+export function ensureProfileWindowOnScreen(profileDir) {
+  const prefPath = path.join(String(profileDir || ''), 'Default', 'Preferences');
+  if (!prefPath || !fs.existsSync(prefPath)) {
+    return { repaired: false, reason: 'missing_file' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+  } catch {
+    return { repaired: false, reason: 'parse_error' };
+  }
+  const result = sanitizeOffscreenWindowPlacement(parsed);
+  if (!result.changed) {
+    return { repaired: false, reason: result.reason };
+  }
+  const tmpPath = `${prefPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(parsed), 'utf8');
+    fs.renameSync(tmpPath, prefPath);
+    return {
+      repaired: true,
+      reason: result.reason,
+      previousRect: result.previousRect,
+      repairedRect: result.repairedRect,
+    };
+  } catch {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    return { repaired: false, reason: 'write_error' };
+  }
 }
 
 function delay(ms) {
@@ -316,6 +422,16 @@ export class ChromePool {
 
     if (!this.config.chromePath || !String(this.config.chromePath).trim()) {
       throw new Error('未配置可用的系统 Chrome 可执行文件路径 chromePath');
+    }
+
+    // 拉起新 Chrome 前自动检测并原子归位离屏窗口坐标，防止窗口 97% 落于屏外被前景遮挡触发 Chromium 后台降频
+    const placementCheck = ensureProfileWindowOnScreen(slot.profileDir);
+    if (placementCheck.repaired) {
+      this._emitEvent('slot_window_placement_repaired', {
+        slot_id: slot.slotId,
+        previous_rect: placementCheck.previousRect,
+        repaired_rect: placementCheck.repairedRect,
+      });
     }
 
     const args = buildChromeLaunchArgs({
