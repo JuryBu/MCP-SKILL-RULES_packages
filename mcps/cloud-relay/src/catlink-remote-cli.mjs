@@ -769,6 +769,7 @@ function printUsage(stream = process.stdout) {
       "  ssh-stop [--device <id>] [--session-id <sid>] [--json]",
       "  phone-diag [--dns <h1,h2>] [--wait <ms>] [--json]",
       "  adb-request --purpose <text> [--mode connect|pair] [--duration <sec>] [--relay-node <nodeId>] [--wait <ms>] [--json]",
+      "              (Android 11+ revokes wireless ADB keys after 7 days unused; if connect fails, adb-revoke and retry with --mode pair)",
       "  adb-sessions [--session-id <sid>] [--json]",
       "  adb-revoke [--session-id <sid>] [--reason <text>] [--json]",
       "",
@@ -1303,6 +1304,13 @@ export async function main(
       );
       if (session?.adb_pair_cmd) stdout.write(`  pair:    ${session.adb_pair_cmd}\n`);
       if (session?.adb_connect_cmd) stdout.write(`  connect: ${session.adb_connect_cmd}\n`);
+      const effectiveMode = String(session?.mode || mode || "").toLowerCase();
+      if (effectiveMode === "connect" && session?.adb_connect_cmd) {
+        const revokeArg = session?.session_id ? ` --session-id ${session.session_id}` : "";
+        stdout.write(
+          `  hint:    If the tunnel is up but 'adb connect' fails immediately (Android 11+ auto-revokes wireless debugging keys after 7 days unused / SSLV3_ALERT_CERTIFICATE_UNKNOWN), run 'adb-revoke${revokeArg}' then re-request with '--mode pair' and pair via Android "Wireless debugging -> Pair device with pairing code".\n`
+        );
+      }
       const displayReason = session?.reason || session?.revoke_reason;
       if (displayReason) stdout.write(`  reason:  ${displayReason}\n`);
       if (session?.error_message) stdout.write(`  error:   ${session.error_message}\n`);

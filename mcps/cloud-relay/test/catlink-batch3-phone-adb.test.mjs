@@ -861,3 +861,69 @@ test("CatLink v1.10.0 ADB approval timeout (410 ADB_SESSION_EXPIRED) & short act
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("catlink-remote-cli adb-request prints Android 11+ 7-day key-expiry re-pair hint on human connect output without affecting pair or --json", async () => {
+  const makeMockFetch = (sessionObj) => async () => ({
+    ok: true,
+    status: 200,
+    async text() {
+      return JSON.stringify({ ok: true, data: sessionObj });
+    },
+  });
+
+  const captureOut = async (argv, sessionObj) => {
+    const out = new PassThrough();
+    const err = new PassThrough();
+    const chunks = [];
+    out.on("data", (c) => chunks.push(c));
+    const rc = await remoteCliMain(argv, {
+      stdout: out,
+      stderr: err,
+      fetchImpl: makeMockFetch(sessionObj),
+    });
+    return { rc, text: Buffer.concat(chunks).toString("utf8") };
+  };
+
+  // 1. connect mode human output includes 7-day expiry hint & exact adb-revoke command
+  const connRes = await captureOut(
+    ["--url", "http://127.0.0.1:19800", "--token", AUTH_TOKEN, "adb-request", "--purpose", "diag", "--mode", "connect"],
+    {
+      session_id: "adb_conn_demo_1",
+      status: "active",
+      mode: "connect",
+      adb_connect_cmd: "adb connect 127.0.0.1:56131",
+    }
+  );
+  assert.equal(connRes.rc, 0);
+  assert.match(connRes.text, /connect:\s+adb connect 127\.0\.0\.1:56131/);
+  assert.match(connRes.text, /hint:.*7 days unused.*adb-revoke --session-id adb_conn_demo_1.*--mode pair/);
+
+  // 2. pair mode human output does NOT emit connect-mode expiry hint
+  const pairRes = await captureOut(
+    ["--url", "http://127.0.0.1:19800", "--token", AUTH_TOKEN, "adb-request", "--purpose", "repair", "--mode", "pair"],
+    {
+      session_id: "adb_pair_demo_1",
+      status: "active",
+      mode: "pair",
+      adb_pair_cmd: "adb pair 127.0.0.1:56132",
+      adb_connect_cmd: "adb connect 127.0.0.1:56133",
+    }
+  );
+  assert.equal(pairRes.rc, 0);
+  assert.match(pairRes.text, /pair:\s+adb pair 127\.0\.0\.1:56132/);
+  assert.doesNotMatch(pairRes.text, /hint:/);
+
+  // 3. --json output remains pure JSON untouched
+  const jsonRes = await captureOut(
+    ["--url", "http://127.0.0.1:19800", "--token", AUTH_TOKEN, "adb-request", "--purpose", "diag", "--mode", "connect", "--json"],
+    {
+      session_id: "adb_json_demo_1",
+      status: "active",
+      mode: "connect",
+      adb_connect_cmd: "adb connect 127.0.0.1:56131",
+    }
+  );
+  assert.equal(jsonRes.rc, 0);
+  const parsed = JSON.parse(jsonRes.text);
+  assert.equal(parsed.session_id, "adb_json_demo_1");
+});
