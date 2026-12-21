@@ -23,6 +23,7 @@ import {
   SPEED_SAMPLE_DEFAULTS,
   SPEED_SHORT_ANSWER_CLASSES,
   SPEED_STOP_CHECK_STATES,
+  SPEED_TOKENIZER_VERSIONS,
 } from '../constants.mjs';
 import { assertQuotaObservationContract } from '../browser/quota-parser.mjs';
 import { LogicalIngressHttpClient } from './ipv4-client.mjs';
@@ -110,6 +111,7 @@ const ALLOWED_SPEED_STOP_CHECK_STATES = new Set(Object.values(SPEED_STOP_CHECK_S
 const ALLOWED_SPEED_SHORT_ANSWER_CLASSES = new Set(Object.values(SPEED_SHORT_ANSWER_CLASSES));
 const ALLOWED_SPEED_NET_ANCHOR_MODES = new Set(Object.values(SPEED_NET_ANCHOR_MODES));
 const ALLOWED_SPEED_FINISH_BASES = new Set(Object.values(SPEED_FINISH_BASES));
+const ALLOWED_SPEED_TOKENIZER_VERSIONS = new Set(Object.values(SPEED_TOKENIZER_VERSIONS));
 const SAMPLE_NULLABLE_INT_FIELDS = [
   't_req_to_think_ms',
   't_req_to_answer_ms',
@@ -201,8 +203,8 @@ export function assertSampleReportContract(payload, currentPath = '$') {
   ) {
     throw new Error(`协议契约拦截：${currentPath}.skip_or_error_reason 非法：${String(payload.skip_or_error_reason)}`);
   }
-  if (payload.tokenizer_version !== SPEED_SAMPLE_DEFAULTS.TOKENIZER_VERSION) {
-    throw new Error(`协议契约拦截：${currentPath}.tokenizer_version 必须为 ${SPEED_SAMPLE_DEFAULTS.TOKENIZER_VERSION}`);
+  if (typeof payload.tokenizer_version !== 'string' || !ALLOWED_SPEED_TOKENIZER_VERSIONS.has(payload.tokenizer_version)) {
+    throw new Error(`协议契约拦截：${currentPath}.tokenizer_version 非法（仅允许 tok_est_v1 / tok_est_v2），收到：${String(payload.tokenizer_version)}`);
   }
   if (!Number.isInteger(payload.observed_at) || payload.observed_at <= 0) {
     throw new Error(`协议契约拦截：${currentPath}.observed_at 必须为正整数 UTC epoch ms`);
@@ -262,6 +264,12 @@ export function assertSampleReportContract(payload, currentPath = '$') {
     (typeof payload.net_anchor_mode !== 'string' || !ALLOWED_SPEED_NET_ANCHOR_MODES.has(payload.net_anchor_mode))
   ) {
     throw new Error(`协议契约拦截：${currentPath}.net_anchor_mode 非法：${String(payload.net_anchor_mode)}`);
+  }
+  if (
+    payload.net_anchor_mode === SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM &&
+    payload.tokenizer_version !== SPEED_TOKENIZER_VERSIONS.TOK_EST_V2
+  ) {
+    throw new Error(`协议契约拦截：仅 tokenizer_version=tok_est_v2 允许上报 net_anchor_mode=preconnected_stream，防老核心 400`);
   }
   if (
     'steady_points' in payload &&

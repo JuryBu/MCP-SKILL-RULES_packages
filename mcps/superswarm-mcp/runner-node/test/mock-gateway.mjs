@@ -410,6 +410,7 @@ export class MockGatewayServer {
       role: body.machine_role,
       sessionGen,
       bootInstanceId: body.boot_instance_id,
+      capabilities: body.capabilities || {},
       lastHeartbeatSeq: 0,
       lastHeartbeat: null,
       drain: prev?.drain || false,
@@ -703,6 +704,18 @@ export class MockGatewayServer {
     const keys = Object.keys(body || {});
     if (keys.some((k) => !allowedKeys.has(k)) || Array.from(requiredKeys).some((k) => !(k in (body || {})))) {
       return this.sendJson(res, 400, { ok: false, error: 'invalid_sample_report_keys' });
+    }
+    const allowedTokVersions = this.legacyRejectSpeedV2
+      ? new Set(['tok_est_v1'])
+      : new Set(['tok_est_v1', 'tok_est_v2']);
+    if (!allowedTokVersions.has(body?.tokenizer_version)) {
+      return this.sendJson(res, 400, { ok: false, error: 'invalid_tokenizer_version' });
+    }
+    const allowedNetModes = this.legacyRejectSpeedV2
+      ? new Set(['primary_stream', 'fallback_stream', 'none'])
+      : new Set(['primary_stream', 'fallback_stream', 'preconnected_stream', 'none']);
+    if (body?.net_anchor_mode !== undefined && body?.net_anchor_mode !== null && !allowedNetModes.has(body.net_anchor_mode)) {
+      return this.sendJson(res, 400, { ok: false, error: 'invalid_net_anchor_mode' });
     }
     // 复刻 wire.rs 核心 completed / 时间单调性校验（让单测能当场拦截 400 隐患）
     if (body?.outcome === 'completed') {

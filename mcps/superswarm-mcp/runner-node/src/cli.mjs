@@ -11,6 +11,7 @@
  */
 
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
@@ -19,6 +20,7 @@ import {
   SAMPLE_OUTCOMES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
   SPEED_SAMPLE_DEFAULTS,
+  SPEED_TOKENIZER_VERSIONS,
 } from './constants.mjs';
 import { GatewayClient } from './http/gateway-client.mjs';
 import { EventLogger } from './storage/event-logger.mjs';
@@ -221,14 +223,37 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
   if (hasEffortFlag && !resolvedEffort) {
     throw new Error(`非法的思考等级 --effort ${rawEffort || '(空)'}（仅支持 low / medium / high）`);
   }
+  const parseOptionalPositiveNumberFlag = (flagName) => {
+    if (!Object.prototype.hasOwnProperty.call(flags, flagName)) return undefined;
+    const rawVal = flags[flagName];
+    if (typeof rawVal === 'boolean' || String(rawVal).trim() === '') {
+      throw new Error(`参数 --${flagName} 缺少有效正数取值`);
+    }
+    const parsed = Number(rawVal);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new Error(`参数 --${flagName} 必须为正数，收到：${String(rawVal)}`);
+    }
+    return parsed;
+  };
+  const parsedTargetTokens = parseOptionalPositiveNumberFlag('target-tokens');
+  const parsedMaxDurationSec = parseOptionalPositiveNumberFlag('max-duration-sec');
+  const hasTokFlag = Object.prototype.hasOwnProperty.call(flags, 'tokenizer-version');
+  const rawTokVer = hasTokFlag ? (flags['tokenizer-version'] === true ? '' : String(flags['tokenizer-version']).trim()) : '';
+  const resolvedTokVer = rawTokVer || SPEED_TOKENIZER_VERSIONS.TOK_EST_V1;
+  if (hasTokFlag && !Object.values(SPEED_TOKENIZER_VERSIONS).includes(resolvedTokVer)) {
+    throw new Error(`非法的估算器版本 --tokenizer-version ${rawTokVer || '(空)'}（仅支持 tok_est_v1 / tok_est_v2）`);
+  }
+  const enableDiagnosticsV2 = Boolean(flags['diagnostics-v2']);
   const allowLaunch = flags['no-launch'] ? false : true;
   const qs = new URLSearchParams();
   qs.set('model', resolvedModel.model);
   qs.set('mode', resolvedMode);
   if (resolvedEffort) qs.set('effort', resolvedEffort);
-  if (flags['target-tokens']) qs.set('targetTokens', String(flags['target-tokens']));
-  if (flags['max-duration-sec']) qs.set('maxDurationSec', String(flags['max-duration-sec']));
-  if (flags['prompt-profile']) qs.set('promptProfile', String(flags['prompt-profile']));
+  if (parsedTargetTokens !== undefined) qs.set('targetTokens', String(parsedTargetTokens));
+  if (parsedMaxDurationSec !== undefined) qs.set('maxDurationSec', String(parsedMaxDurationSec));
+  if (flags['prompt-profile'] && flags['prompt-profile'] !== true) qs.set('promptProfile', String(flags['prompt-profile']));
+  if (hasTokFlag) qs.set('tokenizerVersion', resolvedTokVer);
+  if (enableDiagnosticsV2) qs.set('diagnosticsV2', 'true');
   qs.set('allowLaunch', allowLaunch ? 'true' : 'false');
   if (flags['report']) qs.set('reportToGateway', 'true');
 
@@ -242,15 +267,46 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
   }
 
   if (bridgeAlive) {
-    const url = `http://${config.localBridgeHost}:${config.localBridgePort}/slots/${encodeURIComponent(targetSlotId)}/probe-speed?${qs.toString()}`;
-    const resp = await fetch(url, { method: 'POST' });
-    const text = await resp.text();
-    if (!resp.ok) {
-      console.error(`触发本地桥测速采样失败：HTTP ${resp.status} ${text}`);
+    // 改用 node:http 按 (maxDurationSec + 90)s 动态设超时，绕过 Node v24 Undici 默认 300s headersTimeout 截断 360s 长测速
+    const clampedDurSec = Math.max(
+      SPEED_SAMPLE_DEFAULTS.MIN_MAX_DURATION_SEC,
+      Math.min(SPEED_SAMPLE_DEFAULTS.MAX_MAX_DURATION_SEC, Math.round(parsedMaxDurationSec ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC)),
+    );
+    const reqTimeoutMs = (clampedDurSec + 90) * 1000;
+    const reqPath = `/slots/${encodeURIComponent(targetSlotId)}/probe-speed?${qs.toString()}`;
+    const bridgeResp = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: config.localBridgeHost,
+          port: config.localBridgePort,
+          path: reqPath,
+          method: 'POST',
+          headers: { Connection: 'close' },
+          timeout: reqTimeoutMs,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            resolve({
+              status: Number(res.statusCode || 0),
+              text: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        },
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error(`本地桥测速请求超时（>${Math.round(reqTimeoutMs / 1000)}s）`));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    if (bridgeResp.status < 200 || bridgeResp.status >= 300) {
+      console.error(`触发本地桥测速采样失败：HTTP ${bridgeResp.status} ${bridgeResp.text}`);
       process.exitCode = 1;
       return;
     }
-    console.log(text);
+    console.log(bridgeResp.text);
     return;
   }
 
@@ -271,9 +327,11 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
       requestedModel: resolvedModel.model,
       requestedEffort: resolvedEffort,
       mode: flags['mode'] || 'chat',
-      promptProfile: flags['prompt-profile'] || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
+      promptProfile: (flags['prompt-profile'] && flags['prompt-profile'] !== true) ? flags['prompt-profile'] : SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
       outcome: SAMPLE_OUTCOMES.SKIPPED,
       skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD,
+      tokenizerVersion: resolvedTokVer,
+      diagnosticsV2: enableDiagnosticsV2,
     });
     console.log(JSON.stringify({ ok: true, via: 'cli_standalone', probed: false, skipped: SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD, report: skipReport }, null, 2));
     return;
@@ -293,9 +351,11 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
       requestedModel: resolvedModel.model,
       requestedEffort: resolvedEffort,
       mode: flags['mode'] || 'chat',
-      promptProfile: flags['prompt-profile'] || undefined,
-      targetTokens: flags['target-tokens'] ? Number(flags['target-tokens']) : undefined,
-      maxDurationSec: flags['max-duration-sec'] ? Number(flags['max-duration-sec']) : undefined,
+      promptProfile: (flags['prompt-profile'] && flags['prompt-profile'] !== true) ? flags['prompt-profile'] : undefined,
+      targetTokens: parsedTargetTokens,
+      maxDurationSec: parsedMaxDurationSec,
+      tokenizerVersion: resolvedTokVer,
+      diagnosticsV2: enableDiagnosticsV2,
       allowLaunch,
       closeAfterIfLaunched: true,
     });

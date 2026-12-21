@@ -1443,7 +1443,7 @@ export class PlaywrightPageAdapter {
     this._loadPlaywright = loadPlaywright;
   }
 
-  async openPage({ cdpPort, url, skipComposerWait = false }) {
+  async openPage({ cdpPort, url, skipComposerWait = false, onBeforeGoto = null }) {
     const pw = await this._loadPlaywright();
     const chromium = pw?.chromium || pw?.default?.chromium;
     if (!chromium || typeof chromium.connectOverCDP !== 'function') {
@@ -1452,6 +1452,8 @@ export class PlaywrightPageAdapter {
 
     const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
     let page = null;
+    let activeInitCdp = null;
+    let handedOffCdpSession = null;
     try {
       const contexts = browser.contexts();
       const context = contexts.length > 0 ? contexts[0] : await browser.newContext();
@@ -1460,7 +1462,11 @@ export class PlaywrightPageAdapter {
       if (typeof context.newCDPSession === 'function') {
         const initCdp = await withCdpSessionTimeout(context.newCDPSession(page), PAGE_CLOSE_STEP_TIMEOUT_MS);
         if (initCdp) {
-          const tInfo = await withCloseTimeout(initCdp.send('Target.getTargetInfo'), PAGE_CLOSE_STEP_TIMEOUT_MS);
+          activeInitCdp = initCdp;
+          const tInfo = await withCloseTimeout(
+            Promise.resolve().then(() => initCdp.send('Target.getTargetInfo')),
+            PAGE_CLOSE_STEP_TIMEOUT_MS,
+          );
           const tid = tInfo?.targetInfo?.targetId || null;
           if (tid) {
             page.__superswarmTargetId = tid;
@@ -1470,7 +1476,26 @@ export class PlaywrightPageAdapter {
             Promise.resolve().then(() => initCdp.send('Page.setWebLifecycleState', { state: 'active' })),
             PAGE_CLOSE_STEP_TIMEOUT_MS,
           );
-          await withCloseTimeout(initCdp.detach(), PAGE_CLOSE_STEP_TIMEOUT_MS);
+          let keepSession = false;
+          if (typeof onBeforeGoto === 'function') {
+            const hookRes = await onBeforeGoto({
+              page,
+              context,
+              browser,
+              cdpSession: initCdp,
+              targetId: tid,
+            });
+            keepSession = Boolean(hookRes?.keepCdpSession);
+          }
+          if (keepSession) {
+            handedOffCdpSession = initCdp;
+          } else {
+            await withCloseTimeout(
+              Promise.resolve().then(() => initCdp.detach()),
+              PAGE_CLOSE_STEP_TIMEOUT_MS,
+            ).catch(() => {});
+            activeInitCdp = null;
+          }
         }
       }
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -1490,8 +1515,24 @@ export class PlaywrightPageAdapter {
           .catch(() => {});
         await page.waitForTimeout(400);
       }
-      return { page, browser };
+      return handedOffCdpSession ? { page, browser, cdpSession: handedOffCdpSession } : { page, browser };
     } catch (err) {
+      const cleanupCdp = handedOffCdpSession || activeInitCdp;
+      if (cleanupCdp) {
+        try { cleanupCdp.removeAllListeners?.(); } catch {}
+        try {
+          await withCloseTimeout(
+            Promise.resolve().then(() => cleanupCdp.send('Network.disable')),
+            PAGE_CLOSE_STEP_TIMEOUT_MS,
+          );
+        } catch {}
+        try {
+          await withCloseTimeout(
+            Promise.resolve().then(() => cleanupCdp.detach()),
+            PAGE_CLOSE_STEP_TIMEOUT_MS,
+          );
+        } catch {}
+      }
       const closed = await this.closePage(page, browser).catch(() => false);
       if (page && !closed) {
         err.pageCloseConfirmed = false;

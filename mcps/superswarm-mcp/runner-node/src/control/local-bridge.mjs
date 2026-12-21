@@ -252,6 +252,8 @@ export class LocalBridgeServer {
           promptProfile: searchParams.get('promptProfile') || undefined,
           targetTokens: searchParams.get('targetTokens') ? Number(searchParams.get('targetTokens')) : undefined,
           maxDurationSec: searchParams.get('maxDurationSec') ? Number(searchParams.get('maxDurationSec')) : undefined,
+          tokenizerVersion: searchParams.get('tokenizerVersion') || undefined,
+          diagnosticsV2: searchParams.get('diagnosticsV2') === 'true',
           allowLaunch: searchParams.get('allowLaunch') !== 'false',
           reportToGateway: searchParams.get('reportToGateway') === 'true',
         };

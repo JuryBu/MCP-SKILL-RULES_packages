@@ -45,6 +45,7 @@ import {
   SPEED_SAMPLE_DEFAULTS,
   SPEED_SHORT_ANSWER_CLASSES,
   SPEED_STOP_CHECK_STATES,
+  SPEED_TOKENIZER_VERSIONS,
 } from '../src/constants.mjs';
 import {
   assertAdmitReasonContract,
@@ -61,7 +62,10 @@ import {
   computeDupNgramRatio,
   computeOlsRegression,
   computeStreamingMetrics,
+  detectLowEntropy,
+  estimateTokens,
   estimateTokensV1,
+  estimateTokensV2,
   stripLeadingRunNonceLine,
 } from '../src/sampling/speed-metrics.mjs';
 import {
@@ -70,7 +74,10 @@ import {
   installInPageStreamProbeScript,
   isFallbackStreamCandidateUrl,
   isMatchingStreamUrl,
+  isPreconnectedStreamCandidateUrl,
+  isPreconnectedWebSocketUrl,
   selectFallbackStreamAnchor,
+  selectPreconnectedStreamAnchor,
 } from '../src/sampling/gemini-speed-sampler.mjs';
 import {
   ipv4FirstLookup,
@@ -12026,8 +12033,8 @@ test('V2.2.10 测速题干 V2、稳态硬门槛、10 键开关兼容与跨重连
   assert.equal(strippedRes.text, '正文开始内容');
 
   // 2. 稳态硬门槛与优先级必红：2 点 R^2=1 / <6 点 / t_10_90_ms < 1000 / textRegressed=true 一律强制 bursty；truncated 优先于 short_output
-  // 构造零重复 4-gram 的高熵 ~1050 汉字正文（避免触发 low_entropy，精准验证稳态段点数/跨度/回缩门槛）
-  const baseBody = Array.from({ length: 1050 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('');
+  // 构造零重复 4-gram 且非连续码点的高熵 ~1050 汉字正文（避免触发 sequentialHan / low_entropy，精准验证稳态段点数/跨度/回缩门槛）
+  const baseBody = Array.from({ length: 1050 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 19 + 3) % 18000))).join('');
   // 2A. 2 点 R^2=1.0（总 chunk>=10 但 10-90% 仅 2 点）
   const twoSteadySamples = [
     { t_ms: 100, answer_chars: 10 },
@@ -13057,10 +13064,1435 @@ test('V2.2.10 双审全项 P0/P1 必红回归：逐块 NONCE 防误杀、跨重�
     ]);
     assert.equal(verifyCount, 1, '单飞互斥锁必须确保并发心跳仅执行 1 次核验');
     assert.equal(gw2.sampleReports.length - beforeReports, 1, '并发心跳严禁双发清页补报');
+    assert.equal(rA[0], 'gemini-1');
     assert.deepEqual(rA, ['gemini-1']);
     assert.deepEqual(rB, ['gemini-1']);
   } finally {
     await gw2.stop().catch(() => {});
     fs.rmSync(tmpEngRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.11 纯函数与算法契约：tok_est_v2 纯整数 div_ceil、repetition.rs 防英文误杀、preconnected_stream 红队锚定与防旧机 400 守卫', () => {
+  // 1. MAX_MAX_DURATION_SEC 升至 360，SPEED_NET_ANCHOR_MODES 包含 preconnected_stream
+  assert.equal(SPEED_SAMPLE_DEFAULTS.MAX_MAX_DURATION_SEC, 360);
+  assert.equal(SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, 'preconnected_stream');
+  assert.equal(SPEED_TOKENIZER_VERSIONS.TOK_EST_V1, 'tok_est_v1');
+  assert.equal(SPEED_TOKENIZER_VERSIONS.TOK_EST_V2, 'tok_est_v2');
+
+  // 2. tok_est_v2 与 tok_est_v1 纯整数 div_ceil 公式逐比特对齐（零浮点误差）
+  assert.equal(estimateTokensV2('').est_tokens, 0);
+  assert.equal(estimateTokensV2('').tokenizer_version, 'tok_est_v2');
+  assert.equal(estimateTokensV2('甲'.repeat(100)).est_tokens, 80, '100 汉字按 16/20 系数应精确为 80');
+  assert.equal(estimateTokensV1('甲'.repeat(100)).est_tokens, 70, '100 汉字按 14/20 系数应精确为 70');
+  assert.equal(estimateTokensV2('🚀🎯🔥').est_tokens, 2, '3 个 other 按 ceil(3*10/20)=2');
+  assert.equal(estimateTokensV1('🚀🎯🔥').est_tokens, 3, '3 个 other 按 ceil(3*20/20)=3');
+  for (let cjk = 0; cjk <= 40; cjk += 7) {
+    for (let asc = 0; asc <= 40; asc += 9) {
+      for (let oth = 0; oth <= 10; oth += 3) {
+        if (cjk + asc + oth === 0) continue;
+        const sampleStr = '汉'.repeat(cjk) + 'a'.repeat(asc) + 'Ω'.repeat(oth);
+        const r2 = estimateTokens(sampleStr, 'tok_est_v2');
+        const expectedV2 = Math.floor((cjk * 16 + asc * 5 + oth * 10 + 19) / 20);
+        assert.equal(r2.est_tokens, expectedV2, `tok_est_v2 整数公式必须零误差：cjk=${cjk},asc=${asc},oth=${oth}`);
+        assert.equal(r2.tokenizer_version, 'tok_est_v2');
+        const r1 = estimateTokens(sampleStr, 'tok_est_v1');
+        const expectedV1 = Math.floor((cjk * 14 + asc * 5 + oth * 20 + 19) / 20);
+        assert.equal(r1.est_tokens, expectedV1, `tok_est_v1 整数公式必须零误差：cjk=${cjk},asc=${asc},oth=${oth}`);
+      }
+    }
+  }
+  const pV2 = buildSpeedSamplePrompt({ targetTokens: 3200, nonce: 'cafebabe1234', tokenizerVersion: 'tok_est_v2' });
+  assert.ok(pV2.includes('4000'), 'tok_est_v2 3200 tokens 应按 16/20 反算 4000 汉字流畅中文工程散文');
+
+  // 3. repetition.rs 低熵综合判定：真正互异的自然英文技术散文（实测 dup_ngram_ratio > 0.25，无重复长句）绝不误杀，5 类真复读必杀
+  const englishTechProse = [
+    'Distributed consensus protocols separate replication transport latency from deterministic state machine application across wide-area clusters.',
+    'When packet loss triggers tail retransmission, leader lease timers incorporate bounded clock skew margins to avert spurious elections.',
+    'Log-structured merge engines coordinate tiered compaction schedules, trading modest write amplification for predictable point-lookup latency.',
+    'Adaptive congestion control samples round-trip propagation delays alongside bottleneck bandwidth probes prior to expanding inflight windows.',
+    'Asynchronous checkpoint writers decouple durable snapshot flushes from foreground transaction commits without violating linearizable recovery.',
+    'Thread-local slab allocators group memory requests by size class, curbing cross-socket cache line bouncing during concurrent bursts.',
+    'Telemetry ingestion pipelines aggregate high-cardinality latency histograms into exponential buckets so operators spot p99 drift promptly.',
+    'Cryptographic handshake verifiers dispatch asymmetric signature checks to isolated worker pools, shielding live sessions from malformed frames.',
+    'Container runtimes enforce hierarchical bandwidth limits via kernel cgroups while permitting brief burst credits during cold initialization.',
+    'Deterministic simulation frameworks inject virtual clock jitter, disk sector bitflips, and asymmetric link drops to expose split-brain bugs.',
+    'Vectorized query executors pack columnar primitives into register-aligned batches, cutting branch misprediction penalties across filter trees.',
+    'Concurrent incremental garbage collectors interleave background marking steps with mutator write barriers to keep pause tails predictable.',
+    'Hardware-assisted virtualization multiplexes device queues into guest memory spaces, removing hypervisor trap overhead along fast packet paths.',
+    'Compiler register allocators build interference graphs over live value ranges, spilling colder temporaries while preserving hot loop counters.',
+    'Federated identity issuers rotate signing keys on overlapping validity windows so edge verifiers refresh JWKS caches without rejecting tokens.',
+    'Multi-region replication routers track follower lag metrics and redirect read traffic away from degraded zones before timeouts cascade.',
+    'Zero-copy network stacks map socket receive rings into user space, avoiding redundant kernel buffer copies under heavy streaming throughput.',
+    'Transactional metadata catalogs store versioned schema deltas in compact journals, enabling instant rollback after failed migration attempts.',
+    'Speculative storage prefetchers monitor sequential block strides and warm page caches ahead of analytical table scans.',
+    'Cooperative coroutine schedulers park blocked tasks on epoll readiness events, sustaining hundreds of thousands of idle sockets per host.',
+    'Immutable artifact registries address content blobs by SHA digests so mirror nodes deduplicate identical layers automatically.',
+    'Lock-free ring buffers rely on acquire-release memory ordering to pass telemetry records between producer and consumer cores cleanly.',
+    'Adaptive rate limiters combine token bucket smoothing with sliding error ratios, shedding overload gracefully when upstream queues saturate.',
+    'Distributed tracing collectors sample rare slow spans preferentially while preserving parent-child causality links across microservice hops.',
+    'Streaming compaction planners prioritize overlapping key ranges with stale tombstones to reclaim disk capacity without starving writes.',
+    'Kernel bypass transports poll hardware descriptors directly from pinned user threads, slashing tail jitter in financial matching engines.',
+    'Replicated state machines persist write-ahead logs with group commit batching so fsync latency amortizes across concurrent client updates.',
+    'Quorum lease coordinators renew read authority via lightweight heartbeats, serving local strongly consistent reads without consensus rounds.',
+    'Incremental inverted index builders merge small memory segments asynchronously, keeping search freshness below one second during bulk ingest.',
+    'Flow-control backpressure channels propagate consumer slowdowns upstream so intermediate queues never exhaust physical RAM under traffic spikes.',
+    'Structured logging subsystems encode numeric metrics as flat key-value pairs, letting downstream parsers index alerts with minimal allocation.',
+    'Automated canary evaluators compare treatment error rates against baseline control groups before promoting candidate builds to production.',
+    'Dynamic connection pools recycle stale TLS sockets proactively once idle age exceeds load-balancer timeout thresholds.',
+    'Content-addressed build caches hash compiler flags, source trees, and toolchain binaries to skip redundant recompilation across CI workers.',
+    'Graceful shutdown orchestrators drain inflight RPC streams first, wait for background checkpoint writers, and close listening ports last.',
+    'Adaptive query optimizers collect runtime cardinality feedback to replace poor nested-loop joins with hash joins on subsequent runs.',
+    'Memory-mapped WAL readers verify frame checksums sequentially at startup, truncating torn trailing writes left by sudden power loss.',
+    'Priority work queues isolate interactive control heartbeats from bulky background transfers so liveness probes remain responsive.',
+    'Consistent hashing rings assign virtual shards proportionally to node weight, limiting key movement during elastic fleet scaling.',
+    'End-to-end admission controllers inspect physical available memory before launching browser tabs, preventing swap thrashing on lean hosts.',
+  ].join(' ');
+  const enDup = computeDupNgramRatio(englishTechProse);
+  assert.ok(enDup > 0.25, `测试前提：自然英文技术散文 4-gram 重复率应 > 0.25，实测=${enDup}`);
+  assert.equal(detectLowEntropy(englishTechProse, enDup), false, '自然英文技术散文绝不可被误判为 low_entropy');
+  const enLen = Array.from(englishTechProse).length;
+  const enSamples = Array.from({ length: 14 }, (_, idx) => ({
+    t_ms: 200 + idx * 300,
+    answer_chars: Math.round(((idx + 1) / 14) * enLen),
+  }));
+  const enMetrics = computeStreamingMetrics({
+    samples: enSamples,
+    answerText: englishTechProse,
+    tokenizerVersion: 'tok_est_v2',
+    tReqMs: 0,
+    tAnswerMs: 200,
+    tDomEndMs: 4100,
+    tNetEndMs: 4050,
+    targetTokens: 1000,
+  });
+  assert.equal(enMetrics.sample_quality, SAMPLE_QUALITIES.OK, '英文技术长文应判 ok 而非 low_entropy');
+  assert.equal(enMetrics.dup_ngram_ratio, enDup, '必须保留真实 dup_ngram_ratio 留档审计');
+
+  // 5 类真复读必红拦截
+  assert.equal(detectLowEntropy('同一段毫无信息增量的机械复读模板输出用来检验重复段落检测器是否准确生效。'.repeat(12)), true, '长段重复必须拦截');
+  const foldedTemplate = Array.from(
+    { length: 20 },
+    (_, i) => `Record id=${10000 + i} hash=${(0xdeadbeef + i).toString(16)} status=ok payload=same repeated template line.\n`,
+  ).join('');
+  assert.equal(detectLowEntropy(foldedTemplate), true, '数字/十六进制 ID 换皮模板复读必须拦截');
+  const seqHan = Array.from({ length: 200 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('');
+  assert.equal(detectLowEntropy(seqHan), true, '连续递增汉字码点（sequentialHan）必须拦截');
+  const baseWords = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india', 'juliet'];
+  const shuffledLines = Array.from({ length: 12 }, (_, i) => [
+    ...baseWords.slice(i % baseWords.length),
+    ...baseWords.slice(0, i % baseWords.length),
+  ].join(' ')).join('\n');
+  assert.equal(detectLowEntropy(shuffledLines), true, '词袋重排洗牌刷字（shuffledWordLists）必须拦截');
+  assert.equal(detectLowEntropy('!@#$%^&*()_+-=[]{}|;:,.<>?/'.repeat(6)), true, '非字母数字占比超半必须拦截');
+
+  // 4. preconnected_stream 红队 3 条锦囊正反例
+  assert.equal(isPreconnectedStreamCandidateUrl('https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?RID=rpc'), true);
+  assert.equal(isPreconnectedWebSocketUrl('wss://signaler-pa.clients6.google.com/punctual/ws'), true);
+  assert.equal(isPreconnectedWebSocketUrl('wss://evil.example.com/ws'), false);
+
+  // 4A. 高速推流 8s + 打字机慢放 18s（时间重叠 44% < 50%），且停笔后有 <=64 B 保活小帧 -> 剥离小帧并算出真实 render_lag_ms=10000ms
+  const preHit = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 1000,
+    tAnswerAbsNodeMs: 2000,
+    tDomEndAbsNodeMs: 20000,
+    finalUtf8Bytes: 12000,
+    preconnectedStreams: [
+      {
+        isLongPoll: true,
+        isWs: false,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 200, bytes: 4000 }, // 发前旧帧：必须忽略
+          { tMs: 1950, bytes: 2400 },
+          { tMs: 3600, bytes: 2800 },
+          { tMs: 5500, bytes: 3100 },
+          { tMs: 7800, bytes: 2900 },
+          { tMs: 10000, bytes: 3200 }, // 真正末载荷帧（累计 14400 B，ratio=1.2）
+          { tMs: 18500, bytes: 32 }, // 保活心跳小帧（<=64 B）：必须剥离
+          { tMs: 20800, bytes: 64 }, // 停笔后保活小帧（<=64 B）：必须剥离
+          { tMs: 22500, bytes: 900 }, // 超出 tDomEnd+2000ms 窗口外帧：必须忽略
+        ],
+      },
+    ],
+  });
+  assert.ok(preHit, '高速推流 + 打字机慢放（重叠 44%）必须被 preconnected_stream 锚定而非误杀');
+  assert.equal(preHit.tReqNodeMs, 1000, '预建长连 tReq 必须取 tSendClickNodeMs 而非 openPage 建连时刻');
+  assert.equal(preHit.tNetEndNodeMs, 10000, '必须剥离 <=64 B 保活小帧取真实末载荷帧 10000ms');
+  assert.equal(20000 - preHit.tNetEndNodeMs, 10000, '真实 render_lag_ms=10000ms 必须准确暴露打字机限速');
+
+  // 4B. 防假归属反例（宁留 null 不造假数）：<3 有效帧 / 全保活小帧 / 字节比 <0.35 / >8.0 / 非 2xx / 首帧过晚
+  const basePreArgs = { tSendClickNodeMs: 1000, tAnswerAbsNodeMs: 2000, tDomEndAbsNodeMs: 8000, finalUtf8Bytes: 10000 };
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      ...basePreArgs,
+      preconnectedStreams: [{ isLongPoll: true, httpStatus: 200, frames: [{ tMs: 2000, bytes: 4000 }, { tMs: 5000, bytes: 4000 }] }],
+    }),
+    null,
+    '有效帧仅 2 帧（<3）必须返 null',
+  );
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      ...basePreArgs,
+      preconnectedStreams: [{
+        isLongPoll: true,
+        httpStatus: 200,
+        frames: Array.from({ length: 10 }, (_, k) => ({ tMs: 2000 + k * 500, bytes: 64 })),
+      }],
+    }),
+    null,
+    '全部 <=64 B 保活小帧必须返 null',
+  );
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      ...basePreArgs,
+      preconnectedStreams: [{
+        isLongPoll: true,
+        httpStatus: 200,
+        frames: [{ tMs: 2000, bytes: 1000 }, { tMs: 4000, bytes: 1000 }, { tMs: 6000, bytes: 1000 }],
+      }],
+    }),
+    null,
+    '字节比 0.30 < 0.35 必须返 null',
+  );
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      ...basePreArgs,
+      preconnectedStreams: [{
+        isLongPoll: true,
+        httpStatus: 200,
+        frames: [{ tMs: 2000, bytes: 30000 }, { tMs: 4000, bytes: 30000 }, { tMs: 6000, bytes: 30000 }],
+      }],
+    }),
+    null,
+    '字节比 9.0 > 8.0 必须返 null',
+  );
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      ...basePreArgs,
+      preconnectedStreams: [{
+        isLongPoll: true,
+        httpStatus: 200,
+        frames: [{ tMs: 3000, bytes: 3000 }, { tMs: 5000, bytes: 3000 }, { tMs: 7000, bytes: 3000 }],
+      }],
+    }),
+    null,
+    '首有效帧晚于 tAnswer+500ms 必须返 null',
+  );
+
+  // 5. assertSampleReportContract 双读与 preconnected_stream 门控必红
+  const baseV2Report = {
+    session_gen: 13,
+    probe_id: 'smp_aabbccdd1122',
+    slot_id: 'gemini-1',
+    requested_model: 'carbon',
+    observed_model: 'carbon',
+    requested_effort: 'high',
+    observed_effort: 'high',
+    mode: 'chat',
+    prompt_profile: 'high_entropy_zh_en_v1',
+    outcome: SAMPLE_OUTCOMES.COMPLETED,
+    sample_quality: SAMPLE_QUALITIES.OK,
+    skip_or_error_reason: null,
+    t_req_to_think_ms: 600,
+    t_req_to_answer_ms: 4200,
+    t_10_90_ms: 12000,
+    t_total_ms: 18500,
+    render_lag_ms: 850,
+    first_chunk_chars: 120,
+    chunk_count: 45,
+    max_chunk_jump_ratio: 0.04,
+    ols_r2: 0.998,
+    answer_chars: 2500,
+    chars_cjk: 2450,
+    chars_ascii: 50,
+    utf8_bytes: 7400,
+    tokenizer_version: 'tok_est_v2',
+    est_tokens: Math.floor((2450 * 16 + 50 * 5 + 19) / 20),
+    steady_cps: 160.0,
+    steady_est_tps: 125.632,
+    dup_ngram_ratio: 0.04,
+    observed_at: Date.now(),
+    dispatch_stage: SPEED_DISPATCH_STAGES.STOPPED_SETTLED,
+    stop_check_state: SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED,
+    page_closed_confirmed: true,
+    nonce_matched: true,
+    short_answer_class: SPEED_SHORT_ANSWER_CLASSES.NONE,
+    net_anchor_mode: SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM,
+    steady_points: 35,
+    text_regressed: false,
+    finish_basis: SPEED_FINISH_BASES.TOOLBAR,
+    prompt_version: 2,
+  };
+  assert.doesNotThrow(() => assertSampleReportContract(baseV2Report), 'tok_est_v2 + preconnected_stream 应合法通过');
+  assert.throws(
+    () => assertSampleReportContract({ ...baseV2Report, tokenizer_version: 'tok_est_v1' }),
+    /preconnected_stream/,
+    'tok_est_v1 下严禁上报 preconnected_stream 防老核心 400',
+  );
+  assert.throws(
+    () => assertSampleReportContract({ ...baseV2Report, tokenizer_version: 'tok_est_v99' }),
+    /tokenizer_version/,
+    '非法 tokenizer_version 必须拦红',
+  );
+});
+
+test('V2.2.11 端到端集成：gemini_speed_v2 能力声明、goto 前 CDP 预建长连捕获、Island 深层思考头、v1/v2 全路径原样回显与 360s 透传', async () => {
+  // 1. Island 2026 深层思考头 t_req_to_think_ms 正反例（解耦 PLACEHOLDER_RE + 放宽探测深度）
+  const makeMiniDom = (tag, attrs = {}, textVal = '', childNodes = []) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      parentElement: null,
+      classList: { contains: () => false },
+      hasAttribute: (k) => Object.prototype.hasOwnProperty.call(el.attrs, k),
+      getAttribute: (k) => (Object.prototype.hasOwnProperty.call(el.attrs, k) ? el.attrs[k] : null),
+      getBoundingClientRect: () => ({ width: el.attrs.hidden !== undefined ? 0 : 200, height: el.attrs.hidden !== undefined ? 0 : 24 }),
+      matches: (sel) => {
+        if (sel.includes('confirmation-action-card')) return el.attrs['data-test-id'] === 'confirmation-action-card';
+        if (sel.includes('progressbar')) return el.attrs.role === 'progressbar';
+        return false;
+      },
+      closest: (sel) => {
+        let cur = el;
+        while (cur) {
+          if (sel.includes('pre') && cur.tagName === 'PRE') return cur;
+          if (sel.includes('confirmation-action-card') && cur.attrs['data-test-id'] === 'confirmation-action-card') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      cloneNode: () => makeMiniDom(tag, attrs, textVal, el.children.map((c) => c.cloneNode(true))),
+      remove: () => {
+        if (el.parentElement) el.parentElement.children = el.parentElement.children.filter((c) => c !== el);
+      },
+      querySelector: (sel) => el.querySelectorAll(sel)[0] || null,
+      querySelectorAll: (sel) => {
+        const res = [];
+        const parts = sel.split(',').map((s) => s.trim());
+        const check = (node, depth) => {
+          for (const p of parts) {
+            if (p === 'model-thoughts' && node.tagName === 'MODEL-THOUGHTS') return true;
+            if (p === '[data-test-id*="thought"]' && String(node.attrs['data-test-id'] || '').includes('thought')) return true;
+            if (p === 'button[aria-expanded]' && node.tagName === 'BUTTON' && node.hasAttribute('aria-expanded')) return true;
+            if (p.startsWith(':scope > button[aria-expanded]') && depth === 1 && node.tagName === 'BUTTON' && node.hasAttribute('aria-expanded')) return true;
+            if (p.startsWith(':scope > div > button[aria-expanded]') && depth === 2 && node.tagName === 'BUTTON' && node.hasAttribute('aria-expanded')) return true;
+            if (p.startsWith(':scope > div > div > button[aria-expanded]') && depth === 3 && node.tagName === 'BUTTON' && node.hasAttribute('aria-expanded')) return true;
+            if (p === 'p' && node.tagName === 'P') return true;
+            if (p === '[role="toolbar"]' && node.attrs.role === 'toolbar') return true;
+            if (p === '[role="alert"]' && node.attrs.role === 'alert') return true;
+          }
+          return false;
+        };
+        const dfs = (cur, d) => {
+          for (const c of cur.children) {
+            if (check(c, d)) res.push(c);
+            dfs(c, d + 1);
+          }
+        };
+        dfs(el, 1);
+        return res;
+      },
+      get textContent() {
+        return textVal + el.children.map((c) => c.textContent).join('');
+      },
+      get firstChild() {
+        if (textVal) return { nodeType: 3, nodeValue: textVal, nextSibling: el.children[0] || null };
+        return el.children[0] || null;
+      },
+    };
+    const appendChild = (c) => {
+      c.parentElement = el;
+      el.children.push(c);
+      for (let i = 0; i < el.children.length; i += 1) el.children[i].nextSibling = el.children[i + 1] || null;
+      return c;
+    };
+    el.appendChild = appendChild;
+    for (const c of childNodes) appendChild(c);
+    return el;
+  };
+
+  const savedWin = globalThis.window;
+  const savedDoc = globalThis.document;
+  const savedMo = globalThis.MutationObserver;
+  try {
+    globalThis.window = {
+      getComputedStyle: (n) => ({ display: n?.hasAttribute?.('hidden') ? 'none' : 'block', visibility: 'visible', opacity: '1' }),
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    globalThis.MutationObserver = class { observe() {} disconnect() {} };
+
+    // 1A. 4 层深嵌套 Island 折叠按钮「显示思路」（过去被 PLACEHOLDER_RE 和 3 层上限双杀）-> 必捕 tThinkRel 且正文为 0
+    const deepThinkBtn = makeMiniDom('button', { 'aria-expanded': 'false' }, '显示思路');
+    const deepWrap = makeMiniDom('div', {}, '', [
+      makeMiniDom('div', {}, '', [
+        makeMiniDom('div', {}, '', [
+          makeMiniDom('div', {}, '', [deepThinkBtn]),
+        ]),
+      ]),
+    ]);
+    const respDeep = makeMiniDom('section', { 'data-test-id': 'model-response' }, '', [deepWrap]);
+    globalThis.document = {
+      body: makeMiniDom('body', {}, '', [respDeep]),
+      querySelectorAll: (sel) => (sel === '[data-test-id="model-response"]' ? [respDeep] : []),
+    };
+    installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 20, runNonce: 'aabbcc112233' });
+    const stThink = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    assert.ok(stThink.tThinkRel !== null, '4 层深嵌套「显示思路」按钮必须被捕获为 tThinkRel');
+    assert.equal(stThink.lastAnswerLen, 0, '「显示思路」按钮文案绝不可漏入正文');
+    // 随后正文到达：满足 tThinkRel <= tAnswerRel 且思考按钮文本不混入正文
+    await new Promise((r) => setTimeout(r, 15));
+    respDeep.appendChild(makeMiniDom('div', {}, '', [makeMiniDom('p', {}, 'RUN_NONCE=aabbcc112233\n正式中文技术散文开始流式输出。')]));
+    const finDeep = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.ok(finDeep.tThinkRel !== null && finDeep.tAnswerRel !== null && finDeep.tThinkRel <= finDeep.tAnswerRel);
+    assert.equal(finDeep.finalAnswerText.includes('显示思路'), false);
+    assert.ok(finDeep.finalAnswerText.includes('正式中文技术散文开始流式输出'));
+
+    // 1B. low 档无思考容器/按钮直出正文 -> tThinkRel 必须忠实保持 null
+    const respLow = makeMiniDom('section', { 'data-test-id': 'model-response' }, '', [
+      makeMiniDom('div', {}, '', [makeMiniDom('p', {}, 'RUN_NONCE=aabbcc112233\n低思考档直接吐出正文。')]),
+    ]);
+    globalThis.document = {
+      body: makeMiniDom('body', {}, '', [respLow]),
+      querySelectorAll: (sel) => (sel === '[data-test-id="model-response"]' ? [respLow] : []),
+    };
+    installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 20, runNonce: 'aabbcc112233' });
+    const finLow = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finLow.tThinkRel, null, 'low 档无思考区时 tThinkRel 必须忠实为 null');
+  } finally {
+    try { globalThis.window?.__superswarmSpeedProbe?.destroy?.(); } catch {}
+    globalThis.window = savedWin;
+    globalThis.document = savedDoc;
+    globalThis.MutationObserver = savedMo;
+  }
+
+  // 2. RunnerEngine 端到端：gemini_speed_v2 能力声明、v2 预建长连锚定、老核心 v1 门控零 400、跳过/关页补报原样回显与 360s 透传
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-v2211-e2e-'));
+  const gw = new MockGatewayServer({ expectedToken: 'tok-v2211' });
+  try {
+    const { baseUrl } = await gw.start();
+    const cfg = loadConfig({
+      dataRoot: tmpDir,
+      runnerId: 'runner-v2211-test',
+      logicalIngressUrls: [baseUrl],
+      allowHttpLocalhost: true,
+      runnerToken: 'tok-v2211',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19241, keep_warm: true }],
+    });
+    const evLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath, eventLogger: evLogger });
+    const jl = new JobLauncher({ eventLogger: evLogger });
+    const gwClient = new GatewayClient({ config: cfg, eventLogger: evLogger });
+    const mem = new MemoryGuard({
+      minAvailRamMb: cfg.minAvailRamMb,
+      maxBrowserPages: cfg.maxBrowserPages,
+      readMemoryFn: () => ({ totalRamMb: 24576, availRamMb: 12288, memoryLoadPct: 50, source: 'mock' }),
+    });
+    const pool = new ChromePool({ config: cfg, jobLauncher: jl, eventLogger: evLogger });
+    pool.getExistingSlotCdp = async () => ({ cdpPort: 19241, wsEndpoint: 'ws://127.0.0.1:19241/mock', reused: true });
+    pool.ensureSlotBrowser = async () => ({ cdpPort: 19241, wsEndpoint: 'ws://127.0.0.1:19241/mock', reused: true });
+
+    // 构造支持 onBeforeGoto（模拟 page.goto 前启用 Network.enable 并捕获 signaler-pa 长连）的真实模拟适配器
+    const makePreconnectedAdapter = ({ emitPreconnectedStream = true } = {}) => {
+      const uniqueZh = Array.from({ length: 1400 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 23 + 7) % 18000))).join('');
+      let currentNonce = '';
+      let tick = 0;
+      let startNodeMs = 0;
+      return {
+        openPage: async ({ onBeforeGoto }) => {
+          const listeners = new Map();
+          const cdpSession = {
+            send: async (method) => {
+              if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'TID_PRECONN_1' } };
+              return {};
+            },
+            on: (evt, fn) => {
+              if (!listeners.has(evt)) listeners.set(evt, []);
+              listeners.get(evt).push(fn);
+            },
+            emit: (evt, payload) => {
+              for (const fn of listeners.get(evt) || []) fn(payload);
+            },
+            removeAllListeners: () => listeners.clear(),
+            detach: async () => {},
+          };
+          if (typeof onBeforeGoto === 'function') {
+            await onBeforeGoto({ cdpSession, targetId: 'TID_PRECONN_1' });
+          }
+          // 模拟 page.goto 阶段即已建立 signaler-pa 长推送连接并收到发前热身帧
+          if (emitPreconnectedStream) {
+            cdpSession.emit('Network.requestWillBeSent', {
+              requestId: 'req_signaler_1',
+              type: 'XHR',
+              request: { method: 'GET', url: 'https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?RID=rpc' },
+            });
+            cdpSession.emit('Network.responseReceived', {
+              requestId: 'req_signaler_1',
+              response: { status: 200, mimeType: 'text/plain' },
+            });
+            cdpSession.emit('Network.dataReceived', { requestId: 'req_signaler_1', dataLength: 2048 });
+          }
+          let closedFlag = false;
+          const page = {
+            __superswarmTargetId: 'TID_PRECONN_1',
+            __cdp: cdpSession,
+            isClosed: () => closedFlag,
+            close: async () => { closedFlag = true; return true; },
+            context: () => ({ pages: () => [page], newPage: async () => ({}) }),
+            evaluate: async (fn, arg) => {
+              const src = String(fn);
+              if (src.includes('baselineResponseCount') || src.includes('installInPageStreamProbeScript') || arg?.runNonce) {
+                if (arg?.runNonce) currentNonce = arg.runNonce;
+                startNodeMs = performance.now();
+                return { installed: true, anchorNow: 0 };
+              }
+              if (src.includes('querySelectorAll')) return 0;
+              if (src.includes('getLightStatus')) {
+                tick += 1;
+                if (tick === 1 && emitPreconnectedStream) {
+                  // 点击发送后：预建 signaler-pa 连续推送 5 帧正文包（>64 B），之后 DOM 继续慢放，末尾叠加 32 B 保活小帧
+                  for (let k = 0; k < 5; k += 1) {
+                    cdpSession.emit('Network.dataReceived', { requestId: 'req_signaler_1', dataLength: 1000 });
+                  }
+                }
+                if (tick === 3 && emitPreconnectedStream) {
+                  cdpSession.emit('Network.dataReceived', { requestId: 'req_signaler_1', dataLength: 32 });
+                }
+                return {
+                  hasResp: true,
+                  tThinkRel: 40,
+                  tAnswerRel: 80,
+                  lastGrowthRel: tick >= 2 ? 1200 : 200,
+                  lastAnswerLen: tick >= 2 ? uniqueZh.length : 400,
+                  sampleCount: 14,
+                  hasToolbar: tick >= 2,
+                  hasRunNonce: true,
+                  textRegressed: false,
+                  retractCount: 0,
+                  truncated: false,
+                  rateLimited: false,
+                };
+              }
+              if (src.includes('finalize')) {
+                const samples = Array.from({ length: 14 }, (_, idx) => ({
+                  t_ms: 80 + idx * 100,
+                  answer_chars: Math.round(((idx + 1) / 14) * uniqueZh.length),
+                }));
+                return {
+                  hasResp: true,
+                  tThinkRel: 40,
+                  tAnswerRel: 80,
+                  lastGrowthRel: 1380,
+                  samples,
+                  finalAnswerText: `RUN_NONCE=${currentNonce}\n${uniqueZh}`,
+                  truncated: false,
+                  rateLimited: false,
+                  hasToolbar: true,
+                  hasRunNonce: true,
+                  textRegressed: false,
+                  retractCount: 0,
+                  domThrottled: false,
+                };
+              }
+              return null;
+            },
+          };
+          return { page, browser: { close: async () => {} }, cdpSession };
+        },
+        inspectPage: async () => ({ url: 'https://gemini.google.com/app', title: 'Gemini', errorBannerText: '' }),
+        selectModeAndModel: async () => ({ observedMode: 'chat', observedModel: 'carbon', observedEffort: 'high' }),
+        fillPrompt: async () => {},
+        clickSend: async () => ({ clickedAtNodeMs: performance.now() }),
+        detectGeneratingState: async () => ({ isGenerating: tick < 2 }),
+      };
+    };
+
+    const driver = {
+      _adapter: makePreconnectedAdapter({ emitPreconnectedStream: true }),
+      _getAdapter() { return this._adapter; },
+      hasActivePage: () => false,
+      getActivePageCount: () => 0,
+      listActiveTaskIds: () => [],
+    };
+    const sampler = new GeminiSpeedSampler({ config: cfg, chromePool: pool, driver, eventLogger: evLogger });
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: gwClient,
+      ledger,
+      memoryGuard: mem,
+      chromePool: pool,
+      driver,
+      jobLauncher: jl,
+      eventLogger: evLogger,
+      speedSampler: sampler,
+    });
+
+    await engine.registerAndReconcile();
+    const regInfo = gw.runners.get(cfg.runnerId);
+    assert.equal(regInfo?.capabilities?.gemini_speed_v2, true, 'register capabilities 必须声明 gemini_speed_v2: true');
+
+    // 2A. V2.2.11 核心下发 tok_est_v2 + diagnostics_v2=true -> 命中 preconnected_stream，原样回显 tok_est_v2
+    const resV2 = await engine.handleSpeedProbe(
+      {
+        probe_id: 'smp_v22110001',
+        slot_id: 'gemini-1',
+        requested_model: 'carbon',
+        requested_effort: 'high',
+        mode: 'chat',
+        prompt_profile: 'high_entropy_zh_en_v1',
+        target_tokens: 1200,
+        max_duration_sec: 360,
+        tokenizer_version: 'tok_est_v2',
+        diagnostics_v2: true,
+        expires_at: Date.now() + 60000,
+      },
+      { heartbeatResp: { queued: 0 }, reportToGateway: true },
+    );
+    assert.equal(resV2.applied, true);
+    assert.equal(resV2.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(resV2.report.tokenizer_version, 'tok_est_v2', 'completed 必须原样回显 tok_est_v2');
+    assert.equal(resV2.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, 'v2 必须通过 goto 前 CDP 捕获 preconnected_stream');
+    assert.ok(resV2.report.render_lag_ms !== null && resV2.report.render_lag_ms >= 0, 'preconnected_stream 必须恢复真实非空 render_lag_ms');
+    assert.equal(resV2.report.est_tokens, Math.floor((1400 * 16 + 19) / 20), 'est_tokens 必须按 tok_est_v2 纯整数公式计算');
+
+    // 2B. 老核心兼容（legacyRejectSpeedV2=true，probe 缺失 tokenizer_version）-> 严守 tok_est_v1 且绝不发 preconnected_stream（零 400）
+    gw.legacyRejectSpeedV2 = true;
+    driver._adapter = makePreconnectedAdapter({ emitPreconnectedStream: true });
+    const resLegacy = await engine.handleSpeedProbe(
+      {
+        probe_id: 'smp_v22110002',
+        slot_id: 'gemini-1',
+        requested_model: 'carbon',
+        requested_effort: 'high',
+        mode: 'chat',
+        prompt_profile: 'high_entropy_zh_en_v1',
+        target_tokens: 1200,
+        max_duration_sec: 180,
+        diagnostics_v2: true,
+        expires_at: Date.now() + 60000,
+      },
+      { heartbeatResp: { queued: 0 }, reportToGateway: true },
+    );
+    assert.equal(resLegacy.applied, true, '老核心缺失 tokenizer_version 时必须 200 零 400');
+    assert.equal(resLegacy.report.tokenizer_version, 'tok_est_v1');
+    assert.equal(resLegacy.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.NONE, 'v1 下严禁上报 preconnected_stream');
+    assert.equal(resLegacy.report.est_tokens, Math.floor((1400 * 14 + 19) / 20), 'v1 下必须按 14/20 计算');
+    gw.legacyRejectSpeedV2 = false;
+
+    // 2C. skipped（已过期）原样回显 tok_est_v2 + 非法 tokenizer_version 拒收
+    const resSkipped = await engine.handleSpeedProbe(
+      {
+        probe_id: 'smp_v22110003',
+        slot_id: 'gemini-1',
+        requested_model: 'carbon',
+        mode: 'chat',
+        tokenizer_version: 'tok_est_v2',
+        diagnostics_v2: true,
+        expires_at: Date.now() - 1000,
+      },
+      { heartbeatResp: { queued: 0 }, reportToGateway: true },
+    );
+    assert.equal(resSkipped.report.outcome, SAMPLE_OUTCOMES.SKIPPED);
+    assert.equal(resSkipped.report.tokenizer_version, 'tok_est_v2', 'skipped 必须原样回显 tok_est_v2');
+    assert.equal(resSkipped.applied, true);
+
+    const resInvalidTok = await engine.handleSpeedProbe(
+      {
+        probe_id: 'smp_v22110004',
+        slot_id: 'gemini-1',
+        requested_model: 'carbon',
+        mode: 'chat',
+        tokenizer_version: 'tok_est_v99',
+        expires_at: Date.now() + 60000,
+      },
+      { heartbeatResp: { queued: 0 }, reportToGateway: true },
+    );
+    assert.equal(resInvalidTok.skipped, 'invalid_probe_payload');
+
+    // 2D. max_duration_sec 360 完整透传 & >360 钳制至 360
+    const seenDurations = [];
+    driver._adapter = {
+      runSpeedSamplePage: async (opts) => {
+        seenDurations.push(opts.maxDurationSec);
+        return {
+          outcome: SAMPLE_OUTCOMES.FAILED,
+          skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.TIMEOUT,
+          observedModel: 'carbon',
+          observedEffort: 'high',
+          pageClosed: true,
+        };
+      },
+    };
+    const r360 = await sampler.runSpeedSample({
+      sessionGen: engine.sessionGen,
+      probeId: 'smp_v22110005',
+      slotId: 'gemini-1',
+      requestedModel: 'carbon',
+      requestedEffort: 'high',
+      maxDurationSec: 360,
+      tokenizerVersion: 'tok_est_v2',
+      diagnosticsV2: true,
+    });
+    const r500 = await sampler.runSpeedSample({
+      sessionGen: engine.sessionGen,
+      probeId: 'smp_v22110006',
+      slotId: 'gemini-1',
+      requestedModel: 'carbon',
+      requestedEffort: 'high',
+      maxDurationSec: 500,
+      tokenizerVersion: 'tok_est_v2',
+      diagnosticsV2: true,
+    });
+    assert.deepEqual(seenDurations, [360, 360], '360s 必须完整透传不被旧 300s 截断，超 360s 钳制至 360s');
+    assert.equal(r360.report.tokenizer_version, 'tok_est_v2', 'failed/timeout 也必须原样回显 tok_est_v2');
+
+    // 2E. 关页补报（unconfirmedSpeedPages 清页确认重发）原样回显 tok_est_v2
+    const beforeCloseConfirm = gw.sampleReports.length;
+    sampler.verifyOrCloseUnconfirmedTarget = async () => true;
+    engine.unconfirmedSpeedPages.set('gemini-1', {
+      probeId: 'smp_v22110007',
+      targetId: 'TID_RECONFIRM_V2',
+      reportSnapshot: buildNonCompletedSampleReport({
+        sessionGen: engine.sessionGen,
+        probeId: 'smp_v22110007',
+        slotId: 'gemini-1',
+        requestedModel: 'carbon',
+        observedModel: 'carbon',
+        mode: 'chat',
+        promptProfile: 'high_entropy_zh_en_v1',
+        outcome: SAMPLE_OUTCOMES.TIMEOUT,
+        skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.TIMEOUT,
+        tokenizerVersion: 'tok_est_v2',
+        diagnosticsV2: true,
+        diagnostics: {
+          dispatch_stage: SPEED_DISPATCH_STAGES.PARTIAL_GENERATING_AT_EXIT,
+          stop_check_state: SPEED_STOP_CHECK_STATES.STILL_GENERATING,
+          page_closed_confirmed: false,
+          nonce_matched: false,
+          short_answer_class: SPEED_SHORT_ANSWER_CLASSES.NONE,
+          net_anchor_mode: SPEED_NET_ANCHOR_MODES.NONE,
+          steady_points: 0,
+          text_regressed: false,
+          finish_basis: SPEED_FINISH_BASES.TIMEOUT,
+          prompt_version: 2,
+        },
+      }),
+      reportToGateway: true,
+      diagnosticsV2: true,
+      sinceAt: Date.now(),
+    });
+    const clearedSlots = await engine.reconcileUnconfirmedSpeedPages();
+    assert.deepEqual(clearedSlots, ['gemini-1']);
+    assert.equal(gw.sampleReports.length, beforeCloseConfirm + 1);
+    const confirmBody = gw.sampleReports[gw.sampleReports.length - 1].body;
+    assert.equal(confirmBody.page_closed_confirmed, true);
+    assert.equal(confirmBody.tokenizer_version, 'tok_est_v2', '关页确认补报必须原样回显 tok_est_v2');
+  } finally {
+    await gw.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.11 双审全项 P0/P1/P2 必红回归：低熵 Rust 对齐、防驱逐与重连预建流、Accordion/low 档零误报、CDP 同步抛错防漏页与本地桥透传', async () => {
+  // === 1. A-P0-1 / A-P1-1 / A-P1-2：detectLowEntropy Rust 逐行对齐 ===
+  assert.equal(detectLowEntropy('aaaaaaaaaa'), true, '省略第 2 参时不得因 Number(undefined/null)===0 静默失效');
+  assert.equal(detectLowEntropy('aaaaaaaaaa', null), true, '传 null 时必须自算 raw 4-gram 拦截');
+  assert.equal(detectLowEntropy('aaaaaaaaaa', ''), true, '传空串时必须自算 raw 4-gram 拦截');
+  assert.equal(detectLowEntropy('ab cd e fg ab cd e hi'), true, '带空格短句按 raw 4-gram > 0.45 必须命中 low_entropy');
+  const spacedRepeat = 'alpha beta gamma delta epsilon '.repeat(20);
+  assert.equal(detectLowEntropy(spacedRepeat), true, '超 256 字空格分隔重复模板按 raw >= 0.55 必须命中 low_entropy');
+  assert.equal(detectLowEntropy('\u0085\u0085\u0085'), true, 'U+0085 (NEL) 属 Unicode White_Space 必须命中空白判定');
+  assert.equal(detectLowEntropy('\uFEFF\uFEFF\uFEFF'), false, 'U+FEFF (BOM) 非 Unicode White_Space，3 字不得误判空白低熵');
+  // Other_Alphabetic（天城文辅音+元音附标）高熵文本绝不误触发 isAllNonAlnum
+  const devanagariSample = [
+    'वितरित प्रणाली में डेटा प्रतिकृति और संगति प्रोटोकॉल की रूपरेखा अत्यंत जटिल होती है।',
+    'प्रत्येक नोड नेटवर्क विलंबता तथा आंशिक विफलता के बीच अवस्था समन्वय सुनिश्चित करता है।',
+  ].join(' ');
+  assert.equal(detectLowEntropy(devanagariSample), false, 'Devanagari Other_Alphabetic 元音附标文本绝不可误判 low_entropy');
+  // shuffledWordLists 仅按 Rust ASCII 空白切分（\v 不算 ASCII 空白）：正反例直接验证
+  const shuffledBaseWords = ['quartz', 'velvet', 'cobalt', 'zephyr', 'nectar', 'plinth', 'jasper', 'tundra'];
+  const shuffledPlain = Array.from({ length: 8 }, (_, idx) => {
+    const rot = [...shuffledBaseWords.slice(idx), ...shuffledBaseWords.slice(0, idx)];
+    return rot.join(' ');
+  }).join('\n');
+  const shuffledWithVtab = Array.from({ length: 8 }, (_, idx) => {
+    const rot = [...shuffledBaseWords.slice(idx), ...shuffledBaseWords.slice(0, idx)];
+    return `\x0b${rot.join(' ')}`;
+  }).join('\n');
+  assert.equal(detectLowEntropy(shuffledPlain, 0.1), true, '8 行同词集重排必须命中 shuffledWordLists');
+  assert.equal(detectLowEntropy(shuffledWithVtab, 0.1), false, '首尾含 \\v 不应被 JS line.trim() 剥离误匹配 shuffledWordLists');
+
+  // === 2. B-P1-6：computeStreamingMetrics 严格满足 wire.rs:L352-355 不变量 ===
+  const guardMetrics = computeStreamingMetrics({
+    tReqMs: 1000,
+    tThinkMs: 1050,
+    tAnswerMs: 1800,
+    tNetEndMs: 1050,
+    tDomEndMs: 2500,
+    samples: [
+      { t_ms: 800, answer_chars: 10 },
+      { t_ms: 1000, answer_chars: 120 },
+      { t_ms: 1200, answer_chars: 350 },
+      { t_ms: 1500, answer_chars: 600 },
+      { t_ms: 1800, answer_chars: 850 },
+      { t_ms: 2100, answer_chars: 980 },
+      { t_ms: 2400, answer_chars: 1000 },
+    ],
+    finalAnswerText: Array.from({ length: 1000 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 19 + 3) % 18000))).join(''),
+    tokenizerVersion: 'tok_est_v2',
+  });
+  assert.ok(
+    guardMetrics.t_req_to_answer_ms + guardMetrics.t_10_90_ms <= guardMetrics.t_total_ms,
+    `t_req_to_answer_ms(${guardMetrics.t_req_to_answer_ms}) + t_10_90_ms(${guardMetrics.t_10_90_ms}) 不得超过 t_total_ms(${guardMetrics.t_total_ms})`,
+  );
+  assert.ok(
+    guardMetrics.render_lag_ms === null || guardMetrics.render_lag_ms <= guardMetrics.t_total_ms,
+    `render_lag_ms(${guardMetrics.render_lag_ms}) 不得超过 t_total_ms(${guardMetrics.t_total_ms})`,
+  );
+
+  // === 3. B-P0-1 / B-P1-3 / B-P1-5：selectPreconnectedStreamAnchor 严格过滤与长思考正文期子窗口 ===
+  // 3A. 非长连一次性 application/json XHR 必须被拒，绝不造假 10s render_lag_ms
+  const spoofXhr = selectPreconnectedStreamAnchor({
+    preconnectedStreams: [
+      {
+        requestId: 'xhr_spoof_1',
+        url: 'https://gemini.google.com/api/telemetry',
+        isLongPoll: false,
+        isWs: false,
+        httpStatus: 200,
+        mimeType: 'application/json',
+        frames: [
+          { tMs: 10100, bytes: 800 },
+          { tMs: 10200, bytes: 800 },
+          { tMs: 10300, bytes: 800 },
+          { tMs: 10400, bytes: 800 },
+        ],
+      },
+    ],
+    tSendClickNodeMs: 10000,
+    tAnswerAbsNodeMs: 12000,
+    tDomEndAbsNodeMs: 20400,
+    finalUtf8Bytes: 3000,
+  });
+  assert.equal(spoofXhr, null, '非长连普通 application/json XHR 绝不可冒充 preconnected_stream');
+
+  // 3B. 停笔后 > tDomEnd 且间隔 > 500ms 的孤立元数据帧（>64 B）必须被剥离，保留真 3000ms render_lag
+  const postDomStripped = selectPreconnectedStreamAnchor({
+    preconnectedStreams: [
+      {
+        requestId: 'lp_meta_tail',
+        url: 'https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?RID=rpc',
+        isLongPoll: true,
+        isWs: false,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 11000, bytes: 1000 },
+          { tMs: 12000, bytes: 1000 },
+          { tMs: 13000, bytes: 1000 },
+          { tMs: 14000, bytes: 1000 },
+          { tMs: 18200, bytes: 320 }, // 晚于 tDomEnd(17000) 且距上一帧 4200ms > 500ms 的标题/元数据推送
+        ],
+      },
+    ],
+    tSendClickNodeMs: 10000,
+    tAnswerAbsNodeMs: 11200,
+    tDomEndAbsNodeMs: 17000,
+    finalUtf8Bytes: 3600,
+  });
+  assert.ok(postDomStripped, '孤立尾元数据帧剥离后仍应命中 preconnected_stream');
+  assert.equal(postDomStripped.tNetEndNodeMs, 14000, '必须剥离停笔后孤立元数据帧，避免 3000ms render_lag 被抹零');
+
+  // 3C. 高思考档全窗口 byteRatio=12.0 > 8.0，通过正文期子窗口 [tAnswer-1500, windowEnd] 准确命中
+  const highThinkSubWindow = selectPreconnectedStreamAnchor({
+    preconnectedStreams: [
+      {
+        requestId: 'lp_high_think',
+        url: 'https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?RID=rpc',
+        isLongPoll: true,
+        isWs: false,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          // 思考阶段推送 30KB
+          { tMs: 12000, bytes: 10000 },
+          { tMs: 15000, bytes: 10000 },
+          { tMs: 18000, bytes: 10000 },
+          // 正文阶段推送 5.4KB（相对 3000B 净正文 ratio=1.8）
+          { tMs: 25000, bytes: 1800 },
+          { tMs: 26000, bytes: 1800 },
+          { tMs: 27000, bytes: 1800 },
+        ],
+      },
+    ],
+    tSendClickNodeMs: 10000,
+    tThinkAbsNodeMs: 11500,
+    tAnswerAbsNodeMs: 25500,
+    tDomEndAbsNodeMs: 30000,
+    finalUtf8Bytes: 3000,
+  });
+  assert.ok(highThinkSubWindow, '长思考全窗口超 8.0 时必须经正文期子窗口恢复 preconnected_stream');
+  assert.equal(highThinkSubWindow.tNetEndNodeMs, 27000);
+  assert.ok(highThinkSubWindow.byteRatio >= 1.7 && highThinkSubWindow.byteRatio <= 1.9);
+
+  // === 4. B-P0-3 / B-P1-1 / B-P2-3：页内 DOM 探针 Accordion / CoT 复述 NONCE / low 档四大零误报 / 深层思考按钮 ===
+  const makeNode = (tag, attrs = {}, text = '', children = [], opts = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const clsSet = new Set(String(attrs.class || '').split(/\s+/).filter(Boolean));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [],
+      childNodes: [],
+      firstChild: null,
+      nextSibling: null,
+      _style: { display: 'block', visibility: 'visible', opacity: '', ...(opts.style || {}) },
+      _rect: opts.rect || { width: 200, height: 32 },
+      classList: { contains: (c) => clsSet.has(c) },
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+      getBoundingClientRect: () => el._rect,
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      matches(sel) {
+        return String(sel).split(',').map((s) => s.trim()).some((part) => {
+          if (!part) return false;
+          if (part.startsWith('.')) return clsSet.has(part.slice(1));
+          if (part === '[data-test-id="model-response"]') return attrMap.get('data-test-id') === 'model-response';
+          if (part === 'model-response') return el.tagName === 'MODEL-RESPONSE';
+          if (part === 'button[aria-expanded]') return el.tagName === 'BUTTON' && attrMap.has('aria-expanded');
+          if (part === '[data-test-id*="thought"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('thought');
+          if (part === '[data-test-id*="code"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('code');
+          if (part === '[data-test-id="confirmation-action-card"]') return attrMap.get('data-test-id') === 'confirmation-action-card';
+          if (part === 'remy-confirmation-card-v2') return el.tagName === 'REMY-CONFIRMATION-CARD-V2';
+          if (part === '[role="progressbar"]') return attrMap.get('role') === 'progressbar';
+          return el.tagName === part.toUpperCase();
+        });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches && cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const parts = String(sel).split(',').map((s) => s.trim()).filter(Boolean);
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            for (const p of parts) {
+              if (p.startsWith(':scope > div > div > ')) {
+                const rest = p.slice(':scope > div > div > '.length).trim();
+                if (c.parentElement?.tagName === 'DIV' && c.parentElement?.parentElement?.tagName === 'DIV' && c.parentElement?.parentElement?.parentElement === el && c.matches(rest)) {
+                  res.push(c); break;
+                }
+              } else if (p.startsWith(':scope > div > ')) {
+                const rest = p.slice(':scope > div > '.length).trim();
+                if (c.parentElement?.tagName === 'DIV' && c.parentElement?.parentElement === el && c.matches(rest)) {
+                  res.push(c); break;
+                }
+              } else if (p.startsWith(':scope > ')) {
+                const rest = p.slice(':scope > '.length).trim();
+                if (c.parentElement === el && c.matches(rest)) { res.push(c); break; }
+              } else if (c.matches(p)) {
+                res.push(c); break;
+              }
+            }
+            walk(c);
+          }
+        };
+        walk(el);
+        return res;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      cloneNode() {
+        const cloned = makeNode(tag, Object.fromEntries(attrMap.entries()), '', [], { style: el._style, rect: el._rect });
+        for (const ch of el.childNodes) {
+          if (ch.nodeType === 3) cloned._appendText(ch.nodeValue);
+          else cloned._appendEl(ch.cloneNode(true));
+        }
+        return cloned;
+      },
+      remove() {
+        if (!el.parentElement) return;
+        const p = el.parentElement;
+        p.children = p.children.filter((x) => x !== el);
+        p.childNodes = p.childNodes.filter((x) => x !== el);
+        p._relink();
+        el.parentElement = null;
+      },
+      _relink() {
+        el.firstChild = el.childNodes[0] || null;
+        for (let i = 0; i < el.childNodes.length; i += 1) {
+          el.childNodes[i].nextSibling = el.childNodes[i + 1] || null;
+        }
+      },
+      _appendText(t) {
+        const tn = { nodeType: 3, nodeValue: String(t), parentElement: el, nextSibling: null };
+        el.childNodes.push(tn);
+        el._relink();
+        return tn;
+      },
+      _appendEl(child) {
+        child.parentElement = el;
+        el.children.push(child);
+        el.childNodes.push(child);
+        el._relink();
+        return child;
+      },
+      _setText(t) {
+        el.children = [];
+        el.childNodes = [];
+        el._appendText(t);
+      },
+      get textContent() {
+        return el.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+      },
+    };
+    if (text) el._appendText(text);
+    for (const c of children) el._appendEl(c);
+    return el;
+  };
+
+  const savedW = globalThis.window;
+  const savedD = globalThis.document;
+  const savedM = globalThis.MutationObserver;
+  try {
+    globalThis.window = {
+      getComputedStyle: (node) => node?._style || { display: 'block', visibility: 'visible', opacity: '' },
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    globalThis.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+
+    const runDomProbe = (rootResp, runNonce = 'fedcba987654') => {
+      const body = makeNode('body', {}, '', [rootResp]);
+      globalThis.document = {
+        body,
+        querySelectorAll: (sel) => body.querySelectorAll(sel),
+        getElementById: (id) => {
+          const stack = [body];
+          while (stack.length) {
+            const cur = stack.pop();
+            if (cur.getAttribute?.('id') === id) return cur;
+            for (const c of cur.children || []) stack.push(c);
+          }
+          return null;
+        },
+      };
+      installInPageStreamProbeScript({
+        baselineResponseCount: 0,
+        throttleMs: 1,
+        runNonce,
+        promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+        promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+      });
+      globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      return globalThis.window.__superswarmSpeedProbe.finalize();
+    };
+
+    // 4A. 经典 Accordion 嵌于混合容器 + CoT 复述 RUN_NONCE 不得击穿 knownSemanticThoughtEls
+    const accInner = makeNode('div', { class: 'thought-accordion' }, '', [
+      makeNode('div', { class: 'thought-header' }, '', [
+        makeNode('button', { 'aria-expanded': 'true' }, '隐藏思路'),
+      ]),
+      makeNode('div', { class: 'thought-body' }, '', [
+        makeNode('p', {}, 'RUN_NONCE=fedcba987654\n这是内部思考复述的绝密草稿'),
+      ]),
+    ]);
+    const accWrapResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [
+      makeNode('div', {}, ''), // avatar
+      makeNode('div', {}, '', [
+        accInner,
+        makeNode('div', {}, '', [makeNode('p', {}, 'RUN_NONCE=fedcba987654\n这是真实交付的正文内容。')]),
+      ]),
+    ]);
+    const finAcc = runDomProbe(accWrapResp);
+    assert.notEqual(finAcc.tThinkRel, null, 'Accordion 应命中 tThinkRel');
+    assert.equal(finAcc.textRegressed, false, 'CoT 复述 RUN_NONCE 不得击穿语义思考隔离引起交替回归');
+    assert.ok(finAcc.finalAnswerText.includes('这是真实交付的正文内容'), '独立正文必须完整保留');
+    assert.ok(!finAcc.finalAnswerText.includes('内部思考复述的绝密草稿'), 'Accordion thought-body 绝不可泄漏');
+
+    // 4B. 直接子按钮（折叠态）+ 同级正文平铺单容器：绝不误吞正文
+    const flatResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [
+      makeNode('div', {}, '', [
+        makeNode('button', { 'aria-expanded': 'false' }, '显示思路'),
+        makeNode('p', {}, 'RUN_NONCE=fedcba987654\n平铺同级正文绝不可被整块拉黑吞没。'),
+      ]),
+    ]);
+    const finFlat = runDomProbe(flatResp);
+    assert.notEqual(finFlat.tThinkRel, null);
+    assert.ok(finFlat.finalAnswerText.includes('平铺同级正文绝不可被整块拉黑吞没'));
+
+    // 4C. effort=low 四大误报陷阱全部保 tThinkRel === null
+    const lowResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [
+      makeNode('div', {}, '', [makeNode('div', { role: 'progressbar' }, ''), makeNode('span', {}, '正在加载...')]),
+      makeNode('model-thoughts', {}, '', [makeNode('div', {}, '')]),
+      makeNode('div', {}, '', [makeNode('button', { 'aria-expanded': 'false' }, '查看引用')]),
+      makeNode('div', {}, '', [makeNode('button', { 'aria-expanded': 'false' }, 'Details')]),
+      makeNode('div', { class: 'code-block' }, '', [
+        makeNode('div', { class: 'code-header' }, '', [
+          makeNode('button', { 'aria-expanded': 'false' }, 'reasoning_engine.py'),
+        ]),
+        makeNode('pre', {}, 'print("ok")'),
+      ]),
+      makeNode('div', {}, '', [makeNode('p', {}, 'RUN_NONCE=fedcba987654\n低思考档纯正文输出。')]),
+    ]);
+    const finLow = runDomProbe(lowResp);
+    assert.equal(finLow.tThinkRel, null, 'effort=low 四大非思考陷阱必须全部保 tThinkRel === null');
+    assert.ok(finLow.finalAnswerText.includes('低思考档纯正文输出'));
+
+    // 4D. 浅层操作按钮（「查看其他草稿」）不短路 4 层深显式思考按钮
+    const deep4Resp = makeNode('section', { 'data-test-id': 'model-response' }, '', [
+      makeNode('div', {}, '', [
+        makeNode('button', { 'aria-expanded': 'false' }, '查看其他草稿'),
+        makeNode('div', {}, '', [
+          makeNode('div', {}, '', [
+            makeNode('div', {}, '', [
+              makeNode('button', { 'aria-expanded': 'false' }, '显示思路'),
+            ]),
+          ]),
+        ]),
+      ]),
+      makeNode('div', {}, '', [makeNode('p', {}, 'RUN_NONCE=fedcba987654\n深层思考按钮旁的正文。')]),
+    ]);
+    const finDeep4 = runDomProbe(deep4Resp);
+    assert.notEqual(finDeep4.tThinkRel, null, '浅层操作按钮不得短路深层显式思考按钮');
+    assert.ok(finDeep4.finalAnswerText.includes('深层思考按钮旁的正文'));
+  } finally {
+    globalThis.window = savedW;
+    globalThis.document = savedD;
+    globalThis.MutationObserver = savedM;
+  }
+
+  // === 5. B-P0-4：openPage 钩子/同步 CDP 抛错清理不漏页 + GeminiSpeedSampler finally 同步抛错仍关页 ===
+  let initCdpDetached = false;
+  let openPageClosed = false;
+  let openBrowserClosed = false;
+  const failingPwAdapter = new PlaywrightPageAdapter(async () => ({
+    chromium: {
+      connectOverCDP: async () => {
+        const fakePage = {
+          isClosed: () => openPageClosed,
+          close: async () => { openPageClosed = true; },
+          goto: async () => { throw new Error('goto_failed_after_handoff'); },
+          context: () => ({ pages: () => (openPageClosed ? [] : [fakePage]), newPage: async () => ({}) }),
+        };
+        const fakeCdp = {
+          send: (method) => {
+            if (method === 'Network.disable') {
+              throw new Error('sync_network_disable_crash');
+            }
+            if (method === 'Target.getTargetInfo') return Promise.resolve({ targetInfo: { targetId: 'TID_SYNC_CRASH' } });
+            return Promise.resolve({});
+          },
+          removeAllListeners: () => {},
+          detach: () => {
+            initCdpDetached = true;
+            throw new Error('sync_detach_crash');
+          },
+        };
+        return {
+          contexts: () => [{
+            newPage: async () => fakePage,
+            newCDPSession: async () => fakeCdp,
+          }],
+          close: async () => { openBrowserClosed = true; },
+        };
+      },
+    },
+  }));
+  await assert.rejects(
+    () => failingPwAdapter.openPage({
+      cdpPort: 19230,
+      url: 'https://gemini.google.com/app',
+      onBeforeGoto: async () => ({ keepCdpSession: true }),
+    }),
+    /goto_failed_after_handoff/,
+  );
+  assert.equal(initCdpDetached, true, 'openPage 异常路径即使 send/detach 同步抛错也必须走到 detach');
+  assert.equal(openPageClosed, true, 'openPage 同步 CDP 抛错绝不可跳过 closePage 泄漏僵尸页');
+  assert.equal(openBrowserClosed, true, 'openPage 同步 CDP 抛错后必须关闭 browser 连接');
+
+  // === 6. B-P0-1 / B-P0-2 / B-P1-2 / B-P1-4 / B-P1-5 / B-P0-4：CDP 端到端全场景 ===
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2211-review-'));
+  try {
+    const uniqueZh = Array.from({ length: 1200 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 23 + 7) % 18000))).join('');
+    const cfg = {
+      runnerId: 'runner-v2211-review',
+      slots: [{ slotId: 'gemini-1', cdpPort: 19230, keepAlive: true }],
+      paths: {
+        dataRoot: tmpDir,
+        ledgerPath: path.join(tmpDir, 'ledger.json'),
+        eventLogPath: path.join(tmpDir, 'events.jsonl'),
+      },
+      speedSampleMaxDurationSec: 180,
+    };
+    const evLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const pool = {
+      ensureSlotBrowser: async () => ({ cdpPort: 19230, launched: false }),
+      getExistingSlotCdp: async () => ({ cdpPort: 19230 }),
+      getSlot: () => ({ slotId: 'gemini-1', cdpPort: 19230 }),
+      releaseOnDemandSlotIfIdle: async () => {},
+    };
+
+    let currentNonce = '';
+    let tick = 0;
+    let samplerPageClosed = false;
+    const listeners = new Map();
+    const cdpSession = {
+      on: (evt, fn) => {
+        if (!listeners.has(evt)) listeners.set(evt, []);
+        listeners.get(evt).push(fn);
+      },
+      emit: (evt, payload) => {
+        for (const fn of listeners.get(evt) || []) fn(payload);
+      },
+      send: (method) => {
+        if (method === 'Network.disable') throw new Error('sync_disable_err_in_finally');
+        return Promise.resolve({});
+      },
+      removeAllListeners: () => listeners.clear(),
+      detach: () => { throw new Error('sync_detach_err_in_finally'); },
+    };
+
+    const driver = {
+      _getAdapter: () => ({
+        openPage: async ({ onBeforeGoto }) => {
+          await onBeforeGoto({ cdpSession, targetId: 'TID_CDP_FULL' });
+          // 1) 冷启并发 35 个普通 XHR/OPTIONS 不得驱逐先建连的 signaler-pa
+          cdpSession.emit('Network.requestWillBeSent', {
+            requestId: 'req_lp_cold',
+            type: 'XHR',
+            request: { method: 'GET', url: 'https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?RID=rpc' },
+          });
+          cdpSession.emit('Network.responseReceived', {
+            requestId: 'req_lp_cold',
+            response: { status: 200, mimeType: 'text/plain' },
+          });
+          for (let i = 0; i < 35; i += 1) {
+            cdpSession.emit('Network.requestWillBeSent', {
+              requestId: `req_noise_${i}`,
+              type: 'XHR',
+              request: { method: i % 2 === 0 ? 'OPTIONS' : 'POST', url: `https://gemini.google.com/api/noise/${i}` },
+            });
+          }
+          // 2) 建立 WS 信道用于验证 opcode=2 54B Base64（72 字符）保活过滤
+          cdpSession.emit('Network.webSocketCreated', {
+            requestId: 'ws_1',
+            url: 'wss://gemini.google.com/ws/keepalive',
+          });
+          const page = {
+            __superswarmTargetId: 'TID_CDP_FULL',
+            __cdp: cdpSession,
+            isClosed: () => samplerPageClosed,
+            close: async () => { samplerPageClosed = true; return true; },
+            context: () => ({ pages: () => (samplerPageClosed ? [] : [page]), newPage: async () => ({}) }),
+            evaluate: async (fn, arg) => {
+              const src = String(fn);
+              if (src.includes('baselineResponseCount') || arg?.runNonce) {
+                if (arg?.runNonce) currentNonce = arg.runNonce;
+                return { installed: true, anchorNow: 0 };
+              }
+              if (src.includes('querySelectorAll')) return 0;
+              if (src.includes('getLightStatus')) {
+                tick += 1;
+                if (tick === 1) {
+                  // 发后重连 RID 轮换的新 signaler-pa（即使在发后才建连，也要进 preconnectedStreams 而非 fallback）
+                  cdpSession.emit('Network.requestWillBeSent', {
+                    requestId: 'req_lp_reconnected',
+                    type: 'XHR',
+                    request: { method: 'GET', url: 'https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?RID=rpc2' },
+                  });
+                  cdpSession.emit('Network.responseReceived', {
+                    requestId: 'req_lp_reconnected',
+                    response: { status: 200, mimeType: 'text/plain' },
+                  });
+                  // 模拟 Chromium 压缩流成对触发 (dataLength=0, encoded=300) + (dataLength=600, encoded=0) × 10，
+                  // 同时穿插大量 32B 保活小帧，确保既不双计字节、也不占满帧预算
+                  for (let k = 0; k < 10; k += 1) {
+                    cdpSession.emit('Network.dataReceived', { requestId: 'req_lp_reconnected', dataLength: 0, encodedDataLength: 300 });
+                    cdpSession.emit('Network.dataReceived', { requestId: 'req_lp_reconnected', dataLength: 600, encodedDataLength: 0 });
+                    cdpSession.emit('Network.dataReceived', { requestId: 'req_lp_reconnected', dataLength: 32, encodedDataLength: 0 });
+                  }
+                  // 同时对 WS 发送 54 字节（Base64 长度 72 字符）的 opcode=2 二进制保活帧，确认按 54B 被过滤不冒充有效流
+                  const b64_54 = Buffer.alloc(54, 0x61).toString('base64');
+                  assert.equal(b64_54.length, 72);
+                  for (let k = 0; k < 5; k += 1) {
+                    cdpSession.emit('Network.webSocketFrameReceived', {
+                      requestId: 'ws_1',
+                      response: { opcode: 2, payloadData: b64_54 },
+                    });
+                  }
+                }
+                return {
+                  hasResp: true,
+                  tThinkRel: 50,
+                  tAnswerRel: 100,
+                  lastGrowthRel: tick >= 2 ? 1200 : 300,
+                  lastAnswerLen: tick >= 2 ? uniqueZh.length : 400,
+                  sampleCount: 14,
+                  hasToolbar: tick >= 2,
+                  hasRunNonce: true,
+                  textRegressed: false,
+                  retractCount: 0,
+                  truncated: false,
+                  rateLimited: false,
+                };
+              }
+              if (src.includes('finalize')) {
+                const samples = Array.from({ length: 14 }, (_, idx) => ({
+                  t_ms: 100 + idx * 90,
+                  answer_chars: Math.round(((idx + 1) / 14) * uniqueZh.length),
+                }));
+                return {
+                  hasResp: true,
+                  tThinkRel: 50,
+                  tAnswerRel: 100,
+                  lastGrowthRel: 1270,
+                  samples,
+                  finalAnswerText: `RUN_NONCE=${currentNonce}\n${uniqueZh}`,
+                  truncated: false,
+                  rateLimited: false,
+                  hasToolbar: true,
+                  hasRunNonce: true,
+                  textRegressed: false,
+                  retractCount: 0,
+                  domThrottled: false,
+                };
+              }
+              return null;
+            },
+          };
+          return { page, browser: { close: async () => {} }, cdpSession };
+        },
+        inspectPage: async () => ({ url: 'https://gemini.google.com/app', title: 'Gemini', errorBannerText: '' }),
+        selectModeAndModel: async () => ({ observedMode: 'chat', observedModel: 'carbon', observedEffort: 'high' }),
+        fillPrompt: async () => {},
+        clickSend: async () => ({ clickedAtNodeMs: performance.now() }),
+        detectGeneratingState: async () => ({ isGenerating: tick < 2 }),
+      }),
+      hasActivePage: () => false,
+      getActivePageCount: () => 0,
+      listActiveTaskIds: () => [],
+    };
+    const sampler = new GeminiSpeedSampler({ config: cfg, chromePool: pool, driver, eventLogger: evLogger });
+    const res = await sampler.runSpeedSample({
+      sessionGen: 1,
+      probeId: 'smp_v2211_cdp_review',
+      slotId: 'gemini-1',
+      requestedModel: 'carbon',
+      requestedEffort: 'high',
+      mode: 'chat',
+      maxDurationSec: true, // A-P2-2: 布尔值不得退化为 15s，须回退默认 180s
+      tokenizerVersion: 'tok_est_v2',
+      diagnosticsV2: true,
+    });
+    assert.equal(res.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(res.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, '发后重连 signaler-pa 必须命中 preconnected_stream');
+    assert.equal(res.report.page_closed_confirmed, true, 'finally 内 CDP 同步抛错绝不可跳过关页');
+    assert.equal(samplerPageClosed, true);
+
+    // === 7. A-P1-3 / A-P2-1 / A-P2-2：LocalBridgeServer 透传 + probeSpeedOnDemand 非法版本 400 + CLI 裸数字参数拒收 ===
+    const capturedOpts = [];
+    const gw = new MockGatewayServer({ expectedToken: 'tok-review-test' });
+    let bridge = null;
+    try {
+      const { baseUrl } = await gw.start();
+      const cfgEngine = loadConfig({
+        dataRoot: tmpDir,
+        runnerId: 'runner-v2211-review',
+        logicalIngressUrls: [baseUrl],
+        allowHttpLocalhost: true,
+        runnerToken: 'tok-review-test',
+        slots: [{ slot_id: 'gemini-1', cdp_port: 19242, keep_warm: true }],
+      });
+      const gwClient = new GatewayClient({ config: cfgEngine, eventLogger: evLogger });
+      const ledger = new RunnerLedger({ ledgerPath: cfgEngine.paths.ledgerPath, eventLogger: evLogger });
+      ledger.load();
+      const mem = { evaluate: () => ({ admitNewDispatch: true, availRamMb: 12000, memLoadPct: 45, minAvailRamMb: 3584, reason: 'ok' }) };
+      const jl = { killAll: async () => {} };
+      const engine = new RunnerEngine({
+        config: cfgEngine,
+        gateway: gwClient,
+        ledger,
+        memoryGuard: mem,
+        chromePool: pool,
+        driver,
+        jobLauncher: jl,
+        eventLogger: evLogger,
+        speedSampler: sampler,
+      });
+      await assert.rejects(
+        () => engine.probeSpeedOnDemand('gemini-1', { tokenizerVersion: 'tok_est_v99' }),
+        (err) => err?.statusCode === 400 && err?.code === 'INVALID_ARGUMENT',
+        'probeSpeedOnDemand 收到非法 tokenizerVersion 必须抛 400 错误',
+      );
+
+      bridge = new LocalBridgeServer({
+        host: '127.0.0.1',
+        port: 0,
+        onProbeSpeed: async (sid, opts) => {
+          capturedOpts.push({ sid, opts });
+          if (opts.tokenizerVersion === 'tok_est_v99') {
+            const e = new Error('invalid tokenizer');
+            e.statusCode = 400;
+            e.code = 'invalid_tokenizer_version';
+            throw e;
+          }
+          return { ok: true, slot_id: sid, received: opts };
+        },
+      });
+      const addr = await bridge.start();
+      const okResp = await fetch(
+        `http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=carbon&mode=chat&effort=high&maxDurationSec=360&tokenizerVersion=tok_est_v2&diagnosticsV2=true`,
+        { method: 'POST' },
+      );
+      assert.equal(okResp.status, 200);
+      assert.equal(capturedOpts.length, 1);
+      assert.equal(capturedOpts[0].opts.tokenizerVersion, 'tok_est_v2');
+      assert.equal(capturedOpts[0].opts.diagnosticsV2, true);
+      assert.equal(capturedOpts[0].opts.maxDurationSec, 360);
+
+      const badResp = await fetch(
+        `http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=carbon&tokenizerVersion=tok_est_v99`,
+        { method: 'POST' },
+      );
+      assert.equal(badResp.status, 400);
+    } finally {
+      if (bridge) await bridge.stop().catch(() => {});
+      await gw.stop().catch(() => {});
+    }
+
+    // CLI 裸写 --max-duration-sec 无数值必须报非零退出码（防 Number(true)===1 钳成 15s）
+    const cliCheck = spawnSync(
+      process.execPath,
+      [path.resolve('src/cli.mjs'), 'probe-speed', 'gemini-1', '--max-duration-sec'],
+      { encoding: 'utf8', timeout: 10000 },
+    );
+    assert.notEqual(cliCheck.status, 0, 'CLI 裸写 --max-duration-sec 不得静默按 15s 执行');
+    assert.match(`${cliCheck.stderr || ''}${cliCheck.stdout || ''}`, /max-duration-sec|有效正数|config/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

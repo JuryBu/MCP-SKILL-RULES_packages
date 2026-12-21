@@ -21,6 +21,7 @@ import {
   SPEED_SAMPLE_DEFAULTS,
   SPEED_SHORT_ANSWER_CLASSES,
   SPEED_STOP_CHECK_STATES,
+  SPEED_TOKENIZER_VERSIONS,
 } from '../constants.mjs';
 import {
   ModelUnavailableError,
@@ -38,14 +39,18 @@ import {
   buildNonCompletedSampleReport,
   buildSpeedSamplePrompt,
   computeStreamingMetrics,
+  normalizeTokenizerVersion,
   stripLeadingRunNonceLine,
 } from './speed-metrics.mjs';
 
 const PROD_STREAM_URL_PATTERN = /(?:assistant\.lamda\.BardFrontendService\/StreamGenerate|[:/]StreamGenerate(?:Content)?|[:/]GenerateContent)(?:[/?;#]|$)/i;
 const LOCAL_MOCK_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-stream-generate(?:\?|$)/i;
 const LOCAL_MOCK_FALLBACK_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-island-fallback-stream(?:\?|$)/i;
+const LOCAL_MOCK_PRECONNECTED_STREAM_URL_PATTERN = /^(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-preconnected-stream(?:\?|$)/i;
 const GEMINI_FALLBACK_STREAM_HOST_PATTERN =
   /^https:\/\/(?:(?:[a-z0-9-]+\.)?gemini\.google\.com|(?:[a-z0-9-]+\.)?clients6\.google\.com|(?:[a-z0-9-]+\.)?googleapis\.com)\//i;
+const GEMINI_WS_STREAM_HOST_PATTERN =
+  /^wss:\/\/(?:(?:[a-z0-9-]+\.)?gemini\.google\.com|(?:[a-z0-9-]+\.)?clients6\.google\.com|(?:[a-z0-9-]+\.)?googleapis\.com)\//i;
 const ISLAND_LONG_POLL_CHANNEL_URL_PATTERN =
   /^https:\/\/signaler-pa\.clients6\.google\.com\/punctual\/multi-watch\/channel(?:[/?#]|$)/i;
 // V2.2.10：不再将 Gemini 2026 Island 实际通信端点（batchexecute / GEMINI_WEB_GRAPHQL / signaler-pa multi-watch）误拉黑，
@@ -110,6 +115,22 @@ export function isFallbackStreamCandidateUrl(rawUrl) {
   if (!GEMINI_FALLBACK_STREAM_HOST_PATTERN.test(url)) return false;
   if (GEMINI_NON_STREAM_NOISE_URL_PATTERN.test(url)) return false;
   return true;
+}
+
+export function isPreconnectedStreamCandidateUrl(rawUrl) {
+  const url = String(rawUrl || '');
+  if (LOCAL_MOCK_PRECONNECTED_STREAM_URL_PATTERN.test(url)) return true;
+  if (ISLAND_LONG_POLL_CHANNEL_URL_PATTERN.test(url)) return true;
+  if (GEMINI_NON_STREAM_NOISE_URL_PATTERN.test(url)) return false;
+  if (GEMINI_WS_STREAM_HOST_PATTERN.test(url)) return true;
+  return GEMINI_FALLBACK_STREAM_HOST_PATTERN.test(url);
+}
+
+export function isPreconnectedWebSocketUrl(rawUrl) {
+  const url = String(rawUrl || '');
+  if (/^wss?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-preconnected-stream(?:\?|$)/i.test(url)) return true;
+  if (GEMINI_NON_STREAM_NOISE_URL_PATTERN.test(url)) return false;
+  return GEMINI_WS_STREAM_HOST_PATTERN.test(url);
 }
 
 /**
@@ -291,7 +312,193 @@ export function selectFallbackStreamAnchor({
   return combined[0] || null;
 }
 
+const STATIC_NON_STREAM_MIME_PATTERN =
+  /^(?:text\/html|text\/css|text\/javascript|application\/(?:x-)?javascript|image\/|font\/|audio\/|video\/)/i;
+const MAX_PRECONNECTED_FRAMES = 10000;
+const POST_DOM_ISOLATED_META_GAP_MS = 500;
+
+function computeWsFramePayloadBytes(rawPayload, opcode = 1) {
+  if (typeof rawPayload !== 'string' || rawPayload.length === 0) return 0;
+  // CDP Network.webSocketFrameReceived 对二进制帧（opcode===2）传 Base64，须按解码后原始字节计，避免 54B 心跳膨胀至 72B 绕过 <=64B 过滤
+  if (Number(opcode) === 2) {
+    const clean = rawPayload.replace(/\s+/g, '');
+    if (!clean) return 0;
+    let pad = 0;
+    if (clean.endsWith('==')) pad = 2;
+    else if (clean.endsWith('=')) pad = 1;
+    return Math.max(0, Math.floor((clean.length * 3) / 4) - pad);
+  }
+  return Buffer.byteLength(rawPayload, 'utf8');
+}
+
+function resolveStreamReceivedByteDelta(streamObj, ev) {
+  const dataLen = Number(ev?.dataLength || 0);
+  const encLen = Number(ev?.encodedDataLength || 0);
+  // Chromium 压缩流常拆发 (dataLength=0, encodedDataLength=N) 与 (dataLength=M, encodedDataLength=0)：
+  // 一旦该流观测到 dataLength > 0，固定仅采信 dataLength，绝不双计压缩+解压字节与拆成双帧
+  if (Number.isFinite(dataLen) && dataLen > 0) {
+    if (streamObj) streamObj.seenUncompressedData = true;
+    return dataLen;
+  }
+  if (streamObj?.seenUncompressedData) {
+    return 0;
+  }
+  return Number.isFinite(encLen) && encLen > 0 ? encLen : 0;
+}
+
+/**
+ * V2.2.11 预建持久推送流（如 openPage 阶段已建连或发后重连的 signaler-pa.../multi-watch/channel、流式 MIME 持久流或同域 WS）高置信归属锚定：
+ * 1. 仅接受确认持久通道身份（isLongPoll / isWs / 流式 MIME），彻底杜绝普通一次性非长连 XHR 跨点击完成串台；
+ * 2. 仅截取点击后窗口 [tSendClickNodeMs - 50, tDomEndAbsNodeMs + 2000ms] 内 > 64 B 有效载荷帧，自然剥离保活小帧，
+ *    并从末尾剥离停笔后 > tDomEnd 且间隔 > 500ms 的孤立元数据/标题推送帧，防真打字机延迟被抹零；
+ * 3. 取消对预建长连的 >=50% 正文时间覆盖率限制，避免高速推流 + 打字机慢放被反向误杀；
+ * 4. 严守高置信防假归属：有效载荷帧（> 64 B）>= 3 且累计有效下行字节与净正文 UTF-8 字节比值落在 [0.35, 8.0]
+ *    （长思考档若全窗口含思考字节超 8.0，则回核正文期子窗口 [tAnswer - 1500ms, windowEndMs]）；无法确证归属宁返 null。
+ */
+export function selectPreconnectedStreamAnchor({
+  preconnectedStreams = [],
+  tSendClickNodeMs,
+  tThinkAbsNodeMs = null,
+  tAnswerAbsNodeMs = null,
+  tDomEndAbsNodeMs = null,
+  finalUtf8Bytes = 0,
+} = {}) {
+  if (
+    !Number.isFinite(tSendClickNodeMs) ||
+    !Number.isFinite(tAnswerAbsNodeMs) ||
+    !Number.isFinite(tDomEndAbsNodeMs) ||
+    !Number.isFinite(Number(finalUtf8Bytes)) ||
+    Number(finalUtf8Bytes) <= 0
+  ) {
+    return null;
+  }
+
+  const keepaliveMaxBytes = SPEED_SAMPLE_DEFAULTS.PRECONNECTED_KEEPALIVE_MAX_BYTES;
+  const postDomWindowMs = SPEED_SAMPLE_DEFAULTS.PRECONNECTED_POST_DOM_WINDOW_MS;
+  const minContentFrames = SPEED_SAMPLE_DEFAULTS.PRECONNECTED_MIN_CONTENT_FRAMES;
+  const minByteRatio = SPEED_SAMPLE_DEFAULTS.PRECONNECTED_MIN_BYTE_RATIO;
+  const maxByteRatio = SPEED_SAMPLE_DEFAULTS.PRECONNECTED_MAX_BYTE_RATIO;
+
+  const windowStartMs = tSendClickNodeMs - 50;
+  const windowEndMs = tDomEndAbsNodeMs + postDomWindowMs;
+  const utf8Bytes = Number(finalUtf8Bytes);
+  const hasThinking = Number.isFinite(tThinkAbsNodeMs);
+  const candidates = [];
+
+  const stripPostDomIsolatedMetaFrames = (sortedFrames) => {
+    const trimmed = [...sortedFrames];
+    while (trimmed.length > minContentFrames) {
+      const last = trimmed[trimmed.length - 1];
+      const prev = trimmed[trimmed.length - 2];
+      if (last.tMs > tDomEndAbsNodeMs && last.tMs - prev.tMs > POST_DOM_ISOLATED_META_GAP_MS) {
+        trimmed.pop();
+      } else {
+        break;
+      }
+    }
+    return trimmed;
+  };
+
+  for (const stream of Array.isArray(preconnectedStreams) ? preconnectedStreams : []) {
+    if (!stream || !Array.isArray(stream.frames) || stream.frames.length === 0) continue;
+    const isPersistentChannel = Boolean(
+      stream.isLongPoll ||
+      stream.isWs ||
+      STREAMING_MIME_PATTERN.test(String(stream.mimeType || '')),
+    );
+    if (!isPersistentChannel) continue;
+
+    const statusOk = Boolean(stream.isWs) || (
+      stream.httpStatus !== null &&
+      stream.httpStatus !== undefined &&
+      stream.httpStatus >= 200 &&
+      stream.httpStatus < 300
+    );
+    if (!statusOk) continue;
+
+    // 仅取点击后窗口 [tSendClickNodeMs - 50, tDomEnd + 2000ms] 内 > 64 B 的有效载荷帧，自然剥离尾部保活小帧
+    const rawContentFrames = [];
+    for (const f of stream.frames) {
+      const tMs = Number(f?.tMs);
+      const bytes = Number(f?.bytes);
+      if (!Number.isFinite(tMs) || !Number.isFinite(bytes)) continue;
+      if (tMs < windowStartMs || tMs > windowEndMs) continue;
+      if (bytes <= keepaliveMaxBytes) continue;
+      rawContentFrames.push({ tMs, bytes });
+    }
+    if (rawContentFrames.length < minContentFrames) continue;
+
+    rawContentFrames.sort((a, b) => a.tMs - b.tMs);
+    let contentFrames = stripPostDomIsolatedMetaFrames(rawContentFrames);
+    let totalContentBytes = 0;
+    for (const f of contentFrames) totalContentBytes += f.bytes;
+    let byteRatio = totalContentBytes / utf8Bytes;
+
+    // 长思考（high/medium）可能推送大量思考文本导致全窗口字节比 > 8.0：回核正文期子窗口 [tAnswer - 1500ms, windowEndMs]
+    if (byteRatio > maxByteRatio && hasThinking && (stream.isLongPoll || stream.isWs)) {
+      const answerPhaseStart = Math.max(windowStartMs, tAnswerAbsNodeMs - 1500);
+      const answerPhaseFrames = stripPostDomIsolatedMetaFrames(
+        rawContentFrames.filter((f) => f.tMs >= answerPhaseStart),
+      );
+      if (answerPhaseFrames.length >= minContentFrames) {
+        let answerPhaseBytes = 0;
+        for (const f of answerPhaseFrames) answerPhaseBytes += f.bytes;
+        const answerPhaseRatio = answerPhaseBytes / utf8Bytes;
+        if (answerPhaseBytes >= 256 && answerPhaseRatio >= minByteRatio && answerPhaseRatio <= maxByteRatio) {
+          contentFrames = answerPhaseFrames;
+          totalContentBytes = answerPhaseBytes;
+          byteRatio = answerPhaseRatio;
+        }
+      }
+    }
+
+    if (totalContentBytes < 256) continue;
+    if (byteRatio < minByteRatio || byteRatio > maxByteRatio) continue;
+
+    const firstContentMs = contentFrames[0].tMs;
+    const lastContentMs = contentFrames[contentFrames.length - 1].tMs;
+    // 防无关流串台：首有效帧须在首字渲染前/同拍出现，末有效帧不可早于首字渲染前 500ms
+    if (firstContentMs > tAnswerAbsNodeMs + 500) continue;
+    if (lastContentMs < tAnswerAbsNodeMs - 500) continue;
+
+    const effectiveEndMs = Math.max(tSendClickNodeMs, lastContentMs);
+    candidates.push({
+      tReqNodeMs: tSendClickNodeMs,
+      tReqCdpSec: null,
+      tNetEndNodeMs: effectiveEndMs,
+      tNetEndCdpSec: null,
+      tNetLastDataNodeMs: effectiveEndMs,
+      dataChunks: contentFrames.length + Number(stream.overflowFrames || 0),
+      totalBytes: totalContentBytes,
+      httpStatus: stream.isWs ? 101 : stream.httpStatus,
+      mimeType: stream.mimeType || (stream.isWs ? 'websocket' : ''),
+      isLongPoll: Boolean(stream.isLongPoll),
+      isWs: Boolean(stream.isWs),
+      byteRatio,
+    });
+  }
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    const aLp = a.isLongPoll ? 1 : 0;
+    const bLp = b.isLongPoll ? 1 : 0;
+    if (aLp !== bLp) return bLp - aLp;
+    // 优先帧数与体量最贴近正文规模的流
+    const aDist = Math.abs(Math.log(Math.max(0.01, a.byteRatio / 1.5)));
+    const bDist = Math.abs(Math.log(Math.max(0.01, b.byteRatio / 1.5)));
+    if (Math.abs(aDist - bDist) > 0.25) return aDist - bDist;
+    if (b.dataChunks !== a.dataChunks) return b.dataChunks - a.dataChunks;
+    return b.totalBytes - a.totalBytes;
+  });
+
+  return candidates[0] || null;
+}
+
 function clampDurationSec(val) {
+  if (typeof val === 'boolean' || val === null || val === undefined || String(val).trim() === '') {
+    return SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC;
+  }
   const num = Number(val);
   if (!Number.isFinite(num) || num <= 0) return SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC;
   return Math.max(
@@ -377,8 +584,11 @@ export function installInPageStreamProbeScript({
   const PLACEHOLDER_RE = /^(?:正在思考|正在深度思考|深度思考中|思考中|思考过程|显示思考过程|隐藏思考过程|显示思路|隐藏思路|展开思路|收起思路|展示思路|思考用时[\s\d.秒s]*|正在生成|正在分析|thinking|show thinking|hide thinking|show thought process|hide thought process|thinking process|thought process|analyzing|reasoning|thought for [\d.\s]+(?:s|sec|seconds?))(?:[.。\u2026]*)$/i;
   const CONTINUE_BTN_RE = /^(?:继续生成|continue generating)$/i;
   const RATE_LIMIT_RE = /(?:too many requests|rate limit|quota exceeded|请求过于频繁|达到.*上限|\b429\b)/i;
-  const THOUGHT_HINT_RE = /(?:思考|思路|推理|thought|thinking|reason)/i;
+  const THOUGHT_HINT_RE = /(?:思考|思路|推理|\bthought\b|\bthinking\b|\breason(?:ing)?\b)/i;
+  const THINK_START_HINT_RE = /(?:正在思考|正在深度思考|深度思考中|思考中|思考过程|显示思考过程|隐藏思考过程|显示思路|隐藏思路|展开思路|收起思路|展示思路|思考用时|\bthinking\b|\bshow thinking\b|\bhide thinking\b|\bshow thought process\b|\bhide thought process\b|\bthinking process\b|\bthought process\b|\breasoning\b|\bthought for\s+[\d.]+)/i;
   const ACTION_BTN_RE = /^(?:导出|分享|上一版本|下一版本|显示更多选项|来源(?:\s*\(\d+\))?|查看其他草稿|export|share|more|sources(?:\s*\(\d+\))?|show drafts)$/i;
+  const NON_THOUGHT_COLLAPSE_RE = /^(?:查看引用|引用|来源|详情|详细|展开|收起|更多|查看其他草稿|正在加载|加载中|加载|正在生成|gemini|loading|generating|details?|citations?|references?|sources?|more|expand|collapse)(?:[.。\u2026\s()（）\d]*)$/i;
+  const CODE_OR_CARD_EXCLUDE_SELECTOR = 'pre, code, .code-block, .code-header, .code-decoration, [data-test-id*="code"], [data-test-id="confirmation-action-card"], remy-confirmation-card-v2';
   const normalizedRunNonce = String(runNonce || '').trim().toUpperCase();
   const hasRunNonceIn = (raw) => Boolean(normalizedRunNonce && String(raw || '').toUpperCase().includes(normalizedRunNonce));
   const promoPosRe = promoPositivePatternSource ? new RegExp(promoPositivePatternSource, 'i') : null;
@@ -506,32 +716,80 @@ export function installInPageStreamProbeScript({
   };
 
   const knownThoughtEls = new WeakSet();
+  const knownSemanticThoughtEls = new WeakSet();
+  const knownHeuristicThoughtEls = new WeakSet();
+  const markSemanticThoughtEl = (node) => {
+    if (!node) return;
+    knownThoughtEls.add(node);
+    knownSemanticThoughtEls.add(node);
+    knownHeuristicThoughtEls.delete(node);
+  };
+  const markHeuristicThoughtEl = (node) => {
+    if (!node || knownSemanticThoughtEls.has(node)) return;
+    knownThoughtEls.add(node);
+    knownHeuristicThoughtEls.add(node);
+  };
+  const hasLeadingRunNonceLineIn = (raw) => {
+    if (!normalizedRunNonce) return false;
+    const escaped = normalizedRunNonce.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`^[\\uFEFF\\s「『"'\\x60\\*\\[【（(]*(?:采样标识[：:]\\s*)?RUN_NONCE\\s*[=：:]\\s*${escaped}`, 'i');
+    return re.test(String(raw || '').replace(/\r\n/g, '\n'));
+  };
 
   const isThoughtContainer = (el, idx, totalChildren, siblingChildren = null) => {
     if (!el || el.nodeType !== 1) return false;
     if (knownThoughtEls.has(el)) {
-      // 防御兜底：若节点内已明确出现本次 RUN_NONCE，则绝不可被永久误吞
-      if (hasRunNonceIn(el.textContent || '')) {
+      // 仅对无语义启发式加黑节点允许独立行首 RUN_NONCE 逃生舱；显式思考节点永不因 CoT 复述 RUN_NONCE 被击穿泄露
+      if (knownHeuristicThoughtEls.has(el) && !knownSemanticThoughtEls.has(el) && hasLeadingRunNonceLineIn(extractVisibleBlockText(el))) {
         knownThoughtEls.delete(el);
+        knownHeuristicThoughtEls.delete(el);
         return false;
       }
       return true;
     }
     const tag = el.tagName.toLowerCase();
     if (tag === 'model-thoughts') {
-      knownThoughtEls.add(el);
+      markSemanticThoughtEl(el);
       return true;
     }
     const dtid = (el.getAttribute('data-test-id') || '').toLowerCase();
     if (dtid.includes('thought')) {
-      knownThoughtEls.add(el);
+      markSemanticThoughtEl(el);
       return true;
     }
     const role = (el.getAttribute('role') || '').toLowerCase();
     if (role === 'toolbar' || role === 'status') return false;
     if (el.matches('[data-test-id="confirmation-action-card"], remy-confirmation-card-v2')) return false;
 
-    const expBtn = el.querySelector(':scope > button[aria-expanded], :scope > div > button[aria-expanded], :scope > div > div > button[aria-expanded]');
+    // V2.2.11 放宽思考按钮探测深度：优先可见非操作浅层按钮，浅层不命中则扫描深层显式思考按钮（排除代码块头与确认卡）
+    const findPrimaryExpBtn = () => {
+      const shallowList = Array.from(
+        el.querySelectorAll(':scope > button[aria-expanded], :scope > div > button[aria-expanded], :scope > div > div > button[aria-expanded]'),
+      );
+      let firstNonActionShallow = null;
+      for (const s of shallowList) {
+        if (!s || !isVisibleEl(s) || s.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
+        const lbl = extractCleanElementLabel(s);
+        const aria = stripIconWords(s.getAttribute('aria-label') || '');
+        if (ACTION_BTN_RE.test(lbl) || ACTION_BTN_RE.test(aria)) continue;
+        if (THOUGHT_HINT_RE.test(lbl) || THOUGHT_HINT_RE.test(aria) || THINK_START_HINT_RE.test(lbl) || THINK_START_HINT_RE.test(aria)) {
+          return s;
+        }
+        if (!firstNonActionShallow) firstNonActionShallow = s;
+      }
+      const deepBtns = Array.from(el.querySelectorAll('button[aria-expanded]'));
+      for (const b of deepBtns) {
+        if (!b || !isVisibleEl(b) || b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
+        const lbl = extractCleanElementLabel(b);
+        const aria = stripIconWords(b.getAttribute('aria-label') || '');
+        if (ACTION_BTN_RE.test(lbl) || ACTION_BTN_RE.test(aria)) continue;
+        if (THOUGHT_HINT_RE.test(lbl) || THOUGHT_HINT_RE.test(aria) || THINK_START_HINT_RE.test(lbl) || THINK_START_HINT_RE.test(aria)) {
+          return b;
+        }
+      }
+      return firstNonActionShallow;
+    };
+    const expBtn = findPrimaryExpBtn();
     if (!expBtn) return false;
     const btnLabel = extractCleanElementLabel(expBtn);
     const btnAria = stripIconWords(expBtn.getAttribute('aria-label') || '');
@@ -539,31 +797,122 @@ export function installInPageStreamProbeScript({
       el.querySelectorAll('p, li, h1, h2, h3, h4, pre, table, [data-test-id="confirmation-action-card"], remy-confirmation-card-v2'),
     ).filter((n) => isVisibleEl(n));
     const hasVisibleProse = visibleProseNodes.length > 0;
-    // 明确思考语义：自 expBtn 向上找到在 el 内包含思考区但不吞并独立正文兄弟的最小 thoughtCard；
-    // 若 el 本身包裹了独立正文兄弟（如 [avatar, wrapB(thoughtCard + prose)]），仅把内层 thoughtCard 标为思考块防展开思考正文泄漏！
-    if (THOUGHT_HINT_RE.test(btnLabel) || THOUGHT_HINT_RE.test(btnAria)) {
-      let thoughtCard = expBtn.parentElement && expBtn.parentElement !== el ? expBtn.parentElement : null;
+    // 明确思考语义：支持 aria-controls 面板、独立展开思考块、经典 Accordion（thought-header + thought-body）以及平铺正文防误吞
+    if (THOUGHT_HINT_RE.test(btnLabel) || THOUGHT_HINT_RE.test(btnAria) || THINK_START_HINT_RE.test(btnLabel) || THINK_START_HINT_RE.test(btnAria)) {
+      const controlledId = String(expBtn.getAttribute?.('aria-controls') || '').trim();
+      let controlledPanel = null;
+      if (controlledId && typeof document?.getElementById === 'function') {
+        const panel = document.getElementById(controlledId);
+        if (panel && el.contains?.(panel)) {
+          controlledPanel = panel;
+          markSemanticThoughtEl(panel);
+        }
+      }
+      const isExplicitThoughtEl = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        const t = String(node.tagName || '').toLowerCase();
+        const cls = String(node.getAttribute?.('class') || '').toLowerCase();
+        const id = String(node.getAttribute?.('id') || '').toLowerCase();
+        const dt = String(node.getAttribute?.('data-test-id') || '').toLowerCase();
+        return /thought|thinking|reasoning/.test(t) || /thought|thinking|reasoning/.test(cls) || /thought|thinking|reasoning/.test(id) || /thought|thinking|reasoning/.test(dt);
+      };
+      const isExpanded = String(expBtn.getAttribute?.('aria-expanded') || '').toLowerCase() !== 'false';
+      const nodeHasLeadingNonce = (node) => hasLeadingRunNonceLineIn(extractVisibleBlockText(node));
+      const visibleProseOutsideControlled = visibleProseNodes.filter((n) => !controlledPanel || !controlledPanel.contains?.(n));
+      if (visibleProseOutsideControlled.length === 0) {
+        markSemanticThoughtEl(el);
+        return true;
+      }
+      const otherSiblingsHaveProse = Boolean(
+        Array.isArray(siblingChildren) &&
+          siblingChildren.some((sib) => {
+            if (!sib || sib === el || isHiddenSelf(sib)) return false;
+            if (hasRunNonceIn(sib.textContent || '')) return true;
+            return Array.from(sib.querySelectorAll('p, li, h1, h2, h3, h4, pre, table, message-content')).some((n) => isVisibleEl(n));
+          }),
+      );
+      const elIsExplicitThought = isExplicitThoughtEl(el);
+      const elHasAnswerAnchor = Boolean(
+        el.querySelector?.('message-content') ||
+          (!elIsExplicitThought &&
+            visibleProseOutsideControlled.some((n) => nodeHasLeadingNonce(n) || n.closest?.('message-content'))),
+      );
+      // 独立展开思考块 / 经典思考 Accordion（旁边有独立正文兄弟块，或自身明确标为思考容器，且不含回答锚点）：整块屏蔽防思考正文泄漏
+      if (isExpanded && !elHasAnswerAnchor && (otherSiblingsHaveProse || elIsExplicitThought)) {
+        markSemanticThoughtEl(el);
+        return true;
+      }
+      // 直接子按钮且同级含无法排除为回答的正文（如平铺单容器或折叠态旁有正文）：绝不整块拉黑 el 吞正文，仅屏蔽按钮及受控面板
+      if (expBtn.parentElement === el) {
+        markSemanticThoughtEl(expBtn);
+        return false;
+      }
+      let thoughtCard = expBtn.parentElement;
+      const isContainedByEl = (node) => Boolean(node && typeof node.contains === 'function');
       while (thoughtCard && thoughtCard.parentElement && thoughtCard.parentElement !== el) {
         const parentCand = thoughtCard.parentElement;
-        const parentHasOtherProse = visibleProseNodes.some((n) => parentCand.contains(n) && !thoughtCard.contains(n));
-        if (parentHasOtherProse) break;
-        thoughtCard = parentCand;
+        const otherProseInParent = visibleProseOutsideControlled.filter((n) => parentCand.contains(n) && !thoughtCard.contains(n));
+        if (otherProseInParent.length === 0) {
+          thoughtCard = parentCand;
+          continue;
+        }
+        // 识别嵌在混合容器内的经典 Accordion（thought-accordion > [thought-header, thought-body(p)]）：
+        // 若 parentCand 自身具显式思考语义（且不含 message-content），即使 CoT 复述了 RUN_NONCE 也必须整卡屏蔽；
+        // 若为无语义裸 div，则须满足外层仍有独立正文，且内部额外正文不含 message-content，且（无行首 RUN_NONCE 或外层独立正文已含行首 RUN_NONCE/message-content）
+        const outerProseOutsideParent = visibleProseOutsideControlled.filter((n) => !parentCand.contains(n));
+        const parentIsExplicitThought = isExplicitThoughtEl(parentCand);
+        const outerHasAnswerAnchor = outerProseOutsideParent.some(
+          (n) => nodeHasLeadingNonce(n) || Boolean(n.closest?.('message-content')),
+        );
+        const parentIsAccordionCard =
+          isExpanded &&
+          !parentCand.querySelector?.('message-content') &&
+          !otherProseInParent.some((n) => Boolean(n.closest?.('message-content'))) &&
+          (
+            parentIsExplicitThought ||
+            (
+              outerProseOutsideParent.length > 0 &&
+              (outerHasAnswerAnchor || !otherProseInParent.some((n) => nodeHasLeadingNonce(n)))
+            )
+          );
+        if (parentIsAccordionCard) {
+          thoughtCard = parentCand;
+          continue;
+        }
+        break;
+      }
+      // 若展开态下 thoughtCard 在 el 内的直接兄弟带显式思考正文语义（如无外包装的 [div.thought-header, div.thought-body]），一并隔离
+      if (isExpanded && thoughtCard && thoughtCard.parentElement === el) {
+        for (const sib of Array.from(el.children || [])) {
+          if (!sib || sib === thoughtCard || !isExplicitThoughtEl(sib)) continue;
+          if (sib.querySelector?.('message-content')) continue;
+          markSemanticThoughtEl(sib);
+        }
       }
       const hasIndependentSiblingProse = Boolean(
         thoughtCard &&
-          visibleProseNodes.some((n) => !thoughtCard.contains(n)),
+          isContainedByEl(thoughtCard) &&
+          visibleProseOutsideControlled.some((n) => {
+            if (thoughtCard.contains(n)) return false;
+            let cur = n;
+            while (cur && cur !== el) {
+              if (knownSemanticThoughtEls.has(cur)) return false;
+              cur = cur.parentElement;
+            }
+            return true;
+          }),
       );
       if (hasIndependentSiblingProse) {
-        knownThoughtEls.add(thoughtCard);
+        markSemanticThoughtEl(thoughtCard);
         return false;
       }
-      knownThoughtEls.add(el);
+      markSemanticThoughtEl(el);
       return true;
     }
     // Gemini 2026 Island 折叠头：含非操作类 button[aria-expanded] 且自身无可见正文段落/列表/标题
-    const isActionBtn = ACTION_BTN_RE.test(btnLabel) || ACTION_BTN_RE.test(btnAria);
+    const isActionBtn = ACTION_BTN_RE.test(btnLabel) || ACTION_BTN_RE.test(btnAria) || NON_THOUGHT_COLLAPSE_RE.test(btnLabel) || NON_THOUGHT_COLLAPSE_RE.test(btnAria);
     if (!isActionBtn && !hasVisibleProse) {
-      // 仅当后续兄弟块中存在真实可见正文/RUN_NONCE 时才永久写入 knownThoughtEls（避免空 footer 误锁主容器）
+      // 仅当后续兄弟块中存在真实可见正文/RUN_NONCE 时才写入启发式思考集合（避免空 footer 误锁主容器）
       const laterSiblingsHaveProse = Boolean(
         Array.isArray(siblingChildren) &&
           siblingChildren.slice(idx + 1).some((sib) => {
@@ -573,7 +922,7 @@ export function installInPageStreamProbeScript({
           }),
       );
       if (totalChildren >= 2 && idx < totalChildren - 1 && laterSiblingsHaveProse) {
-        knownThoughtEls.add(el);
+        markHeuristicThoughtEl(el);
         return true;
       }
       // 位于末尾或正文尚未挂载初期：仅对可见文本判长度，不含 RUN_NONCE 且 <= 160 字暂按思考头跳过（不永久加黑）
@@ -688,12 +1037,33 @@ export function installInPageStreamProbeScript({
     const answerParts = [];
 
     for (const respEl of turnResps) {
+      // V2.2.11：解耦「防占位进正文（PLACEHOLDER_RE）」与「判思考阶段启动（hasThink）」：
+      // 显式可见的 model-thoughts / [data-test-id*="thought"] 仅当含可见文本/aria/可见按钮时才判思考启动（防空壳 div 误报）
       const explicitThoughts = respEl.querySelectorAll('model-thoughts, [data-test-id*="thought"]');
       for (const th of explicitThoughts) {
+        if (!isVisibleEl(th)) continue;
         const cleaned = extractCleanElementLabel(th);
-        if (cleaned.length > 0 && !PLACEHOLDER_RE.test(cleaned)) {
+        const aria = stripIconWords(th.getAttribute?.('aria-label') || '');
+        const hasVisibleBtn = Array.from(th.querySelectorAll?.('button[aria-expanded]') || []).some((b) => isVisibleEl(b));
+        if (cleaned.length > 0 || aria.length > 0 || hasVisibleBtn) {
           hasThink = true;
           break;
+        }
+      }
+
+      // 深层可见思考折叠按钮兜底扫描（排除代码块头 .code-block/.code-header 与确认卡，严防 low 档误报）
+      if (!hasThink) {
+        const allExpBtns = respEl.querySelectorAll('button[aria-expanded]');
+        for (const b of allExpBtns) {
+          if (!isVisibleEl(b)) continue;
+          if (b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
+          const lbl = extractCleanElementLabel(b);
+          const aria = stripIconWords(b.getAttribute?.('aria-label') || '');
+          if (ACTION_BTN_RE.test(lbl) || ACTION_BTN_RE.test(aria) || NON_THOUGHT_COLLAPSE_RE.test(lbl) || NON_THOUGHT_COLLAPSE_RE.test(aria)) continue;
+          if (THOUGHT_HINT_RE.test(lbl) || THOUGHT_HINT_RE.test(aria) || THINK_START_HINT_RE.test(lbl) || THINK_START_HINT_RE.test(aria)) {
+            hasThink = true;
+            break;
+          }
         }
       }
 
@@ -728,12 +1098,25 @@ export function installInPageStreamProbeScript({
         const beforeKnownCheck = knownThoughtEls.has(ch);
         if (isThoughtContainer(ch, i, children.length, children)) {
           thoughtChildSet.add(ch);
-          if (!hasThink) {
+          if (!hasThink && isVisibleEl(ch)) {
             const btn = ch.querySelector('button[aria-expanded]');
             const btnCleaned = extractCleanElementLabel(btn || ch);
-            if (btnCleaned.length > 0 && !PLACEHOLDER_RE.test(btnCleaned)) {
+            const btnAria = stripIconWords((btn || ch).getAttribute?.('aria-label') || '');
+            const isExplicitThinkLabel =
+              THOUGHT_HINT_RE.test(btnCleaned) ||
+              THOUGHT_HINT_RE.test(btnAria) ||
+              THINK_START_HINT_RE.test(btnCleaned) ||
+              THINK_START_HINT_RE.test(btnAria);
+            // 仅当命中显式思考语义，或为长动态思考标题（>=10 字且非普通加载/引用折叠按钮）时置 hasThink=true，杜绝 low 档误报
+            const isDynamicThoughtSummary =
+              Boolean(btn) &&
+              Array.from(btnCleaned).length >= 10 &&
+              !PLACEHOLDER_RE.test(btnCleaned) &&
+              !NON_THOUGHT_COLLAPSE_RE.test(btnCleaned) &&
+              !ACTION_BTN_RE.test(btnCleaned);
+            if (isExplicitThinkLabel || isDynamicThoughtSummary) {
               hasThink = true;
-            } else if (btn) {
+            } else if (btn && knownSemanticThoughtEls.has(ch)) {
               const chClone = ch.cloneNode(true);
               for (const bNode of chClone.querySelectorAll('button, [role="button"], mat-icon, gem-icon, svg, .cdk-visually-hidden, .sr-only, script, style')) {
                 bNode.remove();
@@ -745,10 +1128,11 @@ export function installInPageStreamProbeScript({
             }
           }
         } else if (!beforeKnownCheck && !hasThink) {
-          // 若 ch 内部嵌有被 isThoughtContainer 标记进 knownThoughtEls 的子思考卡片，同步置 hasThink=true
-          const nestedExp = ch.querySelector('button[aria-expanded]');
-          if (nestedExp) {
-            let p = nestedExp.parentElement;
+          // 遍历 ch 内部全部 button[aria-expanded]，避免仅查首个按钮漏掉同容器内第二个子思考卡
+          const nestedExps = Array.from(ch.querySelectorAll('button[aria-expanded]'));
+          for (const nestedExp of nestedExps) {
+            if (!isVisibleEl(nestedExp)) continue;
+            let p = nestedExp;
             while (p && p !== ch) {
               if (knownThoughtEls.has(p)) {
                 hasThink = true;
@@ -756,6 +1140,7 @@ export function installInPageStreamProbeScript({
               }
               p = p.parentElement;
             }
+            if (hasThink) break;
           }
         }
       }
@@ -779,7 +1164,8 @@ export function installInPageStreamProbeScript({
           Array.from(txt).length < 80 &&
           (hasVisibleSpinner || (ch.getAttribute('aria-busy') === 'true' && Array.from(txt).length < 48));
         if (isBusyHeader) {
-          if (txt && !PLACEHOLDER_RE.test(txt)) {
+          // 仅明确思考态文案才置 hasThink=true，严防 low 档普通「正在加载/Loading/Gemini」误报 t_req_to_think_ms
+          if (txt && (THINK_START_HINT_RE.test(txt) || THOUGHT_HINT_RE.test(txt))) {
             hasThink = true;
           }
           continue;
@@ -939,6 +1325,9 @@ export function installInPageStreamProbeScript({
           state.tAnswerRel = null;
           state.lastGrowthRel = null;
           state.samples = [];
+          if (isTransientThoughtLeak && snap.hasThink && state.tThinkRel === null) {
+            state.tThinkRel = rel;
+          }
         }
       } else if (prefixReplaced || len === 0 || prevLen - len >= 4) {
         state.textRegressed = true;
@@ -962,7 +1351,8 @@ export function installInPageStreamProbeScript({
       state.lastAnswerLen = len;
       state.lastAnswerText = snap.answerText;
       state.lastGrowthRel = rel;
-      if (state.samples.length < 4000) {
+      // 扩容至 12000 覆盖 360s 长测速（50ms 节流上限 7200 点），杜绝 200s 后截断导致 idx90=-1
+      if (state.samples.length < 12000) {
         state.samples.push({ t_ms: rel, answer_chars: len });
       }
     } else if (len > 0) {
@@ -1011,7 +1401,7 @@ export function installInPageStreamProbeScript({
     const now = performance.now();
     const gap = now - state.lastTickNow;
     state.lastTickNow = now;
-    if (state.tAnswerRel !== null && !state.hasToolbar && state.timerGaps.length < 600) {
+    if (state.tAnswerRel !== null && !state.hasToolbar && state.timerGaps.length < 2400) {
       state.timerGaps.push(gap);
     }
     sampleNow();
@@ -1390,10 +1780,13 @@ export class GeminiSpeedSampler {
     maxDurationSec = SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC,
     allowLaunch = true,
     closeAfterIfLaunched = true,
+    tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
     diagnosticsV2 = false,
     signal = null,
   }) {
     const enableV2 = Boolean(diagnosticsV2);
+    const resolvedTokenizerVersion = normalizeTokenizerVersion(tokenizerVersion);
+    const allowPreconnectedAnchor = enableV2 && resolvedTokenizerVersion === SPEED_TOKENIZER_VERSIONS.TOK_EST_V2;
     const adapter = typeof this.driver?._getAdapter === 'function' ? this.driver._getAdapter() : null;
     // 渠道 B 纯文本测速仅允许 chat 模式，严禁切入 task 模式误触发云端工具或代理操作
     const rawMode = normalizeModeLabel(mode) || String(mode || '').trim().toLowerCase();
@@ -1439,6 +1832,7 @@ export class GeminiSpeedSampler {
         promptProfile: normalizedProfile,
         targetTokens: safeTargetTokens,
         maxDurationSec: safeMaxDurationSec,
+        tokenizerVersion: resolvedTokenizerVersion,
         diagnosticsV2: enableV2,
         signal,
       });
@@ -1451,9 +1845,15 @@ export class GeminiSpeedSampler {
           diagnostics: mockRes.diagnostics || null,
         };
       }
+      const safeMockNetAnchorMode = (modeVal) => (
+        modeVal === SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM && !allowPreconnectedAnchor
+          ? SPEED_NET_ANCHOR_MODES.NONE
+          : (modeVal || SPEED_NET_ANCHOR_MODES.NONE)
+      );
       if (mockRes?.outcome && mockRes.outcome !== SAMPLE_OUTCOMES.COMPLETED) {
         const mockObsModel = normalizeModelLabel(mockRes?.observedModel) || null;
         const mockObsEffort = normalizeEffortLabel(mockRes?.observedEffort) || null;
+        const resolvedMockNetMode = safeMockNetAnchorMode(mockRes.netAnchorMode);
         const mockDiag = enableV2
           ? {
               dispatch_stage: mockRes.dispatchStage || SPEED_DISPATCH_STAGES.BEFORE_SEND,
@@ -1461,7 +1861,7 @@ export class GeminiSpeedSampler {
               page_closed_confirmed: mockRes.pageClosed !== false,
               nonce_matched: Boolean(mockRes.nonceMatched),
               short_answer_class: mockRes.shortAnswerClass || SPEED_SHORT_ANSWER_CLASSES.NONE,
-              net_anchor_mode: mockRes.netAnchorMode || SPEED_NET_ANCHOR_MODES.NONE,
+              net_anchor_mode: resolvedMockNetMode,
               steady_points: Number.isInteger(mockRes.steadyPoints) ? mockRes.steadyPoints : 0,
               text_regressed: Boolean(mockRes.textRegressed),
               finish_basis: mockRes.finishBasis || SPEED_FINISH_BASES.ERROR,
@@ -1481,12 +1881,13 @@ export class GeminiSpeedSampler {
             promptProfile: normalizedProfile,
             outcome: mockRes.outcome,
             skipOrErrorReason: mockRes.skipOrErrorReason || SAMPLE_SKIP_OR_ERROR_REASONS.UNKNOWN,
+            tokenizerVersion: resolvedTokenizerVersion,
             diagnosticsV2: enableV2,
             diagnostics: mockDiag,
           }),
           pageClosed: mockRes.pageClosed !== false,
           ownTargetId: mockRes.ownTargetId || null,
-          netAnchorMode: mockRes.netAnchorMode || SPEED_NET_ANCHOR_MODES.NONE,
+          netAnchorMode: resolvedMockNetMode,
           diagnostics: mockDiag,
         };
       }
@@ -1524,6 +1925,7 @@ export class GeminiSpeedSampler {
             promptProfile: normalizedProfile,
             outcome: SAMPLE_OUTCOMES.FAILED,
             skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.DOM_ERROR,
+            tokenizerVersion: resolvedTokenizerVersion,
             diagnosticsV2: enableV2,
             diagnostics: mockDiag,
           }),
@@ -1537,6 +1939,7 @@ export class GeminiSpeedSampler {
         samples: mockRes?.samples || [],
         answerText: mockRes?.answerText || '',
         runNonce: mockRes?.runNonce || '',
+        tokenizerVersion: resolvedTokenizerVersion,
         tReqMs: mockRes?.tReqMs ?? 0,
         tThinkMs: mockRes?.tThinkMs ?? null,
         tAnswerMs: mockRes?.tAnswerMs ?? null,
@@ -1554,13 +1957,14 @@ export class GeminiSpeedSampler {
         metrics.sample_quality === SAMPLE_QUALITIES.SHORT_OUTPUT && !mockNonceMatched
           ? SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT
           : SPEED_SHORT_ANSWER_CLASSES.NONE;
+      const resolvedMockDoneNetMode = safeMockNetAnchorMode(mockRes?.netAnchorMode);
       const mockDiag = {
         dispatch_stage: mockRes?.dispatchStage || SPEED_DISPATCH_STAGES.STOPPED_SETTLED,
         stop_check_state: mockRes?.stopCheckState || SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED,
         page_closed_confirmed: mockRes?.pageClosed !== false,
         nonce_matched: mockNonceMatched,
         short_answer_class: mockRes?.shortAnswerClass || mockShortClass,
-        net_anchor_mode: mockRes?.netAnchorMode || SPEED_NET_ANCHOR_MODES.NONE,
+        net_anchor_mode: resolvedMockDoneNetMode,
         steady_points: metrics._diagnostics?.steady_points ?? 0,
         text_regressed: Boolean(metrics._diagnostics?.text_regressed),
         finish_basis: mockRes?.finishBasis || (mockRes?.truncated ? SPEED_FINISH_BASES.TRUNCATED : SPEED_FINISH_BASES.TOOLBAR),
@@ -1585,7 +1989,7 @@ export class GeminiSpeedSampler {
         },
         pageClosed: mockRes?.pageClosed !== false,
         ownTargetId: mockRes?.ownTargetId || null,
-        netAnchorMode: mockRes?.netAnchorMode || SPEED_NET_ANCHOR_MODES.NONE,
+        netAnchorMode: resolvedMockDoneNetMode,
         diagnostics: mockDiag,
       };
     }
@@ -1614,6 +2018,7 @@ export class GeminiSpeedSampler {
           promptProfile: normalizedProfile,
           outcome: SAMPLE_OUTCOMES.FAILED,
           skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.DOM_ERROR,
+          tokenizerVersion: resolvedTokenizerVersion,
           diagnosticsV2: enableV2,
           diagnostics: noAdapterDiag,
         }),
@@ -1658,7 +2063,270 @@ export class GeminiSpeedSampler {
       networkFailed: false,
       fallbackCandidates: new Map(),
       completedFallbacks: [],
+      preconnectedStreams: new Map(),
+      wsStreams: new Map(),
       resolvedAnchorMode: SPEED_NET_ANCHOR_MODES.NONE,
+    };
+
+    const registerPreconnectedStream = (requestId, { isLongPoll = false } = {}) => {
+      if (!allowPreconnectedAnchor || !requestId || netState.preconnectedStreams.has(requestId)) return;
+      if (netState.preconnectedStreams.size >= 32) {
+        if (!isLongPoll) return;
+        // 为 signaler-pa.../multi-watch/channel 永久保席：表满时优先淘汰最旧的非 isLongPoll 项
+        let evicted = false;
+        for (const [oldId, oldStream] of netState.preconnectedStreams.entries()) {
+          if (!oldStream.isLongPoll) {
+            netState.preconnectedStreams.delete(oldId);
+            evicted = true;
+            break;
+          }
+        }
+        if (!evicted) return;
+      }
+      netState.preconnectedStreams.set(requestId, {
+        isLongPoll: Boolean(isLongPoll),
+        isWs: false,
+        openedAtNodeMs: performance.now(),
+        httpStatus: null,
+        mimeType: '',
+        seenUncompressedData: false,
+        overflowFrames: 0,
+        frames: [],
+      });
+    };
+
+    const appendContentFrame = (streamObj, tMs, bytes) => {
+      if (!streamObj || !Number.isFinite(bytes) || bytes <= SPEED_SAMPLE_DEFAULTS.PRECONNECTED_KEEPALIVE_MAX_BYTES) {
+        return;
+      }
+      // 仅入队 >64 B 有效载荷帧（保活小帧不占槽）；满上限时聚合尾槽持续刷新最新 tMs 与 bytes，永不截断尾沿
+      if (streamObj.frames.length < MAX_PRECONNECTED_FRAMES) {
+        streamObj.frames.push({ tMs, bytes });
+      } else {
+        const lastSlot = streamObj.frames[streamObj.frames.length - 1];
+        lastSlot.tMs = tMs;
+        lastSlot.bytes += bytes;
+        streamObj.overflowFrames = Number(streamObj.overflowFrames || 0) + 1;
+      }
+    };
+
+    const attachCdpNetworkListeners = (session) => {
+      if (!session || typeof session.on !== 'function') return;
+      session.on('Network.requestWillBeSent', (ev) => {
+        const method = String(ev?.request?.method || '').toUpperCase();
+        const reqType = String(ev?.type || '');
+        const reqUrl = String(ev?.request?.url || '');
+        const isLongPollUrl = ISLAND_LONG_POLL_CHANNEL_URL_PATTERN.test(reqUrl);
+        if (!netState.sendArmed) {
+          // V2.2.11：仅 allowPreconnectedAnchor 且仅 GET/POST 追踪预建长连（拒 OPTIONS/HEAD），并为 signaler-pa 预留席位
+          if (
+            allowPreconnectedAnchor &&
+            (method === 'GET' || method === 'POST') &&
+            ALLOWED_STREAM_RESOURCE_TYPES.has(reqType) &&
+            isPreconnectedStreamCandidateUrl(reqUrl)
+          ) {
+            registerPreconnectedStream(ev?.requestId, { isLongPoll: isLongPollUrl });
+          }
+          return;
+        }
+        const allowGetLongPoll = method === 'GET' && isLongPollUrl;
+        if ((method !== 'POST' && !allowGetLongPoll) || !ALLOWED_STREAM_RESOURCE_TYPES.has(reqType)) return;
+        if (!netState.streamRequestId && method === 'POST' && isMatchingStreamUrl(reqUrl)) {
+          netState.streamRequestId = ev.requestId;
+          netState.tReqNodeMs = performance.now();
+          netState.resolvedAnchorMode = SPEED_NET_ANCHOR_MODES.PRIMARY_STREAM;
+          if (Number.isFinite(ev?.timestamp)) netState.tReqCdpSec = ev.timestamp;
+          return;
+        }
+        // 发后重连/RID 轮换新建的 signaler-pa 长连（仅 v2）直接纳入 preconnectedStreams（享无 6s 窗、无 >=50% 覆盖与剥离保活小帧）
+        if (allowPreconnectedAnchor && isLongPollUrl) {
+          registerPreconnectedStream(ev?.requestId, { isLongPoll: true });
+          return;
+        }
+        if (
+          !netState.streamRequestId &&
+          !netState.fallbackCandidates.has(ev.requestId) &&
+          isFallbackStreamCandidateUrl(reqUrl) &&
+          netState.fallbackCandidates.size < 48
+        ) {
+          netState.fallbackCandidates.set(ev.requestId, {
+            tReqNodeMs: performance.now(),
+            tReqCdpSec: Number.isFinite(ev?.timestamp) ? ev.timestamp : null,
+            tNetLastDataNodeMs: null,
+            tNetEndNodeMs: null,
+            tNetEndCdpSec: null,
+            dataChunks: 0,
+            totalBytes: 0,
+            seenUncompressedData: false,
+            httpStatus: null,
+            mimeType: '',
+          });
+        }
+      });
+      session.on('Network.responseReceived', (ev) => {
+        const status = Number(ev?.response?.status);
+        if (ev?.requestId === netState.streamRequestId) {
+          if (Number.isFinite(status)) {
+            netState.httpStatus = status;
+            if (status === 429) {
+              netState.rateLimited = true;
+            } else if (status === 401 || status === 403) {
+              netState.authRequired = true;
+            } else if (status >= 400) {
+              netState.networkFailed = true;
+            }
+          }
+          return;
+        }
+        const fb = netState.fallbackCandidates.get(ev?.requestId);
+        if (fb) {
+          if (Number.isFinite(status)) fb.httpStatus = status;
+          fb.mimeType = String(ev?.response?.mimeType || '');
+          return;
+        }
+        const ps = netState.preconnectedStreams.get(ev?.requestId);
+        if (ps) {
+          const mime = String(ev?.response?.mimeType || '');
+          if (!ps.isLongPoll && STATIC_NON_STREAM_MIME_PATTERN.test(mime)) {
+            netState.preconnectedStreams.delete(ev.requestId);
+            return;
+          }
+          if (Number.isFinite(status)) ps.httpStatus = status;
+          ps.mimeType = mime;
+        }
+      });
+      session.on('Network.dataReceived', (ev) => {
+        if (ev?.requestId === netState.streamRequestId) {
+          const streamDelta = resolveStreamReceivedByteDelta(netState, ev);
+          if (streamDelta > 0) {
+            netState.tNetLastDataNodeMs = performance.now();
+          }
+          return;
+        }
+        const fb = netState.fallbackCandidates.get(ev?.requestId);
+        if (fb) {
+          const fbDelta = resolveStreamReceivedByteDelta(fb, ev);
+          if (fbDelta > 0) {
+            fb.dataChunks += 1;
+            fb.totalBytes += fbDelta;
+            fb.tNetLastDataNodeMs = performance.now();
+          }
+          return;
+        }
+        // 仅在点击发送武装后记录预建长连的发后增量有效载荷帧（剥离 <=64 B 保活不占槽，绝不读/存载荷内容）
+        if (allowPreconnectedAnchor && netState.sendArmed) {
+          const ps = netState.preconnectedStreams.get(ev?.requestId);
+          if (ps) {
+            const psDelta = resolveStreamReceivedByteDelta(ps, ev);
+            if (psDelta > 0) {
+              appendContentFrame(ps, performance.now(), psDelta);
+            }
+          }
+        }
+      });
+      session.on('Network.loadingFinished', (ev) => {
+        if (ev?.requestId === netState.streamRequestId) {
+          netState.tNetEndNodeMs = performance.now();
+          if (Number.isFinite(ev?.timestamp)) netState.tNetEndCdpSec = ev.timestamp;
+          return;
+        }
+        const fb = netState.fallbackCandidates.get(ev?.requestId);
+        if (fb) {
+          fb.tNetEndNodeMs = performance.now();
+          if (Number.isFinite(ev?.timestamp)) fb.tNetEndCdpSec = ev.timestamp;
+          fb.totalBytes = Math.max(fb.totalBytes, Number(ev?.encodedDataLength || 0));
+          const durationMs = fb.tNetEndNodeMs - fb.tReqNodeMs;
+          if (
+            fb.httpStatus !== null &&
+            fb.httpStatus >= 200 &&
+            fb.httpStatus < 300 &&
+            fb.totalBytes >= FALLBACK_STREAM_SSE_MIN_BYTES &&
+            durationMs >= FALLBACK_STREAM_MIN_DURATION_MS
+          ) {
+            if (netState.completedFallbacks.length < 24) {
+              netState.completedFallbacks.push({ ...fb });
+            } else {
+              // 满 24 条时按 (totalBytes, dataChunks) 淘汰最小噪声流，绝不静默丢弃后完成的 50KB 真回答流
+              let minIdx = 0;
+              for (let k = 1; k < netState.completedFallbacks.length; k += 1) {
+                const cur = netState.completedFallbacks[k];
+                const minItem = netState.completedFallbacks[minIdx];
+                if (
+                  (cur.totalBytes || 0) < (minItem.totalBytes || 0) ||
+                  ((cur.totalBytes || 0) === (minItem.totalBytes || 0) && (cur.dataChunks || 0) < (minItem.dataChunks || 0))
+                ) {
+                  minIdx = k;
+                }
+              }
+              const minItem = netState.completedFallbacks[minIdx];
+              if (
+                (fb.totalBytes || 0) > (minItem.totalBytes || 0) ||
+                ((fb.totalBytes || 0) === (minItem.totalBytes || 0) && (fb.dataChunks || 0) > (minItem.dataChunks || 0))
+              ) {
+                netState.completedFallbacks[minIdx] = { ...fb };
+              }
+            }
+          }
+          netState.fallbackCandidates.delete(ev.requestId);
+          return;
+        }
+        // 在发前就已经结束的一次性加载请求不是持久流，立即清理防占槽
+        if (!netState.sendArmed) {
+          netState.preconnectedStreams.delete(ev?.requestId);
+        }
+      });
+      session.on('Network.loadingFailed', (ev) => {
+        if (ev?.requestId !== netState.streamRequestId) {
+          netState.fallbackCandidates.delete(ev?.requestId);
+          if (!netState.sendArmed) {
+            netState.preconnectedStreams.delete(ev?.requestId);
+          }
+          return;
+        }
+        if (ev?.canceled && !netState.tNetLastDataNodeMs) {
+          netState.streamRequestId = null;
+          netState.tReqNodeMs = null;
+          netState.tReqCdpSec = null;
+          netState.resolvedAnchorMode = SPEED_NET_ANCHOR_MODES.NONE;
+          return;
+        }
+        // 任何非主动取消的中途断流一律按 network_error 处理，绝不伪装正常 completed
+        netState.networkFailed = true;
+      });
+      // 兼顾 WebSocket 长连帧（仅 v2 开启；二进制帧按 Base64 解码后原始字节计，零正文读存）
+      session.on('Network.webSocketCreated', (ev) => {
+        if (!allowPreconnectedAnchor) return;
+        const wsUrl = String(ev?.url || '');
+        if (
+          isPreconnectedWebSocketUrl(wsUrl) &&
+          !netState.wsStreams.has(ev?.requestId) &&
+          netState.wsStreams.size < 16
+        ) {
+          netState.wsStreams.set(ev.requestId, {
+            isLongPoll: false,
+            isWs: true,
+            openedAtNodeMs: performance.now(),
+            httpStatus: 101,
+            mimeType: 'websocket',
+            overflowFrames: 0,
+            frames: [],
+          });
+        }
+      });
+      session.on('Network.webSocketFrameReceived', (ev) => {
+        if (!allowPreconnectedAnchor || !netState.sendArmed) return;
+        const ws = netState.wsStreams.get(ev?.requestId);
+        if (!ws) return;
+        const bytes = computeWsFramePayloadBytes(ev?.response?.payloadData, ev?.response?.opcode);
+        if (bytes > 0) {
+          appendContentFrame(ws, performance.now(), bytes);
+        }
+      });
+      session.on('Network.webSocketClosed', (ev) => {
+        if (!netState.sendArmed) {
+          netState.wsStreams.delete(ev?.requestId);
+        }
+      });
     };
 
     const buildDiagObject = ({
@@ -1713,6 +2381,7 @@ export class GeminiSpeedSampler {
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.SKIPPED,
               skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY,
+              tokenizerVersion: resolvedTokenizerVersion,
               diagnosticsV2: enableV2,
               diagnostics: skipDiag,
             }),
@@ -1735,6 +2404,7 @@ export class GeminiSpeedSampler {
           preOpenTargetIds = new Set(preList.data.map((t) => String(t?.id || '')).filter(Boolean));
         }
       }
+      let preGotoListenersAttached = false;
       const opened = await adapter.openPage({
         slotId,
         cdpPort: browserInfo.cdpPort,
@@ -1742,14 +2412,23 @@ export class GeminiSpeedSampler {
         url: targetUrl,
         readonly: false,
         skipComposerWait: false,
+        onBeforeGoto: async ({ cdpSession: preCdp, targetId: preTid }) => {
+          if (preTid && !ownTargetId) ownTargetId = preTid;
+          if (!preCdp) return { keepCdpSession: false };
+          await withTimeout(preCdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }), CLEANUP_TIMEOUT_MS, null);
+          await withTimeout(preCdp.send('Network.enable'), CLEANUP_TIMEOUT_MS, null);
+          attachCdpNetworkListeners(preCdp);
+          preGotoListenersAttached = true;
+          return { keepCdpSession: true };
+        },
       });
       page = opened && typeof opened === 'object' && 'page' in opened ? opened.page : opened;
       browser = opened && typeof opened === 'object' && 'browser' in opened ? opened.browser : null;
+      cdpSession = opened && typeof opened === 'object' && opened.cdpSession ? opened.cdpSession : null;
 
-      // 挂载单页 CDP session：解除后台标签 1Hz 节流 + 仅监听 POST StreamGenerate 纯网络边界（绝不读响应体）；
-      // 若新版 Gemini Island 更换 RPC 路径名导致主正则未命中，仅在同域长耗时多包流式 POST/长连上记录受严格时序校验的次级兜底
-      ownTargetId = page?.__superswarmTargetId || null;
-      if (page && typeof page.context === 'function') {
+      // 挂载单页 CDP session（优先复用 openPage 在 goto 前已启用的长连监控 session；轻量 mock 适配器未触发 onBeforeGoto 时平滑回落）：
+      ownTargetId = ownTargetId || page?.__superswarmTargetId || null;
+      if (!preGotoListenersAttached && page && typeof page.context === 'function') {
         const ctx = page.context();
         if (ctx && typeof ctx.newCDPSession === 'function') {
           cdpSession = await withTimeout(ctx.newCDPSession(page), CLEANUP_TIMEOUT_MS, null);
@@ -1759,137 +2438,7 @@ export class GeminiSpeedSampler {
             await withTimeout(cdpSession.send('Page.setWebLifecycleState', { state: 'active' }), CLEANUP_TIMEOUT_MS, null);
             await withTimeout(cdpSession.send('Emulation.setFocusEmulationEnabled', { enabled: true }), CLEANUP_TIMEOUT_MS, null);
             await withTimeout(cdpSession.send('Network.enable'), CLEANUP_TIMEOUT_MS, null);
-
-            cdpSession.on('Network.requestWillBeSent', (ev) => {
-              if (!netState.sendArmed) return;
-              const method = String(ev?.request?.method || '').toUpperCase();
-              const reqType = String(ev?.type || '');
-              const reqUrl = String(ev?.request?.url || '');
-              const allowGetLongPoll = method === 'GET' && ISLAND_LONG_POLL_CHANNEL_URL_PATTERN.test(reqUrl);
-              if ((method !== 'POST' && !allowGetLongPoll) || !ALLOWED_STREAM_RESOURCE_TYPES.has(reqType)) return;
-              if (!netState.streamRequestId && method === 'POST' && isMatchingStreamUrl(reqUrl)) {
-                netState.streamRequestId = ev.requestId;
-                netState.tReqNodeMs = performance.now();
-                netState.resolvedAnchorMode = SPEED_NET_ANCHOR_MODES.PRIMARY_STREAM;
-                if (Number.isFinite(ev?.timestamp)) netState.tReqCdpSec = ev.timestamp;
-                return;
-              }
-              if (
-                !netState.streamRequestId &&
-                !netState.fallbackCandidates.has(ev.requestId) &&
-                isFallbackStreamCandidateUrl(reqUrl) &&
-                netState.fallbackCandidates.size < 48
-              ) {
-                netState.fallbackCandidates.set(ev.requestId, {
-                  tReqNodeMs: performance.now(),
-                  tReqCdpSec: Number.isFinite(ev?.timestamp) ? ev.timestamp : null,
-                  tNetLastDataNodeMs: null,
-                  tNetEndNodeMs: null,
-                  tNetEndCdpSec: null,
-                  dataChunks: 0,
-                  totalBytes: 0,
-                  httpStatus: null,
-                  mimeType: '',
-                });
-              }
-            });
-            cdpSession.on('Network.responseReceived', (ev) => {
-              const status = Number(ev?.response?.status);
-              if (ev?.requestId === netState.streamRequestId) {
-                if (Number.isFinite(status)) {
-                  netState.httpStatus = status;
-                  if (status === 429) {
-                    netState.rateLimited = true;
-                  } else if (status === 401 || status === 403) {
-                    netState.authRequired = true;
-                  } else if (status >= 400) {
-                    netState.networkFailed = true;
-                  }
-                }
-                return;
-              }
-              const fb = netState.fallbackCandidates.get(ev?.requestId);
-              if (fb) {
-                if (Number.isFinite(status)) fb.httpStatus = status;
-                fb.mimeType = String(ev?.response?.mimeType || '');
-              }
-            });
-            cdpSession.on('Network.dataReceived', (ev) => {
-              const bytesDelta = Math.max(0, Number(ev?.dataLength || ev?.encodedDataLength || 0));
-              if (ev?.requestId === netState.streamRequestId) {
-                if (bytesDelta > 0) {
-                  netState.tNetLastDataNodeMs = performance.now();
-                }
-                return;
-              }
-              const fb = netState.fallbackCandidates.get(ev?.requestId);
-              if (fb && bytesDelta > 0) {
-                fb.dataChunks += 1;
-                fb.totalBytes += bytesDelta;
-                fb.tNetLastDataNodeMs = performance.now();
-              }
-            });
-            cdpSession.on('Network.loadingFinished', (ev) => {
-              if (ev?.requestId === netState.streamRequestId) {
-                netState.tNetEndNodeMs = performance.now();
-                if (Number.isFinite(ev?.timestamp)) netState.tNetEndCdpSec = ev.timestamp;
-                return;
-              }
-              const fb = netState.fallbackCandidates.get(ev?.requestId);
-              if (fb) {
-                fb.tNetEndNodeMs = performance.now();
-                if (Number.isFinite(ev?.timestamp)) fb.tNetEndCdpSec = ev.timestamp;
-                fb.totalBytes = Math.max(fb.totalBytes, Number(ev?.encodedDataLength || 0));
-                const durationMs = fb.tNetEndNodeMs - fb.tReqNodeMs;
-                if (
-                  fb.httpStatus !== null &&
-                  fb.httpStatus >= 200 &&
-                  fb.httpStatus < 300 &&
-                  fb.totalBytes >= FALLBACK_STREAM_SSE_MIN_BYTES &&
-                  durationMs >= FALLBACK_STREAM_MIN_DURATION_MS
-                ) {
-                  if (netState.completedFallbacks.length < 24) {
-                    netState.completedFallbacks.push({ ...fb });
-                  } else {
-                    // 满 24 条时按 (totalBytes, dataChunks) 淘汰最小噪声流，绝不静默丢弃后完成的 50KB 真回答流
-                    let minIdx = 0;
-                    for (let k = 1; k < netState.completedFallbacks.length; k += 1) {
-                      const cur = netState.completedFallbacks[k];
-                      const minItem = netState.completedFallbacks[minIdx];
-                      if (
-                        (cur.totalBytes || 0) < (minItem.totalBytes || 0) ||
-                        ((cur.totalBytes || 0) === (minItem.totalBytes || 0) && (cur.dataChunks || 0) < (minItem.dataChunks || 0))
-                      ) {
-                        minIdx = k;
-                      }
-                    }
-                    const minItem = netState.completedFallbacks[minIdx];
-                    if (
-                      (fb.totalBytes || 0) > (minItem.totalBytes || 0) ||
-                      ((fb.totalBytes || 0) === (minItem.totalBytes || 0) && (fb.dataChunks || 0) > (minItem.dataChunks || 0))
-                    ) {
-                      netState.completedFallbacks[minIdx] = { ...fb };
-                    }
-                  }
-                }
-                netState.fallbackCandidates.delete(ev.requestId);
-              }
-            });
-            cdpSession.on('Network.loadingFailed', (ev) => {
-              if (ev?.requestId !== netState.streamRequestId) {
-                netState.fallbackCandidates.delete(ev?.requestId);
-                return;
-              }
-              if (ev?.canceled && !netState.tNetLastDataNodeMs) {
-                netState.streamRequestId = null;
-                netState.tReqNodeMs = null;
-                netState.tReqCdpSec = null;
-                netState.resolvedAnchorMode = SPEED_NET_ANCHOR_MODES.NONE;
-                return;
-              }
-              // 任何非主动取消的中途断流一律按 network_error 处理，绝不伪装正常 completed
-              netState.networkFailed = true;
-            });
+            attachCdpNetworkListeners(cdpSession);
           }
         }
       }
@@ -1926,6 +2475,7 @@ export class GeminiSpeedSampler {
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
               skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.AUTH_REQUIRED,
+              tokenizerVersion: resolvedTokenizerVersion,
               diagnosticsV2: enableV2,
               diagnostics: authDiag,
             }),
@@ -1954,6 +2504,7 @@ export class GeminiSpeedSampler {
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
               skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED,
+              tokenizerVersion: resolvedTokenizerVersion,
               diagnosticsV2: enableV2,
               diagnostics: rlDiag,
             }),
@@ -2009,6 +2560,7 @@ export class GeminiSpeedSampler {
             promptProfile: normalizedProfile,
             outcome: SAMPLE_OUTCOMES.FAILED,
             skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.DOM_ERROR,
+            tokenizerVersion: resolvedTokenizerVersion,
             diagnosticsV2: enableV2,
             diagnostics: domDiag,
           }),
@@ -2026,6 +2578,7 @@ export class GeminiSpeedSampler {
         promptProfile: normalizedProfile,
         targetTokens: safeTargetTokens,
         nonce: runNonce,
+        tokenizerVersion: resolvedTokenizerVersion,
       });
       if (typeof adapter.fillPrompt !== 'function' || typeof adapter.clickSend !== 'function') {
         throw Object.assign(new Error('页面适配器缺少 fillPrompt 或 clickSend'), { code: 'DOM_ERROR' });
@@ -2257,6 +2810,7 @@ export class GeminiSpeedSampler {
             promptProfile: normalizedProfile,
             outcome: finalOutcome,
             skipOrErrorReason: refinedReason,
+            tokenizerVersion: resolvedTokenizerVersion,
             diagnosticsV2: enableV2,
             diagnostics: failDiag,
           }),
@@ -2292,6 +2846,7 @@ export class GeminiSpeedSampler {
             promptProfile: normalizedProfile,
             outcome: SAMPLE_OUTCOMES.FAILED,
             skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.DOM_ERROR,
+            tokenizerVersion: resolvedTokenizerVersion,
             diagnosticsV2: enableV2,
             diagnostics: finDomDiag,
           }),
@@ -2331,6 +2886,7 @@ export class GeminiSpeedSampler {
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
               skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED,
+              tokenizerVersion: resolvedTokenizerVersion,
               diagnosticsV2: enableV2,
               diagnostics: rlDiag,
             }),
@@ -2363,6 +2919,7 @@ export class GeminiSpeedSampler {
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
               skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.AUTH_REQUIRED,
+              tokenizerVersion: resolvedTokenizerVersion,
               diagnosticsV2: enableV2,
               diagnostics: authDiag,
             }),
@@ -2394,6 +2951,7 @@ export class GeminiSpeedSampler {
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
               skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR,
+              tokenizerVersion: resolvedTokenizerVersion,
               diagnosticsV2: enableV2,
               diagnostics: netDiag,
             }),
@@ -2439,6 +2997,7 @@ export class GeminiSpeedSampler {
               promptProfile: normalizedProfile,
               outcome: SAMPLE_OUTCOMES.FAILED,
               skipOrErrorReason: resolvedEmptyReason,
+              tokenizerVersion: resolvedTokenizerVersion,
               diagnosticsV2: enableV2,
               diagnostics: emptyDiag,
             }),
@@ -2478,6 +3037,7 @@ export class GeminiSpeedSampler {
               promptProfile: normalizedProfile,
               outcome: answerErrHit.outcome,
               skipOrErrorReason: answerErrHit.reason,
+              tokenizerVersion: resolvedTokenizerVersion,
               diagnosticsV2: enableV2,
               diagnostics: errDiag,
             }),
@@ -2489,7 +3049,8 @@ export class GeminiSpeedSampler {
           return result;
         }
 
-        // 统一单调时钟换算（优先主 StreamGenerate CDP 同源时钟，其次经时间窗与流式重叠核验的 Island 兜底流，均未命中忠实保留 null）
+        // 统一单调时钟换算（优先主 StreamGenerate；其次发后新建流与 v2 门控下的预建持久长连统一高置信择优；均未达标忠实留 null）
+        const tThinkAbsNodeMs = finalData.tThinkRel !== null ? nodeProbeAnchorMs + finalData.tThinkRel : null;
         const tAnswerAbsNodeMs = finalData.tAnswerRel !== null ? nodeProbeAnchorMs + finalData.tAnswerRel : null;
         const tDomEndAbsNodeMs = finalData.lastGrowthRel !== null ? nodeProbeAnchorMs + finalData.lastGrowthRel : null;
         const finalAnswerUtf8Bytes = Buffer.byteLength(finalStripped.text, 'utf8');
@@ -2503,28 +3064,61 @@ export class GeminiSpeedSampler {
               finalUtf8Bytes: finalAnswerUtf8Bytes,
             })
           : null;
-        const activeNetAnchor = netState.streamRequestId
-          ? {
-              mode: SPEED_NET_ANCHOR_MODES.PRIMARY_STREAM,
-              tReqNodeMs: netState.tReqNodeMs,
-              tReqCdpSec: netState.tReqCdpSec,
-              tNetEndNodeMs: netState.tNetEndNodeMs,
-              tNetEndCdpSec: netState.tNetEndCdpSec,
-              tNetLastDataNodeMs: netState.tNetLastDataNodeMs,
-            }
-          : (selectedFallback
-              ? {
-                  mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM,
-                  ...selectedFallback,
-                }
-              : {
-                  mode: SPEED_NET_ANCHOR_MODES.NONE,
-                  tReqNodeMs: null,
-                  tReqCdpSec: null,
-                  tNetEndNodeMs: null,
-                  tNetEndCdpSec: null,
-                  tNetLastDataNodeMs: null,
-                });
+        const selectedPreconnected = (!netState.streamRequestId && allowPreconnectedAnchor)
+          ? selectPreconnectedStreamAnchor({
+              preconnectedStreams: [
+                ...Array.from(netState.preconnectedStreams.values()),
+                ...Array.from(netState.wsStreams.values()),
+              ],
+              tSendClickNodeMs,
+              tThinkAbsNodeMs,
+              tAnswerAbsNodeMs,
+              tDomEndAbsNodeMs,
+              finalUtf8Bytes: finalAnswerUtf8Bytes,
+            })
+          : null;
+        let activeNetAnchor;
+        if (netState.streamRequestId) {
+          activeNetAnchor = {
+            mode: SPEED_NET_ANCHOR_MODES.PRIMARY_STREAM,
+            tReqNodeMs: netState.tReqNodeMs,
+            tReqCdpSec: netState.tReqCdpSec,
+            tNetEndNodeMs: netState.tNetEndNodeMs,
+            tNetEndCdpSec: netState.tNetEndCdpSec,
+            tNetLastDataNodeMs: netState.tNetLastDataNodeMs,
+          };
+        } else if (selectedFallback && selectedPreconnected) {
+          const fbIsMajor = (selectedFallback.totalBytes || 0) >= 8192 && (selectedFallback.dataChunks || 0) >= 5;
+          const fbIsStreamingMime = STREAMING_MIME_PATTERN.test(String(selectedFallback.mimeType || ''));
+          const preDominatesNonMajor = !fbIsMajor && (selectedPreconnected.totalBytes || 0) > (selectedFallback.totalBytes || 0) * 1.5;
+          const preDominatesPersistent =
+            (selectedPreconnected.isLongPoll || selectedPreconnected.isWs) &&
+            !fbIsStreamingMime &&
+            (selectedPreconnected.totalBytes || 0) >= (selectedFallback.totalBytes || 0) * 1.5 &&
+            (selectedPreconnected.dataChunks || 0) >= (selectedFallback.dataChunks || 0) * 2;
+          activeNetAnchor = (preDominatesNonMajor || preDominatesPersistent)
+            ? { mode: SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, ...selectedPreconnected }
+            : { mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, ...selectedFallback };
+        } else if (selectedFallback) {
+          activeNetAnchor = {
+            mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM,
+            ...selectedFallback,
+          };
+        } else if (selectedPreconnected) {
+          activeNetAnchor = {
+            mode: SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM,
+            ...selectedPreconnected,
+          };
+        } else {
+          activeNetAnchor = {
+            mode: SPEED_NET_ANCHOR_MODES.NONE,
+            tReqNodeMs: null,
+            tReqCdpSec: null,
+            tNetEndNodeMs: null,
+            tNetEndCdpSec: null,
+            tNetLastDataNodeMs: null,
+          };
+        }
         const tReqNode = activeNetAnchor.tReqNodeMs ?? tSendClickNodeMs;
         const tReqRelToProbe = tReqNode - nodeProbeAnchorMs;
         const tThinkRel = finalData.tThinkRel !== null ? finalData.tThinkRel : null;
@@ -2545,6 +3139,7 @@ export class GeminiSpeedSampler {
           samples: finalData.samples,
           answerText: finalStripped.text,
           runNonce,
+          tokenizerVersion: resolvedTokenizerVersion,
           tReqMs: tReqRelToProbe,
           tThinkMs: tThinkRel,
           tAnswerMs: tAnswerRel,
@@ -2657,6 +3252,7 @@ export class GeminiSpeedSampler {
           promptProfile: normalizedProfile,
           outcome: isTimeoutCatch ? SAMPLE_OUTCOMES.TIMEOUT : SAMPLE_OUTCOMES.FAILED,
           skipOrErrorReason: reason,
+          tokenizerVersion: resolvedTokenizerVersion,
           diagnosticsV2: enableV2,
           diagnostics: catchDiag,
         }),
@@ -2671,8 +3267,18 @@ export class GeminiSpeedSampler {
       try {
         if (cdpSession) {
           try { cdpSession.removeAllListeners?.(); } catch {}
-          await withTimeout(cdpSession.send('Network.disable'), CLEANUP_TIMEOUT_MS).catch(() => {});
-          await withTimeout(cdpSession.detach(), CLEANUP_TIMEOUT_MS).catch(() => {});
+          try {
+            await withTimeout(
+              Promise.resolve().then(() => cdpSession.send('Network.disable')),
+              CLEANUP_TIMEOUT_MS,
+            );
+          } catch {}
+          try {
+            await withTimeout(
+              Promise.resolve().then(() => cdpSession.detach()),
+              CLEANUP_TIMEOUT_MS,
+            );
+          } catch {}
         }
         const hadOpenedTarget = Boolean(page || browser);
         if (hadOpenedTarget) {

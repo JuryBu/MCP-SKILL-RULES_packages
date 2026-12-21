@@ -8,9 +8,20 @@ import {
   SAMPLE_OUTCOMES,
   SAMPLE_QUALITIES,
   SPEED_SAMPLE_DEFAULTS,
+  SPEED_TOKENIZER_VERSIONS,
 } from '../constants.mjs';
 
 export const TOKENIZER_VERSION = SPEED_SAMPLE_DEFAULTS.TOKENIZER_VERSION;
+export const TOKENIZER_VERSION_V2 = SPEED_TOKENIZER_VERSIONS.TOK_EST_V2;
+const ALLOWED_TOKENIZER_VERSIONS = new Set(Object.values(SPEED_TOKENIZER_VERSIONS));
+
+/**
+ * 归一化 tokenizer_version（缺失或非法时回退 tok_est_v1）。
+ */
+export function normalizeTokenizerVersion(raw) {
+  const s = String(raw || '').trim();
+  return ALLOWED_TOKENIZER_VERSIONS.has(s) ? s : SPEED_TOKENIZER_VERSIONS.TOK_EST_V1;
+}
 
 const HIGH_ENTROPY_TOPICS = Object.freeze([
   '高海拔液冷数据中心的两相沸腾微通道压降控制',
@@ -47,14 +58,15 @@ export function isCjkCodePoint(cp) {
 }
 
 /**
- * V2.2 三端严格对齐的 tok_est_v1 估算：
- * 遍历 Unicode 码点：
+ * 双端纯整数 div_ceil Token 估算（零浮点差 1，与 core/src/sampling.rs 逐比特一致）：
  * - chars_cjk: U+3000..=U+303F / U+3400..=U+4DBF / U+4E00..=U+9FFF / U+F900..=U+FAFF / U+FF00..=U+FFEF
  * - chars_ascii: <= 0x7F
  * - chars_other: 其余
- * est_tokens = 空串 0，非空 max(1, ceil(chars_cjk * 0.70 + chars_ascii / 4.0 + chars_other * 1.0))
+ * - tok_est_v1: 空串 0，非空 ceil((cjk*14 + ascii*5 + other*20) / 20)
+ * - tok_est_v2: 空串 0，非空 ceil((cjk*16 + ascii*5 + other*10) / 20)
  */
-export function estimateTokensV1(text) {
+export function estimateTokens(text, tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1) {
+  const resolvedVersion = normalizeTokenizerVersion(tokenizerVersion);
   const str = typeof text === 'string' ? text : '';
   let charsCjk = 0;
   let charsAscii = 0;
@@ -73,9 +85,16 @@ export function estimateTokensV1(text) {
 
   const answerChars = charsCjk + charsAscii + charsOther;
   const utf8Bytes = Buffer.byteLength(str, 'utf8');
-  const estTokens = answerChars === 0
-    ? 0
-    : Math.max(1, Math.ceil(charsCjk * 0.70 + charsAscii / 4.0 + charsOther * 1.0));
+  let estTokens = 0;
+  if (answerChars > 0) {
+    const cjkB = BigInt(charsCjk);
+    const asciiB = BigInt(charsAscii);
+    const otherB = BigInt(charsOther);
+    const weighted = resolvedVersion === SPEED_TOKENIZER_VERSIONS.TOK_EST_V2
+      ? 16n * cjkB + 5n * asciiB + 10n * otherB
+      : 14n * cjkB + 5n * asciiB + 20n * otherB;
+    estTokens = Math.max(1, Number((weighted + 19n) / 20n));
+  }
 
   return {
     answer_chars: answerChars,
@@ -83,13 +102,21 @@ export function estimateTokensV1(text) {
     chars_ascii: charsAscii,
     chars_other: charsOther,
     utf8_bytes: utf8Bytes,
-    tokenizer_version: TOKENIZER_VERSION,
+    tokenizer_version: resolvedVersion,
     est_tokens: estTokens,
   };
 }
 
+export function estimateTokensV1(text) {
+  return estimateTokens(text, SPEED_TOKENIZER_VERSIONS.TOK_EST_V1);
+}
+
+export function estimateTokensV2(text) {
+  return estimateTokens(text, SPEED_TOKENIZER_VERSIONS.TOK_EST_V2);
+}
+
 /**
- * 计算去空白后的字符级 n-gram（默认 4-gram）重复率，用于识别复读/低熵输出。
+ * 计算去空白后的字符级 n-gram（默认 4-gram）重复率，用于审计留档与低熵辅助信号。
  * 返回 [0, 1] 浮点（保留 6 位小数）。
  */
 export function computeDupNgramRatio(text, n = SPEED_SAMPLE_DEFAULTS.DUP_NGRAM_N) {
@@ -106,6 +133,249 @@ export function computeDupNgramRatio(text, n = SPEED_SAMPLE_DEFAULTS.DUP_NGRAM_N
   }
   const dup = total - seen.size;
   return Number((dup / total).toFixed(6));
+}
+
+const REPETITION_PASSAGE = 64;
+// 严格对齐 Rust char::is_alphanumeric()（Unicode Alphabetic + Number，含 Other_Alphabetic）
+const UNICODE_ALNUM_RE = /[\p{Alphabetic}\p{N}]/u;
+// 严格对齐 Rust char::is_whitespace()（精确 Unicode White_Space 25 码点，含 U+0085 NEL，排除 U+FEFF BOM）
+const UNICODE_WHITESPACE_RE = /[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/;
+
+function computeRawDup4Ratio(chars) {
+  if (!Array.isArray(chars) || chars.length < 4) {
+    return 0;
+  }
+  const total = chars.length - 3;
+  const allBmp = chars.every((ch) => ch.length === 1);
+  const joined = allBmp ? chars.join('') : null;
+  const seen = new Set();
+  for (let i = 0; i < total; i += 1) {
+    seen.add(joined !== null ? joined.slice(i, i + 4) : chars.slice(i, i + 4).join(''));
+  }
+  return (total - seen.size) / total;
+}
+
+function isAsciiDigitCode(cp) {
+  return cp >= 0x30 && cp <= 0x39;
+}
+
+function isAsciiHexCode(cp) {
+  return (
+    (cp >= 0x30 && cp <= 0x39) ||
+    (cp >= 0x41 && cp <= 0x46) ||
+    (cp >= 0x61 && cp <= 0x66)
+  );
+}
+
+function isAsciiAlphaCode(cp) {
+  return (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a);
+}
+
+function isAsciiAlnumCode(cp) {
+  return isAsciiDigitCode(cp) || isAsciiAlphaCode(cp);
+}
+
+function isZeroWidthOrVariationSelector(cp) {
+  return (
+    (cp >= 0x200b && cp <= 0x200f) ||
+    cp === 0x2060 ||
+    cp === 0xfeff ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  );
+}
+
+function foldRepetitionFields(text) {
+  const folded = [];
+  const chars = Array.from(text);
+  let i = 0;
+  while (i < chars.length) {
+    const start = i;
+    while (i < chars.length && isAsciiAlnumCode(chars[i].codePointAt(0))) {
+      i += 1;
+    }
+    const wordLen = i - start;
+    if (wordLen > 0) {
+      let allDigit = true;
+      let allHex = true;
+      for (let k = start; k < i; k += 1) {
+        const cp = chars[k].codePointAt(0);
+        if (!isAsciiDigitCode(cp)) allDigit = false;
+        if (!isAsciiHexCode(cp)) allHex = false;
+      }
+      const isIdentifier = wordLen >= 8 && allHex;
+      if (wordLen >= 1 && wordLen <= 64 && (allDigit || isIdentifier)) {
+        folded.push('#');
+      } else {
+        for (let k = start; k < i; k += 1) {
+          folded.push(chars[k]);
+        }
+      }
+    }
+    if (i < chars.length) {
+      const sep = chars[i];
+      i += 1;
+      if (!UNICODE_WHITESPACE_RE.test(sep)) {
+        folded.push(sep);
+      } else if (folded[folded.length - 1] !== ' ') {
+        folded.push(' ');
+      }
+    }
+  }
+  return folded;
+}
+
+function hasRepeatedPassages(chars, width, threshold) {
+  if (!Array.isArray(chars) || width <= 0 || chars.length < width) {
+    return false;
+  }
+  const allBmp = chars.every((ch) => ch.length === 1);
+  const joined = allBmp ? chars.join('') : null;
+  const seen = new Set();
+  let covered = 0;
+  let end = 0;
+  const limit = chars.length - width;
+  for (let start = 0; start <= limit; start += 1) {
+    const windowKey = joined !== null
+      ? joined.slice(start, start + width)
+      : chars.slice(start, start + width).join('');
+    if (seen.has(windowKey)) {
+      covered += start + width - Math.max(end, start);
+      end = start + width;
+      if (covered >= threshold) {
+        return true;
+      }
+    } else {
+      seen.add(windowKey);
+    }
+  }
+  return false;
+}
+
+function hasSequentialHan(chars) {
+  let run = 0;
+  let sequential = 0;
+  let previous = 0;
+  for (const ch of chars) {
+    const point = ch.codePointAt(0);
+    if (point >= 0x4e00 && point <= 0x9fff) {
+      run = point === previous + 1 ? run + 1 : 1;
+      if (run === 32) {
+        sequential += run;
+      } else if (run > 32) {
+        sequential += 1;
+      }
+    } else {
+      run = 0;
+    }
+    previous = point;
+  }
+  return chars.length > 0 && sequential * 5 >= chars.length * 4;
+}
+
+function hasShuffledWordLists(text) {
+  const groups = new Map();
+  let total = 0;
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    let size = 0;
+    let isAscii = true;
+    for (const ch of line) {
+      const cp = ch.codePointAt(0);
+      if (cp > 0x7f) isAscii = false;
+      if (!UNICODE_WHITESPACE_RE.test(ch)) size += 1;
+    }
+    total += size;
+    if (!isAscii || size < 8 || size > 256) {
+      continue;
+    }
+    // 严格对齐 Rust str::split_ascii_whitespace()（仅认 [\t\n\f\r ]，不剥离 \v U+000B）
+    const trimmedAscii = line.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+    const words = trimmedAscii ? trimmedAscii.split(/[\t\n\f\r ]+/) : [];
+    if (words.length < 8 || words.length > 32) {
+      continue;
+    }
+    if (!words.every((w) => w.length > 0 && Array.from(w).every((ch) => isAsciiAlphaCode(ch.codePointAt(0))))) {
+      continue;
+    }
+    words.sort();
+    const key = words.join('\u0000');
+    const prev = groups.get(key) || [0, 0];
+    prev[0] += 1;
+    prev[1] += size;
+    groups.set(key, prev);
+  }
+  let covered = 0;
+  for (const [count, size] of groups.values()) {
+    if (count >= 8) {
+      covered += size;
+    }
+  }
+  return total !== 0 && covered * 10 >= total * 7;
+}
+
+/**
+ * 严格对齐 core/src/sampling/dot/metrics/repetition.rs 的综合低熵判定：
+ * 避免英文技术长文因常见词根/冠词导致 4-gram > 0.25 遭误杀，同时精准拦截模板复读、长段循环、纯符号、连续汉字与乱序词表。
+ */
+export function detectLowEntropy(text, dupNgramRatio = null) {
+  const str = typeof text === 'string' ? text : '';
+  const chars = Array.from(str);
+  // 严防 Number(null)===0 / Number('')===0 / Number(false)===0 短路；缺省时按 Rust dot/metrics.rs 原始 chars（含空白）计算 4-gram 重复率
+  const hasExplicitDup =
+    dupNgramRatio !== null &&
+    dupNgramRatio !== undefined &&
+    typeof dupNgramRatio !== 'boolean' &&
+    String(dupNgramRatio).trim() !== '' &&
+    Number.isFinite(Number(dupNgramRatio));
+  const dupRatio = hasExplicitDup
+    ? Number(dupNgramRatio)
+    : computeRawDup4Ratio(chars);
+  if (chars.length < REPETITION_PASSAGE) {
+    return dupRatio > SPEED_SAMPLE_DEFAULTS.LOW_ENTROPY_DUP_NGRAM_MAX || chars.every((ch) => UNICODE_WHITESPACE_RE.test(ch));
+  }
+  let alnumCount = 0;
+  let wsRun = 0;
+  let maxWsRun = 0;
+  for (const ch of chars) {
+    if (UNICODE_ALNUM_RE.test(ch)) {
+      alnumCount += 1;
+    }
+    if (UNICODE_WHITESPACE_RE.test(ch)) {
+      wsRun += 1;
+      if (wsRun > maxWsRun) maxWsRun = wsRun;
+    } else {
+      wsRun = 0;
+    }
+  }
+  if (alnumCount * 2 < chars.length || maxWsRun >= REPETITION_PASSAGE) {
+    return true;
+  }
+
+  let normalized = '';
+  for (const ch of chars) {
+    const cp = ch.codePointAt(0);
+    if (isZeroWidthOrVariationSelector(cp)) continue;
+    normalized += cp >= 0x41 && cp <= 0x5a ? String.fromCharCode(cp + 32) : ch;
+  }
+  const folded = foldRepetitionFields(normalized);
+  const length = folded.length;
+  if (length < 16) {
+    return true;
+  }
+  if (hasRepeatedPassages(folded, Math.min(Math.floor(length / 4), REPETITION_PASSAGE), Math.floor((length + 4) / 5))) {
+    return true;
+  }
+  if (length >= 256 && dupRatio > 0.55 && hasRepeatedPassages(folded, 16, Math.floor((length * 2 + 2) / 3))) {
+    return true;
+  }
+  if (hasSequentialHan(folded)) {
+    return true;
+  }
+  if (hasShuffledWordLists(normalized)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -235,6 +505,7 @@ export function computeStreamingMetrics({
   samples = [],
   answerText = '',
   runNonce = '',
+  tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
   tReqMs = 0,
   tThinkMs = null,
   tAnswerMs = null,
@@ -248,8 +519,10 @@ export function computeStreamingMetrics({
 } = {}) {
   const stripped = stripLeadingRunNonceLine(answerText, runNonce);
   const cleanAnswerText = stripped.text;
-  const tokenStats = estimateTokensV1(cleanAnswerText);
+  const tokenStats = estimateTokens(cleanAnswerText, tokenizerVersion);
   const dupNgramRatio = computeDupNgramRatio(cleanAnswerText, SPEED_SAMPLE_DEFAULTS.DUP_NGRAM_N);
+  // detectLowEntropy 按 Rust repetition.rs 使用原始（未去空白）4-gram 口径，同时仍保留上报字段 dup_ngram_ratio 既有去空白口径
+  const lowEntropyDetected = detectLowEntropy(cleanAnswerText);
 
   // 先过滤并按时间排序、同时间戳取最大字数去重，再执行单调非递减钳制（并钳制至最终净正文长度，绝不凭历史峰值虚高）
   const rawSorted = [];
@@ -356,7 +629,7 @@ export function computeStreamingMetrics({
   let tTotalMs = Number.isFinite(resolvedTDomEndMs)
     ? Math.max(0, Math.round(resolvedTDomEndMs - tReqMs))
     : null;
-  const renderLagMs = (Number.isFinite(tNetEndMs) && Number.isFinite(resolvedTDomEndMs))
+  let renderLagMs = (Number.isFinite(tNetEndMs) && Number.isFinite(resolvedTDomEndMs))
     ? Math.max(0, Math.round(resolvedTDomEndMs - tNetEndMs))
     : null;
 
@@ -412,7 +685,7 @@ export function computeStreamingMetrics({
     }
   }
 
-  // 严格守卫 wire.rs:233-235 时间单调不变量（t_req_to_think <= t_req_to_answer <= t_total 且 t_10_90 <= t_total）
+  // 严格守卫 wire.rs:334-355 全套时间单调与组合窗口不变量（t_req_to_think <= t_req_to_answer <= t_total、t_req_to_answer + t_10_90 <= t_total 且 render_lag <= t_total）
   if (tReqToThinkMs !== null && tReqToAnswerMs !== null && tReqToThinkMs > tReqToAnswerMs) {
     tReqToThinkMs = null;
   }
@@ -421,6 +694,12 @@ export function computeStreamingMetrics({
   }
   if (tTotalMs !== null && t1090Ms !== null && tTotalMs < t1090Ms) {
     tTotalMs = t1090Ms;
+  }
+  if (tTotalMs !== null && tReqToAnswerMs !== null && t1090Ms !== null && tTotalMs < tReqToAnswerMs + t1090Ms) {
+    tTotalMs = tReqToAnswerMs + t1090Ms;
+  }
+  if (renderLagMs !== null && tTotalMs !== null && renderLagMs > tTotalMs) {
+    renderLagMs = tTotalMs;
   }
 
   // 仅采信页内 200ms 心跳实测的后台节流信号，避免把后端自然慢块吐字误判为 DOM 节流
@@ -435,6 +714,7 @@ export function computeStreamingMetrics({
     targetTokens,
     truncated: Boolean(truncated),
     dupNgramRatio,
+    lowEntropy: lowEntropyDetected,
     domThrottled: inferredDomThrottled,
     renderLagMs,
     olsR2,
@@ -494,6 +774,7 @@ export function classifySampleQuality({
   targetTokens = SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS,
   truncated = false,
   dupNgramRatio = 0,
+  lowEntropy = null,
   domThrottled = false,
   renderLagMs = null,
   olsR2 = null,
@@ -530,7 +811,10 @@ export function classifySampleQuality({
   if (isShort) {
     return SAMPLE_QUALITIES.SHORT_OUTPUT;
   }
-  if (Number.isFinite(Number(dupNgramRatio)) && Number(dupNgramRatio) > SPEED_SAMPLE_DEFAULTS.LOW_ENTROPY_DUP_NGRAM_MAX) {
+  const isLowEntropy = typeof lowEntropy === 'boolean'
+    ? lowEntropy
+    : (Number.isFinite(Number(dupNgramRatio)) && Number(dupNgramRatio) > SPEED_SAMPLE_DEFAULTS.LOW_ENTROPY_DUP_NGRAM_MAX);
+  if (isLowEntropy) {
     return SAMPLE_QUALITIES.LOW_ENTROPY;
   }
   if (domThrottled) {
@@ -572,7 +856,9 @@ export function buildSpeedSamplePrompt({
   promptProfile = SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
   targetTokens = SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS,
   nonce = null,
+  tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
 } = {}) {
+  const resolvedTokVersion = normalizeTokenizerVersion(tokenizerVersion);
   const numericTarget = Number(targetTokens);
   const rawTarget = (
     targetTokens !== null &&
@@ -587,7 +873,10 @@ export function buildSpeedSamplePrompt({
     SPEED_SAMPLE_DEFAULTS.MIN_TARGET_TOKENS,
     Math.min(SPEED_SAMPLE_DEFAULTS.MAX_TARGET_TOKENS, rawTarget),
   );
-  const targetZhChars = Math.max(860, Math.round(safeTarget / 0.70));
+  // tok_est_v2（汉字系数 16/20 = 0.80）与 tok_est_v1（汉字系数 14/20 = 0.70）精准反算流畅中文工程散文目标字数
+  const targetZhChars = resolvedTokVersion === SPEED_TOKENIZER_VERSIONS.TOK_EST_V2
+    ? Math.max(750, Math.round((safeTarget * 20) / 16))
+    : Math.max(860, Math.round((safeTarget * 20) / 14));
   const cleanedNonce = String(nonce || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const runNonce = cleanedNonce || crypto.randomBytes(6).toString('hex');
 
@@ -636,9 +925,11 @@ export function buildNonCompletedSampleReport({
   outcome,
   skipOrErrorReason,
   observedAt = Date.now(),
+  tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
   diagnosticsV2 = false,
   diagnostics = null,
 }) {
+  const resolvedTokVersion = normalizeTokenizerVersion(tokenizerVersion);
   const sampleQuality = outcome === SAMPLE_OUTCOMES.SKIPPED
     ? SAMPLE_QUALITIES.SKIPPED
     : SAMPLE_QUALITIES.FAILED;
@@ -669,7 +960,7 @@ export function buildNonCompletedSampleReport({
     chars_cjk: null,
     chars_ascii: null,
     utf8_bytes: null,
-    tokenizer_version: TOKENIZER_VERSION,
+    tokenizer_version: resolvedTokVersion,
     est_tokens: null,
     steady_cps: null,
     steady_est_tps: null,

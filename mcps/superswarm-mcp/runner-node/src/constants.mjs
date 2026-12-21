@@ -271,7 +271,16 @@ export const SPEED_SHORT_ANSWER_CLASSES = Object.freeze({
 export const SPEED_NET_ANCHOR_MODES = Object.freeze({
   PRIMARY_STREAM: 'primary_stream',
   FALLBACK_STREAM: 'fallback_stream',
+  PRECONNECTED_STREAM: 'preconnected_stream',
   NONE: 'none',
+});
+
+/**
+ * V2.2.11 测速 Token 估算器版本白名单（缺失默认 tok_est_v1，仅核心显式下发 tok_est_v2 时启用 v2 公式与预建长连锚点）。
+ */
+export const SPEED_TOKENIZER_VERSIONS = Object.freeze({
+  TOK_EST_V1: 'tok_est_v1',
+  TOK_EST_V2: 'tok_est_v2',
 });
 
 export const SPEED_FINISH_BASES = Object.freeze({
@@ -286,7 +295,8 @@ export const SPEED_FINISH_BASES = Object.freeze({
 });
 
 export const SPEED_SAMPLE_DEFAULTS = Object.freeze({
-  TOKENIZER_VERSION: 'tok_est_v1',
+  TOKENIZER_VERSION: SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
+  TOKENIZER_VERSION_V2: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
   PROMPT_VERSION_V2: 2,
   MIN_AVAIL_RAM_MB: 4608, // 4.5 GiB：比常规业务红线更保守，绝不与业务抢内存
   DEFAULT_PROMPT_PROFILE: 'high_entropy_zh_en_v1',
@@ -295,7 +305,7 @@ export const SPEED_SAMPLE_DEFAULTS = Object.freeze({
   MAX_TARGET_TOKENS: 7000,
   DEFAULT_MAX_DURATION_SEC: 180,
   MIN_MAX_DURATION_SEC: 15,
-  MAX_MAX_DURATION_SEC: 300,
+  MAX_MAX_DURATION_SEC: 360,
   STABLE_DONE_WAIT_MS: 1500, // Stop 消失后连续 1.5s 无增长判完成
   OBSERVER_THROTTLE_MS: 50,
   POLL_INTERVAL_MS: 300,
@@ -310,6 +320,11 @@ export const SPEED_SAMPLE_DEFAULTS = Object.freeze({
   SHORT_OUTPUT_MIN_RATIO: 0.35,
   MIN_SHORT_OUTPUT_TOKENS: 200,
   DOM_THROTTLE_MEDIAN_GAP_MS: 900,
+  PRECONNECTED_KEEPALIVE_MAX_BYTES: 64, // 预建长连剥离尾部保活小帧（<= 64 B）
+  PRECONNECTED_POST_DOM_WINDOW_MS: 2000, // 点击后窗口上界 [tSendClickNodeMs, tDomEndMs + 2000ms]
+  PRECONNECTED_MIN_CONTENT_FRAMES: 3, // 预建长连高置信归属要求有效载荷帧（>64 B）>= 3
+  PRECONNECTED_MIN_BYTE_RATIO: 0.35, // 累计有效下行字节 / 净正文 UTF-8 字节下限
+  PRECONNECTED_MAX_BYTE_RATIO: 8.0, // 累计有效下行字节 / 净正文 UTF-8 字节上限
 });
 
 /**

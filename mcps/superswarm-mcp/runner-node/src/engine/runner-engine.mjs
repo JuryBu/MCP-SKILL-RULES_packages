@@ -33,6 +33,7 @@ import {
   SPEED_SAMPLE_DEFAULTS,
   SPEED_SHORT_ANSWER_CLASSES,
   SPEED_STOP_CHECK_STATES,
+  SPEED_TOKENIZER_VERSIONS,
 } from '../constants.mjs';
 import {
   FollowUpApprovalInterceptError,
@@ -304,6 +305,7 @@ export class RunnerEngine {
       prefer_ipv4: this.config.preferIpv4,
       gemini_v2_models: true,
       gemini_chat_effort: true,
+      gemini_speed_v2: true,
     };
   }
 
@@ -2109,16 +2111,23 @@ export class RunnerEngine {
     const maxDurationSec = probe?.max_duration_sec ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC;
     // V2.2.10 向后兼容能力开关：仅核心在 speed_probes[] 显式下发 diagnostics_v2 === true 时开启 10 个可选诊断键
     const diagnosticsV2 = probe?.diagnostics_v2 === true;
+    // V2.2.11 线协议精确门控：仅核心显式下发 tokenizer_version="tok_est_v2" 才切 v2 公式与 preconnected_stream；缺失默认旧 "tok_est_v1"
+    const rawTokVersion = probe?.tokenizer_version !== undefined && probe?.tokenizer_version !== null && String(probe.tokenizer_version).trim() !== ''
+      ? String(probe.tokenizer_version).trim()
+      : SPEED_TOKENIZER_VERSIONS.TOK_EST_V1;
+    const allowedTokVersions = new Set(Object.values(SPEED_TOKENIZER_VERSIONS));
+    const tokenizerVersion = allowedTokVersions.has(rawTokVersion) ? rawTokVersion : null;
 
     if (!probeId || !slotId) {
       return { probed: false, skipped: 'invalid_probe_payload', report: null };
     }
-    if (!requestedModel || mode !== GEMINI_MODES.CHAT || (hasRawEffort && !requestedEffort)) {
+    if (!requestedModel || mode !== GEMINI_MODES.CHAT || (hasRawEffort && !requestedEffort) || !tokenizerVersion) {
       this.eventLogger?.emit('speed_sample_invalid_payload', {
         probe_id: probeId,
         slot_id: slotId,
         requested_model: rawRequestedModel,
         requested_effort: hasRawEffort ? String(rawRequestedEffort) : null,
+        tokenizer_version: rawTokVersion,
         deprecated_model: Boolean(resolvedModel.deprecated),
         mode,
       }, 'warn');
@@ -2153,6 +2162,7 @@ export class RunnerEngine {
         promptProfile,
         outcome: SAMPLE_OUTCOMES.SKIPPED,
         skipOrErrorReason: skipReason,
+        tokenizerVersion,
         diagnosticsV2,
         diagnostics: skipDiag,
       });
@@ -2165,6 +2175,7 @@ export class RunnerEngine {
         slot_id: slotId,
         requested_model: requestedModel,
         requested_effort: requestedEffort,
+        tokenizer_version: tokenizerVersion,
         reason: skipReason,
         reported: Boolean(reportRes.reported),
         applied: Boolean(reportRes.applied),
@@ -2265,6 +2276,7 @@ export class RunnerEngine {
         maxDurationSec,
         allowLaunch: Boolean(allowLaunch),
         closeAfterIfLaunched: !slotObj.keepWarm,
+        tokenizerVersion,
         diagnosticsV2,
         signal: this.abortController?.signal || null,
       });
@@ -2327,6 +2339,7 @@ export class RunnerEngine {
         chunk_count: report.chunk_count,
         max_chunk_jump_ratio: report.max_chunk_jump_ratio,
         dup_ngram_ratio: report.dup_ngram_ratio,
+        tokenizer_version: report.tokenizer_version,
         est_tokens: report.est_tokens,
         net_anchor_mode: sampleRes.netAnchorMode || diag?.net_anchor_mode || 'none',
         page_closed: pageCloseConfirmed,
@@ -2391,6 +2404,8 @@ export class RunnerEngine {
     promptProfile = SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
     targetTokens = SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS,
     maxDurationSec = SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC,
+    tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
+    diagnosticsV2 = false,
     allowLaunch = true,
     reportToGateway = false,
   } = {}) {
@@ -2416,6 +2431,15 @@ export class RunnerEngine {
         { code: 'INVALID_ARGUMENT', statusCode: 400 },
       );
     }
+    const rawTokVer = tokenizerVersion !== undefined && tokenizerVersion !== null && String(tokenizerVersion).trim() !== ''
+      ? String(tokenizerVersion).trim()
+      : SPEED_TOKENIZER_VERSIONS.TOK_EST_V1;
+    if (!Object.values(SPEED_TOKENIZER_VERSIONS).includes(rawTokVer)) {
+      throw Object.assign(
+        new Error(`非法的测速估算器版本 tokenizerVersion=${String(tokenizerVersion)}（仅支持 tok_est_v1 / tok_est_v2）`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
+    }
 
     const probeId = `local_spd_${crypto.randomBytes(6).toString('hex')}`;
     const res = await this.trackBackgroundWork(
@@ -2429,6 +2453,8 @@ export class RunnerEngine {
           prompt_profile: promptProfile,
           target_tokens: targetTokens,
           max_duration_sec: maxDurationSec,
+          tokenizer_version: tokenizerVersion,
+          diagnostics_v2: Boolean(diagnosticsV2),
           expires_at: Date.now() + 60000,
         },
         {
