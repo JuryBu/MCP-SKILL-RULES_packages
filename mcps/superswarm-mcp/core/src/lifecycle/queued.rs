@@ -1,7 +1,4 @@
-use super::{
-    io, lease_elapsed,
-    recovery::{StopReason, claimable_at},
-};
+use super::{doorbell, io, lease_elapsed, recovery::StopReason};
 use crate::{Tx, events, ident, text};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -57,6 +54,7 @@ pub(crate) fn record_cooldown(account: &mut Value, until: u64) {
 pub(super) fn record_claim(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Result<()> {
     let key = format!("acct:{}", text(task, "slot_id")?);
     let mut account = tx.require(&key)?;
+    doorbell::mark_alive(&mut account, epoch);
     reset_unclaimed(&mut account, epoch);
     tx.put(&key, &account)
 }
@@ -242,7 +240,7 @@ fn reminder_tier(task: &Value, epoch: u64) -> u64 {
     if task["provider"] != "dot" {
         return 0;
     }
-    let elapsed = claimable_at(task).map_or(0, |ready| epoch.saturating_sub(ready));
+    let elapsed = doorbell::slot_start(task).map_or(0, |ready| epoch.saturating_sub(ready));
     if elapsed >= SECOND_REMINDER_MS {
         2
     } else if elapsed >= FIRST_REMINDER_MS {

@@ -293,6 +293,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
                 uid("smp_")
             };
             task["purpose"] = json!("speed_sample");
+            task["sample_lease_cap_sec"] = json!(900);
             task["sample_id"] = json!(id);
             task["sample_kind"] = json!(kind);
             task["sample_group_id"] = json!(group);

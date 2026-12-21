@@ -198,6 +198,8 @@ struct Delivery {
     body: String,
     state: State,
     attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivered_at: Option<u64>,
     due_at: u64,
     lock_until: u64,
     last_reason: Option<String>,
@@ -286,6 +288,101 @@ pub(super) fn cancel_pending(tx: &mut Tx<'_>, sub_id: &str) -> Result<()> {
 
 pub fn enqueue(tx: &mut Tx<'_>, task: &Value, name: &str) -> Result<()> {
     enqueue_to(tx, task, name, None)
+}
+
+pub(super) fn preserve_running_bells(
+    tx: &mut Tx<'_>,
+    sub_id: &str,
+    old: &str,
+    next: &Subscription,
+    at: u64,
+) -> Result<()> {
+    let prefix = pending_prefix(sub_id);
+    for (key, _) in tx.scan(&prefix)? {
+        if let Some(id) = key.strip_prefix(&prefix)
+            && let Some(mut delivery) = load(tx, id)?
+            && delivery.sub_id == sub_id
+            && delivery.generation == old
+            && delivery.state == State::Pending
+            && delivery.attempts == 0
+            && next.verified_at >= delivery.due_at
+            && let Some((_, task)) = permitted(tx, &delivery, at)?
+            && crate::phase(&task) == "claimed_by_model"
+            && task["lease_expires_at"]
+                .as_u64()
+                .is_some_and(|end| end > at)
+        {
+            let Ok(event) = serde_json::from_str::<Value>(&delivery.body) else {
+                continue;
+            };
+            let Some(revision) = event["data"]["revision"].as_u64() else {
+                continue;
+            };
+            let receipt = format!(
+                "event_once:{}:{}:{}:{revision}",
+                next.id, next.generation, delivery.task_id
+            );
+            if tx.get(&receipt)?.is_some() {
+                continue;
+            }
+            tx.put(&receipt, &Value::String(delivery.id.clone()))?;
+            tx.del(&key)?;
+            delivery.sub_id = next.id.clone();
+            delivery.generation = next.generation.clone();
+            save(tx, &delivery, None)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn waiting_for_bell(tx: &Tx<'_>, task: &Value, at: u64, grace_ms: u64) -> Result<bool> {
+    let slot = crate::text(task, "slot_id")?;
+    let id = crate::text(task, "id")?;
+    let revision = task["revision"].as_u64().unwrap_or_default();
+    let prefix = route_prefix(slot, EventKind::Available);
+    let mut waiting = false;
+    for (key, _) in tx.scan(&prefix)? {
+        let Some(sub_id) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(sub) = read_subscription(tx, sub_id)?.filter(|sub| {
+            sub.live(at)
+                && sub.principal_id == slot
+                && sub.queue == task["queue"]
+                && sub.provider == "dot"
+                && sub.kind == EventKind::Available
+        }) else {
+            continue;
+        };
+        if !sub.authorized(tx)? {
+            continue;
+        }
+        let receipt = format!("event_once:{sub_id}:{}:{id}:{revision}", sub.generation);
+        let Some(event) = tx.get(&receipt)? else {
+            continue;
+        };
+        let Some(event_id) = event.as_str() else {
+            continue;
+        };
+        let Some(delivery) = load(tx, event_id)? else {
+            continue;
+        };
+        match delivery.state {
+            State::Delivered => {
+                if delivery
+                    .delivered_at
+                    .is_none_or(|sent| at.saturating_sub(sent) >= grace_ms)
+                {
+                    return Ok(false);
+                }
+                waiting = true;
+            }
+            State::Pending if delivery.attempts == 0 => waiting = true,
+            State::Sending if delivery.attempts == 1 => waiting = true,
+            _ => {}
+        }
+    }
+    Ok(waiting)
 }
 
 pub(super) fn backfill(tx: &mut Tx<'_>, sub: &Subscription, stamp: u64) -> Result<()> {
@@ -385,6 +482,7 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
                 body,
                 state: State::Pending,
                 attempts: 0,
+                delivered_at: None,
                 due_at: stamp,
                 lock_until: 0,
                 last_reason: None,
@@ -565,6 +663,7 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
         Attempt::Cancelled => (Some("authorization_changed".into()), false),
     };
     delivery.state = if reason.is_none() {
+        delivery.delivered_at = Some(stamp);
         State::Delivered
     } else if retry
         && delivery.attempts < MAX_ATTEMPTS
@@ -723,7 +822,30 @@ pub async fn pump(app: &App) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn deliver_due_for_test(app: &App, at: u64, code: u16) -> Result<usize> {
+    app.write(|tx| {
+        let mut sent = 0;
+        for (_, value) in tx.scan("event_outbox:")? {
+            let row = serde_json::from_value::<Delivery>(value)?;
+            if row.state == State::Pending
+                && row.due_at <= at
+                && let Some((reserved, _)) = reserve(tx, &row.id, row.due_at, at)?
+            {
+                settle(tx, &reserved, Attempt::Http(code), at)?;
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn deliver_http_410_for_test(app: &App) -> Result<()> {
+    delayed_http_410_for_test(app)?()
+}
+
+#[cfg(test)]
+pub(super) fn delayed_http_410_for_test(app: &App) -> Result<impl FnOnce() -> Result<()> + '_> {
     let pending = app.read(|tx| {
         tx.scan("event_outbox:")?
             .into_iter()
@@ -738,7 +860,7 @@ pub(super) fn deliver_http_410_for_test(app: &App) -> Result<()> {
     let (reserved, _) = app
         .write(|tx| reserve(tx, &first.id, first.due_at, stamp))?
         .ok_or_else(|| anyhow!("RESERVE_FAILED"))?;
-    app.write(|tx| settle(tx, &reserved, Attempt::Http(410), stamp))
+    Ok(move || app.write(|tx| settle(tx, &reserved, Attempt::Http(410), stamp)))
 }
 
 #[cfg(test)]
@@ -795,6 +917,7 @@ mod tests {
                         body: String::new(),
                         state: State::Pending,
                         attempts: 0,
+                        delivered_at: None,
                         due_at,
                         lock_until: 0,
                         last_reason: None,

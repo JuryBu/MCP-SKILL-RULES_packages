@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 mod experience;
+mod lease;
 
 const SLOT: &str = "isolated";
 const MODEL: &str = "GPT-6.3 Astra";

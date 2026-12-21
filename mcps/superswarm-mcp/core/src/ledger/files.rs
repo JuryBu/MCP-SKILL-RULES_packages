@@ -170,6 +170,7 @@ fn dispatch_config(mut account: Option<Value>) -> Option<Value> {
     if let Some(fields) = account.as_mut().and_then(Value::as_object_mut) {
         for field in [
             "last_assigned_seq",
+            "dot_last_live_at",
             "consecutive_unclaimed",
             "unclaimed_reset_seq",
             "unclaimed_reset_at",
@@ -531,6 +532,7 @@ mod tests {
                     } else {
                         tx.put(ASSIGNMENT_COUNTER, &json!(8))?;
                         account["last_assigned_seq"] = json!(8);
+                        lifecycle::doorbell::mark_alive(&mut account, now());
                         lifecycle::reset_unclaimed(&mut account, now());
                     }
                     tx.put("acct:slot", &account)
@@ -548,6 +550,7 @@ mod tests {
             let account = tx.require("acct:slot")?;
             assert_eq!(account["last_assigned_seq"], 9);
             assert_eq!(account["unclaimed_reset_seq"], 8);
+            assert!(account["dot_last_live_at"].is_u64());
             assert_eq!(tx.require(ASSIGNMENT_COUNTER)?, 9);
             Ok(())
         })

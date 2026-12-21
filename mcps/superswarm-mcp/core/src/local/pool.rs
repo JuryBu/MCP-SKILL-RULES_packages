@@ -1,4 +1,5 @@
 use super::{DEFAULT_BYTES, excerpt, size};
+use crate::lifecycle::doorbell;
 use crate::runner::{MAX_ACTIVE_PER_SLOT, early_close_verified};
 use crate::{App, Tx, gemini, ident, now, phase, sha};
 use anyhow::{Result, bail};
@@ -183,6 +184,13 @@ fn can_work(account: &Value) -> bool {
         && account["scopes"]
             .as_array()
             .is_some_and(|scopes| scopes.iter().any(|scope| scope == "work"))
+}
+
+fn unavailable_until(account: &Value) -> u64 {
+    account["cooldown_until"]
+        .as_u64()
+        .unwrap_or_default()
+        .max(doorbell::avoid_until(account))
 }
 
 pub(super) fn ingress_url(raw: &str) -> Option<Url> {
@@ -428,9 +436,17 @@ impl<'config> Pool<'config> {
     pub(super) fn load_observing(
         app: &'config App,
         tx: &Tx<'_>,
+        observe: impl FnMut(&Value),
+    ) -> Result<Self> {
+        Self::load_at(app, tx, now(), observe)
+    }
+
+    pub(super) fn load_at(
+        app: &'config App,
+        tx: &Tx<'_>,
+        time: u64,
         mut observe: impl FnMut(&Value),
     ) -> Result<Self> {
-        let time = now();
         let accounts = tx
             .scan("acct:")?
             .into_iter()
@@ -763,7 +779,7 @@ impl<'config> Pool<'config> {
                 can_work(account)
                     && !self.awaiting_reconciliation(account, slot)
                     && used.saturating_add(units) <= caps(account, self.config).1
-                    && account["cooldown_until"].as_u64().unwrap_or_default() <= self.time
+                    && unavailable_until(account) <= self.time
                     && candidates.iter().any(|(choice, model)| {
                         *choice == provider
                             && model_allowed(account, model)
@@ -805,6 +821,22 @@ impl<'config> Pool<'config> {
         units: u64,
         effort: Option<&str>,
     ) -> Result<(Value, stride::Cohort)> {
+        self.choose_where(candidates, units, effort, |_| true)
+    }
+
+    pub(super) fn has_live_doorbell(&self, slot: &str) -> bool {
+        self.subscriptions
+            .get(slot)
+            .is_some_and(|state| state["live"] == true)
+    }
+
+    pub(super) fn choose_where(
+        &self,
+        candidates: &[(&str, String)],
+        units: u64,
+        effort: Option<&str>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Result<(Value, stride::Cohort)> {
         let mut choices = Vec::new();
         let mut cooldown = None::<u64>;
         let mut hot = false;
@@ -826,7 +858,7 @@ impl<'config> Pool<'config> {
             let Some(slot) = account["principal_id"].as_str().filter(|slot| ident(slot)) else {
                 continue;
             };
-            if !model_allowed(account, model) || !can_work(account) {
+            if !allowed(slot) || !model_allowed(account, model) || !can_work(account) {
                 continue;
             }
             eligible_model = true;
@@ -842,8 +874,8 @@ impl<'config> Pool<'config> {
                 hot = true;
                 continue;
             }
-            if account["cooldown_until"].as_u64().unwrap_or_default() > self.time {
-                let until = account["cooldown_until"].as_u64().unwrap_or_default();
+            let until = unavailable_until(account);
+            if until > self.time {
                 cooldown = Some(cooldown.map_or(until, |current| current.min(until)));
                 continue;
             }
@@ -958,7 +990,7 @@ impl<'config> Pool<'config> {
         let until = account["cooldown_until"].as_u64().unwrap_or_default();
         let available = can_work(account)
             && !self.awaiting_reconciliation(account, slot)
-            && until <= self.time
+            && unavailable_until(account) <= self.time
             && (account["provider"] != "gemini_web"
                 || self.runners.iter().any(|runner| runner.ready(slot)));
         let mut view = json!({
@@ -977,6 +1009,7 @@ impl<'config> Pool<'config> {
             && let Some(sub) = self.subscriptions.get(slot)
         {
             view["subscription"] = sub.clone();
+            doorbell::annotate(&mut view["subscription"], account, self.time);
         }
         if until > self.time
             && matches!(
@@ -1092,7 +1125,7 @@ pub(super) fn counters(pool: &Pool<'_>) -> Value {
 
 pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Result<Value> {
     app.read(|tx| {
-        let pool = Pool::load(app, tx)?;
+        let mut pool = Pool::load(app, tx)?;
         let mut response = json!({"ok": true, "providers": counters(&pool), "runners": [], "ingress": pool.health_view(),
             "ingress_usable": pool.ingress_usable()
         });
@@ -1122,6 +1155,10 @@ pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Res
         response["runners_truncated"] = json!(response["runners"].as_array().map_or(0, Vec::len) < pool.runners.len());
         if include_slots {
             response["slots"] = json!([]);
+            let at = pool.time;
+            pool.accounts.sort_by_key(|account| {
+                (doorbell::avoid_until(account) <= at, !doorbell::recommended(account, at))
+            });
             for account in pool.observed_accounts(tx) {
                 if !append(&mut response, "slots", account?) { break; }
             }

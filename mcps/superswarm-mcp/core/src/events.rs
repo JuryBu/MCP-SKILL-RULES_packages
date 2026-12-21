@@ -1,3 +1,4 @@
+use crate::lifecycle::doorbell;
 use crate::{App, Tx, ident, now, sha, token, uid};
 use anyhow::{Result, anyhow, bail, ensure};
 use axum::http::{HeaderMap, HeaderValue};
@@ -18,6 +19,9 @@ mod outbox;
 mod tests;
 
 pub use network::probe;
+#[cfg(test)]
+pub(crate) use outbox::deliver_due_for_test;
+pub(crate) use outbox::waiting_for_bell;
 pub use outbox::{enqueue, pump};
 
 const TENANT: &str = "default";
@@ -71,6 +75,12 @@ struct SubscriptionSpec<'request> {
     raw_url: &'request str,
     url: Url,
     id: String,
+}
+
+impl SubscriptionSpec<'_> {
+    fn is_dot_available(&self) -> bool {
+        self.provider == "dot" && self.kind == EventKind::Available
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -142,6 +152,23 @@ fn scope(account: &Value, scope: &str) -> bool {
         .is_some_and(|scopes| scopes.iter().any(|grant| grant.as_str() == Some(scope)))
 }
 
+fn allowed_account(
+    tx: &Tx<'_>,
+    principal_id: &str,
+    provider: &str,
+    queue: &str,
+    kind: EventKind,
+) -> Result<Option<Value>> {
+    Ok(tx.get(&format!("acct:{principal_id}"))?.filter(|account| {
+        account["principal_id"].as_str() == Some(principal_id)
+            && account["provider"].as_str() == Some(provider)
+            && account["queue"].as_str() == Some(queue)
+            && account["enabled"].as_bool() == Some(true)
+            && scope(account, "subscribe")
+            && scope(account, kind.scope())
+    }))
+}
+
 fn account_allows(
     tx: &Tx<'_>,
     principal_id: &str,
@@ -149,16 +176,7 @@ fn account_allows(
     queue: &str,
     kind: EventKind,
 ) -> Result<bool> {
-    Ok(tx
-        .get(&format!("acct:{principal_id}"))?
-        .is_some_and(|account| {
-            account["principal_id"].as_str() == Some(principal_id)
-                && account["provider"].as_str() == Some(provider)
-                && account["queue"].as_str() == Some(queue)
-                && account["enabled"].as_bool() == Some(true)
-                && scope(&account, "subscribe")
-                && scope(&account, kind.scope())
-        }))
+    Ok(allowed_account(tx, principal_id, provider, queue, kind)?.is_some())
 }
 
 fn sub_id(principal_id: &str, kind: EventKind, queue: &str, raw_url: &str) -> Result<String> {
@@ -192,6 +210,26 @@ fn save_subscription(tx: &mut Tx<'_>, sub: &Subscription) -> Result<()> {
 }
 
 fn deactivate(tx: &mut Tx<'_>, sub: &mut Subscription) -> Result<()> {
+    let stamp = now();
+    if sub.kind == EventKind::Available && sub.provider == "dot" && sub.live(stamp) {
+        let prefix = route_prefix(&sub.principal_id, sub.kind);
+        for (key, _) in tx.scan(&prefix)? {
+            if let Some(id) = key.strip_prefix(&prefix)
+                && id != sub.id
+                && let Some(next) = read_subscription(tx, id)?
+                && next.id == id
+                && next.tenant == TENANT
+                && next.provider == sub.provider
+                && next.kind == sub.kind
+                && next.principal_id == sub.principal_id
+                && next.queue == sub.queue
+                && next.live(stamp)
+                && next.authorized(tx)?
+            {
+                outbox::preserve_running_bells(tx, &sub.id, &sub.generation, &next, stamp)?;
+            }
+        }
+    }
     sub.active = false;
     save_subscription(tx, sub)?;
     outbox::cancel_pending(tx, &sub.id)
@@ -274,12 +312,9 @@ fn parse_spec<'request>(
     })
 }
 
-fn assert_current(tx: &Tx<'_>, spec: &SubscriptionSpec<'_>) -> Result<()> {
-    ensure!(
-        account_allows(tx, spec.principal_id, spec.provider, spec.queue, spec.kind)?,
-        "invalid_params"
-    );
-    Ok(())
+fn current_account(tx: &Tx<'_>, spec: &SubscriptionSpec<'_>) -> Result<Value> {
+    allowed_account(tx, spec.principal_id, spec.provider, spec.queue, spec.kind)?
+        .ok_or_else(|| anyhow!("invalid_params"))
 }
 
 fn decode_key(secret: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -361,24 +396,34 @@ fn opened_key(app: &App, sealed: &str) -> Result<Zeroizing<Vec<u8>>> {
     Ok(key)
 }
 
-fn cached_refresh(
+enum Renewal {
+    Refreshed(Value),
+    Verify { suspect_at: Option<u64> },
+}
+
+fn refresh_or_verify(
     app: &App,
     spec: &SubscriptionSpec<'_>,
     key: &[u8],
     ttl: u64,
-) -> Result<Option<Value>> {
+) -> Result<Renewal> {
     app.write(|tx| {
-        assert_current(tx, spec)?;
+        let account = current_account(tx, spec)?;
         let stamp = now();
+        if spec.is_dot_available() && doorbell::recommended(&account, stamp) {
+            return Ok(Renewal::Verify {
+                suspect_at: account["dot_suspect_at"].as_u64(),
+            });
+        }
         let Some(mut current) = read_subscription(tx, &spec.id)?.filter(|sub| {
             sub.matches(spec)
                 && sub.live(stamp)
                 && (sub.verified_at..sub.verified_at.saturating_add(KEY_WINDOW_MS)).contains(&stamp)
         }) else {
-            return Ok(None);
+            return Ok(Renewal::Verify { suspect_at: None });
         };
         if !bool::from(opened_key(app, &current.sealed_key)?.as_slice().ct_eq(key)) {
-            return Ok(None);
+            return Ok(Renewal::Verify { suspect_at: None });
         }
         current.expires_at = stamp.saturating_add(ttl);
         current.previous_key = current
@@ -386,18 +431,37 @@ fn cached_refresh(
             .filter(|previous| previous.until > stamp);
         let response = reply(&current)?;
         save_subscription(tx, &current)?;
-        Ok(Some(response))
+        Ok(Renewal::Refreshed(response))
     })
 }
 
-fn persist_verified(app: &App, spec: &SubscriptionSpec<'_>, key: &[u8], ttl: u64) -> Result<Value> {
+fn persist_verified(
+    app: &App,
+    spec: &SubscriptionSpec<'_>,
+    key: &[u8],
+    ttl: u64,
+    suspect_at: Option<u64>,
+) -> Result<Value> {
     let sealed_key = crate::platform::seal(app, key)?;
     app.write(|tx| {
-        assert_current(tx, spec)?;
+        let mut account = current_account(tx, spec)?;
         let stamp = now();
+        let recovered = suspect_at.is_some_and(|at| {
+            spec.is_dot_available()
+                && account["dot_suspect_at"].as_u64() == Some(at)
+                && doorbell::recommended(&account, stamp)
+        });
         let old =
             read_subscription(tx, &spec.id)?.filter(|sub| sub.matches(spec) && sub.live(stamp));
-        let newly_active = old.is_none();
+        let protect_generation = recovered
+            || (spec.is_dot_available()
+                && suspect_at.is_some()
+                && account["dot_suspect_at"].is_null());
+        let needs_backfill = old.is_none() || protect_generation;
+        let replaced = old
+            .as_ref()
+            .filter(|_| protect_generation)
+            .map(|old| old.generation.clone());
         let (generation, previous_key) = if let Some(old) = old {
             let prior = if bool::from(opened_key(app, &old.sealed_key)?.as_slice().ct_eq(key)) {
                 old.previous_key.filter(|previous| previous.until > stamp)
@@ -407,7 +471,12 @@ fn persist_verified(app: &App, spec: &SubscriptionSpec<'_>, key: &[u8], ttl: u64
                     until: stamp.saturating_add(KEY_WINDOW_MS),
                 })
             };
-            (old.generation, prior)
+            let generation = if protect_generation {
+                uid("subgen_")
+            } else {
+                old.generation
+            };
+            (generation, prior)
         } else {
             (uid("subgen_"), None)
         };
@@ -427,9 +496,16 @@ fn persist_verified(app: &App, spec: &SubscriptionSpec<'_>, key: &[u8], ttl: u64
             previous_key,
         };
         let response = reply(&sub)?;
+        if let Some(old) = &replaced {
+            outbox::preserve_running_bells(tx, &spec.id, old, &sub, stamp)?;
+        }
         save_subscription(tx, &sub)?;
-        if newly_active {
+        if needs_backfill {
             outbox::backfill(tx, &sub, stamp)?;
+        }
+        if recovered {
+            doorbell::mark_alive(&mut account, stamp);
+            tx.put(&format!("acct:{}", spec.principal_id), &account)?;
         }
         Ok(response)
     })
@@ -459,9 +535,10 @@ where
         .transpose()?
         .unwrap_or(cap)
         .clamp(1000, cap);
-    if let Some(response) = cached_refresh(app, &spec, key.as_slice(), ttl)? {
-        return Ok(response);
-    }
+    let suspect_at = match refresh_or_verify(app, &spec, key.as_slice(), ttl)? {
+        Renewal::Refreshed(response) => return Ok(response),
+        Renewal::Verify { suspect_at } => suspect_at,
+    };
     let challenge = token();
     let body = serde_json::to_vec(&json!({"challenge": challenge, "type": "verification"}))?;
     let headers = signature_headers(
@@ -482,7 +559,7 @@ where
             .is_some_and(|echo| bool::from(echo.as_bytes().ct_eq(challenge.as_bytes()))),
         "challenge_failed"
     );
-    persist_verified(app, &spec, key.as_slice(), ttl)
+    persist_verified(app, &spec, key.as_slice(), ttl, suspect_at)
 }
 
 fn list(app: &App, principal: &Value) -> Result<Value> {
@@ -558,7 +635,7 @@ async fn dispatch(app: &App, principal: &Value, method: &str, params: &Value) ->
         "events/unsubscribe" => {
             let spec = parse_spec(principal, params)?;
             app.write(|tx| {
-                assert_current(tx, &spec)?;
+                current_account(tx, &spec)?;
                 if let Some(mut sub) =
                     read_subscription(tx, &spec.id)?.filter(|sub| sub.matches(&spec))
                 {

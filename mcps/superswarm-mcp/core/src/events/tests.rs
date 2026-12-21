@@ -1,6 +1,8 @@
 use super::*;
 use axum::http::StatusCode;
 
+mod resubscribe;
+
 pub(super) const CALLBACK: &str = "https://callback.example.com/events";
 pub(super) const QUEUE: &str = "shared-queue";
 
@@ -194,7 +196,7 @@ async fn refresh_rechecks_secret_and_rotation_preserves_latest_key() -> Result<(
         |url, headers, body| async move {
             let other = params(34);
             let spec = parse_spec(verify_principal, &other)?;
-            persist_verified(verify_app, &spec, &[34; 32], DEFAULT_TTL_MS)?;
+            persist_verified(verify_app, &spec, &[34; 32], DEFAULT_TTL_MS, None)?;
             echo(url, headers, body).await
         },
     )

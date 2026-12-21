@@ -239,6 +239,7 @@ fn can_continue(tx: &Tx<'_>, task: &Value, at: u64) -> Result<bool> {
         || account["enabled"] != true
         || account["queue"] != task["queue"]
         || account["cooldown_until"].as_u64().unwrap_or(0) > at
+        || crate::lifecycle::doorbell::avoid_until(&account) > at
         || account["hard_cap"].as_u64() == Some(0)
         || account["models"].as_array().is_some_and(|models| {
             !models.iter().any(|item| {
@@ -333,7 +334,7 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
     }
     if is_first {
         let next_key = format!("speed:next:{group}");
-        let mut next = tx.require(&next_key)?;
+        let next = tx.get(&next_key)?;
         tx.del(&next_key)?;
         if fault.is_null() && legacy && record["model_reported"] != true {
             fault = json!("model_unverified");
@@ -347,7 +348,10 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         {
             fault = json!(reason);
         }
-        if fault.is_null() && can_continue(tx, task, at)? {
+        if fault.is_null()
+            && let Some(mut next) = next
+            && can_continue(tx, task, at)?
+        {
             tx.put(
                 &first_key,
                 &json!({"measurement":task["measurement"],"sample_id":task["sample_id"],

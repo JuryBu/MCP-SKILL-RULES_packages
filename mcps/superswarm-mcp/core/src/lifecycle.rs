@@ -3,6 +3,7 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+pub(crate) mod doorbell;
 mod io;
 pub(crate) use io::{ReadChanges, ReadLedger};
 #[cfg(test)]
@@ -94,7 +95,11 @@ fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
     let at = now();
     let mut position = format!("{prefix}{after:020}");
     let mut found = Vec::<Value>::new();
-    let mut bytes = serde_json::to_vec(&json!({"tasks":[],"next_cursor":u64::MAX}))?.len();
+    let mut reply = json!({"tasks":[],"next_cursor":u64::MAX});
+    if doorbell::recommended(account, at) {
+        doorbell::annotate(&mut reply["subscription_health"], account, at);
+    }
+    let mut bytes = serde_json::to_vec(&reply)?.len();
     let visible = |task: &Value| {
         task["slot_id"] == account["principal_id"]
             && task["queue"] == account["queue"]
@@ -169,7 +174,9 @@ fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
                     break;
                 }
             }
-            return Ok(json!({"tasks":found,"next_cursor":next_cursor}));
+            reply["tasks"] = Value::Array(found);
+            reply["next_cursor"] = next_cursor;
+            return Ok(reply);
         }
     }
     let cursor = 'scan: loop {
@@ -192,7 +199,9 @@ fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
             break Value::Null;
         }
     };
-    Ok(json!({"tasks":found,"next_cursor":cursor}))
+    reply["tasks"] = Value::Array(found);
+    reply["next_cursor"] = cursor;
+    Ok(reply)
 }
 
 fn lease_valid(task: &Value, args: &Value) -> Result<()> {
@@ -252,6 +261,17 @@ fn lease_deadline(start: u64, task: &Value, args: &Value) -> u64 {
             .clamp(30, MAX_LEASE_SECONDS)
             .saturating_mul(1000),
     )
+}
+
+fn cap_sample_lease(task: &Value, deadline: u64) -> u64 {
+    if task["provider"] == "dot"
+        && crate::sampling::is_sample(task)
+        && task["sample_lease_cap_sec"] == 900
+        && let Some(claimed) = task["claimed_at"].as_u64()
+    {
+        return deadline.min(claimed.saturating_add(900_000));
+    }
+    deadline
 }
 
 fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value> {
@@ -318,6 +338,7 @@ fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value>
         if recovering && args["lease_seconds"].is_null() {
             deadline = deadline.max(task["lease_expires_at"].as_u64().unwrap_or_default());
         }
+        let deadline = cap_sample_lease(task, deadline);
         task["lease_expires_at"] = json!(deadline);
         io::grant(task, epoch, deadline);
         task["reminders"] = json!(0);
@@ -640,6 +661,7 @@ fn call_at(
                 if args["lease_seconds"].is_null() {
                     deadline = deadline.max(task["lease_expires_at"].as_u64().unwrap_or_default());
                 }
+                let deadline = cap_sample_lease(&task, deadline);
                 io::explicit_renew(&mut task, at, deadline);
                 task["last_heartbeat_at"] = json!(at);
                 queued::reset_stalled_on_activity(tx, &task, at)?;
@@ -816,7 +838,7 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
             || tx
                 .get("speed:pending")?
                 .is_some_and(|pending| crate::sampling::pending_expired(&pending, at))
-            || crate::local::reroute::can_redistribute(app, tx, &tasks)?;
+            || crate::local::reroute::can_redistribute(app, tx, &tasks, at)?;
         let mut check_files = Vec::new();
         for task in &tasks {
             if reminder_due(task, at) {
@@ -894,7 +916,7 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
             tx.save_task(&task)?;
         }
         if assignment_lane.is_some() {
-            crate::local::reroute::redistribute(app, tx, &mut tasks)?;
+            crate::local::reroute::redistribute(app, tx, &mut tasks, epoch)?;
         }
         Ok(())
     })
