@@ -14,6 +14,7 @@ import path from 'node:path';
 import {
   ACTION_KINDS,
   ADMIT_REASONS,
+  APPROVAL_CLEAR_REASONS,
   APPROVAL_KINDS,
   APPROVAL_OUTCOMES,
   DEFAULTS,
@@ -26,7 +27,12 @@ import {
   SAMPLE_OUTCOMES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
   SLOT_STATES,
+  SPEED_DISPATCH_STAGES,
+  SPEED_FINISH_BASES,
+  SPEED_NET_ANCHOR_MODES,
   SPEED_SAMPLE_DEFAULTS,
+  SPEED_SHORT_ANSWER_CLASSES,
+  SPEED_STOP_CHECK_STATES,
 } from '../constants.mjs';
 import {
   FollowUpApprovalInterceptError,
@@ -220,6 +226,13 @@ export class RunnerEngine {
     this.taskApprovalProbeInFlight = new Set();
     // 单槽正在执行 V2.2 无侵入纯文本流式测速采样的槽位集合（全机严守同刻最多 1 路测速、绝不同时锁双槽，计入 browser_active_pages）
     this.slotSpeedProbeInFlight = new Set();
+    // V2.2.10：关页未证实的测速临时页隔离表（slotId -> { probeId, targetId, reportSnapshot, reportToGateway, diagnosticsV2, sinceAt }）；
+    // 仓外持久化（零 URL/零原文），跨重连与换进程均保持单槽隔离（心跳报 busy 且 browser_active_pages>=1），
+    // 仅在实证原目标页已关闭/不存在且专用清页确认补报送达网关 200 后才解除隔离。
+    this.unconfirmedSpeedPages = new Map();
+    this._unconfirmedSpeedPagesPath = this._resolveUnconfirmedSpeedPagesPath();
+    this._reconcileUnconfirmedPromise = null;
+    this._loadUnconfirmedSpeedPages();
     // 单槽正在异步执行 release_pages 关页善后的引用计数（slotId -> count），供 isSlotProtected 与 pull 准入共享防抢槽
     this.slotReleaseInFlight = new Map();
     // 正在执行或已领的测速 probe_id 防重入集合
@@ -307,6 +320,214 @@ export class RunnerEngine {
     return false;
   }
 
+  _resolveUnconfirmedSpeedPagesPath() {
+    const dataRoot = this.config?.paths?.dataRoot
+      || (this.config?.paths?.ledgerPath ? path.dirname(this.config.paths.ledgerPath) : null)
+      || (this.ledger?.ledgerPath ? path.dirname(this.ledger.ledgerPath) : null);
+    if (!dataRoot || typeof dataRoot !== 'string') return null;
+    return path.join(dataRoot, 'unconfirmed-speed-pages.json');
+  }
+
+  _loadUnconfirmedSpeedPages() {
+    const filePath = this._unconfirmedSpeedPagesPath;
+    if (!filePath || !fs.existsSync(filePath)) return;
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      const slots = parsed && typeof parsed === 'object' && parsed.slots && typeof parsed.slots === 'object'
+        ? parsed.slots
+        : null;
+      if (!slots) return;
+      const configuredSlotIds = new Set(
+        Array.isArray(this.config?.slots) ? this.config.slots.map((s) => s.slotId).filter(Boolean) : [],
+      );
+      let prunedOrphanSlots = false;
+      for (const [slotId, item] of Object.entries(slots)) {
+        if (!slotId || !item || typeof item !== 'object') continue;
+        if (configuredSlotIds.size > 0 && !configuredSlotIds.has(slotId)) {
+          // 配置已移除该槽：启动加载时直接清理，防已删旧槽 403 永久拖死 browser_active_pages
+          prunedOrphanSlots = true;
+          continue;
+        }
+        this.unconfirmedSpeedPages.set(slotId, {
+          probeId: String(item.probe_id || ''),
+          targetId: item.target_id ? String(item.target_id) : null,
+          reportSnapshot: item.report_snapshot && typeof item.report_snapshot === 'object' ? item.report_snapshot : null,
+          reportToGateway: Boolean(item.report_to_gateway),
+          diagnosticsV2: Boolean(item.diagnostics_v2),
+          sinceAt: Number.isFinite(Number(item.since_at)) ? Number(item.since_at) : Date.now(),
+        });
+      }
+      if (prunedOrphanSlots) {
+        this._saveUnconfirmedSpeedPages();
+      }
+    } catch (err) {
+      this.eventLogger?.emit('unconfirmed_speed_pages_load_error', {
+        error: err?.message || 'unknown',
+      }, 'warn');
+    }
+  }
+
+  _saveUnconfirmedSpeedPages() {
+    const filePath = this._unconfirmedSpeedPagesPath;
+    if (!filePath) return;
+    try {
+      if (this.unconfirmedSpeedPages.size === 0) {
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+        return;
+      }
+      const slots = {};
+      for (const [slotId, entry] of this.unconfirmedSpeedPages.entries()) {
+        slots[slotId] = {
+          probe_id: String(entry?.probeId || ''),
+          target_id: entry?.targetId ? String(entry.targetId) : null,
+          report_snapshot: entry?.reportSnapshot && typeof entry.reportSnapshot === 'object' ? entry.reportSnapshot : null,
+          report_to_gateway: Boolean(entry?.reportToGateway),
+          diagnostics_v2: Boolean(entry?.diagnosticsV2),
+          since_at: Number.isFinite(Number(entry?.sinceAt)) ? Number(entry.sinceAt) : Date.now(),
+        };
+      }
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, slots }, null, 2), 'utf8');
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      this.eventLogger?.emit('unconfirmed_speed_pages_save_error', {
+        error: err?.message || 'unknown',
+      }, 'warn');
+    }
+  }
+
+  /**
+   * 判定槽位是否因活跃测速或关页未证实测速页被隔离占用。
+   */
+  isSlotSpeedOccupied(slotId) {
+    return Boolean(slotId && (this.slotSpeedProbeInFlight.has(slotId) || this.unconfirmedSpeedPages.has(slotId)));
+  }
+
+  /**
+   * 统计当前测速相关的活跃/未证实关闭临时页去重数（用于 browser_active_pages 与排空门禁）。
+   */
+  getSpeedOccupiedSlotCount() {
+    const occupied = new Set(this.slotSpeedProbeInFlight);
+    for (const sid of this.unconfirmedSpeedPages.keys()) {
+      occupied.add(sid);
+    }
+    return occupied.size;
+  }
+
+  /**
+   * 对关页未证实而被隔离的测速槽位逐一实核目标页是否已关闭/确认不存在：
+   * 1) 仅当原目标页经 CDP 实证消失（或原槽 Chrome 已退出）后，才向核心重发专用清页确认补报
+   *    （原脱敏报告仅改 page_closed_confirmed=true、session_gen=当前最新，沿用原 X-Sample-Ref，可跨 boot）；
+   * 2) 若须上报核心，必须收到核心 HTTP 200（applied=false/true 均可）后才移除持久化隔离并放行同槽 ready；
+   * 3) 同进程重连/重新注册绝不自动解冻，确保防长期误锁且绝不提前放行。
+   */
+  async reconcileUnconfirmedSpeedPages() {
+    if (this.unconfirmedSpeedPages.size === 0) return [];
+    if (typeof this.speedSampler?.verifyOrCloseUnconfirmedTarget !== 'function') {
+      return [];
+    }
+    // 单飞互斥锁：防止周期心跳与重连补心跳并发重入双发补报或误删新写入的隔离条目
+    if (this._reconcileUnconfirmedPromise) {
+      return this._reconcileUnconfirmedPromise;
+    }
+    const runPromise = (async () => {
+      const released = [];
+      let dirty = false;
+      for (const [slotId, entry] of Array.from(this.unconfirmedSpeedPages.entries())) {
+        if (this.slotSpeedProbeInFlight.has(slotId)) continue;
+        if (this.unconfirmedSpeedPages.get(slotId) !== entry) continue;
+
+        const slotObj = typeof this.chromePool?.getSlot === 'function' ? this.chromePool.getSlot(slotId) : null;
+        if (!slotObj) {
+          if (this.unconfirmedSpeedPages.get(slotId) === entry) {
+            this.unconfirmedSpeedPages.delete(slotId);
+            dirty = true;
+          }
+          continue;
+        }
+
+        const confirmedGone = await this.speedSampler
+          .verifyOrCloseUnconfirmedTarget(slotId, entry?.targetId || null)
+          .catch(() => false);
+        if (!confirmedGone) continue;
+        if (this.unconfirmedSpeedPages.get(slotId) !== entry) continue;
+
+        const needsV2CloseConfirm = Boolean(
+          entry?.reportToGateway &&
+          entry?.reportSnapshot &&
+          (entry.diagnosticsV2 || 'page_closed_confirmed' in entry.reportSnapshot),
+        );
+        if (needsV2CloseConfirm && this.sessionGen > 0) {
+          const confirmReport = {
+            ...entry.reportSnapshot,
+            session_gen: this.sessionGen,
+            page_closed_confirmed: true,
+          };
+          const confirmRes = await this.reportSampleSafe(confirmReport);
+          if (!confirmRes?.reported) {
+            this.eventLogger?.emit('speed_sample_close_confirm_retry_deferred', {
+              slot_id: slotId,
+              probe_id: entry?.probeId || '',
+              error: confirmRes?.error || 'not_reported',
+            }, 'warn');
+            continue;
+          }
+          this.eventLogger?.emit('speed_sample_close_confirm_reported', {
+            slot_id: slotId,
+            probe_id: entry?.probeId || '',
+            applied: Boolean(confirmRes.applied),
+          }, 'info');
+        } else if (needsV2CloseConfirm && this.sessionGen <= 0) {
+          // 尚未完成注册取得有效 session_gen 前暂缓释放，等注册拿到有效 gen 后重发确认补报再解冻
+          continue;
+        }
+
+        if (this.unconfirmedSpeedPages.get(slotId) !== entry) continue;
+        this.unconfirmedSpeedPages.delete(slotId);
+        dirty = true;
+        released.push(slotId);
+        this.eventLogger?.emit('speed_sample_unconfirmed_slot_released', {
+          slot_id: slotId,
+          probe_id: entry?.probeId || '',
+        }, 'info');
+      }
+      if (dirty) {
+        this._saveUnconfirmedSpeedPages();
+      }
+      if (released.length > 0 && this.running && !this.draining) {
+        // 隔离在心跳后解除时立即补发一拍状态同步心跳（更新网关侧 slot ready 与 browser_active_pages），再唤醒拉单循环
+        const wakeSlots = released.filter((sid) => this.isSlotAvailableForPull(sid));
+        this.trackBackgroundWork(
+          this._sendAndConsumeHeartbeat({
+            reason: 'unconfirmed_speed_slot_released_sync',
+            waitForReleasePages: false,
+            waitForSteers: false,
+            waitForApprovalProbes: false,
+            waitForSpeedProbes: false,
+            confirmDepth: 1,
+          }).catch(() => {}).finally(() => {
+            if (wakeSlots.length > 0 && this.running && !this.draining) {
+              this.wakePullLoopForSlots(wakeSlots, 'unconfirmed_speed_page_closed');
+            }
+          }),
+        );
+      }
+      return released;
+    })();
+    this._reconcileUnconfirmedPromise = runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      if (this._reconcileUnconfirmedPromise === runPromise) {
+        this._reconcileUnconfirmedPromise = null;
+      }
+    }
+  }
+
   /**
    * 判定本机处于 BUSY 的槽位是否正在等待网关派发同一任务的关页后续聊（follow_up）：
    * 核心侧 pull_lease 要求该槽位在心跳中 state=="ready" 且出现在 available_slot_ids 中才会吐出 follow_up，
@@ -317,7 +538,7 @@ export class RunnerEngine {
       this.slotDispatchInFlight.has(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
-      this.slotSpeedProbeInFlight.has(slotId) ||
+      this.isSlotSpeedOccupied(slotId) ||
       this.hasOpenPageOnSlot(slotId)
     ) {
       return false;
@@ -374,7 +595,7 @@ export class RunnerEngine {
       this.slotDispatchInFlight.has(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
-      this.slotSpeedProbeInFlight.has(slotId) ||
+      this.isSlotSpeedOccupied(slotId) ||
       this._isSlotReleasing(slotId) ||
       this.hasOpenPageOnSlot(slotId)
     ) {
@@ -385,7 +606,7 @@ export class RunnerEngine {
 
   /**
    * 生成上报给远程网关的槽位状态快照：
-   * - 只要槽位当前正在开页发送、正在用量采样、正在审批巡检或存在任意 page_open=true 的任务，必报 busy 严守单槽同刻开页 <=1；
+   * - 只要槽位当前正在开页发送、正在用量采样、正在审批巡检、测速中/关页未证实隔离或存在任意 page_open=true 的任务，必报 busy 严守单槽同刻开页 <=1；
    * - 对无前端开页锁（含已早关页多云端在途）或等待 follow_up 重开的槽位上报健康态 ready；
    * - 若本地账本持有该槽最近一次纯数值 quota_observation（严格 6 字段），作为可选字段随心跳上报（绝不脑补归零）。
    */
@@ -402,7 +623,7 @@ export class RunnerEngine {
         (this.slotDispatchInFlight.has(snap.slot_id) ||
           this.slotQuotaProbeInFlight.has(snap.slot_id) ||
           this.slotApprovalProbeInFlight.has(snap.slot_id) ||
-          this.slotSpeedProbeInFlight.has(snap.slot_id) ||
+          this.isSlotSpeedOccupied(snap.slot_id) ||
           this.hasOpenPageOnSlot(snap.slot_id))
       ) {
         next = { ...snap, state: SLOT_STATES.BUSY };
@@ -444,8 +665,8 @@ export class RunnerEngine {
   evaluateAdmission() {
     const mem = this.memoryGuard.evaluateAdmission();
     const taskActivePages = this.driver.getActivePageCount();
-    const speedProbePages = this.slotSpeedProbeInFlight.size;
-    // V2.2 测速采样页计入对外汇报的 browser_active_pages，确保总开页预算真实可观测
+    const speedProbePages = this.getSpeedOccupiedSlotCount();
+    // V2.2 / V2.2.10：活跃测速页与关页未证实隔离页均计入对外汇报的 browser_active_pages（确保关页未证实期间 >=1）
     const activePages = taskActivePages + speedProbePages;
     const openPageSlotIds = new Set();
     for (const item of this.activeLeases.values()) {
@@ -454,6 +675,9 @@ export class RunnerEngine {
       }
     }
     for (const sid of this.slotSpeedProbeInFlight) {
+      openPageSlotIds.add(sid);
+    }
+    for (const sid of this.unconfirmedSpeedPages.keys()) {
       openPageSlotIds.add(sid);
     }
     let pendingOpeningSlots = 0;
@@ -508,6 +732,7 @@ export class RunnerEngine {
       probing_quota: this.slotQuotaProbeInFlight.has(slot.slot_id),
       probing_approval: this.slotApprovalProbeInFlight.has(slot.slot_id),
       probing_speed: this.slotSpeedProbeInFlight.has(slot.slot_id),
+      unconfirmed_speed_page: this.unconfirmedSpeedPages.has(slot.slot_id),
       cloud_in_flight_count: cloudCountBySlot.get(slot.slot_id) || 0,
       quota_observation: typeof this.ledger?.getSlotQuota === 'function' ? this.ledger.getSlotQuota(slot.slot_id) : null,
     }));
@@ -555,7 +780,7 @@ export class RunnerEngine {
     return {
       ok: true,
       draining: true,
-      active_pages: this.driver.getActivePageCount() + this.slotSpeedProbeInFlight.size,
+      active_pages: this.driver.getActivePageCount() + this.getSpeedOccupiedSlotCount(),
     };
   }
 
@@ -725,6 +950,15 @@ export class RunnerEngine {
           detail: '本机缺少会话网址，无法只读复核，转人工或维护核查',
         });
         return { task_id: taskId, action, result: 'reconcile_unknown_no_chat_url' };
+      }
+
+      if (this.isSlotSpeedOccupied(slotId)) {
+        this.eventLogger?.emit('reconcile_inspect_skipped_speed_isolated', {
+          task_id: taskId,
+          lease_generation: leaseGen,
+          slot_id: slotId,
+        }, 'warn');
+        return { task_id: taskId, action, result: 'deferred_slot_speed_isolated' };
       }
 
       let inspectRes = { outcome: 'unknown', detail: '未确认' };
@@ -1001,7 +1235,7 @@ export class RunnerEngine {
       this.slotDispatchInFlight.has(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
-      this.slotSpeedProbeInFlight.has(slotId) ||
+      this.isSlotSpeedOccupied(slotId) ||
       this.hasOpenPageOnSlot(slotId)
     ) {
       return { probed: false, skipped: 'slot_busy' };
@@ -1077,7 +1311,7 @@ export class RunnerEngine {
         this.slotDispatchInFlight.has(sid) ||
         this.slotQuotaProbeInFlight.has(sid) ||
         this.slotApprovalProbeInFlight.has(sid) ||
-        this.slotSpeedProbeInFlight.has(sid) ||
+        this.isSlotSpeedOccupied(sid) ||
         this.hasOpenPageOnSlot(sid)
       ) {
         results.push({
@@ -1379,7 +1613,7 @@ export class RunnerEngine {
         .reapIdleBrowsers(Date.now(), {
           availRamMb,
           isSlotProtected: (sid) =>
-            this.slotSpeedProbeInFlight.has(sid) ||
+            this.isSlotSpeedOccupied(sid) ||
             this.slotDispatchInFlight.has(sid) ||
             this.slotQuotaProbeInFlight.has(sid) ||
             this.slotApprovalProbeInFlight.has(sid) ||
@@ -1432,6 +1666,10 @@ export class RunnerEngine {
       return { admission, response: resp, renewed: true };
     }
 
+    if (this.unconfirmedSpeedPages.size > 0) {
+      await this.reconcileUnconfirmedSpeedPages().catch(() => {});
+    }
+
     if (!(this.draining && this.config.machineRole === MACHINE_ROLES.DEV_FALLBACK)) {
       const idleReapPromise = this._triggerIdleReapWork({
         availRamMb: admission?.availRamMb ?? null,
@@ -1459,7 +1697,7 @@ export class RunnerEngine {
           !this.slotDispatchInFlight.has(sid) &&
           !this.slotQuotaProbeInFlight.has(sid) &&
           !this.slotApprovalProbeInFlight.has(sid) &&
-          !this.slotSpeedProbeInFlight.has(sid) &&
+          !this.isSlotSpeedOccupied(sid) &&
           !this.hasOpenPageOnSlot(sid) &&
           this.isQuotaProbeDue(sid, nowMs)
         ) {
@@ -1485,7 +1723,7 @@ export class RunnerEngine {
       this.draining &&
       this.config.machineRole === MACHINE_ROLES.DEV_FALLBACK &&
       this.driver.getActivePageCount() === 0 &&
-      this.slotSpeedProbeInFlight.size === 0 &&
+      this.getSpeedOccupiedSlotCount() === 0 &&
       this.activeLeases.size === 0 &&
       this.inFlightWork.size === 0
     ) {
@@ -1560,11 +1798,16 @@ export class RunnerEngine {
     slotId,
     outcome,
     approvalKind = null,
+    clearReason = null,
     approvalRef,
   }) {
     if (typeof this.gateway?.reportApproval !== 'function') {
       return { reported: false, applied: false, reason: 'gateway_no_report_approval' };
     }
+    const normalizedClearReason =
+      outcome === APPROVAL_OUTCOMES.CLEAR && clearReason === APPROVAL_CLEAR_REASONS.GENERATING
+        ? APPROVAL_CLEAR_REASONS.GENERATING
+        : null;
     try {
       const resp = await this.gateway.reportApproval({
         sessionGen: this.sessionGen,
@@ -1573,6 +1816,7 @@ export class RunnerEngine {
         slotId,
         outcome,
         approvalKind,
+        clearReason: normalizedClearReason,
         approvalRef,
       });
       const applied = resp?.applied !== false;
@@ -1583,6 +1827,7 @@ export class RunnerEngine {
           slot_id: slotId,
           outcome,
           approval_kind: approvalKind,
+          clear_reason: normalizedClearReason,
           approval_ref: approvalRef,
         });
       }
@@ -1594,6 +1839,7 @@ export class RunnerEngine {
         slot_id: slotId,
         outcome,
         approval_kind: approvalKind,
+        clear_reason: normalizedClearReason,
         approval_ref: approvalRef,
         status_code: err?.statusCode ?? null,
         error_code: extractGatewayErrorCode(err) || null,
@@ -1642,7 +1888,7 @@ export class RunnerEngine {
       this.slotDispatchInFlight.has(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
-      this.slotSpeedProbeInFlight.has(slotId) ||
+      this.isSlotSpeedOccupied(slotId) ||
       this.hasOpenPageOnSlot(slotId)
     ) {
       return { probed: false, skipped: 'slot_or_task_busy' };
@@ -1708,12 +1954,19 @@ export class RunnerEngine {
         autoCount = this.ledger.incrementAutoApprovalCount(taskId);
       }
 
+      const resolvedClearReason =
+        probeRes.outcome === APPROVAL_OUTCOMES.CLEAR &&
+        probeRes.clearReason === APPROVAL_CLEAR_REASONS.GENERATING
+          ? APPROVAL_CLEAR_REASONS.GENERATING
+          : null;
+
       const reportRes = await this.reportApprovalSafe({
         taskId,
         leaseGeneration,
         slotId,
         outcome: probeRes.outcome,
         approvalKind: probeRes.approvalKind ?? null,
+        clearReason: resolvedClearReason,
         approvalRef,
       });
 
@@ -1724,6 +1977,7 @@ export class RunnerEngine {
         approval_ref: approvalRef,
         outcome: probeRes.outcome,
         approval_kind: probeRes.approvalKind ?? null,
+        clear_reason: resolvedClearReason,
         mcp_tool_name: probeRes.toolName ?? null,
         auto_approval_count: autoCount,
         rpc_settle_reason: probeRes.rpcSettleReason ?? null,
@@ -1743,6 +1997,8 @@ export class RunnerEngine {
         probed: true,
         outcome: probeRes.outcome,
         approvalKind: probeRes.approvalKind ?? null,
+        clearReason: resolvedClearReason,
+        reason: probeRes.reason || null,
         toolName: probeRes.toolName ?? null,
         approvalRef,
         reported: Boolean(reportRes.reported),
@@ -1851,6 +2107,8 @@ export class RunnerEngine {
     const promptProfile = String(probe?.prompt_profile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim();
     const targetTokens = probe?.target_tokens ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS;
     const maxDurationSec = probe?.max_duration_sec ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC;
+    // V2.2.10 向后兼容能力开关：仅核心在 speed_probes[] 显式下发 diagnostics_v2 === true 时开启 10 个可选诊断键
+    const diagnosticsV2 = probe?.diagnostics_v2 === true;
 
     if (!probeId || !slotId) {
       return { probed: false, skipped: 'invalid_probe_payload', report: null };
@@ -1871,6 +2129,20 @@ export class RunnerEngine {
     }
 
     const emitSkip = async (skipReason) => {
+      const skipDiag = diagnosticsV2
+        ? {
+            dispatch_stage: SPEED_DISPATCH_STAGES.BEFORE_SEND,
+            stop_check_state: SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED,
+            page_closed_confirmed: true,
+            nonce_matched: false,
+            short_answer_class: SPEED_SHORT_ANSWER_CLASSES.NONE,
+            net_anchor_mode: SPEED_NET_ANCHOR_MODES.NONE,
+            steady_points: 0,
+            text_regressed: false,
+            finish_basis: SPEED_FINISH_BASES.ERROR,
+            prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+          }
+        : null;
       const skipReport = buildNonCompletedSampleReport({
         sessionGen: this.sessionGen,
         probeId,
@@ -1881,6 +2153,8 @@ export class RunnerEngine {
         promptProfile,
         outcome: SAMPLE_OUTCOMES.SKIPPED,
         skipOrErrorReason: skipReason,
+        diagnosticsV2,
+        diagnostics: skipDiag,
       });
       let reportRes = { reported: false, applied: false };
       if (reportToGateway) {
@@ -1952,9 +2226,11 @@ export class RunnerEngine {
       return emitSkip(SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY);
     }
 
-    // 5. 全机严禁同时锁双槽测速 + 目标槽无开页/无其他探针/未被同拍高优任务预留 + 总开页预算未满
+    // 5. 全机严禁同时锁双槽测速 + 目标槽无开页/无未证实关闭隔离页/无异步关页中/无其他探针/未被同拍高优任务预留 + 总开页预算未满
     if (
       this.slotSpeedProbeInFlight.size > 0 ||
+      this.unconfirmedSpeedPages.has(slotId) ||
+      this._isSlotReleasing(slotId) ||
       this.slotDispatchInFlight.has(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
@@ -1969,6 +2245,13 @@ export class RunnerEngine {
     this.probeSpeedIdsInFlight.add(probeId);
     // 立即中止含该槽的挂起 pull_lease 长轮询，彻底防长轮询 TOCTOU 向测速中槽位派新单
     this._abortActivePullIfContainsSlot(slotId, 'slot_reserved_for_speed_probe');
+    // 仅当实际收到 sampleRes 且 pageClosed !== true（或抛错显式携带 pageCloseConfirmed === false）时隔离，
+    // 防止开页前参数/状态抛错误锁健康槽；一旦确认 pageClosed === false 立即先于网络上报原子落盘防 15s 崩溃丢失隔离！
+    let needIsolateUnconfirmed = false;
+    let isolatedPersisted = false;
+    let pageCloseConfirmed = true;
+    let unconfirmedTargetId = null;
+    let lastReportSnapshot = null;
     try {
       const sampleRes = await this.speedSampler.runSpeedSample({
         sessionGen: this.sessionGen,
@@ -1982,19 +2265,48 @@ export class RunnerEngine {
         maxDurationSec,
         allowLaunch: Boolean(allowLaunch),
         closeAfterIfLaunched: !slotObj.keepWarm,
+        diagnosticsV2,
         signal: this.abortController?.signal || null,
       });
-      // 若长测速期间经历断线重连刷新了 sessionGen，上报前对齐最新 sessionGen 防 409 拒收
+      pageCloseConfirmed = sampleRes?.pageClosed === true;
+      unconfirmedTargetId = sampleRes?.ownTargetId || null;
+      // 若长测速期间经历断线重连刷新了 sessionGen，上报前对齐最新 sessionGen（匹配核心 same_boot 结案）
       const report = {
         ...sampleRes.report,
         session_gen: this.sessionGen,
       };
+      if (diagnosticsV2) {
+        report.page_closed_confirmed = pageCloseConfirmed;
+      }
+      lastReportSnapshot = { ...report };
+
+      if (!pageCloseConfirmed) {
+        // 先于网络 reportSampleSafe（最长 15s）立即持久化单槽隔离，彻底消除崩溃丢隔离窗口
+        needIsolateUnconfirmed = true;
+        this.unconfirmedSpeedPages.set(slotId, {
+          probeId,
+          targetId: unconfirmedTargetId,
+          reportSnapshot: lastReportSnapshot,
+          reportToGateway: Boolean(reportToGateway),
+          diagnosticsV2: Boolean(diagnosticsV2),
+          sinceAt: Date.now(),
+        });
+        this._saveUnconfirmedSpeedPages();
+        isolatedPersisted = true;
+        this.eventLogger?.emit('speed_sample_slot_isolated_close_unconfirmed', {
+          probe_id: probeId,
+          slot_id: slotId,
+          has_target_id: Boolean(unconfirmedTargetId),
+          has_report_snapshot: Boolean(lastReportSnapshot),
+        }, 'warn');
+      }
 
       let reportRes = { reported: false, applied: false };
       if (reportToGateway) {
         reportRes = await this.reportSampleSafe(report);
       }
 
+      const diag = sampleRes?.diagnostics || null;
       this.eventLogger?.emit('speed_sample_completed', {
         probe_id: probeId,
         slot_id: slotId,
@@ -2016,23 +2328,54 @@ export class RunnerEngine {
         max_chunk_jump_ratio: report.max_chunk_jump_ratio,
         dup_ngram_ratio: report.dup_ngram_ratio,
         est_tokens: report.est_tokens,
-        net_anchor_mode: sampleRes.netAnchorMode || 'none',
-        page_closed: Boolean(sampleRes.pageClosed),
+        net_anchor_mode: sampleRes.netAnchorMode || diag?.net_anchor_mode || 'none',
+        page_closed: pageCloseConfirmed,
+        dispatch_stage: diag?.dispatch_stage ?? null,
+        stop_check_state: diag?.stop_check_state ?? null,
+        nonce_matched: diag?.nonce_matched ?? null,
+        short_answer_class: diag?.short_answer_class ?? null,
+        steady_points: diag?.steady_points ?? null,
+        text_regressed: diag?.text_regressed ?? null,
+        finish_basis: diag?.finish_basis ?? null,
+        diagnostics_v2: diagnosticsV2,
         reported: Boolean(reportRes.reported),
         applied: Boolean(reportRes.applied),
       }, report.outcome === SAMPLE_OUTCOMES.COMPLETED ? 'info' : 'warn');
 
       return {
         probed: report.outcome === SAMPLE_OUTCOMES.COMPLETED,
-        pageClosed: Boolean(sampleRes.pageClosed),
+        pageClosed: pageCloseConfirmed,
         report,
         reported: Boolean(reportRes.reported),
         applied: Boolean(reportRes.applied),
       };
+    } catch (err) {
+      if (err && err.pageCloseConfirmed === false) {
+        needIsolateUnconfirmed = true;
+        pageCloseConfirmed = false;
+        unconfirmedTargetId = err.ownTargetId || unconfirmedTargetId;
+      }
+      throw err;
     } finally {
       this.slotSpeedProbeInFlight.delete(slotId);
       this.probeSpeedIdsInFlight.delete(probeId);
-      if (this.running && !this.draining && this.isSlotAvailableForPull(slotId)) {
+      if (needIsolateUnconfirmed && !isolatedPersisted) {
+        this.unconfirmedSpeedPages.set(slotId, {
+          probeId,
+          targetId: unconfirmedTargetId,
+          reportSnapshot: lastReportSnapshot,
+          reportToGateway: Boolean(reportToGateway),
+          diagnosticsV2: Boolean(diagnosticsV2),
+          sinceAt: Date.now(),
+        });
+        this._saveUnconfirmedSpeedPages();
+        this.eventLogger?.emit('speed_sample_slot_isolated_close_unconfirmed', {
+          probe_id: probeId,
+          slot_id: slotId,
+          has_target_id: Boolean(unconfirmedTargetId),
+          has_report_snapshot: Boolean(lastReportSnapshot),
+        }, 'warn');
+      } else if (!needIsolateUnconfirmed && this.running && !this.draining && this.isSlotAvailableForPull(slotId)) {
         this.wakePullLoopForSlots([slotId], 'speed_probe_finished');
       }
     }
@@ -2466,12 +2809,13 @@ export class RunnerEngine {
       !this.driver.hasActivePage(taskId),
     );
     const slotProbeBusy = (
-      this.slotSpeedProbeInFlight.has(slotId) ||
+      this.isSlotSpeedOccupied(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId)
     );
     const busyReasons = [];
     if (this.slotSpeedProbeInFlight.has(slotId)) busyReasons.push('speed_probe_in_flight');
+    if (this.unconfirmedSpeedPages.has(slotId)) busyReasons.push('unconfirmed_speed_page');
     if (this.slotQuotaProbeInFlight.has(slotId)) busyReasons.push('quota_probe_in_flight');
     if (this.slotApprovalProbeInFlight.has(slotId)) busyReasons.push('approval_probe_in_flight');
     if (this.hasOpenPageOnSlot(slotId)) busyReasons.push('open_page_on_slot');

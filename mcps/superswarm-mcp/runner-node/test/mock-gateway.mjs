@@ -55,6 +55,7 @@ export class MockGatewayServer {
     this.approvalReports = [];
     this.sampleReports = [];
     this.nextSampleReportNotAppliedOnce = false;
+    this.legacyRejectDiagnosticsV2 = false;
     this.privacyViolations = [];
     this.failNextRequestCount = 0;
     this.dropNextBeginSendResponseOnce = false;
@@ -606,15 +607,21 @@ export class MockGatewayServer {
   }
 
   onApprovalReport(body, runnerIdHeader, req, res) {
-    const allowedKeys = new Set(['session_gen', 'task_id', 'lease_generation', 'slot_id', 'outcome', 'approval_kind']);
+    const requiredKeys = new Set(['session_gen', 'task_id', 'lease_generation', 'slot_id', 'outcome', 'approval_kind']);
+    const allowedKeys = new Set([...requiredKeys, 'clear_reason']);
     const keys = Object.keys(body || {});
-    if (keys.length !== allowedKeys.size || keys.some((k) => !allowedKeys.has(k))) {
+    if (keys.some((k) => !allowedKeys.has(k)) || Array.from(requiredKeys).some((k) => !(k in (body || {})))) {
       return this.sendJson(res, 400, { ok: false, error: 'invalid_approval_report_keys' });
     }
     const outcome = body.outcome;
     const kind = body.approval_kind;
+    const clearReason = body.clear_reason;
     const validCombo =
-      ((outcome === 'clear' || outcome === 'finished_without_complete') && kind === null) ||
+      ((outcome === 'clear' ||
+        outcome === 'finished_without_complete' ||
+        outcome === 'platform_transient_error' ||
+        outcome === 'policy_refusal') &&
+        kind === null) ||
       (outcome === 'auto_approved' &&
         (kind === 'sandbox_run_command' || kind === 'superswarm_mcp_tool' || kind === 'cloud_tool_action')) ||
       (outcome === 'waiting_approval' &&
@@ -622,7 +629,11 @@ export class MockGatewayServer {
           kind === 'superswarm_mcp_tool' ||
           kind === 'cloud_tool_action' ||
           kind === 'other_confirmation'));
-    if (!validCombo) {
+    const validClearReason =
+      clearReason === undefined ||
+      clearReason === null ||
+      (outcome === 'clear' && clearReason === 'generating');
+    if (!validCombo || !validClearReason) {
       return this.sendJson(res, 400, { ok: false, error: 'invalid_approval_report_enum' });
     }
     const approvalRef = String(req.headers['x-approval-ref'] || '').trim();
@@ -671,10 +682,43 @@ export class MockGatewayServer {
       'dup_ngram_ratio',
       'observed_at',
     ]);
-    const allowedKeys = new Set([...requiredKeys, 'requested_effort', 'observed_effort']);
+    const v2Keys = new Set([
+      'dispatch_stage',
+      'stop_check_state',
+      'page_closed_confirmed',
+      'nonce_matched',
+      'short_answer_class',
+      'net_anchor_mode',
+      'steady_points',
+      'text_regressed',
+      'finish_basis',
+      'prompt_version',
+    ]);
+    const allowedKeys = new Set([
+      ...requiredKeys,
+      'requested_effort',
+      'observed_effort',
+      ...(this.legacyRejectDiagnosticsV2 ? [] : Array.from(v2Keys)),
+    ]);
     const keys = Object.keys(body || {});
     if (keys.some((k) => !allowedKeys.has(k)) || Array.from(requiredKeys).some((k) => !(k in (body || {})))) {
       return this.sendJson(res, 400, { ok: false, error: 'invalid_sample_report_keys' });
+    }
+    // 复刻 wire.rs 核心 completed / 时间单调性校验（让单测能当场拦截 400 隐患）
+    if (body?.outcome === 'completed') {
+      if (
+        body.t_req_to_answer_ms === null ||
+        body.t_total_ms === null ||
+        body.first_chunk_chars === null ||
+        body.answer_chars === null ||
+        body.answer_chars <= 0 ||
+        body.first_chunk_chars > body.answer_chars ||
+        (body.t_req_to_think_ms !== null && body.t_req_to_think_ms > body.t_req_to_answer_ms) ||
+        body.t_req_to_answer_ms > body.t_total_ms ||
+        (body.t_10_90_ms !== null && body.t_10_90_ms > body.t_total_ms)
+      ) {
+        return this.sendJson(res, 400, { ok: false, error: 'invalid_completed_sample_invariants' });
+      }
     }
     const sampleRef = String(req.headers['x-sample-ref'] || '').trim();
     if (!sampleRef || sampleRef !== body.probe_id) {

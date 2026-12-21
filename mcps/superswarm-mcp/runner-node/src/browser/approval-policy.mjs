@@ -5,7 +5,7 @@
  * - 静默巡检防「网页已停笔/只写 Canvas 忘调 complete_task」双拍稳态判定，任一不确定保守退回 clear。
  */
 
-import { APPROVAL_KINDS, APPROVAL_OUTCOMES } from '../constants.mjs';
+import { APPROVAL_CLEAR_REASONS, APPROVAL_KINDS, APPROVAL_OUTCOMES } from '../constants.mjs';
 
 /**
  * 严格逐字对齐 core/src/rpc.rs:249-339 远端 /mcp 官方 12 工具清单（一个不多、一个不少）。
@@ -563,11 +563,12 @@ export function classifyIdleWithoutComplete({
   firstSnap = null,
   secondSnap = null,
 } = {}) {
-  const clearResult = (reason) => ({
+  const clearResult = (reason, { clearReason = null } = {}) => ({
     finishedWithoutComplete: false,
     platformTransientError: false,
     policyRefusal: false,
     outcome: APPROVAL_OUTCOMES.CLEAR,
+    clearReason,
     reason,
   });
 
@@ -579,13 +580,16 @@ export function classifyIdleWithoutComplete({
     return clearResult('approval_or_error_banner_present');
   }
 
-  if (
-    firstSnap.isGenerating ||
-    secondSnap.isGenerating ||
-    firstSnap.hasPendingActivityIndicator ||
-    secondSnap.hasPendingActivityIndicator
-  ) {
-    return clearResult('page_still_generating_or_busy');
+  // V2.2.10：严格区分真实可见 Stop 按钮（允许核心按 clear_reason="generating" 做有界闷算软续租）
+  // 与普通加载/进度指示器（骨架屏或旋转圈绝不触发延租）
+  if (firstSnap.isGenerating || secondSnap.isGenerating) {
+    return clearResult('page_generating_stop_button', {
+      clearReason: APPROVAL_CLEAR_REASONS.GENERATING,
+    });
+  }
+
+  if (firstSnap.hasPendingActivityIndicator || secondSnap.hasPendingActivityIndicator) {
+    return clearResult('page_pending_activity_indicator');
   }
 
   const hasComposer = Boolean(firstSnap.hasComposer && secondSnap.hasComposer);
@@ -645,6 +649,7 @@ export function classifyIdleWithoutComplete({
           platformTransientError: errOrRefusal.outcome === APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR,
           policyRefusal: errOrRefusal.outcome === APPROVAL_OUTCOMES.POLICY_REFUSAL,
           outcome: errOrRefusal.outcome,
+          clearReason: null,
           reason: errOrRefusal.reason,
         };
       }
@@ -672,6 +677,7 @@ export function classifyIdleWithoutComplete({
     platformTransientError: false,
     policyRefusal: false,
     outcome: APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE,
+    clearReason: null,
     reason: hasCanvas
       ? 'page_idle_canvas_without_complete'
       : (planPillDone

@@ -7,6 +7,7 @@
 import path from 'node:path';
 import {
   ADMIT_REASONS,
+  APPROVAL_CLEAR_REASONS,
   APPROVAL_KINDS,
   APPROVAL_OUTCOMES,
   GEMINI_CHAT_EFFORTS,
@@ -16,7 +17,12 @@ import {
   SAMPLE_OUTCOMES,
   SAMPLE_QUALITIES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
+  SPEED_DISPATCH_STAGES,
+  SPEED_FINISH_BASES,
+  SPEED_NET_ANCHOR_MODES,
   SPEED_SAMPLE_DEFAULTS,
+  SPEED_SHORT_ANSWER_CLASSES,
+  SPEED_STOP_CHECK_STATES,
 } from '../constants.mjs';
 import { assertQuotaObservationContract } from '../browser/quota-parser.mjs';
 import { LogicalIngressHttpClient } from './ipv4-client.mjs';
@@ -26,7 +32,7 @@ const ALLOWED_OBSERVED_MODELS = new Set(Object.values(GEMINI_MODELS));
 const ALLOWED_OBSERVED_MODES = new Set(Object.values(GEMINI_MODES));
 const ALLOWED_OBSERVED_EFFORTS = new Set(Object.values(GEMINI_CHAT_EFFORTS));
 const ALLOWED_OBSERVED_RUNTIME_KEYS = new Set(['model', 'mode', 'effort']);
-const ALLOWED_APPROVAL_REPORT_KEYS = new Set([
+const REQUIRED_APPROVAL_REPORT_KEYS = new Set([
   'session_gen',
   'task_id',
   'lease_generation',
@@ -34,8 +40,16 @@ const ALLOWED_APPROVAL_REPORT_KEYS = new Set([
   'outcome',
   'approval_kind',
 ]);
+const OPTIONAL_APPROVAL_REPORT_KEYS = new Set([
+  'clear_reason',
+]);
+const ALLOWED_APPROVAL_REPORT_KEYS = new Set([
+  ...REQUIRED_APPROVAL_REPORT_KEYS,
+  ...OPTIONAL_APPROVAL_REPORT_KEYS,
+]);
 const ALLOWED_APPROVAL_OUTCOMES = new Set(Object.values(APPROVAL_OUTCOMES));
 const ALLOWED_APPROVAL_KINDS = new Set(Object.values(APPROVAL_KINDS));
+const ALLOWED_APPROVAL_CLEAR_REASONS = new Set(Object.values(APPROVAL_CLEAR_REASONS));
 const REQUIRED_SAMPLE_REPORT_KEYS = new Set([
   'session_gen',
   'probe_id',
@@ -67,9 +81,22 @@ const REQUIRED_SAMPLE_REPORT_KEYS = new Set([
   'dup_ngram_ratio',
   'observed_at',
 ]);
+const V2_DIAGNOSTIC_SAMPLE_REPORT_KEYS = new Set([
+  'dispatch_stage',
+  'stop_check_state',
+  'page_closed_confirmed',
+  'nonce_matched',
+  'short_answer_class',
+  'net_anchor_mode',
+  'steady_points',
+  'text_regressed',
+  'finish_basis',
+  'prompt_version',
+]);
 const OPTIONAL_SAMPLE_REPORT_KEYS = new Set([
   'requested_effort',
   'observed_effort',
+  ...V2_DIAGNOSTIC_SAMPLE_REPORT_KEYS,
 ]);
 const ALLOWED_SAMPLE_REPORT_KEYS = new Set([
   ...REQUIRED_SAMPLE_REPORT_KEYS,
@@ -78,6 +105,11 @@ const ALLOWED_SAMPLE_REPORT_KEYS = new Set([
 const ALLOWED_SAMPLE_OUTCOMES = new Set(Object.values(SAMPLE_OUTCOMES));
 const ALLOWED_SAMPLE_QUALITIES = new Set(Object.values(SAMPLE_QUALITIES));
 const ALLOWED_SAMPLE_SKIP_OR_ERROR_REASONS = new Set(Object.values(SAMPLE_SKIP_OR_ERROR_REASONS));
+const ALLOWED_SPEED_DISPATCH_STAGES = new Set(Object.values(SPEED_DISPATCH_STAGES));
+const ALLOWED_SPEED_STOP_CHECK_STATES = new Set(Object.values(SPEED_STOP_CHECK_STATES));
+const ALLOWED_SPEED_SHORT_ANSWER_CLASSES = new Set(Object.values(SPEED_SHORT_ANSWER_CLASSES));
+const ALLOWED_SPEED_NET_ANCHOR_MODES = new Set(Object.values(SPEED_NET_ANCHOR_MODES));
+const ALLOWED_SPEED_FINISH_BASES = new Set(Object.values(SPEED_FINISH_BASES));
 const SAMPLE_NULLABLE_INT_FIELDS = [
   't_req_to_think_ms',
   't_req_to_answer_ms',
@@ -195,6 +227,67 @@ export function assertSampleReportContract(payload, currentPath = '$') {
     }
   }
 
+  // V2.2.10 可选扁平 10 诊断键严格白名单校验（均可省略或 null，严禁自由文本与非法类型）
+  const hasV2Diagnostics = keys.some((k) => V2_DIAGNOSTIC_SAMPLE_REPORT_KEYS.has(k));
+  if (
+    'dispatch_stage' in payload &&
+    payload.dispatch_stage !== null &&
+    (typeof payload.dispatch_stage !== 'string' || !ALLOWED_SPEED_DISPATCH_STAGES.has(payload.dispatch_stage))
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.dispatch_stage 非法：${String(payload.dispatch_stage)}`);
+  }
+  if (
+    'stop_check_state' in payload &&
+    payload.stop_check_state !== null &&
+    (typeof payload.stop_check_state !== 'string' || !ALLOWED_SPEED_STOP_CHECK_STATES.has(payload.stop_check_state))
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.stop_check_state 非法：${String(payload.stop_check_state)}`);
+  }
+  if ('page_closed_confirmed' in payload && payload.page_closed_confirmed !== null && typeof payload.page_closed_confirmed !== 'boolean') {
+    throw new Error(`协议契约拦截：${currentPath}.page_closed_confirmed 必须为布尔值或 null`);
+  }
+  if ('nonce_matched' in payload && payload.nonce_matched !== null && typeof payload.nonce_matched !== 'boolean') {
+    throw new Error(`协议契约拦截：${currentPath}.nonce_matched 必须为布尔值或 null`);
+  }
+  if (
+    'short_answer_class' in payload &&
+    payload.short_answer_class !== null &&
+    (typeof payload.short_answer_class !== 'string' || !ALLOWED_SPEED_SHORT_ANSWER_CLASSES.has(payload.short_answer_class))
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.short_answer_class 非法：${String(payload.short_answer_class)}`);
+  }
+  if (
+    'net_anchor_mode' in payload &&
+    payload.net_anchor_mode !== null &&
+    (typeof payload.net_anchor_mode !== 'string' || !ALLOWED_SPEED_NET_ANCHOR_MODES.has(payload.net_anchor_mode))
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.net_anchor_mode 非法：${String(payload.net_anchor_mode)}`);
+  }
+  if (
+    'steady_points' in payload &&
+    payload.steady_points !== null &&
+    (!Number.isInteger(payload.steady_points) || payload.steady_points < 0)
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.steady_points 必须为非负整数或 null`);
+  }
+  if ('text_regressed' in payload && payload.text_regressed !== null && typeof payload.text_regressed !== 'boolean') {
+    throw new Error(`协议契约拦截：${currentPath}.text_regressed 必须为布尔值或 null`);
+  }
+  if (
+    'finish_basis' in payload &&
+    payload.finish_basis !== null &&
+    (typeof payload.finish_basis !== 'string' || !ALLOWED_SPEED_FINISH_BASES.has(payload.finish_basis))
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.finish_basis 非法：${String(payload.finish_basis)}`);
+  }
+  if (
+    'prompt_version' in payload &&
+    payload.prompt_version !== null &&
+    (!Number.isInteger(payload.prompt_version) || payload.prompt_version <= 0)
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.prompt_version 必须为正整数或 null`);
+  }
+
   // 三态联动不变量与字符计数自洽守卫
   if (payload.outcome === SAMPLE_OUTCOMES.COMPLETED) {
     if (payload.observed_model === null || payload.observed_model !== payload.requested_model) {
@@ -208,13 +301,56 @@ export function assertSampleReportContract(payload, currentPath = '$') {
     if (payload.sample_quality === SAMPLE_QUALITIES.FAILED || payload.sample_quality === SAMPLE_QUALITIES.SKIPPED) {
       throw new Error(`协议契约拦截：outcome=completed 时 sample_quality 不得为 ${payload.sample_quality}`);
     }
-    if (
-      payload.answer_chars !== null &&
-      payload.chars_cjk !== null &&
-      payload.chars_ascii !== null &&
-      payload.chars_cjk + payload.chars_ascii > payload.answer_chars
-    ) {
+    // 对齐 wire.rs completed_fields() 非空与数值自洽不变量（严防 0 字/缺块直撞核心 400）
+    for (const reqCompletedField of [
+      't_req_to_answer_ms',
+      't_total_ms',
+      'first_chunk_chars',
+      'chunk_count',
+      'max_chunk_jump_ratio',
+      'answer_chars',
+      'chars_cjk',
+      'chars_ascii',
+      'utf8_bytes',
+      'est_tokens',
+      'dup_ngram_ratio',
+    ]) {
+      if (payload[reqCompletedField] === null || payload[reqCompletedField] === undefined) {
+        throw new Error(`协议契约拦截：outcome=completed 时 ${reqCompletedField} 不得为 null`);
+      }
+    }
+    if (payload.answer_chars <= 0 || payload.utf8_bytes <= 0 || payload.est_tokens <= 0) {
+      throw new Error(`协议契约拦截：outcome=completed 时 answer_chars/utf8_bytes/est_tokens 必须大于 0`);
+    }
+    if (payload.first_chunk_chars > payload.answer_chars) {
+      throw new Error(`协议契约拦截：first_chunk_chars（${payload.first_chunk_chars}）不得大于 answer_chars（${payload.answer_chars}）`);
+    }
+    if (payload.chars_cjk + payload.chars_ascii > payload.answer_chars) {
       throw new Error(`协议契约拦截：chars_cjk + chars_ascii 超过 answer_chars`);
+    }
+    // 时间单调不变量（对齐 wire.rs:233-235 consistent_observation）
+    if (payload.t_req_to_think_ms !== null && payload.t_req_to_think_ms > payload.t_req_to_answer_ms) {
+      throw new Error(`协议契约拦截：t_req_to_think_ms 不得大于 t_req_to_answer_ms`);
+    }
+    if (payload.t_req_to_answer_ms > payload.t_total_ms) {
+      throw new Error(`协议契约拦截：t_req_to_answer_ms 不得大于 t_total_ms`);
+    }
+    if (payload.t_10_90_ms !== null && payload.t_10_90_ms > payload.t_total_ms) {
+      throw new Error(`协议契约拦截：t_10_90_ms 不得大于 t_total_ms`);
+    }
+    // 老核心兼容守卫：无 V2 开关且缺 4 项回归字段时仅允许 short_output / bursty
+    const hasRegMetrics =
+      payload.t_10_90_ms !== null &&
+      payload.ols_r2 !== null &&
+      payload.steady_cps !== null &&
+      payload.steady_est_tps !== null;
+    if (
+      !hasV2Diagnostics &&
+      !hasRegMetrics &&
+      payload.sample_quality !== SAMPLE_QUALITIES.SHORT_OUTPUT &&
+      payload.sample_quality !== SAMPLE_QUALITIES.BURSTY
+    ) {
+      throw new Error(`协议契约拦截：老核心模式下缺回归字段的 completed 仅允许 short_output/bursty，收到 ${payload.sample_quality}`);
     }
     if (
       'requested_effort' in payload &&
@@ -236,11 +372,15 @@ export function assertSampleReportContract(payload, currentPath = '$') {
     if (payload.skip_or_error_reason === null) {
       throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 skip_or_error_reason 不得为 null`);
     }
-    if (payload.observed_model !== null) {
-      throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 observed_model 必须为 null`);
-    }
-    if ('observed_effort' in payload && payload.observed_effort !== null) {
-      throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 observed_effort 必须为 null`);
+    // 旧版（未带 V2 诊断键）继续严校非 completed 时 observed_model/observed_effort 必为 null；
+    // V2.2.10（diagnostics_v2）允许非 completed 保留已实核的白名单 observed_model/observed_effort。
+    if (!hasV2Diagnostics) {
+      if (payload.observed_model !== null) {
+        throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 observed_model 必须为 null`);
+      }
+      if ('observed_effort' in payload && payload.observed_effort !== null) {
+        throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 observed_effort 必须为 null`);
+      }
     }
     for (const field of [...SAMPLE_NULLABLE_INT_FIELDS, ...SAMPLE_NULLABLE_FLOAT_FIELDS]) {
       if (payload[field] !== null) {
@@ -251,7 +391,8 @@ export function assertSampleReportContract(payload, currentPath = '$') {
 }
 
 /**
- * 严格校验 POST /runner/v1/approval_report 6 键白名单契约与组合不变量（严禁任何命令原文、URL、路径或自由文本）。
+ * 严格校验 POST /runner/v1/approval_report 白名单契约（6 必填键 + 可选 clear_reason）与组合不变量
+ * （严禁任何命令原文、URL、路径或自由文本；仅 outcome="clear" 允许 clear_reason="generating"）。
  */
 export function assertApprovalReportContract(payload, currentPath = '$') {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -263,7 +404,7 @@ export function assertApprovalReportContract(payload, currentPath = '$') {
       throw new Error(`协议契约拦截：approval_report 包含未授权字段 ${currentPath}.${key}`);
     }
   }
-  for (const requiredKey of ALLOWED_APPROVAL_REPORT_KEYS) {
+  for (const requiredKey of REQUIRED_APPROVAL_REPORT_KEYS) {
     if (!(requiredKey in payload)) {
       throw new Error(`协议契约拦截：approval_report 缺少必填字段 ${currentPath}.${requiredKey}`);
     }
@@ -306,6 +447,16 @@ export function assertApprovalReportContract(payload, currentPath = '$') {
     if (typeof payload.approval_kind !== 'string' || !ALLOWED_APPROVAL_KINDS.has(payload.approval_kind)) {
       throw new Error(
         `协议契约拦截：outcome=waiting_approval 仅允许 sandbox_run_command|superswarm_mcp_tool|cloud_tool_action|other_confirmation，收到：${String(payload.approval_kind)}`,
+      );
+    }
+  }
+  if ('clear_reason' in payload && payload.clear_reason !== null) {
+    if (typeof payload.clear_reason !== 'string' || !ALLOWED_APPROVAL_CLEAR_REASONS.has(payload.clear_reason)) {
+      throw new Error(`协议契约拦截：${currentPath}.clear_reason 非法：${String(payload.clear_reason)}`);
+    }
+    if (payload.outcome !== APPROVAL_OUTCOMES.CLEAR) {
+      throw new Error(
+        `协议契约拦截：outcome=${payload.outcome} 时严禁携带非空 clear_reason，收到：${String(payload.clear_reason)}`,
       );
     }
   }
@@ -647,7 +798,7 @@ export class GatewayClient {
   }
 
   /**
-   * 8. POST /runner/v1/approval_report（V2.1.2 审批巡检与 follow_up 进门前审批卡严格 6 键白名单上报）
+   * 8. POST /runner/v1/approval_report（V2.1.2 / V2.2.10 审批巡检与 follow_up 进门前审批卡严格 6 必填键 + 可选 clear_reason 白名单上报）
    * 严禁跨入口自动重试（failoverOnError: false），防止网络回执不明造成跨巡检重复计数；
    * 必带私有 HTTP 请求头 X-Approval-Ref（probe:<heartbeat_seq> 或 follow_up:<op_id>）供核心精确一次消费防跨次迟报。
    */
@@ -658,6 +809,7 @@ export class GatewayClient {
     slotId,
     outcome,
     approvalKind = null,
+    clearReason = null,
     approvalRef,
   }) {
     const normalizedRef = String(approvalRef || '').trim();
@@ -672,6 +824,9 @@ export class GatewayClient {
       outcome: String(outcome || '').trim(),
       approval_kind: approvalKind === undefined ? null : approvalKind,
     };
+    if (clearReason !== null && clearReason !== undefined) {
+      payload.clear_reason = clearReason;
+    }
     assertApprovalReportContract(payload);
     return this.postJson(
       '/runner/v1/approval_report',

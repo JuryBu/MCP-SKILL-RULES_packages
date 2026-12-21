@@ -198,6 +198,13 @@ export const APPROVAL_KINDS = Object.freeze({
 });
 
 /**
+ * V2.2.10 outcome="clear" 时的可选细化原因白名单（严禁自由文本；仅实测可见 Stop 按钮时允许上报 "generating"）。
+ */
+export const APPROVAL_CLEAR_REASONS = Object.freeze({
+  GENERATING: 'generating',
+});
+
+/**
  * V2.2 双锚流式测速取样（POST /runner/v1/sample_report）严格白名单枚举与默认阈值。
  * 严格对齐交流板 #60 及三端锁死口径。
  */
@@ -234,11 +241,58 @@ export const SAMPLE_SKIP_OR_ERROR_REASONS = Object.freeze({
   UNKNOWN: 'unknown',
 });
 
+/**
+ * V2.2.10 测速可选诊断字段（仅 speed_probes[].diagnostics_v2 === true 时随 sample_report 扁平上报，严守白名单零原文/URL）。
+ */
+export const SPEED_DISPATCH_STAGES = Object.freeze({
+  BEFORE_SEND: 'before_send',
+  SEND_UNCERTAIN: 'send_uncertain',
+  SENT_NO_RESPONSE_DOM: 'sent_no_response_dom',
+  SENT_NO_ANSWER_TEXT: 'sent_no_answer_text',
+  PARTIAL_GENERATING_AT_EXIT: 'partial_generating_at_exit',
+  STOPPED_SETTLED: 'stopped_settled',
+});
+
+export const SPEED_STOP_CHECK_STATES = Object.freeze({
+  STOPPED_CONFIRMED: 'stopped_confirmed',
+  STILL_GENERATING: 'still_generating',
+  PROBE_TIMEOUT_UNKNOWN: 'probe_timeout_unknown',
+});
+
+export const SPEED_SHORT_ANSWER_CLASSES = Object.freeze({
+  NONE: 'none',
+  PLATFORM_TRANSIENT_ERROR: 'platform_transient_error',
+  POLICY_REFUSAL: 'policy_refusal',
+  RATE_LIMITED: 'rate_limited',
+  AUTH_REQUIRED: 'auth_required',
+  UNCLASSIFIED_SHORT: 'unclassified_short',
+});
+
+export const SPEED_NET_ANCHOR_MODES = Object.freeze({
+  PRIMARY_STREAM: 'primary_stream',
+  FALLBACK_STREAM: 'fallback_stream',
+  NONE: 'none',
+});
+
+export const SPEED_FINISH_BASES = Object.freeze({
+  TOOLBAR: 'toolbar',
+  STOP_AND_STABLE: 'stop_and_stable',
+  NETWORK_AND_STABLE: 'network_and_stable',
+  TRUNCATED: 'truncated',
+  NO_RESPONSE: 'no_response',
+  TIMEOUT: 'timeout',
+  ERROR: 'error',
+  UNKNOWN: 'unknown',
+});
+
 export const SPEED_SAMPLE_DEFAULTS = Object.freeze({
   TOKENIZER_VERSION: 'tok_est_v1',
+  PROMPT_VERSION_V2: 2,
   MIN_AVAIL_RAM_MB: 4608, // 4.5 GiB：比常规业务红线更保守，绝不与业务抢内存
   DEFAULT_PROMPT_PROFILE: 'high_entropy_zh_en_v1',
   DEFAULT_TARGET_TOKENS: 3500,
+  MIN_TARGET_TOKENS: 600,
+  MAX_TARGET_TOKENS: 7000,
   DEFAULT_MAX_DURATION_SEC: 180,
   MIN_MAX_DURATION_SEC: 15,
   MAX_MAX_DURATION_SEC: 300,
@@ -248,6 +302,8 @@ export const SPEED_SAMPLE_DEFAULTS = Object.freeze({
   BURSTY_MIN_R2: 0.95,
   BURSTY_MAX_JUMP_RATIO: 0.30,
   BURSTY_MIN_CHUNKS: 10,
+  STEADY_SEGMENT_MIN_POINTS: 6, // 10%～90% 有效稳态段内最少增长点数（含两端），严禁 2 点 R^2=1 判稳态
+  STEADY_SEGMENT_MIN_SPAN_MS: 1000, // 10%～90% 有效稳态段最短跨度（ms）
   RENDER_LAG_THRESHOLD_MS: 1500,
   LOW_ENTROPY_DUP_NGRAM_MAX: 0.25,
   DUP_NGRAM_N: 4,

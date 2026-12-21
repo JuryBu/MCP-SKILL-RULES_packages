@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ACTION_KINDS,
+  APPROVAL_CLEAR_REASONS,
   APPROVAL_KINDS,
   APPROVAL_OUTCOMES,
   DEFAULTS,
@@ -1491,7 +1492,13 @@ export class PlaywrightPageAdapter {
       }
       return { page, browser };
     } catch (err) {
-      await this.closePage(page, browser).catch(() => {});
+      const closed = await this.closePage(page, browser).catch(() => false);
+      if (page && !closed) {
+        err.pageCloseConfirmed = false;
+        if (page.__superswarmTargetId && !err.ownTargetId) {
+          err.ownTargetId = page.__superswarmTargetId;
+        }
+      }
       throw err;
     }
   }
@@ -1565,9 +1572,8 @@ export class PlaywrightPageAdapter {
    * - follow_up 刚打开历史对话页时支持短水合等待（settleWaitMs），一旦命中 Stop 立刻秒返，
    *   若历史对话已加载且稳定无 Stop 则提前结束，避免漏检流式水合延迟或白等满超时。
    */
-  async _probeGeneratingOnce(page) {
-    const raw = await page
-      .evaluate(() => {
+  async _probeGeneratingOnce(page, { throwOnError = false } = {}) {
+    const evalPromise = page.evaluate(() => {
         const isTrulyVisible = (el) => {
           if (!el || el.nodeType !== 1) return false;
           let cur = el;
@@ -1576,7 +1582,7 @@ export class PlaywrightPageAdapter {
               return false;
             }
             const style = window.getComputedStyle(cur);
-            if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+            if (!style || style.display === 'none' || style.visibility === 'hidden' || (style.opacity !== '' && Number(style.opacity) === 0)) {
               return false;
             }
             cur = cur.parentElement;
@@ -1639,8 +1645,10 @@ export class PlaywrightPageAdapter {
           document.querySelector('user-query, [data-test-id="user-query"], model-response, section[data-test-id="model-response"], [data-test-id="model-response"], message-content, [data-response-id]'),
         );
         return { controls, hasConversationDom };
-      })
-      .catch(() => ({ controls: [], hasConversationDom: false }));
+      });
+    const raw = throwOnError
+      ? await evalPromise
+      : await evalPromise.catch(() => ({ controls: [], hasConversationDom: false }));
 
     const classified = classifyGeneratingControls(raw.controls);
     return {
@@ -1649,8 +1657,8 @@ export class PlaywrightPageAdapter {
     };
   }
 
-  async detectGeneratingState(page, { settleWaitMs = 2000 } = {}) {
-    const first = await this._probeGeneratingOnce(page);
+  async detectGeneratingState(page, { settleWaitMs = 2000, throwOnError = false } = {}) {
+    const first = await this._probeGeneratingOnce(page, { throwOnError });
     if (first.isGenerating || !settleWaitMs || settleWaitMs <= 0) {
       return { isGenerating: first.isGenerating, indicator: first.indicator };
     }
@@ -1659,7 +1667,7 @@ export class PlaywrightPageAdapter {
     let conversationSeenAt = first.hasConversationDom ? Date.now() : 0;
     while (Date.now() < deadline) {
       await page.waitForTimeout(250).catch(() => {});
-      const probe = await this._probeGeneratingOnce(page);
+      const probe = await this._probeGeneratingOnce(page, { throwOnError });
       if (probe.isGenerating) {
         return { isGenerating: true, indicator: probe.indicator };
       }
@@ -4486,7 +4494,7 @@ export class PlaywrightPageAdapter {
           }
         }
 
-        const canvasSelectors = [
+        const panelCanvasSelectors = [
           'immersive-panel',
           'code-immersive-panel',
           'response-container-canvas',
@@ -4496,22 +4504,14 @@ export class PlaywrightPageAdapter {
           '[data-test-id*="canvas-card"]',
           '[data-test-id="artifact-card"]',
         ];
+        const allCanvasCandidateSelector = [
+          ...panelCanvasSelectors,
+          'immersive-entry-chip',
+          '.ProseMirror',
+          '.monaco-editor',
+        ].join(', ');
         let hasCanvas = false;
         let canvasTextLen = 0;
-        const seenCanvas = new Set();
-        for (const el of document.querySelectorAll(canvasSelectors.join(', '))) {
-          if (!isVis(el) || (el.closest && el.closest(SIDENAV_SELECTOR))) continue;
-          let nested = false;
-          let p = el.parentElement;
-          while (p) {
-            if (seenCanvas.has(p)) { nested = true; break; }
-            p = p.parentElement;
-          }
-          if (nested) continue;
-          seenCanvas.add(el);
-          hasCanvas = true;
-          canvasTextLen += (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().length;
-        }
 
         // 去重统计顶层提问与模型回答块（保证 userQueryCount <= modelResponseCount 防续聊未出回复误看上轮）
         const userQuerySelector = 'user-query, [data-test-id="user-query"]';
@@ -4554,9 +4554,9 @@ export class PlaywrightPageAdapter {
         const collapseIconRe = /(?:keyboard_arrow_(?:down|up)|expand_(?:more|less)|arrow_drop_(?:down|up)|chevron_(?:right|left))/i;
         const collapseAriaRe = /(?:思考|展开|收起|显示|隐藏|thought|thinking|expand|collapse|show|hide|detail)/i;
         const codeOrCanvasSelector =
-          'pre, code, canvas, immersive-panel, code-immersive-panel, response-container-canvas, deep-research-immersive-panel, immersive-entry-chip, [data-test-id*="canvas"], [data-test-id*="immersive"], [data-test-id="artifact-card"]';
+          'pre, code, canvas, immersive-panel, code-immersive-panel, response-container-canvas, deep-research-immersive-panel, immersive-entry-chip, .ProseMirror, .monaco-editor, [data-test-id*="canvas"], [data-test-id*="immersive"], [data-test-id="artifact-card"]';
         const nonCodeCanvasSelector =
-          'canvas, immersive-panel, code-immersive-panel, response-container-canvas, deep-research-immersive-panel, immersive-entry-chip, [data-test-id*="canvas"], [data-test-id*="immersive"], [data-test-id="artifact-card"]';
+          'canvas, immersive-panel, code-immersive-panel, response-container-canvas, deep-research-immersive-panel, immersive-entry-chip, .ProseMirror, .monaco-editor, [data-test-id*="canvas"], [data-test-id*="immersive"], [data-test-id="artifact-card"]';
         const toolCardSelector =
           'remy-confirmation-card-v2, [data-test-id="confirmation-action-card"], [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-plan-pill"], [data-test-id*="tool-call"], [data-test-id*="tool-status"]';
         const iconClassNames = ['mat-icon', 'google-symbols', 'material-icons', 'material-symbols-outlined', 'material-symbols-rounded'];
@@ -4707,14 +4707,39 @@ export class PlaywrightPageAdapter {
           return true;
         };
 
+        const visibleTextSkipTags = new Set(['script', 'style', 'svg', 'mat-icon', 'gem-icon', 'noscript']);
+        const getVisibleNonIconTextLen = (rootEl) => {
+          if (!rootEl || isHiddenSelf(rootEl)) return 0;
+          const chunks = [];
+          const walk = (node, isRoot = false) => {
+            if (!node) return;
+            if (node.nodeType === 3) {
+              const v = node.nodeValue || '';
+              if (v) chunks.push(v);
+              return;
+            }
+            if (node.nodeType !== 1) return;
+            const tag = node.tagName.toLowerCase();
+            if (!isRoot && (visibleTextSkipTags.has(tag) || isIconEl(node))) return;
+            if (isHiddenSelf(node)) return;
+            for (let c = node.firstChild; c; c = c.nextSibling) {
+              walk(c, false);
+            }
+          };
+          walk(rootEl, true);
+          return stripIconWords(chunks.join(' ')).length;
+        };
+
         let lastResponseTextLen = 0;
         let lastResponseText = '';
         let lastResponseHasCodeOrCanvas = false;
         let lastResponseHasToolCard = false;
         let planPillDone = false;
         let hasResponseToolbar = false;
+        let lastNode = null;
+        let isInsideThoughtBlock = () => false;
         if (topRespNodes.length > 0) {
-          const lastNode = topRespNodes[topRespNodes.length - 1];
+          lastNode = topRespNodes[topRespNodes.length - 1];
           // planPillDone 仅在末条回答块内检查，杜绝历史回合已完成胶囊串台
           for (const pill of lastNode.querySelectorAll(pillSelector)) {
             if (!isVis(pill)) continue;
@@ -4731,8 +4756,8 @@ export class PlaywrightPageAdapter {
             }
           }
 
-          // 判定节点是否处于思考块内部（防止 <model-thoughts> 或展开思考面板里的行内 <code> 污染末轮代码判定）
-          const isInsideThoughtBlock = (el) => {
+          // 判定节点是否处于思考块内部（防止 <model-thoughts> 或展开思考面板里的行内 <code>/Canvas 污染末轮判定）
+          isInsideThoughtBlock = (el) => {
             let cur = el;
             while (cur && cur !== lastNode) {
               if (isIslandThoughtBlock(cur, lastNode)) return true;
@@ -4764,8 +4789,24 @@ export class PlaywrightPageAdapter {
             }
           }
 
-          // 原 DOM 可见性遍历，彻底排除不可见节点、sr-only、图标、确认卡、Island 折叠/展开思考块、胶囊、按钮、状态栏与工具栏
-          const skipTags = new Set(['script', 'style', 'svg', 'button', 'mat-icon', 'gem-icon', 'model-thoughts', 'remy-confirmation-card-v2', 'remy-plan-pill', 'noscript']);
+          // 原 DOM 可见性遍历，彻底排除不可见节点、sr-only、图标、确认卡、工具卡、Island 折叠/展开思考块、内嵌 Canvas 编辑器（immersive-entry-chip/ProseMirror/Monaco）、胶囊、按钮、状态栏与工具栏
+          const skipTags = new Set([
+            'script',
+            'style',
+            'svg',
+            'button',
+            'mat-icon',
+            'gem-icon',
+            'model-thoughts',
+            'remy-confirmation-card-v2',
+            'remy-plan-pill',
+            'noscript',
+            'immersive-entry-chip',
+            'immersive-panel',
+            'code-immersive-panel',
+            'response-container-canvas',
+            'deep-research-immersive-panel',
+          ]);
           const blockTags = new Set(['p', 'div', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'article', 'blockquote', 'tr', 'br']);
           const pieces = [];
           const walkVisible = (node, isRoot = false) => {
@@ -4779,7 +4820,8 @@ export class PlaywrightPageAdapter {
             const tag = node.tagName.toLowerCase();
             if (!isRoot) {
               if (skipTags.has(tag) || isIconEl(node)) return;
-              if (node.matches && (node.matches(cardSel) || node.matches(pillSelector))) return;
+              if (node.classList?.contains('ProseMirror') || node.classList?.contains('monaco-editor')) return;
+              if (node.matches && (node.matches(cardSel) || node.matches(pillSelector) || node.matches(toolCardSelector))) return;
               const role = (node.getAttribute('role') || '').toLowerCase();
               if (role === 'toolbar' || role === 'status' || role === 'tooltip' || role === 'button' || role === 'progressbar') return;
               if (isIslandThoughtBlock(node, lastNode)) return;
@@ -4796,6 +4838,45 @@ export class PlaywrightPageAdapter {
           lastResponseTextLen = cleanLastResponseText.length;
           // 仅内存保留前 240 字符供纯函数做 <=160 字白名单短句判定，严禁写入日志或出站上报
           lastResponseText = cleanLastResponseText.slice(0, 240);
+        }
+
+        // V2.2.10 单趟文档序跨轮防污染 Canvas 统计：
+        // 1. 位于某条 model-response 内的 Canvas（含 immersive-entry-chip/.ProseMirror/.monaco-editor/canvas-card 等）严格限定必须属于末条回答 lastNode 且不在思考块内；
+        // 2. 位于顶层右侧的侧挂面板（不在任何 model-response 内），单轮直接计入，多轮仅在末轮自身命中 lastResponseHasCodeOrCanvas 时计入（防历史未关侧板误催 Turn 2 假空闲）；
+        // 3. 统一要求真实可见非图标文本 len > 0 且单趟祖先去重，彻底封死 0 字空壳、隐藏模板与嵌套双计。
+        const panelOnlySelector = panelCanvasSelectors.join(', ');
+        const seenCanvas = new Set();
+        for (const el of document.querySelectorAll(allCanvasCandidateSelector)) {
+          if (!isVis(el) || (el.closest && el.closest(SIDENAV_SELECTOR))) continue;
+          const ownerResp = el.closest ? el.closest(respSelector) : null;
+          if (ownerResp) {
+            if (!lastNode) continue;
+            let belongsToLast = false;
+            let rCur = ownerResp;
+            while (rCur) {
+              if (rCur === lastNode) { belongsToLast = true; break; }
+              rCur = rCur.parentElement;
+            }
+            if (!belongsToLast) continue;
+            if (isInsideThoughtBlock(el)) continue;
+          } else {
+            if (!el.matches || !el.matches(panelOnlySelector)) continue;
+            if (topRespNodes.length > 1 && !lastResponseHasCodeOrCanvas) continue;
+          }
+          if (seenCanvas.has(el)) continue;
+          let nested = false;
+          let p = el.parentElement;
+          while (p) {
+            if (seenCanvas.has(p)) { nested = true; break; }
+            p = p.parentElement;
+          }
+          if (nested) continue;
+          const visLen = getVisibleNonIconTextLen(el);
+          if (visLen > 0) {
+            seenCanvas.add(el);
+            hasCanvas = true;
+            canvasTextLen += visLen;
+          }
         }
 
         return {
@@ -4843,22 +4924,55 @@ export class PlaywrightPageAdapter {
   }
 
   /**
-   * 静默巡检专用双拍稳态检测：确认页面已停笔且命中平台临时报错、安全指南拒答或实质内容/Canvas 未交卷（两拍间隔 idleVerifyWaitMs 严格稳定）。
-   * 若第 1 拍即返回 clear（仍在生成/有确认卡/未水合/证据不足），立刻保守快退，不浪费等待。
+   * 静默巡检专用双拍稳态检测（V2.2.10 含 ProseMirror/Monaco 懒水合最多补 1 拍第 3 拍确认）：
+   * 确认页面已停笔且命中平台临时报错、安全指南拒答或实质内容/Canvas 未交卷（两拍间隔 idleVerifyWaitMs 严格稳定）。
+   * - 若第 1 拍即返回 clear（仍在生成/加载中/有确认卡/未水合/证据不足），立刻保守快退并保留精确 reason/clearReason；
+   * - 仅当 1->2 拍返回 response_or_canvas_not_stable 且第 2 拍已完全静态且有底栏或末轮 Canvas 时，最多补 1 拍第 3 拍确认 2==3 稳态。
    */
   async inspectCompletionReadiness(page, {
     idleVerifyWaitMs = DEFAULTS.APPROVAL_IDLE_VERIFY_WAIT_MS,
   } = {}) {
+    const isHydratedStatic = (snap) =>
+      Boolean(
+        snap &&
+          !snap.hasActiveApproval &&
+          !snap.isGenerating &&
+          !snap.hasPendingActivityIndicator &&
+          !snap.hasErrorBanner &&
+          snap.hasComposer &&
+          Number(snap.modelResponseCount || 0) > 0 &&
+          (Number(snap.userQueryCount || 0) === 0 ||
+            Number(snap.modelResponseCount || 0) >= Number(snap.userQueryCount || 0)),
+      );
+
     const firstSnap = await this._probeCompletionSnapshotOnce(page);
     const firstQuick = classifyIdleWithoutComplete({ firstSnap, secondSnap: firstSnap });
     if (firstQuick.outcome === APPROVAL_OUTCOMES.CLEAR) {
-      return firstQuick;
+      // 冷开页若末轮已挂出空壳 Canvas/代码节点或可见底栏但首拍尚未水合出正文，允许进入第 2 拍观察一次（其余无证据假空闲仍 0 等待快退）
+      const allowHydrationFollowup =
+        firstQuick.reason === 'insufficient_completion_evidence' &&
+        isHydratedStatic(firstSnap) &&
+        (Boolean(firstSnap.lastResponseHasCodeOrCanvas) || Boolean(firstSnap.hasResponseToolbar));
+      if (!allowHydrationFollowup) {
+        return firstQuick;
+      }
     }
 
     const waitMs = Math.max(200, Number(idleVerifyWaitMs) || DEFAULTS.APPROVAL_IDLE_VERIFY_WAIT_MS);
     await page.waitForTimeout(waitMs).catch(() => {});
     const secondSnap = await this._probeCompletionSnapshotOnce(page);
-    return classifyIdleWithoutComplete({ firstSnap, secondSnap });
+    const secondDecision = classifyIdleWithoutComplete({ firstSnap, secondSnap });
+    if (
+      secondDecision.outcome === APPROVAL_OUTCOMES.CLEAR &&
+      secondDecision.reason === 'response_or_canvas_not_stable' &&
+      isHydratedStatic(secondSnap) &&
+      (Boolean(secondSnap.hasResponseToolbar) || Boolean(secondSnap.hasCanvas))
+    ) {
+      await page.waitForTimeout(waitMs).catch(() => {});
+      const thirdSnap = await this._probeCompletionSnapshotOnce(page);
+      return classifyIdleWithoutComplete({ firstSnap: secondSnap, secondSnap: thirdSnap });
+    }
+    return secondDecision;
   }
 
   /**
@@ -6241,8 +6355,8 @@ export class GeminiDriver {
         postClickGraceMs: Number(postClickGraceMs ?? this.config.approvalPostSettleGraceMs ?? DEFAULTS.APPROVAL_POST_SETTLE_GRACE_MS),
       });
 
+      let idleDecision = null;
       if (checkRes.outcome === APPROVAL_OUTCOMES.CLEAR) {
-        let idleDecision = null;
         if (typeof adapter.inspectCompletionReadiness === 'function') {
           idleDecision = await adapter.inspectCompletionReadiness(page, {
             idleVerifyWaitMs: Number(idleVerifyWaitMs ?? this.config.approvalIdleVerifyWaitMs ?? DEFAULTS.APPROVAL_IDLE_VERIFY_WAIT_MS),
@@ -6266,6 +6380,7 @@ export class GeminiDriver {
             probed: true,
             outcome: idleDecision.outcome,
             approvalKind: null,
+            clearReason: null,
             toolName: null,
             clicked: false,
             verifiedBy: null,
@@ -6275,17 +6390,28 @@ export class GeminiDriver {
         }
       }
 
+      const resolvedClearReason =
+        checkRes.outcome === APPROVAL_OUTCOMES.CLEAR &&
+        idleDecision?.clearReason === APPROVAL_CLEAR_REASONS.GENERATING
+          ? APPROVAL_CLEAR_REASONS.GENERATING
+          : null;
+      const resolvedReason =
+        checkRes.outcome === APPROVAL_OUTCOMES.CLEAR && idleDecision?.reason
+          ? idleDecision.reason
+          : checkRes.reason;
+
       return {
         probed: true,
         outcome: checkRes.outcome,
         approvalKind: checkRes.approvalKind,
+        clearReason: resolvedClearReason,
         toolName: checkRes.toolName || null,
         clicked: Boolean(checkRes.clicked),
         verifiedBy: checkRes.verifiedBy || null,
         rpcSettleReason: checkRes.rpcSettleReason ?? null,
         postSettledCount: Number.isInteger(checkRes.postSettledCount) ? checkRes.postSettledCount : 0,
         postClickDwellMs: Number.isFinite(Number(checkRes.postClickDwellMs)) ? checkRes.postClickDwellMs : null,
-        reason: checkRes.reason,
+        reason: resolvedReason,
         launchedTemporarily,
       };
     } catch (err) {

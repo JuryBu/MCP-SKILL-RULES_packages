@@ -703,6 +703,70 @@ export class ChromePool {
   }
 
   /**
+   * 面向跨重连/跨换进程隔离核验的直连端口探活（绝不信任内存态 browserRunning=false，绝不拉起新 Chrome）：
+   * - 返回 status='alive'：端口实际响应 /json/list 数组（同时携带 targets）；
+   * - 返回 status='not_running'：明确收到 ECONNREFUSED 且无存活托管进程，确证目标槽 Chrome 已退出；
+   * - 返回 status='busy_launching' / 'unknown'：启动中、超时、非 200 或进程存活但端口暂不可达（调用方必须保守保持隔离）。
+   */
+  async probeSlotCdpStatus(slotId, timeoutMs = 1500) {
+    const slot = this.slots.get(slotId);
+    if (!slot) {
+      return { status: 'slot_missing', cdpPort: null, aliveOwned: false, targets: null };
+    }
+    const aliveOwned = Boolean(
+      slot.ownedProcess && slot.handle && typeof slot.handle.isAlive === 'function' && slot.handle.isAlive(),
+    );
+    if (this._launching.has(slotId)) {
+      return { status: 'busy_launching', cdpPort: slot.cdpPort, aliveOwned, targets: null };
+    }
+    const port = Number(slot.cdpPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { status: 'unknown', cdpPort: null, aliveOwned, targets: null };
+    }
+
+    const controller = new AbortController();
+    const effectiveTimeout = Math.max(100, Number(timeoutMs) || 1500);
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, effectiveTimeout);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+
+    try {
+      const response = await this.fetchImpl(`http://127.0.0.1:${port}/json/list`, {
+        method: 'GET',
+        headers: { Connection: 'close' },
+        signal: controller.signal,
+      });
+      if (!response || !response.ok) {
+        return { status: 'unknown', cdpPort: port, aliveOwned, targets: null };
+      }
+      const data = await response.json().catch(() => null);
+      if (!Array.isArray(data)) {
+        return { status: 'unknown', cdpPort: port, aliveOwned, targets: null };
+      }
+      slot.browserRunning = true;
+      return { status: 'alive', cdpPort: port, aliveOwned, targets: data };
+    } catch (err) {
+      const hasConnRefused = (e, depth = 0) => {
+        if (!e || depth > 4) return false;
+        const code = String(e.code || '').toUpperCase();
+        if (code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(String(e.message || ''))) return true;
+        if (Array.isArray(e.errors) && e.errors.some((sub) => hasConnRefused(sub, depth + 1))) return true;
+        return hasConnRefused(e.cause, depth + 1);
+      };
+      if (hasConnRefused(err) && !aliveOwned) {
+        slot.browserRunning = false;
+        return { status: 'not_running', cdpPort: port, aliveOwned: false, targets: null };
+      }
+      return { status: 'unknown', cdpPort: port, aliveOwned, targets: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
    * 关闭指定槽位由本进程托管启动的 Chrome 实例（用于按需手动采样临时拉起后的零残留回收）。
    */
   async closeSlotBrowser(slotId) {

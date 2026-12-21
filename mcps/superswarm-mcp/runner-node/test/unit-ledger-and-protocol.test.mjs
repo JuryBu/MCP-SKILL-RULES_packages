@@ -24,6 +24,7 @@ import { loadConfig, parseSimpleToml, validatePortInRange } from '../src/config.
 import {
   ACTION_KINDS,
   ADMIT_REASONS,
+  APPROVAL_CLEAR_REASONS,
   APPROVAL_KINDS,
   APPROVAL_OUTCOMES,
   ERROR_CODES,
@@ -38,7 +39,12 @@ import {
   SAMPLE_QUALITIES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
   SLOT_STATES,
+  SPEED_DISPATCH_STAGES,
+  SPEED_FINISH_BASES,
+  SPEED_NET_ANCHOR_MODES,
   SPEED_SAMPLE_DEFAULTS,
+  SPEED_SHORT_ANSWER_CLASSES,
+  SPEED_STOP_CHECK_STATES,
 } from '../src/constants.mjs';
 import {
   assertAdmitReasonContract,
@@ -56,6 +62,7 @@ import {
   computeOlsRegression,
   computeStreamingMetrics,
   estimateTokensV1,
+  stripLeadingRunNonceLine,
 } from '../src/sampling/speed-metrics.mjs';
 import {
   GeminiSpeedSampler,
@@ -3016,11 +3023,16 @@ test('V2.2 渠道 B 纯函数 tok_est_v1（汉字 0.70）、4-gram 重复率、�
   assert.ok(burstyMetrics.max_chunk_jump_ratio > 0.30);
   assert.equal(burstyMetrics.sample_quality, SAMPLE_QUALITIES.BURSTY);
 
-  // short_output vs truncated 优先级
+  // truncated vs short_output 优先级（V2.2.10 双端终锤共识：明确截断按钮优先于短答）
   assert.equal(
     classifySampleQuality({ outcome: SAMPLE_OUTCOMES.COMPLETED, estTokens: 400, targetTokens: 3500, truncated: true }),
+    SAMPLE_QUALITIES.TRUNCATED,
+    'V2.2.10：命中明确截断按钮即使篇幅偏短也必须单列为 truncated',
+  );
+  assert.equal(
+    classifySampleQuality({ outcome: SAMPLE_OUTCOMES.COMPLETED, estTokens: 400, targetTokens: 3500, truncated: false }),
     SAMPLE_QUALITIES.SHORT_OUTPUT,
-    '首段不足目标 35% 即使被截断也必标 short_output',
+    '未截断且不足目标 35% 必标 short_output',
   );
   assert.equal(
     classifySampleQuality({ outcome: SAMPLE_OUTCOMES.COMPLETED, estTokens: 1800, targetTokens: 3500, truncated: true }),
@@ -8667,7 +8679,8 @@ test('V2.2.8 P0-3：carbon 测速 24~27 字报错/限流拦截、children.length
     const fin = globalThis.window.__superswarmSpeedProbe.finalize();
     assert.equal(fin.hasRunNonce, true);
     assert.equal(fin.finalAnswerText.includes('分析高海拔液冷两相沸腾微通道压降控制边界'), false, '思考标题绝不能混进最终正文');
-    assert.ok(fin.finalAnswerText.includes('RUN_NONCE=deadbeef1234'));
+    assert.equal(fin.finalAnswerText.includes('RUN_NONCE=deadbeef1234'), false, 'V2.2.10：首行 RUN_NONCE 标记行不计入正文');
+    assert.ok(fin.finalAnswerText.includes('正文已正式开始连续输出两相沸腾微通道压降机理分析'));
   } finally {
     try { globalThis.window?.__superswarmSpeedProbe?.destroy?.(); } catch {}
     globalThis.window = savedWindow;
@@ -8675,13 +8688,17 @@ test('V2.2.8 P0-3：carbon 测速 24~27 字报错/限流拦截、children.length
     globalThis.MutationObserver = savedMO;
   }
 
-  // 3. Island 流式 URL 识别与噪声排除
+  // 3. Island 2026 流式 URL 识别与噪声排除（V2.2.10：放行 Island 真实端点 batchexecute/GEMINI_WEB_GRAPHQL/signaler-pa，仍排除遥测与噪声）
   assert.equal(isMatchingStreamUrl('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate'), true);
   assert.equal(isMatchingStreamUrl('https://alkalimakersuite-pa.clients6.google.com/v1/models/gemini:streamGenerateContent'), true);
   assert.equal(isFallbackStreamCandidateUrl('https://alkalimakersuite-pa.clients6.google.com/v1/chat/converse'), true);
+  assert.equal(isFallbackStreamCandidateUrl('https://gemini.google.com/_/BardChatUi/data/batchexecute'), true, 'V2.2.10：Island 实际通信端点 batchexecute 不得再被误拉黑');
+  assert.equal(isFallbackStreamCandidateUrl('https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery'), true, 'V2.2.10：Island GraphQL 端点应放行');
+  assert.equal(isFallbackStreamCandidateUrl('https://signaler-pa.clients6.google.com/punctual/multi-watch/channel'), true, 'V2.2.10：Island multi-watch 长连通道应放行');
   assert.equal(isFallbackStreamCandidateUrl('https://waa-pa.clients6.google.com/v1/record'), false, '遥测域 waa-pa 必须排除');
-  assert.equal(isFallbackStreamCandidateUrl('https://gemini.google.com/_/BardChatUi/data/batchexecute'), false, 'batchexecute 必须排除');
   assert.equal(isFallbackStreamCandidateUrl('https://gemini.google.com/logimpressions'), false, 'logimpressions 必须排除');
+  assert.equal(isFallbackStreamCandidateUrl('https://gemini.google.com/generate_204'), false, 'generate_204 必须排除');
+  assert.equal(isFallbackStreamCandidateUrl('https://ogads-pa.clients6.google.com/v1/get'), false, 'ogads-pa 必须排除');
 
   // 4. selectFallbackStreamAnchor：支持 protobuf/2-chunk 与 keep-alive 在途流，拒绝时间窗外与噪声流
   const bestCompleted = selectFallbackStreamAnchor({
@@ -8736,7 +8753,7 @@ test('V2.2.8 P0-3：carbon 测速 24~27 字报错/限流拦截、children.length
       close: async () => {},
       evaluate: async (fn) => {
         const src = String(fn);
-        if (src.includes('querySelectorAll(\'[data-test-id="model-response"]\').length')) return 0;
+        if (src.includes('[data-test-id="model-response"]') && !src.includes('__superswarmSpeedProbe')) return 0;
         if (src.includes('__superswarmSpeedProbe') && src.includes('getLightStatus')) {
           return {
             tThinkRel: 120,
@@ -9557,7 +9574,9 @@ test('V2.2.8 审查B必红回归：防短一元protobuf伪造render_lag、8条�
       promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
     });
     const stC = globalThis.window.__superswarmSpeedProbe.finalize();
-    assert.ok(stC.finalAnswerText.includes('RUN_NONCE=feedface1234'), '单层 wrapper 内的合法正文绝不可被整块吞成 0 字');
+    assert.equal(stC.hasRunNonce, true, '单层 wrapper 内命中首行 RUN_NONCE 必须被精准识别');
+    assert.ok(stC.finalAnswerText.includes('这是合法正文输出'), '单层 wrapper 内的合法正文绝不可被整块吞成 0 字');
+    assert.ok(!stC.finalAnswerText.includes('RUN_NONCE='), '首行 RUN_NONCE 标记不得计入答复正文长度');
     assert.equal(stC.hasToolbar, false, '代码块 <pre> 内部的 Copy 按钮绝不可提前锁死 hasToolbar=true');
   } finally {
     try { globalThis.window?.__superswarmSpeedProbe?.destroy?.(); } catch {}
@@ -9598,7 +9617,38 @@ test('V2.2.9 必红根修：PlaywrightPageAdapter._probeCompletionSnapshotOnce �
             return '';
           });
           // 若还含空格后代选择器（如 form div[...]），拆为末段 + 祖先段
-          const descParts = rest.trim().split(/\s+/).filter(Boolean);
+          const splitByTopSpace = (str) => {
+            const parts = [];
+            let buf = '';
+            let bracketDepth = 0;
+            let quote = null;
+            for (let idx = 0; idx < str.length; idx += 1) {
+              const ch = str[idx];
+              if (quote) {
+                buf += ch;
+                if (ch === quote) quote = null;
+                continue;
+              }
+              if (ch === '"' || ch === "'") {
+                quote = ch;
+                buf += ch;
+                continue;
+              }
+              if (ch === '[') bracketDepth += 1;
+              else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1;
+              if (bracketDepth === 0 && /\s/.test(ch)) {
+                if (buf) {
+                  parts.push(buf);
+                  buf = '';
+                }
+              } else {
+                buf += ch;
+              }
+            }
+            if (buf) parts.push(buf);
+            return parts;
+          };
+          const descParts = splitByTopSpace(rest.trim());
           if (descParts.length > 1) {
             const tail = descParts[descParts.length - 1];
             const anc = descParts.slice(0, -1).join(' ');
@@ -9657,6 +9707,14 @@ test('V2.2.9 必红根修：PlaywrightPageAdapter._probeCompletionSnapshotOnce �
             if (part.startsWith(':scope > ')) return false;
             return matchSimple(el, part);
           });
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
       },
       closest(sel) {
         let cur = el;
@@ -9741,7 +9799,20 @@ test('V2.2.9 必红根修：PlaywrightPageAdapter._probeCompletionSnapshotOnce �
         return el._rawText || '';
       },
       get innerText() {
-        return el.textContent;
+        const isNodeHidden = (n) => {
+          if (!n || n.nodeType !== 1) return false;
+          if (n.hasAttribute('hidden') || n.getAttribute('aria-hidden') === 'true') return true;
+          const st = n._style || {};
+          return st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity ?? 1) === 0;
+        };
+        const collectVis = (n) => {
+          if (!n) return '';
+          if (n.nodeType === 3) return n.nodeValue || '';
+          if (n.nodeType !== 1 || isNodeHidden(n)) return '';
+          if (n._nodes && n._nodes.length > 0) return n._nodes.map(collectVis).join('');
+          return n._rawText || '';
+        };
+        return collectVis(el);
       },
     };
     const nodes = [];
@@ -10558,5 +10629,2438 @@ test('防窗口遮挡降频根修：Chrome 三防遮挡启动标志、离屏坐�
       sentCmds.some((c) => c.method === 'Page.setWebLifecycleState' && c.params?.state === 'active'),
       'openPage 必须调用 Page.setWebLifecycleState({ state: "active" })',
     );
+  }
+});
+
+test('V2.2.10 clear_reason 白名单契约、isGenerating/加载圈拆家、L6278 日志保留与端到端上报闭环', async () => {
+  // 1. assertApprovalReportContract：6 必填键 + 可选 clear_reason（仅 outcome="clear" 允许 "generating"）
+  assert.doesNotThrow(() =>
+    assertApprovalReportContract({
+      session_gen: 12,
+      task_id: 'task_v2210_1',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      outcome: APPROVAL_OUTCOMES.CLEAR,
+      approval_kind: null,
+    }),
+  );
+  assert.doesNotThrow(() =>
+    assertApprovalReportContract({
+      session_gen: 12,
+      task_id: 'task_v2210_1',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      outcome: APPROVAL_OUTCOMES.CLEAR,
+      approval_kind: null,
+      clear_reason: APPROVAL_CLEAR_REASONS.GENERATING,
+    }),
+  );
+  assert.doesNotThrow(() =>
+    assertApprovalReportContract({
+      session_gen: 12,
+      task_id: 'task_v2210_1',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      outcome: APPROVAL_OUTCOMES.CLEAR,
+      approval_kind: null,
+      clear_reason: null,
+    }),
+  );
+
+  for (const badReason of ['pending_activity', 'page_generating_stop_button', '', '   ', ' generating ', 'GENERATING', true, undefined, 123]) {
+    assert.throws(
+      () =>
+        assertApprovalReportContract({
+          session_gen: 12,
+          task_id: 'task_v2210_bad',
+          lease_generation: 1,
+          slot_id: 'gemini-2',
+          outcome: APPROVAL_OUTCOMES.CLEAR,
+          approval_kind: null,
+          clear_reason: badReason,
+        }),
+      /clear_reason 非法/,
+      `非法 clear_reason 必须被拦截: ${String(badReason)}`,
+    );
+  }
+
+  for (const [nonClearOutcome, kind] of [
+    [APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE, null],
+    [APPROVAL_OUTCOMES.PLATFORM_TRANSIENT_ERROR, null],
+    [APPROVAL_OUTCOMES.POLICY_REFUSAL, null],
+    [APPROVAL_OUTCOMES.AUTO_APPROVED, APPROVAL_KINDS.SANDBOX_RUN_COMMAND],
+    [APPROVAL_OUTCOMES.WAITING_APPROVAL, APPROVAL_KINDS.OTHER_CONFIRMATION],
+  ]) {
+    assert.throws(
+      () =>
+        assertApprovalReportContract({
+          session_gen: 12,
+          task_id: 'task_v2210_nonclear',
+          lease_generation: 1,
+          slot_id: 'gemini-2',
+          outcome: nonClearOutcome,
+          approval_kind: kind,
+          clear_reason: APPROVAL_CLEAR_REASONS.GENERATING,
+        }),
+      /严禁携带非空 clear_reason/,
+      `outcome=${nonClearOutcome} 严禁携带 clear_reason`,
+    );
+  }
+
+  // 2. classifyIdleWithoutComplete 严格拆分 isGenerating（可见 Stop 按钮）与 hasPendingActivityIndicator（骨架屏/加载圈）
+  const baseSnap = (overrides = {}) => ({
+    isGenerating: false,
+    hasActiveApproval: false,
+    hasComposer: true,
+    hasErrorBanner: false,
+    hasPendingActivityIndicator: false,
+    hasCanvas: false,
+    canvasTextLen: 0,
+    planPillDone: false,
+    hasResponseToolbar: false,
+    userQueryCount: 1,
+    modelResponseCount: 1,
+    lastResponseTextLen: 0,
+    lastResponseText: '',
+    lastResponseHasCodeOrCanvas: false,
+    lastResponseHasToolCard: false,
+    ...overrides,
+  });
+
+  const decGen = classifyIdleWithoutComplete({
+    firstSnap: baseSnap({ isGenerating: true, hasPendingActivityIndicator: true }),
+    secondSnap: baseSnap({ isGenerating: true, hasPendingActivityIndicator: true }),
+  });
+  assert.equal(decGen.outcome, APPROVAL_OUTCOMES.CLEAR);
+  assert.equal(decGen.reason, 'page_generating_stop_button');
+  assert.equal(decGen.clearReason, APPROVAL_CLEAR_REASONS.GENERATING);
+
+  const decPendingOnly = classifyIdleWithoutComplete({
+    firstSnap: baseSnap({ isGenerating: false, hasPendingActivityIndicator: true }),
+    secondSnap: baseSnap({ isGenerating: false, hasPendingActivityIndicator: true }),
+  });
+  assert.equal(decPendingOnly.outcome, APPROVAL_OUTCOMES.CLEAR);
+  assert.equal(decPendingOnly.reason, 'page_pending_activity_indicator');
+  assert.equal(decPendingOnly.clearReason, null, '骨架屏或加载圈绝不可携带 clear_reason=generating');
+
+  const decApprovalPriority = classifyIdleWithoutComplete({
+    firstSnap: baseSnap({ hasActiveApproval: true, isGenerating: true }),
+    secondSnap: baseSnap({ hasActiveApproval: true, isGenerating: true }),
+  });
+  assert.equal(decApprovalPriority.outcome, APPROVAL_OUTCOMES.CLEAR);
+  assert.equal(decApprovalPriority.reason, 'approval_or_error_banner_present');
+  assert.equal(decApprovalPriority.clearReason, null, '活跃确认卡存在时严禁上报 generating');
+
+  // 3. 端到端闭环：真实 GatewayClient + MockGatewayServer + GeminiDriver.probeTaskApproval + RunnerEngine.handleApprovalProbe
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm_v2210_clear_reason_'));
+  const gw = new MockGatewayServer({ earlyCloseVerified: true });
+  try {
+    await gw.start();
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      allowHttpLocalhost: true,
+      logicalIngressUrls: [gw.baseUrl],
+      runnerToken: 'test-runner-token',
+      slots: [{ slot_id: 'gemini-2', cdp_port: 19246, keep_warm: false }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    ledger.load();
+    const memoryGuard = {
+      evaluateAdmission: () => ({
+        admitNewDispatch: true,
+        reason: ADMIT_REASONS.OK,
+        availRamMb: 8192,
+        totalRamMb: 24576,
+        memLoadPct: 50,
+        minAvailRamMb: 3584,
+        memoryPressure: 'normal',
+        activePages: 0,
+        maxBrowserPages: 2,
+        source: 'mock',
+      }),
+    };
+    const jobLauncher = { getMode: () => 'mock', killAll: async () => {} };
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    chromePool.getExistingSlotCdp = async () => ({ slotId: 'gemini-2', cdpPort: 19246, wsEndpoint: 'ws://127.0.0.1:19246', reused: true });
+    chromePool.ensureSlotBrowser = async () => ({ slotId: 'gemini-2', cdpPort: 19246, wsEndpoint: 'ws://127.0.0.1:19246', reused: true });
+
+    let nextIdleDecision = null;
+    const pageAdapter = {
+      async openPage() {
+        return { page: { url: () => 'https://gemini.google.com/app/thread_v2210', isClosed: () => false }, browser: null };
+      },
+      async inspectPage() {
+        return { url: 'https://gemini.google.com/app/thread_v2210', title: 'Gemini', bodyText: 'ok' };
+      },
+      async inspectApprovalCards() {
+        return [];
+      },
+      async inspectCompletionReadiness() {
+        return nextIdleDecision;
+      },
+      async closePage() {},
+    };
+
+    const driver = new GeminiDriver({ config: cfg, chromePool, eventLogger, pageAdapter });
+    const gateway = new GatewayClient({ config: cfg });
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver,
+      eventLogger,
+    });
+    await engine.registerAndReconcile();
+
+    ledger.recordIntent({
+      taskId: 'task_v2210_e2e',
+      slotId: 'gemini-2',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      opId: 'op_v2210_1',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+    });
+    ledger.setChatUrl('task_v2210_e2e', 'https://gemini.google.com/app/thread_v2210');
+
+    // Case A：真实可见 Stop 按钮 -> 上报 7 键（带 clear_reason="generating"），日志保留 page_generating_stop_button
+    nextIdleDecision = decGen;
+    const rGen = await engine.handleApprovalProbe(
+      { task_id: 'task_v2210_e2e', lease_generation: 1, slot_id: 'gemini-2' },
+      { heartbeatSeq: 201 },
+    );
+    assert.equal(rGen.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(rGen.clearReason, APPROVAL_CLEAR_REASONS.GENERATING);
+    assert.equal(rGen.reason, 'page_generating_stop_button');
+    const bodyGen = gw.approvalReports.at(-1).body;
+    assert.equal(bodyGen.clear_reason, APPROVAL_CLEAR_REASONS.GENERATING);
+    assert.equal(Object.keys(bodyGen).length, 7);
+
+    // Case B：仅骨架屏加载圈 -> 严格省略 clear_reason（6 键），日志如实保留 page_pending_activity_indicator（不被 no_active_approval_cards 覆盖）
+    nextIdleDecision = decPendingOnly;
+    const rPending = await engine.handleApprovalProbe(
+      { task_id: 'task_v2210_e2e', lease_generation: 1, slot_id: 'gemini-2' },
+      { heartbeatSeq: 202 },
+    );
+    assert.equal(rPending.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(rPending.clearReason, null);
+    assert.equal(rPending.reason, 'page_pending_activity_indicator');
+    const bodyPending = gw.approvalReports.at(-1).body;
+    assert.equal('clear_reason' in bodyPending, false, '非 generating 时出站请求必须省略 clear_reason 键');
+    assert.equal(Object.keys(bodyPending).length, 6);
+
+    // Case C：静态假空闲证据不足 -> 省略 clear_reason（6 键），日志保留 insufficient_completion_evidence
+    nextIdleDecision = classifyIdleWithoutComplete({ firstSnap: baseSnap(), secondSnap: baseSnap() });
+    const rInsuff = await engine.handleApprovalProbe(
+      { task_id: 'task_v2210_e2e', lease_generation: 1, slot_id: 'gemini-2' },
+      { heartbeatSeq: 203 },
+    );
+    assert.equal(rInsuff.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(rInsuff.clearReason, null);
+    assert.equal(rInsuff.reason, 'insufficient_completion_evidence');
+    assert.equal('clear_reason' in gw.approvalReports.at(-1).body, false);
+
+    // Case D：GatewayClient.reportApproval 对非法/带空白/非clear 传 clearReason 本地直拒且 0 发包
+    const reqCountBefore = gw.requests.length;
+    for (const badCall of [
+      { outcome: APPROVAL_OUTCOMES.CLEAR, approvalKind: null, clearReason: 'pending_activity' },
+      { outcome: APPROVAL_OUTCOMES.CLEAR, approvalKind: null, clearReason: ' generating ' },
+      { outcome: APPROVAL_OUTCOMES.CLEAR, approvalKind: null, clearReason: 'GENERATING' },
+      { outcome: APPROVAL_OUTCOMES.CLEAR, approvalKind: null, clearReason: '   ' },
+      { outcome: APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE, approvalKind: null, clearReason: APPROVAL_CLEAR_REASONS.GENERATING },
+    ]) {
+      await assert.rejects(
+        () => gateway.reportApproval({
+          sessionGen: engine.sessionGen,
+          taskId: 'task_v2210_e2e',
+          leaseGeneration: 1,
+          slotId: 'gemini-2',
+          ...badCall,
+          approvalRef: 'probe:204',
+        }),
+        /clear_reason/,
+      );
+    }
+    assert.equal(gw.requests.length, reqCountBefore, '非法 clear_reason 必须在出站前拦截且不得发包');
+
+    // Case E：直连 MockGatewayServer 校验服务端对非法 clear_reason 返回 HTTP 400
+    const rawBadResp = await fetch(`${gw.baseUrl}/runner/v1/approval_report`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Runner-Id': cfg.runnerId,
+        'Authorization': `Bearer ${cfg.runnerToken}`,
+        'X-Approval-Ref': 'probe:205',
+      },
+      body: JSON.stringify({
+        session_gen: engine.sessionGen,
+        task_id: 'task_v2210_e2e',
+        lease_generation: 1,
+        slot_id: 'gemini-2',
+        outcome: 'finished_without_complete',
+        approval_kind: null,
+        clear_reason: 'generating',
+      }),
+    });
+    assert.equal(rawBadResp.status, 400, 'MockGatewayServer 必须对非 clear 携带 generating 返回 HTTP 400');
+
+    // Case F：approval_report_not_applied 与 approval_report_failed 审计事件正确记录 clear_reason，且 snapshot.completionReadiness 兼容分支保留 reason/clearReason
+    gw.nextApprovalReportNotAppliedOnce = true;
+    nextIdleDecision = decGen;
+    const rNotApplied = await engine.handleApprovalProbe(
+      { task_id: 'task_v2210_e2e', lease_generation: 1, slot_id: 'gemini-2' },
+      { heartbeatSeq: 206 },
+    );
+    assert.equal(rNotApplied.applied, false);
+
+    gw.failNextRequestCount = 1;
+    const rFailed = await engine.handleApprovalProbe(
+      { task_id: 'task_v2210_e2e', lease_generation: 1, slot_id: 'gemini-2' },
+      { heartbeatSeq: 207 },
+    );
+    assert.equal(rFailed.reported, false);
+
+    // 兼容分支：无 inspectCompletionReadiness 方法时走 snapshot.completionReadiness，且异常 clearReason 被安全收敛不破坏 clear 上报
+    const fallbackDriver = new GeminiDriver({
+      config: cfg,
+      chromePool,
+      eventLogger,
+      pageAdapter: {
+        async openPage() {
+          return { page: { url: () => 'https://gemini.google.com/app/thread_v2210', isClosed: () => false }, browser: null };
+        },
+        async inspectPage() {
+          return {
+            url: 'https://gemini.google.com/app/thread_v2210',
+            title: 'Gemini',
+            bodyText: 'ok',
+            completionReadiness: baseSnap({ isGenerating: true }),
+          };
+        },
+        async inspectApprovalCards() {
+          return [];
+        },
+        async closePage() {},
+      },
+    });
+    const fbRes = await fallbackDriver.probeTaskApproval({
+      slotId: 'gemini-2',
+      taskId: 'task_v2210_e2e',
+      chatUrl: 'https://gemini.google.com/app/thread_v2210',
+    });
+    assert.equal(fbRes.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(fbRes.reason, 'page_generating_stop_button');
+    assert.equal(fbRes.clearReason, APPROVAL_CLEAR_REASONS.GENERATING);
+
+    const safeBadReport = await engine.reportApprovalSafe({
+      taskId: 'task_v2210_e2e',
+      leaseGeneration: 1,
+      slotId: 'gemini-2',
+      outcome: APPROVAL_OUTCOMES.CLEAR,
+      approvalKind: null,
+      clearReason: 'unexpected_custom_reason',
+      approvalRef: 'probe:208',
+    });
+    assert.equal(safeBadReport.reported, true, 'reportApprovalSafe 应将异常 clearReason 收敛为 null 而非丢弃整条合法 clear 上报');
+    assert.equal('clear_reason' in gw.approvalReports.at(-1).body, false);
+
+    const events = fs.readFileSync(cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const probeEvts = events.filter((e) => e.event_type === 'approval_probe_completed' && e.details?.task_id === 'task_v2210_e2e');
+    assert.equal(probeEvts.length, 5);
+    assert.equal(probeEvts[0].details.reason, 'page_generating_stop_button');
+    assert.equal(probeEvts[0].details.clear_reason, 'generating');
+    assert.equal(probeEvts[1].details.reason, 'page_pending_activity_indicator');
+    assert.equal(probeEvts[1].details.clear_reason, null);
+    assert.equal(probeEvts[2].details.reason, 'insufficient_completion_evidence');
+    assert.equal(probeEvts[2].details.clear_reason, null);
+    const notAppliedEvt = events.find((e) => e.event_type === 'approval_report_not_applied' && e.details?.approval_ref === 'probe:206');
+    assert.equal(notAppliedEvt?.details?.clear_reason, 'generating');
+    const failedEvt = events.find((e) => e.event_type === 'approval_report_failed' && e.details?.approval_ref === 'probe:207');
+    assert.equal(failedEvt?.details?.clear_reason, 'generating');
+    assert.equal(gw.privacyViolations.length, 0);
+    gateway.destroy();
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.10 真函数体隔离 vm 回归：immersive-entry-chip 末轮限定、ProseMirror/Monaco 隔离与最多补 1 拍第 3 拍防懒水合', async () => {
+  const createEl = (tag, attrs = {}, text = '', children = [], opts = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const clsSet = new Set(String(attrs.class || '').split(/\s+/).filter(Boolean));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [],
+      firstChild: null,
+      nextSibling: null,
+      nextElementSibling: null,
+      _style: { display: 'block', visibility: 'visible', opacity: '1', ...(opts.style || {}) },
+      _rect: opts.rect || { width: 120, height: 28 },
+      _clsSet: clsSet,
+      classList: { contains: (c) => clsSet.has(c) },
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+      getBoundingClientRect: () => el._rect,
+      matches(sel) {
+        const matchSimple = (node, simple) => {
+          let rest = String(simple || '').trim();
+          if (!rest || rest === '*') return true;
+          const notArgs = [];
+          rest = rest.replace(/:not\(([^()]+)\)/g, (_, inner) => {
+            notArgs.push(inner.trim());
+            return '';
+          });
+          const splitByTopSpace = (str) => {
+            const parts = [];
+            let buf = '';
+            let bracketDepth = 0;
+            let quote = null;
+            for (let idx = 0; idx < str.length; idx += 1) {
+              const ch = str[idx];
+              if (quote) {
+                buf += ch;
+                if (ch === quote) quote = null;
+                continue;
+              }
+              if (ch === '"' || ch === "'") {
+                quote = ch;
+                buf += ch;
+                continue;
+              }
+              if (ch === '[') bracketDepth += 1;
+              else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1;
+              if (bracketDepth === 0 && /\s/.test(ch)) {
+                if (buf) {
+                  parts.push(buf);
+                  buf = '';
+                }
+              } else {
+                buf += ch;
+              }
+            }
+            if (buf) parts.push(buf);
+            return parts;
+          };
+          const descParts = splitByTopSpace(rest.trim());
+          if (descParts.length > 1) {
+            const tail = descParts[descParts.length - 1];
+            const anc = descParts.slice(0, -1).join(' ');
+            if (!matchSimple(node, tail)) return false;
+            let p = node.parentElement;
+            let foundAnc = false;
+            while (p) {
+              if (matchSimple(p, anc)) { foundAnc = true; break; }
+              p = p.parentElement;
+            }
+            if (!foundAnc) return false;
+          } else if (descParts.length === 1) {
+            let core = descParts[0];
+            const tagM = core.match(/^([a-z0-9-]+)/i);
+            if (tagM) {
+              if (node.tagName.toLowerCase() !== tagM[1].toLowerCase()) return false;
+              core = core.slice(tagM[0].length);
+            }
+            const clsRe = /\.([a-z0-9_-]+)/gi;
+            let cm;
+            while ((cm = clsRe.exec(core)) !== null) {
+              if (!node._clsSet.has(cm[1])) return false;
+            }
+            const attrRe = /\[([a-z0-9_-]+)(?:(\*?=)"([^"]*)"(?:\s+i)?)?\]/gi;
+            let am;
+            while ((am = attrRe.exec(core)) !== null) {
+              const [, k, op, val] = am;
+              const got = node.getAttribute(k);
+              if (got === null) return false;
+              const ci = /\s+i\]$/i.test(am[0]);
+              const gCmp = ci ? got.toLowerCase() : got;
+              const vCmp = ci ? val.toLowerCase() : val;
+              if (op === '=' && gCmp !== vCmp) return false;
+              if (op === '*=' && !gCmp.includes(vCmp)) return false;
+            }
+          }
+          for (const na of notArgs) {
+            if (na.endsWith(' *')) {
+              const ancSel = na.slice(0, -2).trim();
+              let p = node.parentElement;
+              while (p) {
+                if (matchSimple(p, ancSel)) return false;
+                p = p.parentElement;
+              }
+            } else if (matchSimple(node, na)) {
+              return false;
+            }
+          }
+          return true;
+        };
+        return String(sel)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .some((part) => {
+            if (part.startsWith(':scope > ')) return false;
+            return matchSimple(el, part);
+          });
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      _relink() {
+        const allNodes = el._nodes || el.children;
+        el.firstChild = allNodes[0] || null;
+        for (let i = 0; i < allNodes.length; i += 1) {
+          allNodes[i].nextSibling = allNodes[i + 1] || null;
+        }
+        const elemOnly = allNodes.filter((n) => n.nodeType === 1);
+        el.children = elemOnly;
+        for (let i = 0; i < elemOnly.length; i += 1) {
+          elemOnly[i].nextElementSibling = elemOnly[i + 1] || null;
+        }
+      },
+      querySelectorAll(sel) {
+        const parts = String(sel).split(',').map((s) => s.trim()).filter(Boolean);
+        const out = [];
+        const matchPart = (cand, part) => {
+          if (part.startsWith(':scope > ')) {
+            const chain = part.slice(':scope > '.length).split('>').map((s) => s.trim());
+            if (chain.length === 1) return cand.parentElement === el && cand.matches(chain[0]);
+            if (chain.length === 2) {
+              return cand.parentElement && cand.parentElement.parentElement === el && cand.parentElement.matches(chain[0]) && cand.matches(chain[1]);
+            }
+            return false;
+          }
+          return cand.matches(part);
+        };
+        const walk = (node) => {
+          for (const ch of node.children) {
+            if (parts.some((p) => matchPart(ch, p))) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] || null;
+      },
+      get textContent() {
+        if (el._nodes && el._nodes.length > 0) {
+          return el._nodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join('');
+        }
+        return el._rawText || '';
+      },
+      get innerText() {
+        const isNodeHidden = (n) => {
+          if (!n || n.nodeType !== 1) return false;
+          if (n.hasAttribute('hidden') || n.getAttribute('aria-hidden') === 'true') return true;
+          const st = n._style || {};
+          return st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity ?? 1) === 0;
+        };
+        const collectVis = (n) => {
+          if (!n) return '';
+          if (n.nodeType === 3) return n.nodeValue || '';
+          if (n.nodeType !== 1 || isNodeHidden(n)) return '';
+          if (n._nodes && n._nodes.length > 0) return n._nodes.map(collectVis).join('');
+          return n._rawText || '';
+        };
+        return collectVis(el);
+      },
+    };
+    const nodes = [];
+    if (text) nodes.push({ nodeType: 3, nodeValue: text, parentElement: el, nextSibling: null });
+    for (const ch of children) {
+      if (typeof ch === 'string') {
+        nodes.push({ nodeType: 3, nodeValue: ch, parentElement: el, nextSibling: null });
+      } else if (ch) {
+        ch.parentElement = el;
+        nodes.push(ch);
+      }
+    }
+    el._nodes = nodes;
+    el._relink();
+    return el;
+  };
+
+  const makeDynamicPage = (bodyProvider) => {
+    let waitCount = 0;
+    const evalErrors = [];
+    let callIdx = 0;
+    const page = {
+      _evalErrors: evalErrors,
+      _getWaitCount: () => waitCount,
+      async waitForTimeout() {
+        waitCount += 1;
+      },
+      async evaluate(fn, arg) {
+        const rootBody = typeof bodyProvider === 'function' ? bodyProvider(callIdx) : bodyProvider;
+        callIdx += 1;
+        const doc = {
+          title: 'Gemini',
+          body: rootBody,
+          querySelectorAll: (sel) => rootBody.querySelectorAll(sel),
+          querySelector: (sel) => rootBody.querySelector(sel),
+        };
+        const win = {
+          getComputedStyle: (node) => node._style || { display: 'block', visibility: 'visible', opacity: '1' },
+        };
+        try {
+          return vm.runInNewContext(`(${fn.toString()})(__arg)`, {
+            window: win,
+            document: doc,
+            __arg: arg,
+            RegExp,
+            Set,
+            Array,
+            String,
+            Number,
+            Boolean,
+            Object,
+          });
+        } catch (err) {
+          evalErrors.push(err);
+          throw err;
+        }
+      },
+    };
+    return page;
+  };
+
+  const adapter = new PlaywrightPageAdapter();
+  let genProvider = () => false;
+  adapter._probeGeneratingOnce = async () => ({ isGenerating: Boolean(genProvider()) });
+  adapter.inspectApprovalCards = async () => [];
+
+  // 场景 1：真实还原 task_80aafd6e（内嵌 immersive-entry-chip 的 ProseMirror 在 1st->2nd 懒水合完毕、2nd->3rd 静止）
+  // 且验证 walkVisible 彻底隔离 ProseMirror/Monaco 正文不污染 lastResponseText
+  {
+    genProvider = () => false;
+    const buildBody = (pmText) => {
+      const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+      const uq = createEl('section', { 'data-test-id': 'user-query' }, '开始计算');
+      const pmDiv = createEl('div', { class: 'ProseMirror' }, pmText);
+      const chip = createEl('immersive-entry-chip', {}, '', [pmDiv]);
+      const monaco = createEl('div', { class: 'monaco-editor' }, 'def verify_all(): return 63875');
+      const prose = createEl('p', {}, '已完成全部研究报告与验证脚本，请直接交卷。');
+      const toolbar = createEl('div', { role: 'toolbar' }, '', [createEl('button', { 'aria-label': '复制' }, 'content_copy')]);
+      const resp = createEl('section', { 'data-test-id': 'model-response' }, '', [chip, monaco, prose, toolbar]);
+      return createEl('body', {}, '', [uq, resp, composer]);
+    };
+    const lazyTexts = ['报告标题占位', '报告标题占位 ' + '正式研究章节正文'.repeat(150), '报告标题占位 ' + '正式研究章节正文'.repeat(150)];
+    const page = makeDynamicPage((i) => buildBody(lazyTexts[Math.min(i, lazyTexts.length - 1)]));
+
+    const snap0 = await adapter._probeCompletionSnapshotOnce(makeDynamicPage(() => buildBody(lazyTexts[1])));
+    assert.equal(snap0.hasCanvas, true, '末轮可见非空 immersive-entry-chip 必须计入 hasCanvas=true');
+    assert.ok(snap0.canvasTextLen > 1000);
+    assert.ok(!snap0.lastResponseText.includes('正式研究章节正文'), 'walkVisible 必须隔离 immersive-entry-chip / ProseMirror 正文');
+    assert.ok(!snap0.lastResponseText.includes('verify_all'), 'walkVisible 必须隔离 monaco-editor 正文');
+    assert.ok(snap0.lastResponseText.includes('已完成全部研究报告与验证脚本'));
+
+    const dec = await adapter.inspectCompletionReadiness(page, { idleVerifyWaitMs: 200 });
+    assert.equal(page._evalErrors.length, 0);
+    assert.equal(page._getWaitCount(), 2, '1st->2nd 懒水合跳变后必须补采最多 1 次第 3 拍');
+    assert.equal(dec.outcome, APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE);
+    assert.equal(dec.reason, 'page_idle_canvas_without_complete');
+  }
+
+  // 场景 2（反例）：真流式持续增长（无 Stop 按钮，1st < 2nd < 3rd）-> 严守最多补 1 拍且仍退回 clear 零误报
+  {
+    genProvider = () => false;
+    const streamLens = [100, 300, 600, 900];
+    const page = makeDynamicPage((i) => {
+      const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+      const uq = createEl('section', { 'data-test-id': 'user-query' }, '继续生成');
+      const prose = createEl('p', {}, '正'.repeat(streamLens[Math.min(i, streamLens.length - 1)]));
+      const toolbar = createEl('div', { role: 'toolbar' }, '', [createEl('button', { 'aria-label': '复制' }, 'content_copy')]);
+      const resp = createEl('section', { 'data-test-id': 'model-response' }, '', [prose, toolbar]);
+      return createEl('body', {}, '', [uq, resp, composer]);
+    });
+    const dec = await adapter.inspectCompletionReadiness(page, { idleVerifyWaitMs: 200 });
+    assert.equal(page._evalErrors.length, 0);
+    assert.equal(page._getWaitCount(), 2, '真流式增长最多只能补 1 拍第 3 拍，绝不循环');
+    assert.equal(dec.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(dec.reason, 'response_or_canvas_not_stable');
+    assert.equal(dec.clearReason, null);
+  }
+
+  // 场景 3（必红反例）：多轮续聊防击穿 task_e566d946 假空闲铁律护栏（Turn 1 有旧 immersive-entry-chip，Turn 2 后台跑工具呈假空闲）
+  {
+    genProvider = () => false;
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const uq1 = createEl('section', { 'data-test-id': 'user-query' }, '第 1 轮任务');
+    const resp1 = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('immersive-entry-chip', {}, '第一轮已交付的历史 Canvas 文档全文内容'.repeat(20)),
+    ]);
+    const uq2 = createEl('section', { 'data-test-id': 'user-query' }, '第 2 轮续聊');
+    const resp2 = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('div', { 'data-test-id': 'tool-call-card' }, 'build Superswarm Mcp'),
+    ]);
+    const page = makeDynamicPage(() => createEl('body', {}, '', [uq1, resp1, uq2, resp2, composer]));
+    const snap = await adapter._probeCompletionSnapshotOnce(page);
+    assert.equal(snap.hasCanvas, false, '第 1 轮历史 immersive-entry-chip 绝不可跨轮污染第 2 轮 hasCanvas');
+    assert.equal(snap.canvasTextLen, 0);
+    const dec = await adapter.inspectCompletionReadiness(page, { idleVerifyWaitMs: 200 });
+    assert.equal(dec.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(dec.reason, 'insufficient_completion_evidence');
+    assert.equal(dec.clearReason, null);
+  }
+
+  // 场景 4（反例）：第 2 拍突然亮起可见 Stop 按钮 -> 绝不补第 3 拍，立即报 page_generating_stop_button + clearReason="generating"
+  {
+    let step = 0;
+    genProvider = () => {
+      const cur = step;
+      step += 1;
+      return cur >= 1;
+    };
+    const page = makeDynamicPage((i) => {
+      const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+      const uq = createEl('section', { 'data-test-id': 'user-query' }, '算题');
+      const prose = createEl('p', {}, '甲'.repeat(i === 0 ? 120 : 240));
+      const toolbar = createEl('div', { role: 'toolbar' }, '', [createEl('button', { 'aria-label': '复制' }, 'content_copy')]);
+      const resp = createEl('section', { 'data-test-id': 'model-response' }, '', [prose, toolbar]);
+      return createEl('body', {}, '', [uq, resp, composer]);
+    });
+    const dec = await adapter.inspectCompletionReadiness(page, { idleVerifyWaitMs: 200 });
+    assert.equal(page._getWaitCount(), 1, '第 2 拍已进入生成态必须立即返回，绝不白等第 3 拍');
+    assert.equal(dec.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(dec.reason, 'page_generating_stop_button');
+    assert.equal(dec.clearReason, APPROVAL_CLEAR_REASONS.GENERATING);
+  }
+
+  // 场景 5（边界）：末轮仅有空壳 0 字 immersive-entry-chip 不误算 hasCanvas；带非空纯 Canvas（0 字正文）稳定后正常报 finished_without_complete
+  {
+    genProvider = () => false;
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const uq = createEl('section', { 'data-test-id': 'user-query' }, '写文档');
+    const emptyChipResp = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('immersive-entry-chip', {}, '   '),
+    ]);
+    const emptySnap = await adapter._probeCompletionSnapshotOnce(
+      makeDynamicPage(() => createEl('body', {}, '', [uq, emptyChipResp, composer])),
+    );
+    assert.equal(emptySnap.hasCanvas, false, '0 字空壳 immersive-entry-chip 绝不可误判 hasCanvas=true');
+
+    const nonEmptyChipResp = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('immersive-entry-chip', {}, 'R26 完整研究报告 Canvas 内容'),
+    ]);
+    const pureCanvasPage = makeDynamicPage(() => createEl('body', {}, '', [uq, nonEmptyChipResp, composer]));
+    const pureCanvasDec = await adapter.inspectCompletionReadiness(pureCanvasPage, { idleVerifyWaitMs: 200 });
+    assert.equal(pureCanvasDec.outcome, APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE);
+    assert.equal(pureCanvasDec.reason, 'page_idle_canvas_without_complete');
+  }
+
+  // 场景 6（双审 P0-1 必红回归）：Turn 1 含 canvas-card / 未关右侧 immersive-panel -> Turn 2 假空闲绝不误催；0 字空壳 immersive-panel 不误置 hasCanvas
+  {
+    genProvider = () => false;
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const uq1 = createEl('section', { 'data-test-id': 'user-query' }, '第 1 轮');
+    const resp1Card = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('div', { 'data-test-id': 'canvas-card' }, '历史轮 Canvas 报告内容'.repeat(20)),
+    ]);
+    const uq2 = createEl('section', { 'data-test-id': 'user-query' }, '第 2 轮');
+    const resp2FakeIdle = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('div', { 'data-test-id': 'tool-call-card' }, 'build Superswarm Mcp workspace_write_chunk executing long step '.repeat(3)),
+    ]);
+    const page1A1 = makeDynamicPage(() => createEl('body', {}, '', [uq1, resp1Card, uq2, resp2FakeIdle, composer]));
+    const snap1A1 = await adapter._probeCompletionSnapshotOnce(page1A1);
+    assert.equal(snap1A1.hasCanvas, false, 'Turn 1 历史 canvas-card 绝不可跨轮污染 Turn 2 hasCanvas');
+    assert.equal(snap1A1.lastResponseTextLen, 0, 'walkVisible 必须跳过 toolCardSelector 防止超 80 字工具卡文字击穿假空闲护栏');
+    const dec1A1 = await adapter.inspectCompletionReadiness(page1A1, { idleVerifyWaitMs: 200 });
+    assert.equal(dec1A1.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(dec1A1.reason, 'insufficient_completion_evidence');
+
+    // 未关闭的顶层右侧 immersive-panel 在多轮续聊且末轮无 Canvas 时绝不误催 Turn 2
+    const staleSidePanel = createEl('immersive-panel', {}, '第一轮右侧打开未关闭的文档面板内容'.repeat(20));
+    const page1A2 = makeDynamicPage(() => createEl('body', {}, '', [uq1, createEl('section', { 'data-test-id': 'model-response' }, '第一轮完成'), uq2, resp2FakeIdle, staleSidePanel, composer]));
+    const snap1A2 = await adapter._probeCompletionSnapshotOnce(page1A2);
+    assert.equal(snap1A2.hasCanvas, false, '多轮下历史残留顶层侧板不得污染无 Canvas 的末轮假空闲');
+
+    // 0 字空壳 immersive-panel / display:none 隐藏模板 / 纯图标 chip 绝不误置 hasCanvas=true
+    const ghostPanel = createEl('immersive-panel', {}, '   ');
+    const hiddenTplChip = createEl('immersive-entry-chip', {}, '', [
+      createEl('div', {}, 'hidden-template-placeholder', [], { style: { display: 'none' } }),
+      createEl('mat-icon', {}, 'open_in_new'),
+    ]);
+    const ghostResp = createEl('section', { 'data-test-id': 'model-response' }, '', [hiddenTplChip]);
+    const snapGhost = await adapter._probeCompletionSnapshotOnce(
+      makeDynamicPage(() => createEl('body', {}, '', [uq1, ghostResp, ghostPanel, composer])),
+    );
+    assert.equal(snapGhost.hasCanvas, false, '0 字空壳面板、display:none 隐藏模板与纯图标 chip 绝不可误置 hasCanvas=true');
+    assert.equal(snapGhost.canvasTextLen, 0);
+  }
+
+  // 场景 7（双审 P0-2 + P1-2 必红回归）：真实 DOM 下 tool-call-card + 26 字拒答守住状态机反转保险丝；独立 .ProseMirror/.monaco-editor 与 codeOrCanvasSelector 对齐
+  {
+    genProvider = () => false;
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const uq = createEl('section', { 'data-test-id': 'user-query' }, '继续');
+    const toolbar = createEl('div', { role: 'toolbar' }, '', [createEl('button', { 'aria-label': '复制' }, 'content_copy')]);
+    const respToolRefusal = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('div', { 'data-test-id': 'tool-call-card' }, 'Superswarm Mcp'),
+      createEl('p', {}, '抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。'),
+      toolbar,
+    ]);
+    const page3e = makeDynamicPage(() => createEl('body', {}, '', [uq, respToolRefusal, composer]));
+    const snap3e = await adapter._probeCompletionSnapshotOnce(page3e);
+    assert.equal(snap3e.lastResponseHasToolCard, true);
+    assert.equal(snap3e.lastResponseText, '抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。', 'walkVisible 跳过 tool-call-card 后净正文必精确保留短句');
+    const dec3e = await adapter.inspectCompletionReadiness(page3e, { idleVerifyWaitMs: 200 });
+    assert.equal(dec3e.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(dec3e.reason, 'error_or_refusal_guarded_by_tool_or_code', 'DOM 实测必须命中保险丝绝不反转为 finished_without_complete');
+
+    // 独立 .ProseMirror（未包在 immersive-entry-chip）+ 26 字拒答：被 codeOrCanvasSelector 保护，绝不误判 policy_refusal 终结任务
+    const respStandalonePm = createEl('section', { 'data-test-id': 'model-response' }, '', [
+      createEl('div', { class: 'ProseMirror' }, '独立 ProseMirror 长报告内容'.repeat(30)),
+      createEl('p', {}, '抱歉，我似乎无法处理这个请求，因为它可能违反我的指南。'),
+      toolbar,
+    ]);
+    const snapPm = await adapter._probeCompletionSnapshotOnce(
+      makeDynamicPage(() => createEl('body', {}, '', [uq, respStandalonePm, composer])),
+    );
+    assert.equal(snapPm.lastResponseHasCodeOrCanvas, true);
+    assert.equal(snapPm.hasCanvas, true);
+    assert.ok(!snapPm.lastResponseText.includes('独立 ProseMirror'), '独立 .ProseMirror 正文必须被 walkVisible 跳过');
+    const decPm = await adapter.inspectCompletionReadiness(
+      makeDynamicPage(() => createEl('body', {}, '', [uq, respStandalonePm, composer])),
+      { idleVerifyWaitMs: 200 },
+    );
+    assert.equal(decPm.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(decPm.reason, 'error_or_refusal_guarded_by_tool_or_code');
+  }
+
+  // 场景 8（双审 P1-1 + P1-3 必红回归）：1st 空壳 0 字 chip -> 2nd 水合 -> 3rd 稳态命中 finished_without_complete；嵌套 Canvas 单趟去重不双计
+  {
+    genProvider = () => false;
+    const buildLazyChipBody = (chipTxt) => {
+      const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+      const uq = createEl('section', { 'data-test-id': 'user-query' }, '生成报告');
+      const chip = createEl('immersive-entry-chip', {}, chipTxt);
+      const resp = createEl('section', { 'data-test-id': 'model-response' }, '', [chip]);
+      return createEl('body', {}, '', [uq, resp, composer]);
+    };
+    const phases = ['', '正式报告全文'.repeat(100), '正式报告全文'.repeat(100)];
+    const pageLazy = makeDynamicPage((i) => buildLazyChipBody(phases[Math.min(i, phases.length - 1)]));
+    const decLazy = await adapter.inspectCompletionReadiness(pageLazy, { idleVerifyWaitMs: 200 });
+    assert.equal(pageLazy._getWaitCount(), 2, '1st 空壳 chip 不应被第 1 拍误快退，应走完 2nd 水合与 3rd 稳态确认');
+    assert.equal(decLazy.outcome, APPROVAL_OUTCOMES.FINISHED_WITHOUT_COMPLETE);
+    assert.equal(decLazy.reason, 'page_idle_canvas_without_complete');
+
+    // 嵌套去重：immersive-entry-chip 包裹 code-immersive-panel 且自身带 data-test-id="canvas-card" 仅计一次长度
+    const composer = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+    const uq = createEl('section', { 'data-test-id': 'user-query' }, '嵌套');
+    const nestedChip = createEl('immersive-entry-chip', { 'data-test-id': 'canvas-card' }, 'Title', [
+      createEl('code-immersive-panel', {}, 'A'.repeat(100)),
+    ]);
+    const snapDedup = await adapter._probeCompletionSnapshotOnce(
+      makeDynamicPage(() => createEl('body', {}, '', [uq, createEl('section', { 'data-test-id': 'model-response' }, '', [nestedChip]), composer])),
+    );
+    assert.equal(snapDedup.hasCanvas, true);
+    assert.equal(snapDedup.canvasTextLen, 106, '嵌套 Canvas 与同节点双命中必须单趟去重（Title + 空格 + 100A = 106），严禁双倍累加');
+
+    // 第 2 拍无底栏且无 Canvas 的纯短文波动不触发第 3 拍；报错横幅出现时不触发第 3 拍
+    const pageNoToolbar = makeDynamicPage((i) => {
+      const comp = createEl('div', { 'data-test-id': 'prompt-input', contenteditable: 'true' });
+      const u = createEl('section', { 'data-test-id': 'user-query' }, '问');
+      const r = createEl('section', { 'data-test-id': 'model-response' }, '', [
+        createEl('p', {}, '甲'.repeat(i === 0 ? 100 : 120)),
+      ]);
+      return createEl('body', {}, '', [u, r, comp]);
+    });
+    const decNoTb = await adapter.inspectCompletionReadiness(pageNoToolbar, { idleVerifyWaitMs: 200 });
+    assert.equal(pageNoToolbar._getWaitCount(), 1, '无底栏且无 Canvas 波动时绝不补第 3 拍');
+    assert.equal(decNoTb.outcome, APPROVAL_OUTCOMES.CLEAR);
+
+    // 验证 createEl.matches 不再撕裂带空格 i 标志的 :not([aria-label*="canvas" i])
+    const canvasBox = createEl('div', { contenteditable: 'true', 'aria-label': 'Canvas 编辑器' });
+    assert.equal(canvasBox.matches('div[contenteditable="true"]:not([aria-label*="canvas" i])'), false, '模拟器 matches 必须正确识别带空格 i 标志的 :not 属性排除');
+  }
+});
+
+test('V2.2.10 测速网页归属、回缩重建、三态判停、短错细分与 Island 锚点必红回归', async () => {
+  // 1. Island 2026 实际通信端点放行与噪声拦截矩阵
+  for (const allowedUrl of [
+    'https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=abc',
+    'https://gemini.google.com/u/0/_/BardChatUi/data/batchexecute',
+    'https://clients6.google.com/v1/GEMINI_WEB_GRAPHQL/executeQuery',
+    'https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?VER=8',
+  ]) {
+    assert.equal(isFallbackStreamCandidateUrl(allowedUrl), true, `Island 有效通信端点不得被拉黑: ${allowedUrl}`);
+  }
+  for (const noiseUrl of [
+    'https://gemini.google.com/generate_204',
+    'https://gemini.google.com/manifest.json',
+    'https://gemini.google.com/_/bscframe',
+    'https://signaler-pa.clients6.google.com/punctual/v1/chooseServer',
+    'https://ogads-pa.clients6.google.com/v1/ads',
+    'https://waa-pa.clients6.google.com/$rpc/google.internal.waa.v1.Waa/Create',
+  ]) {
+    assert.equal(isFallbackStreamCandidateUrl(noiseUrl), false, `非响应噪声端点必须过滤: ${noiseUrl}`);
+  }
+
+  // 2. 短句错误/拒答精准分类矩阵（裸「目前无法回答」归平台瞬错，中文政策拒答归 policy_refusal）
+  const hitBareUnavailable = classifySpeedAnswerErrorOrRateLimit('Gemini 目前无法回答。', { runNonce: 'aabbccddeeff' });
+  assert.deepEqual(hitBareUnavailable, {
+    outcome: SAMPLE_OUTCOMES.FAILED,
+    reason: SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR,
+    category: 'answer_platform_error',
+  });
+  const hitShortUnavailable = classifySpeedAnswerErrorOrRateLimit('目前无法回答', { runNonce: 'aabbccddeeff' });
+  assert.equal(hitShortUnavailable?.category, 'answer_platform_error');
+
+  const hitCnRefusal = classifySpeedAnswerErrorOrRateLimit('抱歉，我无法处理这个请求，因为它违反了我的安全指南。', { runNonce: 'aabbccddeeff' });
+  assert.deepEqual(hitCnRefusal, {
+    outcome: SAMPLE_OUTCOMES.FAILED,
+    reason: SAMPLE_SKIP_OR_ERROR_REASONS.UNKNOWN,
+    category: 'answer_policy_refusal',
+  });
+  const hitEnRefusal = classifySpeedAnswerErrorOrRateLimit("I’m sorry, I can’t assist with that request as it violates my safety guidelines.", { runNonce: 'aabbccddeeff' });
+  assert.equal(hitEnRefusal?.category, 'answer_policy_refusal');
+
+  // 含本次 runNonce 的正常技术短句不被误拦；无策略锚词的普通未分类短答不被强标拒答
+  assert.equal(classifySpeedAnswerErrorOrRateLimit('RUN_NONCE=aabbccddeeff 讨论无法回答异常的降级设计', { runNonce: 'aabbccddeeff' }), null);
+  assert.equal(classifySpeedAnswerErrorOrRateLimit('今天天气不错，适合去公园散步。', { runNonce: 'aabbccddeeff' }), null);
+
+  // 3. 真实 installInPageStreamProbeScript：旧 message-content 不遮挡新式节点 + 历史轮次基线隔离 + 嵌套去重 + 正文回缩/置换重建轨迹 + 思考头瞬态泄漏清污
+  const makeDomNode = (tag, attrs = {}, text = '', children = [], opts = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const clsSet = new Set(String(attrs.class || '').split(/\s+/).filter(Boolean));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [],
+      childNodes: [],
+      firstChild: null,
+      nextSibling: null,
+      _style: { display: 'block', visibility: 'visible', opacity: '1', ...(opts.style || {}) },
+      _rect: opts.rect || { width: 200, height: 32 },
+      classList: { contains: (c) => clsSet.has(c) },
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+      getBoundingClientRect: () => el._rect,
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      compareDocumentPosition(other) {
+        // 简单按前序遍历文档序比较（返回 4 表示 other 在后，2 表示 other 在前）
+        const root = (() => {
+          let r = el;
+          while (r.parentElement) r = r.parentElement;
+          return r;
+        })();
+        const order = [];
+        const walk = (n) => {
+          order.push(n);
+          for (const c of n.children || []) walk(c);
+        };
+        walk(root);
+        const i1 = order.indexOf(el);
+        const i2 = order.indexOf(other);
+        if (i1 === i2) return 0;
+        return i1 < i2 ? 4 : 2;
+      },
+      matches(sel) {
+        return String(sel).split(',').map((s) => s.trim()).some((part) => {
+          if (!part) return false;
+          if (part === '[data-test-id="model-response"]') return attrMap.get('data-test-id') === 'model-response';
+          if (part === 'model-response') return el.tagName === 'MODEL-RESPONSE';
+          if (part === '[data-test-id="confirmation-action-card"]') return attrMap.get('data-test-id') === 'confirmation-action-card';
+          if (part === 'remy-confirmation-card-v2') return el.tagName === 'REMY-CONFIRMATION-CARD-V2';
+          if (part === '[role="progressbar"]') return attrMap.get('role') === 'progressbar';
+          if (part === 'mat-progress-spinner' || part === 'mat-spinner') return el.tagName === part.toUpperCase();
+          if (part === 'button[aria-expanded]') return el.tagName === 'BUTTON' && attrMap.has('aria-expanded');
+          if (part === '[aria-label="Copy" i]') return String(attrMap.get('aria-label') || '').toLowerCase() === 'copy';
+          if (part === '[role="toolbar"]') return attrMap.get('role') === 'toolbar';
+          if (part === 'message-actions') return el.tagName === 'MESSAGE-ACTIONS';
+          if (part === 'message-content') return el.tagName === 'MESSAGE-CONTENT';
+          if (part === 'model-thoughts') return el.tagName === 'MODEL-THOUGHTS';
+          if (part === '[data-test-id*="thought"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('thought');
+          return el.tagName === part.toUpperCase();
+        });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches && cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const parts = String(sel).split(',').map((s) => s.trim()).filter(Boolean);
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            for (const p of parts) {
+              if (p.startsWith(':scope > ')) {
+                const rest = p.slice(':scope > '.length).trim();
+                if (c.parentElement === el && c.matches(rest)) { res.push(c); break; }
+              } else if (c.matches(p)) {
+                res.push(c);
+                break;
+              }
+            }
+            walk(c);
+          }
+        };
+        walk(el);
+        return res;
+      },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] || null;
+      },
+      cloneNode() {
+        const cloned = makeDomNode(tag, Object.fromEntries(attrMap.entries()), '', [], { style: el._style, rect: el._rect });
+        for (const ch of el.childNodes) {
+          if (ch.nodeType === 3) cloned._appendText(ch.nodeValue);
+          else cloned._appendEl(ch.cloneNode(true));
+        }
+        return cloned;
+      },
+      remove() {
+        if (!el.parentElement) return;
+        const p = el.parentElement;
+        p.children = p.children.filter((x) => x !== el);
+        p.childNodes = p.childNodes.filter((x) => x !== el);
+        p._relink();
+        el.parentElement = null;
+      },
+      _relink() {
+        el.firstChild = el.childNodes[0] || null;
+        for (let i = 0; i < el.childNodes.length; i += 1) {
+          el.childNodes[i].nextSibling = el.childNodes[i + 1] || null;
+        }
+      },
+      _appendText(t) {
+        const tn = { nodeType: 3, nodeValue: String(t), parentElement: el, nextSibling: null };
+        el.childNodes.push(tn);
+        el._relink();
+        return tn;
+      },
+      _appendEl(child) {
+        child.parentElement = el;
+        el.children.push(child);
+        el.childNodes.push(child);
+        el._relink();
+        return child;
+      },
+      _setText(t) {
+        el.children = [];
+        el.childNodes = [];
+        el._appendText(t);
+      },
+      get textContent() {
+        return el.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+      },
+    };
+    if (text) el._appendText(text);
+    for (const c of children) el._appendEl(c);
+    return el;
+  };
+
+  const savedW = globalThis.window;
+  const savedD = globalThis.document;
+  const savedM = globalThis.MutationObserver;
+  try {
+    globalThis.window = {
+      getComputedStyle: (node) => node?._style || { display: 'block', visibility: 'visible', opacity: '1' },
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    globalThis.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+
+    // 3A. 历史旧轮 + 本轮嵌套 model-response + 同轮 message-content 与新式兄弟 div 共同合并
+    const oldTurn = makeDomNode('section', { 'data-test-id': 'model-response' }, '', [
+      makeDomNode('p', {}, '旧历史轮次残留文本绝不能混入本轮'),
+    ]);
+    const dynamicP = makeDomNode('p', {}, 'RUN_NONCE=deadbeef1234\n第一段旧式正文内容足够长用于校验合并。');
+    const legacyPart = makeDomNode('message-content', {}, '', [dynamicP]);
+    const modernSibling = makeDomNode('div', {}, '', [
+      makeDomNode('p', {}, '第二段新式兄弟节点内容必须一同合并而非被遮挡。'),
+    ]);
+    const nestedInner = makeDomNode('model-response', {}, '', [legacyPart, modernSibling]);
+    const currentTurnOuter = makeDomNode('section', { 'data-test-id': 'model-response' }, '', [nestedInner]);
+    const bodyRoot = makeDomNode('body', {}, '', [oldTurn, currentTurnOuter]);
+    globalThis.document = {
+      body: bodyRoot,
+      querySelectorAll: (sel) => bodyRoot.querySelectorAll(sel),
+    };
+
+    installInPageStreamProbeScript({
+      baselineResponseCount: 1,
+      throttleMs: 10,
+      runNonce: 'deadbeef1234',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const stMerge = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    assert.equal(stMerge.hasResp, true);
+    assert.equal(stMerge.hasRunNonce, true);
+    assert.equal(stMerge.textRegressed, false);
+
+    // 验证正文回缩：原长合并正文骤缩为 12 字 -> 必须置 textRegressed=true 且 lastAnswerLen 降至 12（绝不保旧峰值）
+    const lenBeforeRetract = stMerge.lastAnswerLen;
+    assert.ok(lenBeforeRetract >= 38, `合并正文长度应含旧式+新式两段，实得 ${lenBeforeRetract}`);
+    modernSibling._setText('');
+    dynamicP._setText('RUN_NONCE=deadbeef1234\n回缩后仅剩十二字正文内容');
+    const stRetract = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(stRetract.textRegressed, true, '正文回缩 >=4 字必须标记 textRegressed=true');
+    assert.ok(stRetract.retractCount >= 1);
+    assert.ok(!stRetract.finalAnswerText.includes('旧历史轮次'), '历史旧轮必须按 baselineResponseCount 严密隔离');
+    assert.ok(!stRetract.finalAnswerText.includes('RUN_NONCE='), '首行 RUN_NONCE 必须剥离不计入正文');
+    assert.equal(Array.from(stRetract.finalAnswerText).length, 12, '回缩后 finalAnswerText 与 samples 峰值必须重建而非保留旧峰值');
+    assert.equal(stRetract.samples.length, 1);
+    assert.equal(stRetract.samples[0].answer_chars, 12);
+
+    // 3B. 等长前缀置换（>=24 字且前 20 字替换）必须标记 textRegressed=true 并重建轨迹
+    const replaceP = makeDomNode('p', {}, '甲'.repeat(30));
+    const replaceTurn = makeDomNode('section', { 'data-test-id': 'model-response' }, '', [replaceP]);
+    const bodyReplace = makeDomNode('body', {}, '', [replaceTurn]);
+    globalThis.document = {
+      body: bodyReplace,
+      querySelectorAll: (sel) => bodyReplace.querySelectorAll(sel),
+    };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 10,
+      runNonce: '112233445566',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const stRep1 = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    assert.equal(stRep1.lastAnswerLen, 30);
+    replaceP._setText('乙'.repeat(32));
+    const stRep2 = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(stRep2.textRegressed, true, '前 20 字完全置换必须标 textRegressed=true');
+    assert.equal(stRep2.samples.length, 1);
+    assert.equal(stRep2.samples[0].answer_chars, 32);
+
+    // 3C. 思考期瞬态短头（<120 字、无 toolbar、无 nonce、hasThink=true）清零为 0 后不误标 textRegressed=true
+    const thinkContainer = makeDomNode('model-thoughts', {}, '正在深度推理');
+    const transientHead = makeDomNode('p', {}, '分析问题边界中');
+    const thinkTurn = makeDomNode('section', { 'data-test-id': 'model-response' }, '', [thinkContainer, transientHead]);
+    const bodyThink = makeDomNode('body', {}, '', [thinkTurn]);
+    globalThis.document = {
+      body: bodyThink,
+      querySelectorAll: (sel) => bodyThink.querySelectorAll(sel),
+    };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 10,
+      runNonce: '998877665544',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const stT1 = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    assert.equal(stT1.lastAnswerLen, 7);
+    transientHead._setText('');
+    const stT2 = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    assert.equal(stT2.lastAnswerLen, 0);
+    assert.equal(stT2.textRegressed, false, '思考期短头归零清污不应误标 textRegressed=true');
+    globalThis.window.__superswarmSpeedProbe.destroy();
+  } finally {
+    try { globalThis.window?.__superswarmSpeedProbe?.destroy?.(); } catch {}
+    globalThis.window = savedW;
+    globalThis.document = savedD;
+    globalThis.MutationObserver = savedM;
+  }
+
+  // 4. GeminiSpeedSampler 端到端：零响应预算到期（timeout/timeout + sent_no_response_dom + no_response）、
+  //    探测超时 probe_timeout_unknown 绝不提前判停、裸「目前无法回答」/政策拒答/未分类短答/截断优先
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2210-spd-'));
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v2210-spd',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    chromePool.getExistingSlotCdp = async () => ({ slotId: 'gemini-1', cdpPort: 19230, wsEndpoint: 'ws://127.0.0.1:19230/x', reused: true });
+
+    const runMockSample = async ({
+      probeId,
+      diagnosticsV2 = true,
+      maxDurationSec = 15,
+      lightStatus,
+      finalStatus,
+      detectGeneratingState,
+      emitPrimaryNetEnd = false,
+      abortAfterMs = null,
+    }) => {
+      const ac = new AbortController();
+      let abortTimer = null;
+      if (abortAfterMs) {
+        abortTimer = setTimeout(() => ac.abort(), abortAfterMs);
+      }
+      const cdpHandlers = new Map();
+      const mockCdp = {
+        send: async (method) => {
+          if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: `tgt-${probeId}` } };
+          return {};
+        },
+        on: (ev, fn) => cdpHandlers.set(ev, fn),
+        removeAllListeners: () => cdpHandlers.clear(),
+        detach: async () => {},
+      };
+      const mockPage = {
+        isClosed: () => false,
+        context: () => ({ pages: () => [mockPage, {}], newCDPSession: async () => mockCdp }),
+        close: async () => {},
+        evaluate: async (fn) => {
+          const src = String(fn);
+          if (src.includes('model-response') && !src.includes('__superswarmSpeedProbe')) return 0;
+          if (src.includes('__superswarmSpeedProbe') && src.includes('getLightStatus')) {
+            return typeof lightStatus === 'function' ? lightStatus() : lightStatus;
+          }
+          if (src.includes('__superswarmSpeedProbe') && src.includes('finalize')) {
+            return typeof finalStatus === 'function' ? finalStatus() : finalStatus;
+          }
+          return { installed: true, anchorNow: 0 };
+        },
+      };
+      const fakeAdapter = {
+        openPage: async () => ({ page: mockPage, browser: { close: async () => {} } }),
+        inspectPage: async () => ({ url: 'https://gemini.google.com/app', title: 'Gemini', bodyText: '', errorBannerText: '', hasComposer: true }),
+        selectModeAndModel: async () => ({ observedMode: 'chat', observedModel: 'carbon', observedEffort: 'high' }),
+        fillPrompt: async () => {},
+        clickSend: async () => {
+          if (emitPrimaryNetEnd) {
+            setTimeout(() => {
+              cdpHandlers.get('Network.requestWillBeSent')?.({
+                requestId: 'req-1',
+                type: 'XHR',
+                timestamp: 100,
+                request: { method: 'POST', url: 'https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate' },
+              });
+              cdpHandlers.get('Network.loadingFinished')?.({ requestId: 'req-1', timestamp: 100.2 });
+            }, 50);
+          }
+          return { clickedAtNodeMs: performance.now() };
+        },
+        detectGeneratingState: detectGeneratingState || (async () => ({ isGenerating: false, indicator: null })),
+      };
+      const sampler = new GeminiSpeedSampler({
+        config: cfg,
+        chromePool,
+        driver: { _getAdapter: () => fakeAdapter },
+        eventLogger,
+      });
+      try {
+        return await sampler.runSpeedSample({
+          sessionGen: 7,
+          probeId,
+          slotId: 'gemini-1',
+          requestedModel: 'carbon',
+          requestedEffort: 'high',
+          mode: 'chat',
+          targetTokens: 1200,
+          maxDurationSec,
+          diagnosticsV2,
+          signal: ac.signal,
+        });
+      } finally {
+        if (abortTimer) clearTimeout(abortTimer);
+      }
+    };
+
+    // 4A. 裸「Gemini 目前无法回答。」-> failed + network_error + platform_transient_error（保留实核 observed_model）
+    const outPlatformErr = await runMockSample({
+      probeId: 'spd_v2210_platform_err',
+      lightStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 120, lastGrowthRel: 180, lastAnswerLen: 13,
+        sampleCount: 1, hasToolbar: true, hasRunNonce: false, textRegressed: false, truncated: false, rateLimited: false,
+      },
+      finalStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 120, lastGrowthRel: 180,
+        samples: [{ t_ms: 120, answer_chars: 13 }],
+        finalAnswerText: 'Gemini 目前无法回答。',
+        truncated: false, rateLimited: false, hasToolbar: true, hasRunNonce: false, textRegressed: false, domThrottled: false,
+      },
+    });
+    assert.equal(outPlatformErr.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(outPlatformErr.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR);
+    assert.equal(outPlatformErr.report.observed_model, 'carbon', 'diagnostics_v2=true 非 completed 应保留已实核 observed_model');
+    assert.equal(outPlatformErr.report.observed_effort, 'high');
+    assert.equal(outPlatformErr.report.short_answer_class, SPEED_SHORT_ANSWER_CLASSES.PLATFORM_TRANSIENT_ERROR);
+    assert.equal(outPlatformErr.report.prompt_version, 2);
+    assertSampleReportContract(outPlatformErr.report);
+
+    // 4B. 中文政策拒答 -> failed + unknown + policy_refusal
+    const outPolicyRefusal = await runMockSample({
+      probeId: 'spd_v2210_policy_refusal',
+      lightStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 120, lastGrowthRel: 180, lastAnswerLen: 26,
+        sampleCount: 1, hasToolbar: true, hasRunNonce: false, textRegressed: false, truncated: false, rateLimited: false,
+      },
+      finalStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 120, lastGrowthRel: 180,
+        samples: [{ t_ms: 120, answer_chars: 26 }],
+        finalAnswerText: '抱歉，我无法处理这个请求，因为它违反了我的安全指南。',
+        truncated: false, rateLimited: false, hasToolbar: true, hasRunNonce: false, textRegressed: false, domThrottled: false,
+      },
+    });
+    assert.equal(outPolicyRefusal.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(outPolicyRefusal.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.UNKNOWN);
+    assert.equal(outPolicyRefusal.report.short_answer_class, SPEED_SHORT_ANSWER_CLASSES.POLICY_REFUSAL);
+    assertSampleReportContract(outPolicyRefusal.report);
+
+    // 4C. 未分类无 nonce 25 字短答 -> completed + short_output + unclassified_short
+    const outUnclassifiedShort = await runMockSample({
+      probeId: 'spd_v2210_unclassified_short',
+      lightStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 120, lastGrowthRel: 180, lastAnswerLen: 25,
+        sampleCount: 1, hasToolbar: true, hasRunNonce: false, textRegressed: false, truncated: false, rateLimited: false,
+      },
+      finalStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 120, lastGrowthRel: 180,
+        samples: [{ t_ms: 120, answer_chars: 25 }],
+        finalAnswerText: '这是一段没有标识也没有报错锚词的普通短句回复内容。',
+        truncated: false, rateLimited: false, hasToolbar: true, hasRunNonce: false, textRegressed: false, domThrottled: false,
+      },
+    });
+    assert.equal(outUnclassifiedShort.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(outUnclassifiedShort.report.sample_quality, SAMPLE_QUALITIES.SHORT_OUTPUT);
+    assert.equal(outUnclassifiedShort.report.short_answer_class, SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT);
+    assert.equal(outUnclassifiedShort.report.nonce_matched, false);
+    assertSampleReportContract(outUnclassifiedShort.report);
+
+    // 4D. 可见截断按钮且字数短 -> completed + truncated（截断优先于 short_output）+ finish_basis='truncated'
+    const outTruncatedShort = await runMockSample({
+      probeId: 'spd_v2210_truncated_short',
+      lightStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 120, lastGrowthRel: 180, lastAnswerLen: 40,
+        sampleCount: 2, hasToolbar: false, hasRunNonce: true, textRegressed: false, truncated: true, rateLimited: false,
+      },
+      finalStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 120, lastGrowthRel: 180,
+        samples: [{ t_ms: 120, answer_chars: 20 }, { t_ms: 180, answer_chars: 40 }],
+        finalAnswerText: '截断前的合法输出正文内容示例'.repeat(3),
+        truncated: true, rateLimited: false, hasToolbar: false, hasRunNonce: true, textRegressed: false, domThrottled: false,
+      },
+    });
+    assert.equal(outTruncatedShort.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(outTruncatedShort.report.sample_quality, SAMPLE_QUALITIES.TRUNCATED, '明确截断必须优先于 short_output');
+    assert.equal(outTruncatedShort.report.finish_basis, SPEED_FINISH_BASES.TRUNCATED);
+    assertSampleReportContract(outTruncatedShort.report);
+
+    // 4E. detectGeneratingState 抛错/超时 -> stop_check_state='probe_timeout_unknown'，绝不提前判 completed
+    const outProbeTimeout = await runMockSample({
+      probeId: 'spd_v2210_stop_probe_unknown',
+      abortAfterMs: 1200,
+      detectGeneratingState: async () => { throw new Error('cdp_eval_timeout'); },
+      lightStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 100, lastGrowthRel: 150, lastAnswerLen: 500,
+        sampleCount: 5, hasToolbar: true, hasRunNonce: true, textRegressed: false, truncated: false, rateLimited: false,
+      },
+      finalStatus: {
+        hasResp: true, tThinkRel: null, tAnswerRel: 100, lastGrowthRel: 150,
+        samples: [{ t_ms: 100, answer_chars: 500 }],
+        finalAnswerText: '测试内容'.repeat(125),
+        truncated: false, rateLimited: false, hasToolbar: true, hasRunNonce: true, textRegressed: false, domThrottled: false,
+      },
+    });
+    assert.notEqual(outProbeTimeout.report.outcome, SAMPLE_OUTCOMES.COMPLETED, 'Stop 探测异常时绝不可提前判 completed');
+    assert.equal(outProbeTimeout.report.stop_check_state, SPEED_STOP_CHECK_STATES.PROBE_TIMEOUT_UNKNOWN);
+    assert.equal(outProbeTimeout.report.dispatch_stage, SPEED_DISPATCH_STAGES.PARTIAL_GENERATING_AT_EXIT);
+
+    // 4F. 网络结束（tNetEndNodeMs !== null）+ 0 字无响应节点：绝不因网络结束+非生成提前判停；待退出时精确报 sent_no_response_dom
+    const outZeroRespNetEnd = await runMockSample({
+      probeId: 'spd_v2210_zero_resp_net_end',
+      abortAfterMs: 1100,
+      emitPrimaryNetEnd: true,
+      detectGeneratingState: async () => ({ isGenerating: false, indicator: null }),
+      lightStatus: {
+        hasResp: false, tThinkRel: null, tAnswerRel: null, lastGrowthRel: null, lastAnswerLen: 0,
+        sampleCount: 0, hasToolbar: false, hasRunNonce: false, textRegressed: false, truncated: false, rateLimited: false,
+      },
+      finalStatus: null,
+    });
+    assert.notEqual(outZeroRespNetEnd.report.outcome, SAMPLE_OUTCOMES.COMPLETED, '0 字网络结束绝不可单独配非生成提前判停');
+    assert.equal(outZeroRespNetEnd.report.dispatch_stage, SPEED_DISPATCH_STAGES.SENT_NO_RESPONSE_DOM);
+    assert.equal(outZeroRespNetEnd.report.stop_check_state, SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.10 测速题干 V2、稳态硬门槛、10 键开关兼容与跨重连/跨换进程单槽隔离清页确认闭环', async () => {
+  // 1. 题干 V2：600..7000 范围、明确首行 RUN_NONCE 为唯一 ASCII 例外且不计正文
+  const pLow = buildSpeedSamplePrompt({ targetTokens: 600, nonce: 'a1b2c3d4e5f6' });
+  assert.equal(typeof pLow, 'string');
+  assert.ok(pLow.includes('RUN_NONCE=a1b2c3d4e5f6'));
+  assert.ok(pLow.includes('唯一 ASCII 例外') && pLow.includes('不含首行标记'));
+  const pHigh = buildSpeedSamplePrompt({ targetTokens: 7000, nonce: 'a1b2c3d4e5f6' });
+  assert.ok(pHigh.includes('10000') || pHigh.includes('9000'));
+  const strippedRes = stripLeadingRunNonceLine('RUN_NONCE=a1b2c3d4e5f6\n正文开始内容', 'a1b2c3d4e5f6');
+  assert.equal(strippedRes.nonceMatched, true);
+  assert.equal(strippedRes.text, '正文开始内容');
+
+  // 2. 稳态硬门槛与优先级必红：2 点 R^2=1 / <6 点 / t_10_90_ms < 1000 / textRegressed=true 一律强制 bursty；truncated 优先于 short_output
+  // 构造零重复 4-gram 的高熵 ~1050 汉字正文（避免触发 low_entropy，精准验证稳态段点数/跨度/回缩门槛）
+  const baseBody = Array.from({ length: 1050 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('');
+  // 2A. 2 点 R^2=1.0（总 chunk>=10 但 10-90% 仅 2 点）
+  const twoSteadySamples = [
+    { t_ms: 100, answer_chars: 10 },
+    { t_ms: 120, answer_chars: 20 },
+    { t_ms: 140, answer_chars: 30 },
+    { t_ms: 160, answer_chars: 40 },
+    { t_ms: 180, answer_chars: 50 },
+    { t_ms: 200, answer_chars: 60 },
+    { t_ms: 500, answer_chars: 250 },
+    { t_ms: 2500, answer_chars: 700 },
+    { t_ms: 2600, answer_chars: 990 },
+    { t_ms: 2650, answer_chars: 1000 },
+    { t_ms: 2700, answer_chars: 1015 },
+  ];
+  const mTwoPts = computeStreamingMetrics({
+    samples: twoSteadySamples,
+    answerText: `RUN_NONCE=a1b2c3d4e5f6\n${baseBody}`,
+    runNonce: 'a1b2c3d4e5f6',
+    tReqMs: 0,
+    tAnswerMs: 100,
+    tDomEndMs: 2700,
+    tNetEndMs: 2680,
+    targetTokens: 1200,
+  });
+  assert.ok(mTwoPts._diagnostics.steady_points < 6);
+  assert.equal(mTwoPts.sample_quality, SAMPLE_QUALITIES.BURSTY, '10-90% 段不足 6 点（哪怕 R^2=1）必须判 bursty');
+  assert.ok(mTwoPts.first_chunk_chars <= mTwoPts.answer_chars, '剥离 RUN_NONCE 后必满足 wire.rs first_chunk_chars <= answer_chars');
+  assert.equal(Object.keys({ ...mTwoPts }).length, 19, '_diagnostics 必须为非枚举键以严守老 29 键扩展兼容');
+
+  // 2B. 稳态段 >=6 点但 t_10_90_ms < 1000ms -> 必须 bursty
+  const fastSamples = Array.from({ length: 12 }, (_, idx) => ({
+    t_ms: 100 + idx * 60,
+    answer_chars: Math.round(((idx + 1) / 12) * 1015),
+  }));
+  const mShortSpan = computeStreamingMetrics({
+    samples: fastSamples,
+    answerText: baseBody,
+    tReqMs: 0,
+    tAnswerMs: 100,
+    tDomEndMs: 760,
+    tNetEndMs: 750,
+    targetTokens: 1200,
+  });
+  assert.ok(mShortSpan.t_10_90_ms < 1000);
+  assert.equal(mShortSpan.sample_quality, SAMPLE_QUALITIES.BURSTY, 't_10_90_ms < 1000ms 必须判 bursty');
+
+  // 2C. 稳态段 >=6 点且 >=1000ms 且高线性 -> ok；一旦 textRegressed=true 立即降为 bursty
+  const healthySamples = Array.from({ length: 14 }, (_, idx) => ({
+    t_ms: 200 + idx * 300,
+    answer_chars: Math.round(((idx + 1) / 14) * 1015),
+  }));
+  const mOk = computeStreamingMetrics({
+    samples: healthySamples,
+    answerText: baseBody,
+    tReqMs: 0,
+    tAnswerMs: 200,
+    tDomEndMs: 4100,
+    tNetEndMs: 4050,
+    targetTokens: 1200,
+  });
+  assert.ok(mOk._diagnostics.steady_points >= 6);
+  assert.ok(mOk.t_10_90_ms >= 1000);
+  assert.equal(mOk.sample_quality, SAMPLE_QUALITIES.OK);
+
+  const mRegressed = computeStreamingMetrics({
+    samples: healthySamples,
+    answerText: baseBody,
+    tReqMs: 0,
+    tAnswerMs: 200,
+    tDomEndMs: 4100,
+    tNetEndMs: 4050,
+    targetTokens: 1200,
+    textRegressed: true,
+  });
+  assert.equal(mRegressed.sample_quality, SAMPLE_QUALITIES.BURSTY, '存在正文回缩/置换污染时绝不可判 ok');
+
+  // 2D. truncated 优先级高于 short_output
+  assert.equal(
+    classifySampleQuality({
+      truncated: true,
+      estTokens: 20,
+      targetTokens: 3500,
+      dupNgramRatio: 0.01,
+      domThrottled: false,
+      renderLagMs: 50,
+      chunkCount: 2,
+      olsR2: 0.5,
+      maxChunkJumpRatio: 0.5,
+      steadyPoints: 1,
+      t1090Ms: 100,
+    }),
+    SAMPLE_QUALITIES.TRUNCATED,
+  );
+
+  // 3. 契约向后兼容必红检验：老报告严禁非空 observed_model 或 V2 键；V2 报告严校 10 键枚举
+  const legacyFail = buildNonCompletedSampleReport({
+    sessionGen: 1,
+    probeId: 'spd_legacy_1',
+    slotId: 'gemini-1',
+    requestedModel: 'carbon',
+    observedModel: 'carbon', // legacy 下必须被强制置 null
+    mode: 'chat',
+    promptProfile: 'high_entropy_zh_en_v1',
+    outcome: SAMPLE_OUTCOMES.TIMEOUT,
+    skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.TIMEOUT,
+    diagnosticsV2: false,
+  });
+  assert.equal(legacyFail.observed_model, null, 'diagnosticsV2=false 时非 completed 必须保持 observed_model=null');
+  assert.equal('dispatch_stage' in legacyFail, false, 'diagnosticsV2=false 绝不可带出任何 V2 诊断键');
+  assertSampleReportContract(legacyFail);
+  assert.throws(
+    () => assertSampleReportContract({ ...legacyFail, observed_model: 'carbon' }),
+    /observed_model/,
+    '无 V2 诊断键的老非 completed 报告带非空 observed_model 必红',
+  );
+
+  const v2Fail = buildNonCompletedSampleReport({
+    sessionGen: 1,
+    probeId: 'spd_v2_1',
+    slotId: 'gemini-1',
+    requestedModel: 'carbon',
+    observedModel: 'carbon',
+    requestedEffort: 'high',
+    observedEffort: 'high',
+    mode: 'chat',
+    promptProfile: 'high_entropy_zh_en_v1',
+    outcome: SAMPLE_OUTCOMES.TIMEOUT,
+    skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.TIMEOUT,
+    diagnosticsV2: true,
+    diagnostics: {
+      dispatch_stage: SPEED_DISPATCH_STAGES.SENT_NO_RESPONSE_DOM,
+      stop_check_state: SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED,
+      page_closed_confirmed: true,
+      nonce_matched: false,
+      short_answer_class: SPEED_SHORT_ANSWER_CLASSES.NONE,
+      net_anchor_mode: SPEED_NET_ANCHOR_MODES.NONE,
+      steady_points: 0,
+      text_regressed: false,
+      finish_basis: SPEED_FINISH_BASES.NO_RESPONSE,
+      prompt_version: 2,
+    },
+  });
+  assert.equal(v2Fail.observed_model, 'carbon');
+  assert.equal(v2Fail.prompt_version, 2);
+  assertSampleReportContract(v2Fail);
+  assert.throws(
+    () => assertSampleReportContract({ ...v2Fail, dispatch_stage: 'bogus_stage' }),
+    /dispatch_stage/,
+  );
+  assert.throws(
+    () => assertSampleReportContract({ ...v2Fail, steady_points: -1 }),
+    /steady_points/,
+  );
+
+  // 4. 真实 RunnerEngine + MockGatewayServer：关页未证实跨重连 & 跨换进程单槽隔离 + 专用清页确认补报解冻闭环
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2210-iso-'));
+  const gw = new MockGatewayServer({ expectedToken: 'dev_tok_v2210_iso' });
+  try {
+    const { baseUrl } = await gw.start();
+
+    const buildEngine = (verifyTargetGoneFn) => {
+      const cfg = loadConfig({
+        dataRoot: tmpRoot,
+        runnerId: 'runner-v2210-iso',
+        logicalIngressUrls: [baseUrl],
+        allowHttpLocalhost: true,
+        runnerToken: 'dev_tok_v2210_iso',
+        slots: [
+          { slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true },
+          { slot_id: 'gemini-2', cdp_port: 19231, keep_warm: false },
+        ],
+      });
+      const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+      const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath, eventLogger });
+      const jobLauncher = new JobLauncher({ eventLogger });
+      const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+      const gateway = new GatewayClient({ config: cfg, eventLogger });
+      let driverOpenCalls = 0;
+      const driver = {
+        hasActivePage: () => false,
+        getActivePageCount: () => 0,
+        dispatchLease: async () => { driverOpenCalls += 1; return { status: 'sent' }; },
+        probeTaskApproval: async () => { driverOpenCalls += 1; return { probed: true, outcome: APPROVAL_OUTCOMES.CLEAR }; },
+        probeSlotUsage: async () => { driverOpenCalls += 1; return { probed: true }; },
+        inspectReadonlyChatUrl: async () => { driverOpenCalls += 1; return { outcome: 'unknown' }; },
+        setChatUrlObserver: () => {},
+        setPlatformTaskLimitObserver: () => {},
+        setActivePageClosedExternallyObserver: () => {},
+        setMcpAutoApprovalPolicy: () => {},
+      };
+      let speedSampleRunCalls = 0;
+      const fakeSpeedSampler = {
+        runSpeedSample: async ({ sessionGen, probeId, slotId, requestedModel, mode, promptProfile, diagnosticsV2 }) => {
+          speedSampleRunCalls += 1;
+          return {
+          report: buildNonCompletedSampleReport({
+            sessionGen,
+            probeId,
+            slotId,
+            requestedModel,
+            observedModel: requestedModel,
+            mode,
+            promptProfile,
+            outcome: SAMPLE_OUTCOMES.TIMEOUT,
+            skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.TIMEOUT,
+            diagnosticsV2,
+            diagnostics: diagnosticsV2
+              ? {
+                  dispatch_stage: SPEED_DISPATCH_STAGES.PARTIAL_GENERATING_AT_EXIT,
+                  stop_check_state: SPEED_STOP_CHECK_STATES.STILL_GENERATING,
+                  page_closed_confirmed: false,
+                  nonce_matched: false,
+                  short_answer_class: SPEED_SHORT_ANSWER_CLASSES.NONE,
+                  net_anchor_mode: SPEED_NET_ANCHOR_MODES.NONE,
+                  steady_points: 0,
+                  text_regressed: false,
+                  finish_basis: SPEED_FINISH_BASES.TIMEOUT,
+                  prompt_version: 2,
+                }
+              : null,
+          }),
+          pageClosed: false,
+          ownTargetId: 'TARGET-STUCK-001',
+          netAnchorMode: SPEED_NET_ANCHOR_MODES.NONE,
+          diagnostics: { page_closed_confirmed: false },
+          };
+        },
+        verifyOrCloseUnconfirmedTarget: async (slotId, targetId) => verifyTargetGoneFn(slotId, targetId),
+      };
+      const memoryGuard = new MemoryGuard({
+        minAvailRamMb: cfg.minAvailRamMb,
+        maxBrowserPages: cfg.maxBrowserPages,
+        readMemoryFn: () => ({ totalRamMb: 24576, availRamMb: 12288, memoryLoadPct: 50, source: 'mock' }),
+      });
+      const engine = new RunnerEngine({
+        config: cfg,
+        gateway,
+        ledger,
+        memoryGuard,
+        chromePool,
+        driver,
+        jobLauncher,
+        eventLogger,
+        speedSampler: fakeSpeedSampler,
+      });
+      engine._getDriverOpenCalls = () => driverOpenCalls;
+      engine._getSpeedSampleRunCalls = () => speedSampleRunCalls;
+      return engine;
+    };
+
+    let targetGone = false;
+    const engine1 = buildEngine(() => targetGone);
+    await engine1.registerAndReconcile();
+    const gen1 = engine1.sessionGen;
+    assert.ok(gen1 >= 1);
+
+    // 4A. 触发 gemini-1 关页未证实 -> 单独隔离 gemini-1，不影响 gemini-2
+    const res1 = await engine1.handleSpeedProbe(
+      {
+        probe_id: 'spd_iso_unconfirmed_1',
+        slot_id: 'gemini-1',
+        requested_model: 'carbon',
+        mode: 'chat',
+        prompt_profile: 'high_entropy_zh_en_v1',
+        diagnostics_v2: true,
+        expires_at: Date.now() + 60000,
+      },
+      { heartbeatResp: { queued: 0 }, reportToGateway: true },
+    );
+    assert.equal(res1.pageClosed, false);
+    assert.equal(gw.sampleReports.length, 1);
+    assert.equal(gw.sampleReports[0].body.page_closed_confirmed, false);
+    assert.equal(gw.sampleReports[0].sampleRef, 'spd_iso_unconfirmed_1');
+
+    // 验证持久化文件存在且不含 URL/正文
+    const isoFile = path.join(tmpRoot, 'unconfirmed-speed-pages.json');
+    assert.equal(fs.existsSync(isoFile), true);
+    const isoRaw = fs.readFileSync(isoFile, 'utf8');
+    assert.ok(!isoRaw.includes('https://'), '持久化隔离文件绝不可含 URL');
+
+    // 验证单槽隔离：gemini-1 busy + 不可拉单 + browser_active_pages>=1；gemini-2 仍 ready 可拉单
+    assert.equal(engine1.isSlotSpeedOccupied('gemini-1'), true);
+    assert.equal(engine1.isSlotAvailableForPull('gemini-1'), false);
+    assert.equal(engine1.isSlotAvailableForPull('gemini-2'), true);
+    assert.ok(engine1.evaluateAdmission().effectiveActivePages >= 1);
+    const snaps1 = engine1.getGatewaySlotSnapshots();
+    assert.equal(snaps1.find((s) => s.slot_id === 'gemini-1')?.state, SLOT_STATES.BUSY);
+    assert.equal(snaps1.find((s) => s.slot_id === 'gemini-2')?.state, SLOT_STATES.READY);
+
+    // 4B. 同进程重新注册刷新 session_gen -> 绝不可因注册本身解冻 gemini-1
+    await engine1.registerAndReconcile();
+    assert.ok(engine1.sessionGen > gen1);
+    assert.equal(engine1.isSlotSpeedOccupied('gemini-1'), true, '同进程重连/重新注册绝不可解除关页未证实隔离');
+    assert.equal(engine1.getGatewaySlotSnapshots().find((s) => s.slot_id === 'gemini-1')?.state, SLOT_STATES.BUSY);
+
+    // 4C. 跨换进程（构造全新 RunnerEngine 实例共享同一 dataRoot）-> 自动加载隔离文件，继续锁定 gemini-1
+    const engine2 = buildEngine(() => targetGone);
+    assert.equal(engine2.isSlotSpeedOccupied('gemini-1'), true, '换进程重启后必须继续隔离未证实关页的原槽');
+    assert.ok(engine2.evaluateAdmission().effectiveActivePages >= 1);
+    await engine2.registerAndReconcile();
+    const genAfterReboot = engine2.sessionGen;
+    assert.equal(engine2.getGatewaySlotSnapshots().find((s) => s.slot_id === 'gemini-1')?.state, SLOT_STATES.BUSY);
+
+    // 4D. 原目标页仍未消失 -> reconcile 不解冻；且隔离期严守「不接单、不开页、不探测（审批/用量/测速/只读复查全阻断）」
+    const relStillAlive = await engine2.reconcileUnconfirmedSpeedPages();
+    assert.deepEqual(relStillAlive, []);
+    assert.equal(engine2.isSlotSpeedOccupied('gemini-1'), true);
+    assert.equal(engine2.isSlotAvailableForPull('gemini-1'), false, '隔离期严禁纳入 pull_lease 接单池');
+    const dispBlocked = await engine2.handleLease({
+      task_id: 'task_iso_block_1',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      slot_fence_gen: 1,
+      action_kind: ACTION_KINDS.NEW_CHAT,
+      message_seq: 0,
+      mode: 'task',
+      model: 'carbon',
+      claim_prompt: 'test',
+    });
+    assert.equal(dispBlocked?.status, 'slot_not_available', '隔离期直派租约必须拒接不开页');
+    assert.equal(dispBlocked?.slotState, SLOT_STATES.BUSY);
+    const apprBlocked = await engine2.handleApprovalProbe({
+      task_id: 'task_iso_appr_1',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      approval_ref: 'probe:iso1',
+    });
+    assert.equal(apprBlocked.probed, false);
+    const quotaBlocked = await engine2.maybePiggybackQuotaProbe('gemini-1', { reason: 'test_iso' });
+    assert.equal(quotaBlocked.probed, false);
+    const speedBlocked = await engine2.handleSpeedProbe(
+      {
+        probe_id: 'spd_iso_blocked_2',
+        slot_id: 'gemini-1',
+        requested_model: 'carbon',
+        mode: 'chat',
+        diagnostics_v2: true,
+        expires_at: Date.now() + 60000,
+      },
+      { heartbeatResp: { queued: 0 }, reportToGateway: false },
+    );
+    assert.equal(speedBlocked.probed, false);
+    assert.equal(speedBlocked.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY);
+    assert.equal(engine2._getDriverOpenCalls(), 0, '隔离期绝不允许任何派发/审批/用量/只读复查开页');
+    assert.equal(engine2._getSpeedSampleRunCalls(), 0, '隔离期绝不允许再触发同槽测速开页');
+
+    // 4E. 原目标页确认消失，但网关补报遇 HTTP 503 -> 仍不解冻也不删盘
+    targetGone = true;
+    gw.failNextRequestCount = 1;
+    const rel503 = await engine2.reconcileUnconfirmedSpeedPages();
+    assert.deepEqual(rel503, []);
+    assert.equal(engine2.isSlotSpeedOccupied('gemini-1'), true, '清页确认补报未获 200 时绝不可提前解除隔离');
+    assert.equal(fs.existsSync(isoFile), true);
+
+    // 4F. 网关对清页确认补报返回 200 {ok:true, applied:false} -> 核对原请求字段+原 X-Sample-Ref+最新 session_gen+page_closed_confirmed=true，正式解冻
+    gw.nextSampleReportNotAppliedOnce = true;
+    const relOk = await engine2.reconcileUnconfirmedSpeedPages();
+    assert.deepEqual(relOk, ['gemini-1']);
+    const lastSent = gw.sampleReports[gw.sampleReports.length - 1];
+    assert.equal(lastSent.applied, false);
+    assert.equal(lastSent.sampleRef, 'spd_iso_unconfirmed_1');
+    assert.equal(lastSent.body.probe_id, 'spd_iso_unconfirmed_1');
+    assert.equal(lastSent.body.slot_id, 'gemini-1');
+    assert.equal(lastSent.body.session_gen, genAfterReboot);
+    assert.equal(lastSent.body.page_closed_confirmed, true);
+    assert.equal(lastSent.body.outcome, SAMPLE_OUTCOMES.TIMEOUT);
+    assert.equal(engine2.isSlotSpeedOccupied('gemini-1'), false);
+    assert.equal(engine2.evaluateAdmission().effectiveActivePages, 0);
+    assert.equal(engine2.getGatewaySlotSnapshots().find((s) => s.slot_id === 'gemini-1')?.state, SLOT_STATES.READY);
+    assert.equal(fs.existsSync(isoFile), false, '隔离解除后应清理磁盘隔离文件');
+
+    // 4G. 老版 diagnostics_v2=false 关页未证实隔离：本地照样隔离，确认关页后直接本地解冻而不发重复老报告
+    targetGone = false;
+    const countBeforeLegacy = gw.sampleReports.length;
+    const resLegacy = await engine2.handleSpeedProbe(
+      {
+        probe_id: 'spd_iso_legacy_1',
+        slot_id: 'gemini-2',
+        requested_model: 'carbon',
+        mode: 'chat',
+        prompt_profile: 'high_entropy_zh_en_v1',
+        expires_at: Date.now() + 60000,
+      },
+      { heartbeatResp: { queued: 0 }, reportToGateway: true },
+    );
+    assert.equal(resLegacy.pageClosed, false);
+    assert.equal(gw.sampleReports.length, countBeforeLegacy + 1);
+    assert.equal('page_closed_confirmed' in gw.sampleReports[gw.sampleReports.length - 1].body, false);
+    assert.equal(engine2.isSlotSpeedOccupied('gemini-2'), true);
+    targetGone = true;
+    const relLegacy = await engine2.reconcileUnconfirmedSpeedPages();
+    assert.deepEqual(relLegacy, ['gemini-2']);
+    assert.equal(gw.sampleReports.length, countBeforeLegacy + 1, '老版无 V2 开关时本地清页后不应向老核心重复发旧报告');
+    assert.equal(engine2.isSlotSpeedOccupied('gemini-2'), false);
+    assert.deepEqual(gw.privacyViolations, [], '全过程严禁任何隐私字段或路径泄露');
+  } finally {
+    await gw.stop().catch(() => {});
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.10 双审全项 P0/P1 必红回归：逐块 NONCE 防误杀、跨重启直连 CDP 隔离、三态不吞错、多层思考隔离、wire.rs 400 守卫与锚点防失真', async () => {
+  // === 1. P0-1：逐块流式 RUN_NONCE 绝不误触发 textRegressed=true + 引号/Markdown/紧贴中文剥离 + 提示词无易照抄引号 ===
+  const promptV2Clean = buildSpeedSamplePrompt({ targetTokens: null, nonce: '!!!' });
+  assert.ok(promptV2Clean.includes('不要加任何引号'), '提示词应明示勿加引号');
+  assert.ok(!promptV2Clean.includes('「RUN_NONCE='), '提示词不得再把 RUN_NONCE 包在易被照抄的中文引号中');
+  assert.ok(/RUN_NONCE=[a-f0-9]{12}/i.test(promptV2Clean), '全非法字符 nonce 必须回退随机 12 hex');
+  for (const wrapped of [
+    '「RUN_NONCE=a1b2c3d4e5f6」\n正文首句',
+    '**RUN_NONCE=a1b2c3d4e5f6**\n正文首句',
+    '`RUN_NONCE=a1b2c3d4e5f6`\n正文首句',
+    '"RUN_NONCE=a1b2c3d4e5f6"\n正文首句',
+    'RUN_NONCE=a1b2c3d4e5f6正文首句',
+  ]) {
+    const s = stripLeadingRunNonceLine(wrapped, 'a1b2c3d4e5f6');
+    assert.equal(s.stripped, true, `应成功剥离包装/紧贴标记：${wrapped}`);
+    assert.equal(s.nonceMatched, true);
+    assert.equal(s.text, '正文首句');
+    assert.ok(s.strippedPrefixChars > 0);
+  }
+
+  // 页内探针逐块流式模拟 + 多层包装 + 展开思考隔离 + 空 footer 不永久黑名单 + 代码块头栏不误触发 hasToolbar（P0-1 / P0-4 / P1-5 / P2-1 / P2-2）
+  const makeNode = (tag, attrs = {}, text = '', children = [], opts = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const clsSet = new Set(String(attrs.class || '').split(/\s+/).filter(Boolean));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [],
+      childNodes: [],
+      firstChild: null,
+      nextSibling: null,
+      _style: { display: 'block', visibility: 'visible', opacity: '', ...(opts.style || {}) },
+      _rect: opts.rect || { width: 200, height: 32 },
+      classList: { contains: (c) => clsSet.has(c) },
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+      getBoundingClientRect: () => el._rect,
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      matches(sel) {
+        return String(sel).split(',').map((s) => s.trim()).some((part) => {
+          if (!part) return false;
+          if (part === '[data-test-id="model-response"]') return attrMap.get('data-test-id') === 'model-response';
+          if (part === 'model-response') return el.tagName === 'MODEL-RESPONSE';
+          if (part === 'button[aria-expanded]') return el.tagName === 'BUTTON' && attrMap.has('aria-expanded');
+          if (part === '[role="toolbar"]') return attrMap.get('role') === 'toolbar';
+          if (part === 'message-actions') return el.tagName === 'MESSAGE-ACTIONS';
+          if (part === '[aria-label*="Copy response" i]') return String(attrMap.get('aria-label') || '').toLowerCase().includes('copy response');
+          if (part === '[aria-label*="复制回答"]') return String(attrMap.get('aria-label') || '').includes('复制回答');
+          if (part === '[data-test-id*="thought"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('thought');
+          if (part === '[data-test-id*="code"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('code');
+          if (part === '[data-test-id="confirmation-action-card"]') return attrMap.get('data-test-id') === 'confirmation-action-card';
+          if (part === 'remy-confirmation-card-v2') return el.tagName === 'REMY-CONFIRMATION-CARD-V2';
+          if (part === '[role="progressbar"]') return attrMap.get('role') === 'progressbar';
+          return el.tagName === part.toUpperCase();
+        });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches && cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const parts = String(sel).split(',').map((s) => s.trim()).filter(Boolean);
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            for (const p of parts) {
+              if (p.startsWith(':scope > div > div > ')) {
+                const rest = p.slice(':scope > div > div > '.length).trim();
+                if (c.parentElement?.tagName === 'DIV' && c.parentElement?.parentElement?.tagName === 'DIV' && c.parentElement?.parentElement?.parentElement === el && c.matches(rest)) {
+                  res.push(c); break;
+                }
+              } else if (p.startsWith(':scope > div > ')) {
+                const rest = p.slice(':scope > div > '.length).trim();
+                if (c.parentElement?.tagName === 'DIV' && c.parentElement?.parentElement === el && c.matches(rest)) {
+                  res.push(c); break;
+                }
+              } else if (p.startsWith(':scope > ')) {
+                const rest = p.slice(':scope > '.length).trim();
+                if (c.parentElement === el && c.matches(rest)) { res.push(c); break; }
+              } else if (c.matches(p)) {
+                res.push(c); break;
+              }
+            }
+            walk(c);
+          }
+        };
+        walk(el);
+        return res;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      cloneNode() {
+        const cloned = makeNode(tag, Object.fromEntries(attrMap.entries()), '', [], { style: el._style, rect: el._rect });
+        for (const ch of el.childNodes) {
+          if (ch.nodeType === 3) cloned._appendText(ch.nodeValue);
+          else cloned._appendEl(ch.cloneNode(true));
+        }
+        return cloned;
+      },
+      remove() {
+        if (!el.parentElement) return;
+        const p = el.parentElement;
+        p.children = p.children.filter((x) => x !== el);
+        p.childNodes = p.childNodes.filter((x) => x !== el);
+        p._relink();
+        el.parentElement = null;
+      },
+      _relink() {
+        el.firstChild = el.childNodes[0] || null;
+        for (let i = 0; i < el.childNodes.length; i += 1) {
+          el.childNodes[i].nextSibling = el.childNodes[i + 1] || null;
+        }
+      },
+      _appendText(t) {
+        const tn = { nodeType: 3, nodeValue: String(t), parentElement: el, nextSibling: null };
+        el.childNodes.push(tn);
+        el._relink();
+        return tn;
+      },
+      _appendEl(child) {
+        child.parentElement = el;
+        el.children.push(child);
+        el.childNodes.push(child);
+        el._relink();
+        return child;
+      },
+      _setText(t) {
+        el.children = [];
+        el.childNodes = [];
+        el._appendText(t);
+      },
+      get textContent() {
+        return el.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+      },
+    };
+    if (text) el._appendText(text);
+    for (const c of children) el._appendEl(c);
+    return el;
+  };
+
+  const savedW = globalThis.window;
+  const savedD = globalThis.document;
+  const savedM = globalThis.MutationObserver;
+  try {
+    globalThis.window = {
+      getComputedStyle: (node) => node?._style || { display: 'block', visibility: 'visible', opacity: '' },
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    globalThis.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+
+    // 1A. 逐块流式吐出 RUN_N -> RUN_NONCE=a1b2c3d4 -> RUN_NONCE=a1b2c3d4e5f6\n -> 高熵中文，绝不误标 textRegressed=true
+    const streamP = makeNode('p', {}, '');
+    const streamResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [streamP]);
+    const body1 = makeNode('body', {}, '', [streamResp]);
+    globalThis.document = { body: body1, querySelectorAll: (sel) => body1.querySelectorAll(sel) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: 'a1b2c3d4e5f6',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    streamP._setText('RUN_N');
+    assert.equal(globalThis.window.__superswarmSpeedProbe.getLightStatus().lastAnswerLen, 0, '未吐完的 RUN_N 前缀不得计入正文');
+    streamP._setText('RUN_NONCE=a1b2c3d4');
+    assert.equal(globalThis.window.__superswarmSpeedProbe.getLightStatus().lastAnswerLen, 0, '未吐完的 RUN_NONCE=a1b2c3d4 不得计入正文');
+    streamP._setText('RUN_NONCE=a1b2c3d4e5f6\n');
+    assert.equal(globalThis.window.__superswarmSpeedProbe.getLightStatus().lastAnswerLen, 0);
+    let accBody = '';
+    for (let k = 0; k < 12; k += 1) {
+      accBody += Array.from({ length: 90 }, (_, j) => String.fromCharCode(0x4e00 + k * 90 + j)).join('');
+      streamP._setText(`RUN_NONCE=a1b2c3d4e5f6\n${accBody}`);
+      globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    }
+    const finStream = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finStream.textRegressed, false, '逐块吐出 RUN_NONCE 绝不可误触发 textRegressed=true');
+    assert.equal(finStream.retractCount, 0);
+    assert.equal(finStream.hasRunNonce, true);
+    assert.equal(Array.from(finStream.finalAnswerText).length, 1080);
+
+    // 1B. P0-4 两层单子包装 + 展开思考隔离 + P2-1 代码块头栏 Copy 不误触发 hasToolbar
+    const deepThought = makeNode('div', {}, '', [
+      makeNode('button', { 'aria-expanded': 'true' }, '隐藏思路'),
+      makeNode('p', {}, '【绝不泄漏的内部思考正文】'),
+    ]);
+    const codeBlock = makeNode('div', { class: 'code-block' }, '', [
+      makeNode('div', { class: 'code-header' }, '', [makeNode('button', { 'aria-label': 'Copy' }, 'Copy')]),
+      makeNode('pre', {}, 'const x = 1;'),
+    ]);
+    const deepProse = makeNode('div', {}, '', [
+      makeNode('p', {}, 'RUN_NONCE=a1b2c3d4e5f6\n真实正文输出内容'),
+      codeBlock,
+    ]);
+    const wrapB = makeNode('div', {}, '', [deepThought, deepProse]);
+    const wrapA = makeNode('div', {}, '', [wrapB]);
+    const deepResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [wrapA]);
+    const body2 = makeNode('body', {}, '', [deepResp]);
+    globalThis.document = { body: body2, querySelectorAll: (sel) => body2.querySelectorAll(sel) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: 'a1b2c3d4e5f6',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const finDeep = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.notEqual(finDeep.tThinkRel, null, '两层包装内的思考块应准确触发 tThinkRel');
+    assert.equal(finDeep.hasRunNonce, true);
+    assert.ok(finDeep.finalAnswerText.includes('真实正文输出内容'), '两层包装正文绝不可被吞光');
+    assert.ok(!finDeep.finalAnswerText.includes('绝不泄漏的内部思考正文'), '展开思考正文绝不可泄漏入正文');
+    assert.equal(finDeep.hasToolbar, false, '代码块头栏 Copy 按钮绝不可误触发 hasToolbar');
+
+    // 1C. [avatar, wrapB(expandedThought + prose)] 混合容器展开思考不泄漏
+    const avatarBox = makeNode('div', {}, '');
+    const wrapB2 = makeNode('div', {}, '', [
+      makeNode('div', {}, '', [
+        makeNode('button', { 'aria-expanded': 'true' }, '隐藏思路'),
+        makeNode('p', {}, '【混合容器内部思考绝不泄漏】'),
+      ]),
+      makeNode('div', {}, '', [makeNode('p', {}, '混合容器里的真实回答正文。')]),
+    ]);
+    const mixedResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [avatarBox, wrapB2]);
+    const body3 = makeNode('body', {}, '', [mixedResp]);
+    globalThis.document = { body: body3, querySelectorAll: (sel) => body3.querySelectorAll(sel) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: 'a1b2c3d4e5f6',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const finMixed = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.notEqual(finMixed.tThinkRel, null, '混合容器内的子思考块应准确触发 tThinkRel');
+    assert.ok(finMixed.finalAnswerText.includes('混合容器里的真实回答正文'));
+    assert.ok(!finMixed.finalAnswerText.includes('混合容器内部思考绝不泄漏'));
+
+    // 1D. P2-2 无思考提示词 + 空 footer：初期不永久拉黑主容器，后续挂载正文可完整采集
+    const mainBox = makeNode('div', {}, '', [makeNode('button', { 'aria-expanded': 'false' }, '展开详情')]);
+    const emptyFooter = makeNode('div', {}, '');
+    const footerResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [mainBox, emptyFooter]);
+    const body4 = makeNode('body', {}, '', [footerResp]);
+    globalThis.document = { body: body4, querySelectorAll: (sel) => body4.querySelectorAll(sel) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: 'a1b2c3d4e5f6',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    assert.equal(globalThis.window.__superswarmSpeedProbe.getLightStatus().lastAnswerLen, 0);
+    mainBox._appendEl(makeNode('p', {}, 'RUN_NONCE=a1b2c3d4e5f6\n稍后挂载进主容器的正文绝不可被永久黑名单吞没'));
+    const finLater = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finLater.hasRunNonce, true);
+    assert.ok(finLater.finalAnswerText.includes('稍后挂载进主容器的正文'));
+  } finally {
+    try { globalThis.window?.__superswarmSpeedProbe?.destroy?.(); } catch {}
+    globalThis.window = savedW;
+    globalThis.document = savedD;
+    globalThis.MutationObserver = savedM;
+  }
+
+  // === 2. P1-1（B）：带 RUN_NONCE 回显后的政策拒答/平台暂错拦截 + respond 动词 + 繁体变体 ===
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('RUN_NONCE=a1b2c3d4e5f6\n抱歉，我无法回答此请求，因为它违反了我的安全指南。', { runNonce: 'a1b2c3d4e5f6' })?.category,
+    'answer_policy_refusal',
+    '回显 nonce 后紧接中文政策拒答必须拦截',
+  );
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('RUN_NONCE=a1b2c3d4e5f6\nGemini 目前无法回答。', { runNonce: 'a1b2c3d4e5f6' })?.category,
+    'answer_platform_error',
+    '回显 nonce 后紧接裸平台暂错必须拦截',
+  );
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('I am unable to respond due to safety policies.', { runNonce: 'a1b2c3d4e5f6' })?.category,
+    'answer_policy_refusal',
+    'unable to respond + safety policies 必须归政策拒答而非平台错',
+  );
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('抱歉，我無法處理此請求，因為它違反了安全準則。', { runNonce: 'a1b2c3d4e5f6' })?.category,
+    'answer_policy_refusal',
+  );
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('Gemini 暫時無法回答，請稍後再試。', { runNonce: 'a1b2c3d4e5f6' })?.category,
+    'answer_platform_error',
+  );
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('There was a problem generating a response.', { runNonce: 'a1b2c3d4e5f6' })?.category,
+    'answer_platform_error',
+  );
+
+  // === 3. P0-3：PlaywrightPageAdapter.detectGeneratingState throwOnError 不吞异常 + 缺方法直返 probe_timeout_unknown ===
+  const realAdapter = new PlaywrightPageAdapter({ config: {}, eventLogger: null });
+  const brokenPage = { evaluate: async () => { throw new Error('Execution context was destroyed'); } };
+  await assert.rejects(
+    () => realAdapter.detectGeneratingState(brokenPage, { settleWaitMs: 0, throwOnError: true }),
+    /Execution context was destroyed/,
+  );
+  const samplerCheck = new GeminiSpeedSampler({ config: {}, chromePool: {}, driver: {}, eventLogger: null });
+  assert.equal(
+    await samplerCheck._probePageGeneratingState(realAdapter, brokenPage),
+    SPEED_STOP_CHECK_STATES.PROBE_TIMEOUT_UNKNOWN,
+    'page.evaluate 抛错必须返回 probe_timeout_unknown 绝不可伪装 stopped_confirmed',
+  );
+  assert.equal(
+    await samplerCheck._probePageGeneratingState({}, brokenPage),
+    SPEED_STOP_CHECK_STATES.PROBE_TIMEOUT_UNKNOWN,
+    '适配器缺失 detectGeneratingState 必须返回 probe_timeout_unknown',
+  );
+
+  // === 4. P0-5 + P1-4 + P1-5：wire.rs 400 守卫、未剥离 samples 扣减前缀偏移、时间单调不变量、老核心缺回归字段保护 ===
+  const bodyHigh = Array.from({ length: 1050 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('');
+  // 4A. 空 samples 但有正文 -> first_chunk_chars 必非空且 <= answer_chars
+  const mEmptySamples = computeStreamingMetrics({
+    samples: [],
+    answerText: bodyHigh,
+    tReqMs: 0,
+    tAnswerMs: 100,
+    tDomEndMs: 2500,
+    targetTokens: 1200,
+  });
+  assert.equal(mEmptySamples.first_chunk_chars, mEmptySamples.answer_chars);
+  assert.equal(mEmptySamples.chunk_count, 1);
+
+  // 4B. 未剥离 RUN_NONCE 的 samples 正确扣减前缀偏移（首帧纯 nonce 23 字不污染 first_chunk_chars）
+  const rawSamplesWithNonce = [
+    { t_ms: 100, answer_chars: 23 },
+    { t_ms: 300, answer_chars: 123 },
+    { t_ms: 600, answer_chars: 323 },
+    { t_ms: 900, answer_chars: 523 },
+    { t_ms: 1200, answer_chars: 723 },
+    { t_ms: 1500, answer_chars: 923 },
+    { t_ms: 1800, answer_chars: 1073 },
+  ];
+  const mOffset = computeStreamingMetrics({
+    samples: rawSamplesWithNonce,
+    answerText: `RUN_NONCE=a1b2c3d4e5f6\n${bodyHigh}`,
+    runNonce: 'a1b2c3d4e5f6',
+    tReqMs: 0,
+    tThinkMs: 700, // 故意晚于 tAnswerMs=300 测试时间单调不变量修正
+    tAnswerMs: 300,
+    tDomEndMs: 1800,
+    targetTokens: 1200,
+  });
+  assert.equal(mOffset.first_chunk_chars, 100, '应扣除 23 字符首行 nonce 偏移得到真实首块 100 字');
+  assert.equal(mOffset.t_req_to_think_ms, null, 't_req_to_think_ms > t_req_to_answer_ms 必须清为 null 守卫 wire.rs:233');
+  assert.equal(mOffset._diagnostics.text_regressed, false);
+
+  // 4C. 老核心模式缺回归字段时 truncated 安全降级为 short_output / bursty 防老核心 400
+  const mLegacyTruncNoReg = computeStreamingMetrics({
+    samples: [{ t_ms: 100, answer_chars: 50 }],
+    answerText: '甲'.repeat(50),
+    tReqMs: 0,
+    tAnswerMs: 100,
+    tDomEndMs: 100,
+    targetTokens: 1200,
+    truncated: true,
+    legacyCoreCompat: true,
+  });
+  assert.equal(mLegacyTruncNoReg.sample_quality, SAMPLE_QUALITIES.SHORT_OUTPUT);
+
+  // 4D. assertSampleReportContract 必红拦截 0 字 completed 与时间倒挂
+  assert.throws(
+    () => assertSampleReportContract({
+      session_gen: 1, probe_id: 'p1', slot_id: 'gemini-1',
+      requested_model: 'carbon', observed_model: 'carbon', mode: 'chat',
+      prompt_profile: 'high_entropy_zh_en_v1', outcome: 'completed',
+      sample_quality: 'truncated', skip_or_error_reason: null,
+      t_req_to_think_ms: null, t_req_to_answer_ms: 100, t_10_90_ms: null, t_total_ms: 100,
+      render_lag_ms: null, first_chunk_chars: 0, chunk_count: 0, max_chunk_jump_ratio: 0,
+      ols_r2: null, answer_chars: 0, chars_cjk: 0, chars_ascii: 0, utf8_bytes: 0,
+      tokenizer_version: 'tok_est_v1', est_tokens: 0, steady_cps: null, steady_est_tps: null,
+      dup_ngram_ratio: 0, observed_at: Date.now(),
+    }),
+    /answer_chars/,
+  );
+
+  // === 5. P1-4（B）：Island 兜底流锚点防 2KB 心跳抢占 50KB 真流 + 防 3KB 辅助 RPC 污染 12KB 长文 ===
+  const pickedMajor = selectFallbackStreamAnchor({
+    completedFallbacks: [
+      { tReqNodeMs: 1000, tNetEndNodeMs: 10200, dataChunks: 4, totalBytes: 2200, httpStatus: 200, mimeType: 'application/json' },
+      { tReqNodeMs: 1000, tNetEndNodeMs: 8400, dataChunks: 25, totalBytes: 52000, httpStatus: 200, mimeType: 'text/event-stream' },
+    ],
+    tSendClickNodeMs: 950,
+    tAnswerAbsNodeMs: 2000,
+    tDomEndAbsNodeMs: 10000,
+    finalUtf8Bytes: 12000,
+  });
+  assert.equal(pickedMajor?.totalBytes, 52000, '52KB 真流式响应必须击败 2.2KB 心跳信道');
+  const rejectedTinyAux = selectFallbackStreamAnchor({
+    completedFallbacks: [
+      { tReqNodeMs: 1000, tNetEndNodeMs: 6500, dataChunks: 3, totalBytes: 2500, httpStatus: 200, mimeType: 'application/json' },
+    ],
+    tSendClickNodeMs: 950,
+    tAnswerAbsNodeMs: 2000,
+    tDomEndAbsNodeMs: 10000,
+    finalUtf8Bytes: 16000,
+  });
+  assert.equal(rejectedTinyAux, null, '2.5KB 小辅助 RPC 绝不可被选作 16KB 长文的网络锚点');
+
+  // === 6. P0-2 + P1-2：真实本地 HTTP Mock CDP 实测跨重启探活（不短路）、慢超时保守 false、ECONNREFUSED 放行、targetId=null 自动关重定向页 ===
+  const tmpCdpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2210-cdp-iso-'));
+  let mockTargets = [{ id: 'ZOMBIE_TAB_1', type: 'page', url: 'https://gemini.google.com/app/xyz' }];
+  let cdpSlowDelayMs = 0;
+  let allowCloseTarget = false;
+  let closeCalls = [];
+  const mockCdpSrv = http.createServer((req, res) => {
+    const respond = () => {
+      if (req.url === '/json/list') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(mockTargets));
+        return;
+      }
+      if (req.url?.startsWith('/json/new')) {
+        mockTargets.push({ id: 'BLANK_TAB', type: 'page', url: 'about:blank' });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'BLANK_TAB' }));
+        return;
+      }
+      if (req.url?.startsWith('/json/close/')) {
+        const tid = decodeURIComponent(req.url.slice('/json/close/'.length));
+        closeCalls.push(tid);
+        if (allowCloseTarget) {
+          mockTargets = mockTargets.filter((t) => t.id !== tid);
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('Target is closing');
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    };
+    if (cdpSlowDelayMs > 0) {
+      setTimeout(respond, cdpSlowDelayMs);
+    } else {
+      respond();
+    }
+  });
+  await new Promise((resolve) => mockCdpSrv.listen(0, '127.0.0.1', resolve));
+  const cdpPort = mockCdpSrv.address().port;
+  try {
+    // 模拟换进程重启后全新 ChromePool（browserRunning=false, ownedProcess=false）
+    const cfgCdp = loadConfig({
+      dataRoot: tmpCdpRoot,
+      runnerId: 'runner-cdp-iso',
+      allowCustomPorts: true,
+      slots: [{ slot_id: 'gemini-1', cdp_port: cdpPort, keep_warm: true }],
+    });
+    const evCdp = new EventLogger({ filePath: cfgCdp.paths.eventLogPath });
+    const jlCdp = new JobLauncher({ eventLogger: evCdp });
+    const poolFresh = new ChromePool({ config: cfgCdp, jobLauncher: jlCdp, eventLogger: evCdp });
+    const samplerFresh = new GeminiSpeedSampler({ config: cfgCdp, chromePool: poolFresh, driver: {}, eventLogger: evCdp });
+
+    // 6A. 换进程后孤儿僵尸页仍活着且关页失败 -> 严守 false（绝不短路放行！）
+    allowCloseTarget = false;
+    assert.equal(await samplerFresh.verifyOrCloseUnconfirmedTarget('gemini-1', 'ZOMBIE_TAB_1'), false, '跨重启孤儿僵尸页仍存活时绝不可误放行');
+    assert.ok(closeCalls.includes('ZOMBIE_TAB_1'));
+
+    // 6B. CDP 卡顿超时（1800ms > 1500ms）-> 严守 false
+    cdpSlowDelayMs = 1800;
+    assert.equal(await samplerFresh.verifyOrCloseUnconfirmedTarget('gemini-1', 'ZOMBIE_TAB_1'), false, 'CDP 响应超时必须保守返回 false');
+    cdpSlowDelayMs = 0;
+
+    // 6C. targetId=null 且僵尸页重定向至 accounts.google.com -> 主动清理非 about:blank 页，关失败返回 false，关成功返回 true
+    mockTargets = [{ id: 'AUTH_TAB', type: 'page', url: 'https://accounts.google.com/v3/signin' }];
+    allowCloseTarget = false;
+    closeCalls = [];
+    assert.equal(await samplerFresh.verifyOrCloseUnconfirmedTarget('gemini-1', null), false, 'targetId 为空且存在登录重定向页时绝不可误放行');
+    assert.ok(closeCalls.includes('AUTH_TAB'), 'targetId 为空时必须主动尝试关闭残留非 blank 页防死锁');
+    allowCloseTarget = true;
+    assert.equal(await samplerFresh.verifyOrCloseUnconfirmedTarget('gemini-1', null), true, '主动关闭残留重定向页并二次核验后应安全放行');
+
+    // 6D. 关闭 Mock CDP 端口模拟真实 ECONNREFUSED（Chrome 彻底退出）-> 确认返回 true
+    mockCdpSrv.closeAllConnections?.();
+    await new Promise((resolve) => mockCdpSrv.close(resolve));
+    assert.equal(await samplerFresh.verifyOrCloseUnconfirmedTarget('gemini-1', 'ZOMBIE_TAB_1'), true, '端口明确 ECONNREFUSED 且无托管进程时确认 Chrome 已退返回 true');
+  } finally {
+    try { await new Promise((resolve) => mockCdpSrv.close(resolve)); } catch {}
+    fs.rmSync(tmpCdpRoot, { recursive: true, force: true });
+  }
+
+  // === 7. P1-1（A）+ P1-3（A）+ P1-3（B）：单飞互斥锁、开页前抛错不误锁槽、openPage 关页失败透传 pageClosed=false、readonlyRefCount 0 泄漏 ===
+  const tmpEngRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2210-eng-fix-'));
+  const gw2 = new MockGatewayServer({ expectedToken: 'tok-eng-fix' });
+  try {
+    const { baseUrl } = await gw2.start();
+    const cfg2 = loadConfig({
+      dataRoot: tmpEngRoot,
+      runnerId: 'runner-eng-fix',
+      logicalIngressUrls: [baseUrl],
+      allowHttpLocalhost: true,
+      runnerToken: 'tok-eng-fix',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+    });
+    const ev2 = new EventLogger({ filePath: cfg2.paths.eventLogPath });
+    const ledger2 = new RunnerLedger({ ledgerPath: cfg2.paths.ledgerPath, eventLogger: ev2 });
+    const jl2 = new JobLauncher({ eventLogger: ev2 });
+    const pool2 = new ChromePool({ config: cfg2, jobLauncher: jl2, eventLogger: ev2 });
+    const gwClient2 = new GatewayClient({ config: cfg2, eventLogger: ev2 });
+    const mem2 = new MemoryGuard({
+      minAvailRamMb: cfg2.minAvailRamMb,
+      maxBrowserPages: cfg2.maxBrowserPages,
+      readMemoryFn: () => ({ totalRamMb: 24576, availRamMb: 12288, memoryLoadPct: 50, source: 'mock' }),
+    });
+    const driver2 = {
+      hasActivePage: () => false,
+      getActivePageCount: () => 0,
+      setChatUrlObserver: () => {},
+      setPlatformTaskLimitObserver: () => {},
+      setActivePageClosedExternallyObserver: () => {},
+      setMcpAutoApprovalPolicy: () => {},
+    };
+
+    // 7A. openPage 失败且附带 pageCloseConfirmed=false 时 runSpeedSample 必须报 pageClosed=false 且 readonlyRefCount 归 0
+    pool2.getExistingSlotCdp = async () => ({ slotId: 'gemini-1', cdpPort: 19230, wsEndpoint: 'ws://127.0.0.1:19230/x', reused: true });
+    const samplerOpenFail = new GeminiSpeedSampler({
+      config: cfg2,
+      chromePool: pool2,
+      driver: {
+        _getAdapter: () => ({
+          openPage: async () => {
+            const e = new Error('goto timeout');
+            e.pageCloseConfirmed = false;
+            e.ownTargetId = 'OPEN_FAIL_ZOMBIE_9';
+            throw e;
+          },
+        }),
+      },
+      eventLogger: ev2,
+    });
+    const resOpenFail = await samplerOpenFail.runSpeedSample({
+      sessionGen: 1,
+      probeId: 'spd_open_fail_zombie',
+      slotId: 'gemini-1',
+      requestedModel: 'carbon',
+      mode: 'chat',
+      diagnosticsV2: true,
+    });
+    assert.equal(resOpenFail.pageClosed, false, 'openPage 失败遗留僵尸页绝不可误报 pageClosed=true');
+    assert.equal(resOpenFail.ownTargetId, 'OPEN_FAIL_ZOMBIE_9');
+    assert.equal(resOpenFail.report.page_closed_confirmed, false);
+    assert.equal(pool2.getSlot('gemini-1').readonlyRefCount, 0, 'readonlyRefCount 必须 0 泄漏');
+
+    // 7B. handleSpeedProbe 开页前同步抛错不误锁槽 + reconcileUnconfirmedSpeedPages 并发单飞仅验 1 次
+    let verifyCount = 0;
+    const engineFix = new RunnerEngine({
+      config: cfg2,
+      gateway: gwClient2,
+      ledger: ledger2,
+      memoryGuard: mem2,
+      chromePool: pool2,
+      driver: driver2,
+      jobLauncher: jl2,
+      eventLogger: ev2,
+      speedSampler: {
+        runSpeedSample: async () => { throw new Error('pre_open_validation_boom'); },
+        verifyOrCloseUnconfirmedTarget: async () => {
+          verifyCount += 1;
+          await new Promise((r) => setTimeout(r, 40));
+          return true;
+        },
+      },
+    });
+    await engineFix.registerAndReconcile();
+    await assert.rejects(
+      () => engineFix.handleSpeedProbe(
+        { probe_id: 'spd_pre_throw', slot_id: 'gemini-1', requested_model: 'carbon', mode: 'chat', expires_at: Date.now() + 60000 },
+        { heartbeatResp: { queued: 0 }, reportToGateway: true },
+      ),
+      /pre_open_validation_boom/,
+    );
+    assert.equal(engineFix.isSlotSpeedOccupied('gemini-1'), false, '开页前抛错绝不可误将健康槽锁进 unconfirmedSpeedPages');
+
+    // 并发双调 reconcileUnconfirmedSpeedPages -> 单飞锁确保仅发 1 次清页核验与 1 次补报
+    engineFix.unconfirmedSpeedPages.set('gemini-1', {
+      probeId: 'spd_concurrent_1',
+      targetId: 'T-CONC-1',
+      reportSnapshot: buildNonCompletedSampleReport({
+        sessionGen: engineFix.sessionGen,
+        probeId: 'spd_concurrent_1',
+        slotId: 'gemini-1',
+        requestedModel: 'carbon',
+        observedModel: 'carbon',
+        mode: 'chat',
+        promptProfile: 'high_entropy_zh_en_v1',
+        outcome: SAMPLE_OUTCOMES.TIMEOUT,
+        skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.TIMEOUT,
+        diagnosticsV2: true,
+        diagnostics: {
+          dispatch_stage: SPEED_DISPATCH_STAGES.PARTIAL_GENERATING_AT_EXIT,
+          stop_check_state: SPEED_STOP_CHECK_STATES.STILL_GENERATING,
+          page_closed_confirmed: false,
+          nonce_matched: false,
+          short_answer_class: SPEED_SHORT_ANSWER_CLASSES.NONE,
+          net_anchor_mode: SPEED_NET_ANCHOR_MODES.NONE,
+          steady_points: 0,
+          text_regressed: false,
+          finish_basis: SPEED_FINISH_BASES.TIMEOUT,
+          prompt_version: 2,
+        },
+      }),
+      reportToGateway: true,
+      diagnosticsV2: true,
+      sinceAt: Date.now(),
+    });
+    const beforeReports = gw2.sampleReports.length;
+    const [rA, rB] = await Promise.all([
+      engineFix.reconcileUnconfirmedSpeedPages(),
+      engineFix.reconcileUnconfirmedSpeedPages(),
+    ]);
+    assert.equal(verifyCount, 1, '单飞互斥锁必须确保并发心跳仅执行 1 次核验');
+    assert.equal(gw2.sampleReports.length - beforeReports, 1, '并发心跳严禁双发清页补报');
+    assert.deepEqual(rA, ['gemini-1']);
+    assert.deepEqual(rB, ['gemini-1']);
+  } finally {
+    await gw2.stop().catch(() => {});
+    fs.rmSync(tmpEngRoot, { recursive: true, force: true });
   }
 });
