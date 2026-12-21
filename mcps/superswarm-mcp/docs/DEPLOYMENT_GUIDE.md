@@ -121,8 +121,9 @@ early_close_verified = true   # 接入 runner-node 时设为 true：Gemini 认�
 
 # ========== 默认模型配置（按当前平台可用型号与 pool_status 实返清单填写） ==========
 # 说明：dot 普通派单省略 model 时从 [dot_defaults].model 读取；仅当本次选用模型与此处一致且省略 effort 时
-# 才继承下方 effort，显式指定另一 dot 型号且省略 effort 时不继承默认模型的档位（仅本机取样/离线标定模块
-# 在未配置 [dot_defaults].model 时保留历史程序内置回退 GPT-6.3 Astra）。
+# 才继承下方 effort，显式指定另一 dot 型号且省略 effort 时不继承默认模型的档位。
+# Dot 取样优先使用显式指定的型号，省略时读取 [dot_defaults].model，两者都没有则返回 MODEL_UNAVAILABLE；
+# 离线标定缺少配置时不推定默认型号。
 # 下方为配置示例，请按当前上游可用策略与 pool_status.providers.dot.model_efforts 填写现役可用型号与档位：
 [dot_defaults]
 model = "gpt-6.2-astra"       # 示例值，按当前平台实际可用型号调整
