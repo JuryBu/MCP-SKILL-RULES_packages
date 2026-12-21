@@ -197,7 +197,7 @@ const estimateNames = {
 };
 const estimateReasons = {
   unavailable_profile: "待离线标定",
-  missing_cloud_sample: "待取样",
+  missing_cloud_sample: "缺少与默认型号及档位匹配的空载标定样本",
   loaded_only: "仅带载样本，暂不缩放",
   missing_local_baseline: "缺本机速度基线",
   missing_duty_alpha: "缺生成时间占比",
@@ -205,8 +205,8 @@ const estimateReasons = {
   out_of_range: "数据超出可估范围"
 };
 const sampleKinds = {
-  dot_progress_diff: "应用端进度长短段差分",
-  dot_result_long: "应用端交卷长短文差分",
+  dot_progress_diff: "单代理直写 · 长短段交付速度",
+  dot_result_long: "子代理生成、主代理转交 · 长短文交付速度",
   gemini_cdp_stream: "页面正文 10%–90% 可见速度"
 };
 const sampleModes = {persistent: "持久会话", chat: "对话", task: "任务"};
@@ -218,6 +218,7 @@ const sampleQuality = {
   failed: "失败", skipped: "跳过", incomplete: "步骤未完成", missing_ready: "缺开始标记",
   invalid_ready: "开始标记不符", missing_sample: "缺短段或长段", out_of_order: "取样顺序不符",
   duplicate_step: "重复提交步骤", missing_tail_marker: "缺结尾标记", missing_clock: "缺同源计时",
+  timing_inconsistent: "回报耗时超过实际取样窗口",
   non_text_result: "返回的不是纯文本", unexpected_result: "返回方式不符", contaminated: "出现额外操作",
   invalid_pair: "短长样本没有配对", non_positive_delta_tokens: "长段词元未超过短段",
   non_positive_delta_ms: "长段耗时未超过短段", nonpositive_delta_ms: "长段耗时未超过短段",
@@ -268,38 +269,101 @@ function sampleEffort(effort, mode) {
 
 function attemptResult(attempt) {
   const {invalid_streak: streak, latest_quality: quality, terminal_reason: reason} = attempt;
+  if (attempt.latest?.experience_valid === true) {
+    return attempt.latest.baseline_eligible ? "最近一次有效 · 空载实测" : "最近一次有效 · 仅看渠道体验";
+  }
   const passed = (streak === 0 || (streak == null && quality === "ok")) && (reason == null || reason === "ok");
-  if (passed) return "最近一次通过";
+  if (passed && attempt.latest?.experience_valid !== false) return "最近一次通过";
   const qualityLabel = quality === "ok" ? null : sampleLabel(sampleQuality, quality);
   const terminal = reason === "ok" ? null : sampleLabel(sampleTerminalReasons, reason) ?? sampleLabel(sampleQuality, reason);
   const cause = reason === "failed" || reason === "sample_quality" ? qualityLabel ?? terminal : terminal ?? qualityLabel;
   return "最近一次未通过：" + (cause ?? "原因未知");
 }
 
+function sampleEvidence(row, mode, provider) {
+  const web = provider === "gemini_web";
+  const showEffort = !web || mode === "chat";
+  const observed = showEffort ? sampleEffort(row.actual_effort ?? row.effort, mode) : null;
+  const requested = showEffort ? sampleEffort(row.requested_effort, mode) : null;
+  const version = sampleLabel({tok_est_v1:"估算 v1", tok_est_v2:"估算 v2"}, row.tokenizer_version);
+  const details = [];
+  if (row.identity_status === "mismatch") details.push("实报与请求冲突");
+  else if (row.identity_status === "unconfirmed_receipt") {
+    details.push(requested ? "请求 " + requested + "，实际未核实" : "实际运行设置未核实");
+  } else if (row.identity_status === "verified") {
+    const source = web ? "网页实核" : "执行方回报";
+    details.push(observed ? source + " " + observed : source);
+  } else {
+    details.push(observed ? "历史记录 " + observed : showEffort ? "旧记录，档位未核实" : "旧记录");
+  }
+  if (web && mode === "task") details.push("任务模式不分档");
+  details.push(sampleLoad(row.load_unknown ? null : row.concurrent_tasks, row.load_changed));
+  if (version) details.push(version);
+  return details.join(" · ");
+}
+
 function sampleAttempt(provider, attempt) {
   const entry = element("section", null, "usage-metric");
-  entry.append(element("strong", attempt.model || "型号未核实"),
-    " · " + (sampleLabel(sampleModes, attempt.mode) ?? "模式未知") + " · ",
+  const showRequest = ["mismatch", "unconfirmed_receipt"].includes(attempt.latest?.identity_status);
+  entry.append(element("strong", (showRequest ? "请求 " : "") + (attempt.model || "型号未核实")),
+    provider === "dot" ? " · " : " · " + (sampleLabel(sampleModes, attempt.mode) ?? "模式未知") + " · ",
     element("small", sampleLabel(sampleKinds, attempt.sample_kind) ?? "取样方法未知", "usage-meta"));
   const latest = element("p", null, "usage-meta");
   latest.append(element("strong", attemptResult(attempt), attempt.invalid_streak > 0 ? "warn" : ""),
     " · " + sampleDate(attempt.latest_at));
   if (attempt.invalid_streak > 0) latest.append(" · 连续 " + number(attempt.invalid_streak, " 次不合格"));
   if (attempt.n != null && attempt.total != null) {
-    latest.append(" · 有效 " + number(attempt.n) + " / " + number(attempt.total));
+    latest.append(" · 累计有效 " + number(attempt.n) + " / " + number(attempt.total));
+  }
+  if (attempt.latest?.attempt_role === "retry") latest.append(" · 补测");
+  if (attempt.failure_denominator > 0) {
+    latest.append(" · 新版 " + number(attempt.first_attempts) + " 次首测、" +
+      number(attempt.retry_attempts) + " 次补测，其中 " + number(attempt.failed_attempts) + " 次无效");
+  } else if (attempt.legacy_attempts > 0) {
+    latest.append(" · 仅有旧版记录");
+  }
+  if (attempt.latest && attempt.latest.experience_valid === false) {
+    latest.append(" · " + sampleEvidence(attempt.latest, attempt.mode, provider));
   }
   const valid = element("p", "最近有效：", "usage-meta");
   if (validSpeed(attempt.last_valid_tps) || (Number.isFinite(attempt.last_valid_at) && attempt.last_valid_at > 0)) {
     const effort = sampleEffort(attempt.last_valid_effort, attempt.mode);
     const runtime = provider === "gemini_web" && attempt.mode === "task" ? "任务模式不分档" :
       effort == null ? "档位未核实" : "实核档位 " + effort;
+    const description = attempt.last_valid ? sampleEvidence(attempt.last_valid, attempt.mode, provider) :
+      sampleLoad(attempt.last_valid_concurrent_tasks) + " · " + runtime;
     valid.append(element("strong", sampleSpeed(attempt.last_valid_tps)), " · " + sampleDate(attempt.last_valid_at),
-      " · " + sampleLoad(attempt.last_valid_concurrent_tasks), " · " + runtime);
+      " · " + description);
   } else {
     valid.append("暂无有效样本");
   }
   entry.append(latest, valid);
   return entry;
+}
+
+function sampleLayers(block, provider, layers, expanded) {
+  const useful = layers.filter(group => validSpeed(group.median_tps));
+  if (!useful.length) return;
+  const details = element("details", null, "usage-company");
+  details.open = expanded;
+  details.append(element("summary", "按路径、档位和负载查看 " + number(useful.length) + " 组历史中位数"));
+  for (const group of useful) {
+    const row = element("p");
+    const path = sampleLabel(sampleKinds, group.sample_kind) ?? "取样方法未知";
+    const model = (group.identity_status === "unconfirmed_receipt" ? "请求 " : "") + group.model;
+    const mode = provider === "gemini_web" ? " · " + (sampleLabel(sampleModes, group.mode) ?? "模式未知") : "";
+    row.append(element("b", sampleSpeed(group.median_tps)), " · " + model + mode + " · " + path);
+    const info = sampleEvidence(group, group.mode, provider);
+    const bytes = group.sample_kind === "dot_progress_diff";
+    const target = bytes ? group.target_bytes : group.target_tokens;
+    if (Number.isSafeInteger(target) && target > 0) {
+      row.append(" · 目标 " + number(target, bytes ? " 字节" : " 词元"));
+    }
+    const count = "有效 " + number(group.n) + " / " + number(group.total);
+    const at = group.last_valid_at ? " · 最近有效 " + sampleDate(group.last_valid_at) : "";
+    details.append(row, element("p", info + " · " + count + at, "usage-meta"));
+  }
+  block.append(details);
 }
 
 function chatSpeeds(block, groups, expanded, legacy) {
@@ -351,6 +415,7 @@ function historicalSpeed(block, model, group, rate, legacy) {
 
 function measuredBlock(provider, data, expanded) {
   const block = element("div", null, "usage-metric");
+  block.dataset.provider = provider;
   const measured = element("p");
   measured.append(element("b", number(data.active_agent_seconds, " 秒")),
     " · 计时 " + data.timed_tasks + " / " + data.successful_tasks + " 个成功单");
@@ -365,6 +430,14 @@ function measuredBlock(provider, data, expanded) {
     } else {
       block.append(element("p", "尚无已判定的取样尝试。", "usage-meta"));
     }
+  }
+  if (Array.isArray(data.sample_layers)) {
+    if (provider === "dot" && validSpeed(data.v_cloud)) {
+      const path = sampleLabel(sampleKinds, data.v_cloud_sample_kind) ?? "取样方法未知";
+      block.append(element("p", "标定采用 " + model + " · " + path + " · " + sampleSpeed(data.v_cloud), "usage-meta"));
+    }
+    sampleLayers(block, provider, data.sample_layers, expanded);
+    return block;
   }
   const hasChatHistory = provider === "gemini_web" && Array.isArray(data.chat_samples);
   const legacy = !Array.isArray(attempts);
@@ -418,14 +491,15 @@ function estimateReason(service, scenario) {
 function renderUsage(calibration) {
   const [measured, gateway, estimate] = usageIds.map(find);
   const expanded = estimate.querySelector("details")?.open ?? false;
-  const chatExpanded = measured.querySelector("details")?.open ?? false;
+  const openHistory = new Set([...measured.children]
+    .filter(block => block.querySelector("details[open]")).map(block => block.dataset.provider));
   for (const target of [measured, gateway, estimate]) target.replaceChildren();
   if (!calibration) return;
   const providers = Object.keys(services).filter(provider => calibration.providers[provider]);
   for (const provider of providers) {
-    measured.append(measuredBlock(provider, calibration.providers[provider], chatExpanded));
+    measured.append(measuredBlock(provider, calibration.providers[provider], openHistory.has(provider)));
   }
-  estimate.append(element("p", "标定只用空载样本：取样方法须一致，分档模式须实核且档位一致。对话测速不用于任务模式。", "usage-meta"));
+  estimate.append(element("p", "标定只用型号与档位核对通过、负载稳定的空载样本。Dot 显示交付速度，Gemini 对话测速不用于任务模式。", "usage-meta"));
   gateway.append(
     usageMetric("网关接收", number(calibration.gateway.bytes_in, " 字节")),
     usageMetric("网关发出", number(calibration.gateway.bytes_out, " 字节")),

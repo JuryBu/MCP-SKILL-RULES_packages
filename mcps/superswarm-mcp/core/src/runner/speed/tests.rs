@@ -202,6 +202,8 @@ fn example() -> Value {
     })
 }
 
+mod versions;
+
 fn decode(value: &Value) -> Result<Report> {
     Report::decode(&serde_json::to_vec(value)?)
 }
@@ -284,7 +286,7 @@ fn report_requires_every_key_once_even_when_nullable() -> Result<()> {
         ("observed_model", json!("free_form")),
         ("mode", json!("task")),
         ("prompt_profile", json!("other")),
-        ("tokenizer_version", json!("tok_est_v2")),
+        ("tokenizer_version", json!("tok_est_v3")),
         ("sample_quality", json!("healthy")),
         ("skip_or_error_reason", json!("429")),
         ("t_total_ms", json!(-1)),
@@ -335,7 +337,7 @@ fn recomputes_unicode_estimate_and_classifies_quality_for_health() -> Result<()>
         ("max_chunk_jump_ratio", json!(0.301), "bursty"),
         ("chunk_count", json!(9), "bursty"),
         ("render_lag_ms", json!(1501), "render_lagged"),
-        ("dup_ngram_ratio", json!(0.251), "low_entropy"),
+        ("dup_ngram_ratio", json!(0.251), "ok"),
         ("est_tokens", json!(4380), "failed"),
         ("utf8_bytes", json!(10620), "failed"),
         ("observed_model", json!("4_neon"), "failed"),
@@ -486,7 +488,7 @@ fn stored_probe_controls_effort_quality_without_rewriting_model_labels() -> Resu
     for (effort, observed, echo_request, expected) in [
         (Some("high"), Some("high"), true, "ok"),
         (Some("high"), Some("high"), false, "ok"),
-        (Some("high"), Some("medium"), true, "failed"),
+        (Some("high"), Some("medium"), true, "runtime_mismatch"),
         (Some("high"), None, false, "failed"),
         (None, Some("low"), true, "ok"),
         (None, None, false, "ok"),

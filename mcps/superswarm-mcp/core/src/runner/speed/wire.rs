@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{
     gemini, ident,
-    sampling::{estimate, gemini_models_match},
+    sampling::{estimate, estimate_v2, gemini_models_match},
 };
 
 use super::{Probe, probe_id_valid};
@@ -21,10 +21,18 @@ pub(super) enum PromptProfile {
     HighEntropyZhEnV1,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum TokenizerVersion {
+pub(super) enum TokenizerVersion {
+    #[default]
     TokEstV1,
+    TokEstV2,
+}
+
+impl TokenizerVersion {
+    pub(super) fn is_legacy(&self) -> bool {
+        *self == Self::TokEstV1
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -96,11 +104,12 @@ enum ShortAnswerClass {
     UnclassifiedShort,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum NetAnchorMode {
     PrimaryStream,
     FallbackStream,
+    PreconnectedStream,
     None,
 }
 
@@ -224,6 +233,8 @@ impl Report {
                     .is_none_or(gemini::effort)
                 && report.observed_effort.as_deref().is_none_or(gemini::effort)
                 && report.prompt_version.is_none_or(|version| version == 2)
+                && (!report.tokenizer_version.is_legacy()
+                    || report.net_anchor_mode != Some(NetAnchorMode::PreconnectedStream))
                 && [report.max_chunk_jump_ratio, report.dup_ngram_ratio]
                     .into_iter()
                     .flatten()
@@ -243,7 +254,8 @@ impl Report {
     }
 
     fn has_diagnostics(&self) -> bool {
-        self.dispatch_stage.is_some()
+        !self.tokenizer_version.is_legacy()
+            || self.dispatch_stage.is_some()
             || self.stop_check_state.is_some()
             || self.page_closed_confirmed.is_some()
             || self.nonce_matched.is_some()
@@ -293,6 +305,7 @@ impl Report {
     pub(super) fn matches_probe(&self, probe: &Probe) -> bool {
         self.probe_id == probe.probe_id
             && self.slot_id == probe.slot_id
+            && self.tokenizer_version == probe.tokenizer_version
             && gemini_models_match(&self.requested_model, &probe.requested_model)
             && self
                 .requested_effort
@@ -315,16 +328,18 @@ impl Report {
             || matches!(self.short_answer_class, Some(ShortAnswerClass::RateLimited))
     }
 
+    fn codepoint_counts(&self) -> Option<(u64, u64, u64)> {
+        let cjk = self.chars_cjk?;
+        let ascii = self.chars_ascii?;
+        let other = self.answer_chars?.checked_sub(cjk)?.checked_sub(ascii)?;
+        Some((cjk, ascii, other))
+    }
+
     fn consistent_observation(&self, has_diagnostics: bool) -> bool {
-        let chars = self.answer_chars.unwrap_or_default();
-        let cjk = self.chars_cjk.unwrap_or_default();
-        let ascii = self.chars_ascii.unwrap_or_default();
-        let Some(other) = chars
-            .checked_sub(cjk)
-            .and_then(|rest| rest.checked_sub(ascii))
-        else {
+        let Some((cjk, ascii, other)) = self.codepoint_counts() else {
             return false;
         };
+        let chars = self.answer_chars.unwrap_or_default();
         let fixed_bytes = u128::from(cjk) * 3 + u128::from(ascii);
         let other_wide = u128::from(other);
         let bytes = u128::from(self.utf8_bytes.unwrap_or_default());
@@ -335,14 +350,18 @@ impl Report {
             || self.t_req_to_answer_ms > self.t_total_ms
             || (!has_diagnostics && self.t_10_90_ms > self.t_total_ms)
             || (has_diagnostics && !self.consistent_diagnostic_window())
-            || !self
+            || self
                 .observed_model
                 .as_deref()
-                .is_some_and(|observed| gemini_models_match(&self.requested_model, observed))
+                .is_some_and(|observed| !gemini_models_match(&self.requested_model, observed))
         {
             return false;
         }
-        self.est_tokens == Some(estimate(cjk, ascii, other))
+        let expected = match self.tokenizer_version {
+            TokenizerVersion::TokEstV1 => estimate(cjk, ascii, other),
+            TokenizerVersion::TokEstV2 => estimate_v2("gemini_web", cjk, ascii, other),
+        };
+        self.est_tokens == Some(expected)
     }
 
     fn consistent_diagnostic_window(&self) -> bool {
@@ -384,9 +403,13 @@ impl Report {
         }
         let has_diagnostics = self.has_diagnostics();
         if self.skip_or_error_reason.is_some()
+            || (!self.tokenizer_version.is_legacy() && self.prompt_version != Some(2))
             || !self.consistent_observation(has_diagnostics)
-            || requested_effort
-                .is_some_and(|effort| self.observed_effort.as_deref() != Some(effort))
+            || requested_effort.is_some_and(|effort| {
+                self.observed_effort
+                    .as_deref()
+                    .map_or(!has_diagnostics, |observed| observed != effort)
+            })
         {
             return Quality::Failed;
         }
@@ -401,12 +424,11 @@ impl Report {
             || self.max_chunk_jump_ratio.unwrap_or_default() > 0.30
             || self.chunk_count.unwrap_or_default() < 10;
         let render_lagged = self.render_lag_ms.unwrap_or_default() > 1500;
-        let low_entropy = self.dup_ngram_ratio.unwrap_or_default() > 0.25;
         if has_diagnostics {
             if self.text_regressed == Some(true) {
                 return Quality::Bursty;
             }
-            if low_entropy {
+            if self.sample_quality == Quality::LowEntropy {
                 return Quality::LowEntropy;
             }
             if self.sample_quality == Quality::DomThrottled {
@@ -427,9 +449,6 @@ impl Report {
             }
             if render_lagged {
                 return Quality::RenderLagged;
-            }
-            if low_entropy {
-                return Quality::LowEntropy;
             }
         }
         if self.sample_quality == Quality::Ok && !self.consistent_rate() {
@@ -465,6 +484,9 @@ impl Report {
             "dup_ngram_ratio": self.dup_ngram_ratio,
             "observed_at": self.observed_at
         });
+        if !self.tokenizer_version.is_legacy() {
+            metrics["chars_other"] = json!(self.codepoint_counts().map(|(_, _, other)| other));
+        }
         for (key, value) in [
             ("dispatch_stage", json!(self.dispatch_stage)),
             ("stop_check_state", json!(self.stop_check_state)),

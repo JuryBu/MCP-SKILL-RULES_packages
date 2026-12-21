@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use metrics::Leg;
 pub(crate) use pairing::pair;
+#[cfg(test)]
 pub(crate) use prompt::prompt;
+pub(crate) use prompt::prompt_for_task;
 pub(crate) use runtime::observe_runtime;
 
 const READY: &str = "PROBE_READY";
@@ -20,7 +22,10 @@ const END_SHORT: &str = "PROBE_END_SHORT";
 const END_LONG: &str = "PROBE_END_LONG";
 const DONE: &str = "PROBE_DONE";
 const SHORT_BYTES: u64 = 512;
-const SUMMARY_LIMIT: usize = 8192;
+const MIN_LONG_BYTES: u64 = 1024;
+const MAX_LONG_BYTES: u64 = 20000;
+const LEGACY_SUMMARY_LIMIT: usize = 8192;
+const SUMMARY_LIMIT: usize = 24 * 1024;
 const RESULT_LIMIT: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -95,16 +100,47 @@ enum Quality {
     DeltaMsTooSmall,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+enum Tokenizer {
+    #[default]
+    #[serde(rename = "tok_est_v1")]
+    TokEstV1,
+    #[serde(rename = "tok_est_v2")]
+    TokEstV2,
+}
+
+impl Tokenizer {
+    fn read(task: &Value) -> Option<Self> {
+        match &task["tokenizer_version"] {
+            value if value.is_null() || value == "tok_est_v1" => Some(Self::TokEstV1),
+            value if value == "tok_est_v2" => Some(Self::TokEstV2),
+            _ => None,
+        }
+    }
+
+    fn is_v1(&self) -> bool {
+        *self == Self::TokEstV1
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Spec {
     sample_kind: Kind,
     sample_role: Role,
     sample_order: Order,
     target_tokens: u64,
+    #[serde(default, skip_serializing_if = "Tokenizer::is_v1")]
+    tokenizer_version: Tokenizer,
 }
 
 impl Spec {
-    fn parse(kind: &str, role: &str, order: &str, target: u64) -> Option<Self> {
+    fn parse(
+        kind: &str,
+        role: &str,
+        order: &str,
+        target: u64,
+        tokenizer_version: Tokenizer,
+    ) -> Option<Self> {
         let (sample_kind, sample_role) = match (kind, role) {
             ("dot_progress_diff", "single") => (Kind::DotProgressDiff, Role::Single),
             ("dot_result_long", "short") => (Kind::DotResultLong, Role::Short),
@@ -116,16 +152,24 @@ impl Spec {
             "LS" => Order::Ls,
             _ => return None,
         };
-        if sample_kind == Kind::DotProgressDiff
-            && target > (SUMMARY_LIMIT - END_LONG.len() - 1) as u64
-        {
+        let valid_target = match (sample_kind, tokenizer_version) {
+            (Kind::DotProgressDiff, Tokenizer::TokEstV2) => {
+                (MIN_LONG_BYTES..=MAX_LONG_BYTES).contains(&target)
+            }
+            (Kind::DotProgressDiff, Tokenizer::TokEstV1) => {
+                (1..=(LEGACY_SUMMARY_LIMIT - END_LONG.len() - 1) as u64).contains(&target)
+            }
+            (Kind::DotResultLong, _) => target > 0,
+        };
+        if !valid_target {
             return None;
         }
-        (target > 0).then_some(Self {
+        Some(Self {
             sample_kind,
             sample_role,
             sample_order,
             target_tokens: target,
+            tokenizer_version,
         })
     }
 
@@ -135,7 +179,16 @@ impl Spec {
             task["sample_role"].as_str()?,
             task["sample_order"].as_str()?,
             task["target_tokens"].as_u64()?,
+            Tokenizer::read(task)?,
         )
+    }
+
+    fn summary_limit(self) -> usize {
+        if self.tokenizer_version == Tokenizer::TokEstV2 {
+            SUMMARY_LIMIT
+        } else {
+            LEGACY_SUMMARY_LIMIT
+        }
     }
 
     fn targets(self, role: Role) -> (Option<u64>, Option<u64>) {
@@ -213,6 +266,7 @@ impl Measurement {
 
     fn record_leg(&mut self, role: Role, payload: &str, elapsed_ms: Option<u64>) -> Result<()> {
         let (target_tokens, target_utf8_bytes) = self.spec.targets(role);
+        let tokenizer_version = self.spec.tokenizer_version;
         let slot = self.leg_mut(role)?;
         if slot.is_some() {
             self.reject(Quality::DuplicateStep);
@@ -223,6 +277,7 @@ impl Measurement {
                 elapsed_ms,
                 target_tokens,
                 target_utf8_bytes,
+                tokenizer_version,
             )?);
         }
         Ok(())
@@ -312,7 +367,7 @@ pub(crate) fn step(
                 .as_str()
                 .context("INVALID_ARGUMENT summary")?;
             ensure!(
-                !summary.trim().is_empty() && summary.len() <= SUMMARY_LIMIT,
+                !summary.trim().is_empty() && summary.len() <= spec.summary_limit(),
                 "INVALID_ARGUMENT summary"
             );
             let percent = args

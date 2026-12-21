@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub(crate) use manage::caps_error;
+pub(crate) use pool::validate_dot_effort;
 
 const DEFAULT_BYTES: usize = 3_800;
 const MAX_BATCH: usize = 16;

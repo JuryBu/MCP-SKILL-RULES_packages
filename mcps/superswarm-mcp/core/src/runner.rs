@@ -21,7 +21,9 @@ pub(crate) use lease::dispatch_failure::reason as dispatch_failure_reason;
 mod presence;
 pub(crate) mod quota;
 mod speed;
-pub(crate) use speed::{SAMPLE_RAM_MB, owner_may_hold_sample_page, sample_slot_available};
+#[cfg(test)]
+pub(crate) use speed::sample_slot_available;
+pub(crate) use speed::{SAMPLE_RAM_MB, owner_may_hold_sample_page, sample_slot_available_for};
 #[cfg(test)]
 mod tests;
 
@@ -262,6 +264,8 @@ struct Runner {
     gemini_v2_models: bool,
     #[serde(default)]
     gemini_chat_effort: bool,
+    #[serde(default)]
+    gemini_speed_v2: bool,
     session_gen: u64,
     #[serde(default)]
     boot_first_session_gen: u64,

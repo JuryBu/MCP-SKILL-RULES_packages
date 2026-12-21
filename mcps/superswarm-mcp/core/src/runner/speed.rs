@@ -17,11 +17,14 @@ use super::{
 mod tests;
 mod wire;
 
-use wire::{Mode, PromptProfile, Report};
+use wire::{Mode, PromptProfile, Report, TokenizerVersion};
 
 const PENDING: &str = "speed:pending";
 pub(crate) const SAMPLE_RAM_MB: u64 = 4608;
-const SAMPLE_RESERVE_MS: u64 = 210_000;
+const MIN_SAMPLE_DURATION_SEC: u64 = 60;
+const LEGACY_MAX_SAMPLE_DURATION_SEC: u64 = 300;
+const MAX_SAMPLE_DURATION_SEC: u64 = 360;
+const SAMPLE_REPORT_MARGIN_MS: u64 = 30_000;
 const RATE_LIMIT_SECONDS: u64 = 300;
 
 #[derive(Deserialize, Serialize)]
@@ -38,6 +41,8 @@ pub(super) struct Probe {
     expires_at: u64,
     #[serde(default)]
     diagnostics_v2: bool,
+    #[serde(default, skip_serializing_if = "TokenizerVersion::is_legacy")]
+    tokenizer_version: TokenizerVersion,
 }
 
 pub(super) struct Reservation {
@@ -167,7 +172,17 @@ pub(super) fn runner_restarted(tx: &mut Tx<'_>, runner_id: &str, at: u64) -> Res
     )
 }
 
-fn quiet_task(task: &Value, runner: &Runner, at: u64) -> Result<bool> {
+fn sample_duration_valid(duration_sec: u64) -> bool {
+    (MIN_SAMPLE_DURATION_SEC..=MAX_SAMPLE_DURATION_SEC).contains(&duration_sec)
+}
+
+fn sample_reserve_ms(duration_sec: u64) -> u64 {
+    duration_sec
+        .saturating_mul(1000)
+        .saturating_add(SAMPLE_REPORT_MARGIN_MS)
+}
+
+fn quiet_task(task: &Value, runner: &Runner, at: u64, duration_sec: u64) -> Result<bool> {
     let observed = &task["runner_approval"];
     let waiting = observed["lease_generation"] == task["lease_generation"]
         && observed["outcome"] == "waiting_approval"
@@ -195,7 +210,7 @@ fn quiet_task(task: &Value, runner: &Runner, at: u64) -> Result<bool> {
         && task["mode"] == "task"
         && task["lease_expires_at"]
             .as_u64()
-            .is_some_and(|end| end > at.saturating_add(SAMPLE_RESERVE_MS))
+            .is_some_and(|end| end > at.saturating_add(sample_reserve_ms(duration_sec)))
         && !waiting
         && !has_pending
         && !super::approval::holds_page(task, runner, at)
@@ -210,6 +225,7 @@ fn compatible_holds(
     runner: &Runner,
     reports: Option<&[LeaseReport]>,
     at: u64,
+    duration_sec: u64,
 ) -> Result<bool> {
     if slot.page_busy() || !slot.owned_by(&runner.runner_id) {
         return Ok(false);
@@ -227,7 +243,7 @@ fn compatible_holds(
             slot_id,
             slot.slot_fence_gen,
             &hold.lease,
-        ) || !quiet_task(&task, runner, at)?
+        ) || !quiet_task(&task, runner, at, duration_sec)?
         {
             return Ok(false);
         }
@@ -250,6 +266,7 @@ fn compatible_holds(
     Ok(true)
 }
 
+#[cfg(test)]
 pub(crate) fn sample_slot_available(
     tx: &Tx<'_>,
     slot_id: &str,
@@ -258,6 +275,21 @@ pub(crate) fn sample_slot_available(
     model: &str,
     effort: Option<&str>,
 ) -> Result<bool> {
+    sample_slot_available_for(tx, slot_id, count, at, model, effort, 180)
+}
+
+pub(crate) fn sample_slot_available_for(
+    tx: &Tx<'_>,
+    slot_id: &str,
+    count: u64,
+    at: u64,
+    model: &str,
+    effort: Option<&str>,
+    duration_sec: u64,
+) -> Result<bool> {
+    if !sample_duration_valid(duration_sec) {
+        return Ok(false);
+    }
     let slot = presence::Slot::load(tx, slot_id)?;
     if slot.holds.len() as u64 != count {
         return Ok(false);
@@ -273,6 +305,7 @@ pub(crate) fn sample_slot_available(
     }
     if !runner.admitted(at)
         || runner.drain
+        || (duration_sec > LEGACY_MAX_SAMPLE_DURATION_SEC && !runner.gemini_speed_v2)
         || gemini::wire_model(model, runner.gemini_v2_models).is_none()
         || (effort.is_some() && !runner.gemini_chat_effort)
         || !runner
@@ -284,7 +317,7 @@ pub(crate) fn sample_slot_available(
     {
         return Ok(false);
     }
-    compatible_holds(tx, slot_id, &slot, &runner, None, at)
+    compatible_holds(tx, slot_id, &slot, &runner, None, at, duration_sec)
 }
 
 pub(super) fn dispatch(
@@ -312,6 +345,11 @@ pub(super) fn dispatch(
     let Some(mut probe) = Probe::from_pending(&pending, at) else {
         return Ok(None);
     };
+    if !sample_duration_valid(probe.max_duration_sec)
+        || (probe.max_duration_sec > LEGACY_MAX_SAMPLE_DURATION_SEC && !runner.gemini_speed_v2)
+    {
+        return Ok(None);
+    }
     let Some(wire_model) = gemini::wire_model(&probe.requested_model, runner.gemini_v2_models)
     else {
         return Ok(None);
@@ -320,7 +358,7 @@ pub(super) fn dispatch(
         return Ok(None);
     }
     if let Some(budget) = pending["report_budget_ms"].as_u64() {
-        let deadline = at.saturating_add(budget.min(SAMPLE_RESERVE_MS));
+        let deadline = at.saturating_add(budget.min(sample_reserve_ms(probe.max_duration_sec)));
         probe.expires_at = deadline;
         pending["expires_at"] = json!(deadline);
     }
@@ -349,7 +387,15 @@ pub(super) fn dispatch(
     let mut target = presence::Slot::load(tx, slot_id)?;
     if !target.can_take(tx, slot_id, runner, lease::slot_limit(&account, policy), at)?
         || (!target.holds.is_empty()
-            && !compatible_holds(tx, slot_id, &target, runner, Some(reports), at)?)
+            && !compatible_holds(
+                tx,
+                slot_id,
+                &target,
+                runner,
+                Some(reports),
+                at,
+                probe.max_duration_sec,
+            )?)
         || reports.iter().any(|report| {
             report.slot_id.as_deref() == Some(slot_id) && target.find(&report.lease).is_none()
         })
@@ -400,6 +446,12 @@ pub(super) fn dispatch(
     if concurrent != target.holds.len() as u64 {
         return Ok(None);
     }
+    probe.tokenizer_version = if runner.gemini_speed_v2 {
+        TokenizerVersion::TokEstV2
+    } else {
+        TokenizerVersion::TokEstV1
+    };
+    pending["tokenizer_version"] = json!(probe.tokenizer_version);
     pending["concurrent_tasks"] = json!(concurrent);
     pending["runner_id"] = json!(runner.runner_id);
     pending["session_gen"] = json!(runner.session_gen);
@@ -460,9 +512,14 @@ fn apply(tx: &mut Tx<'_>, credentials: &Credentials, request: &Report, at: u64) 
         && held["runner_id"] == credentials.runner_id.as_str()
         && held["probe_id"] == request.probe_id
     {
-        let probe: Probe = serde_json::from_value(held)?;
-        if request.confirms_close(&probe) {
-            tx.del(PENDING)?;
+        if held["session_gen"]
+            .as_u64()
+            .is_some_and(|generation| runner.same_boot(generation))
+        {
+            let probe: Probe = serde_json::from_value(held)?;
+            if request.confirms_close(&probe) {
+                tx.del(PENDING)?;
+            }
         }
         return Ok(false);
     }

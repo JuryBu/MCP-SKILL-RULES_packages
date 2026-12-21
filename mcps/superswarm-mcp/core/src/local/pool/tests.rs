@@ -244,7 +244,7 @@ async fn gemini_admission_requires_allowlist_and_registered_capabilities() -> Re
     assert_eq!(
         legacy_runner["runners"][0]["capabilities"],
         json!({
-            "gemini_v2_models":false, "gemini_chat_effort":false
+            "gemini_v2_models":false, "gemini_chat_effort":false,"gemini_speed_v2":false
         })
     );
     app.read(|tx| {
@@ -294,7 +294,7 @@ async fn gemini_admission_requires_allowlist_and_registered_capabilities() -> Re
     assert_eq!(
         status["runners"][0]["capabilities"],
         json!({
-            "gemini_v2_models":true, "gemini_chat_effort":true
+            "gemini_v2_models":true, "gemini_chat_effort":true,"gemini_speed_v2":false
         })
     );
     error_code(

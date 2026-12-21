@@ -71,9 +71,15 @@ fn row(provider: &str, kind: &str, model: &str, stamp: u64, speed: Option<f64>) 
     if provider == "dot" {
         sample["concurrent_tasks"] = json!(0);
         sample["effort"] = json!("ultra");
-        sample["prompt_version"] = json!(2);
+        sample["prompt_version"] = json!(3);
+        sample["tokenizer_version"] = json!("tok_est_v2");
+        sample["identity_status"] = json!("verified");
         sample["target_tokens"] = json!(6000);
         sample["calibration_eligible"] = json!(speed.is_some());
+        sample["baseline_eligible"] = json!(speed.is_some());
+        sample["baseline_n"] = json!(n);
+        sample["baseline_median_tps"] = json!(speed);
+        sample["last_baseline_at"] = json!(speed.map(|_| stamp));
         sample["last_valid_at"] = json!(speed.map(|_| stamp));
     }
     sample
@@ -325,7 +331,7 @@ fn gemini_default_model_resolves_new_and_legacy_names_without_renaming_hydrogen(
             "model_aliases": {"gemini_web": {"a_shared-alias": "4_neon", "4_hydrogen": "helium"}},
         });
         let selected = sample::select(&config, "gemini_web", &json!({}));
-        assert_eq!(selected.model, expected);
+        assert_eq!(selected.model.as_deref(), expected);
         assert!(selected.group.is_none() && selected.loaded_group.is_none());
     }
 }
@@ -355,7 +361,7 @@ fn dot_displays_the_current_quality_codes_and_does_not_use_a_crossing_interval()
     assert!(summary["v_cloud"].is_null());
     let config = json!({"dot_defaults": {"model": "GPT-6.3 SOL"}});
     let selection = sample::select(&config, "dot", &samples());
-    assert_eq!(selection.model, Some("GPT-6.3 SOL"));
+    assert_eq!(selection.model.as_deref(), Some("GPT-6.3 SOL"));
     assert_eq!(
         selection.group.and_then(|group| group.median_tps),
         Some(900.0)
@@ -558,6 +564,15 @@ fn loaded_speed_is_visible_without_replacing_idle_calibration() -> Result<()> {
         STAMP,
         Some(115.0),
     );
+    let mut different = idle.clone();
+    different["effort"] = json!("low");
+    let mismatch = with(json!([loaded, different]))?;
+    let unmatched = &mismatch["providers"]["dot"];
+    assert!(unmatched["v_cloud"].is_null());
+    assert_eq!(
+        unmatched["scenario_status"]["proportional"],
+        "missing_cloud_sample"
+    );
     let both = with(json!([loaded, rejected_idle, idle]))?;
     let service = &both["providers"]["dot"];
     assert_eq!(service["sample"]["concurrent_tasks"], 0);
@@ -583,6 +598,7 @@ fn a_dot_pair_with_different_load_in_either_direction_is_observation_only() -> R
     );
     idle_then_loaded["concurrent_tasks"] = json!(1);
     idle_then_loaded["first_concurrent_tasks"] = json!(0);
+    idle_then_loaded["failure_denominator"] = json!(1);
     let mut loaded_then_idle = idle_then_loaded.clone();
     loaded_then_idle["concurrent_tasks"] = json!(0);
     loaded_then_idle["first_concurrent_tasks"] = json!(1);
@@ -598,6 +614,13 @@ fn a_dot_pair_with_different_load_in_either_direction_is_observation_only() -> R
     assert!(dot["v_cloud"].is_null());
     assert!(dot["loaded_sample"].is_null());
     assert_eq!(dot["load_changed"], true);
+    let layers = dot["sample_layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 2);
+    for layer in layers {
+        assert_eq!(layer["load_status"], "changed");
+        assert_eq!(layer["median_tps"], 100.0);
+        assert_eq!(layer["baseline_eligible"], false);
+    }
     Ok(())
 }
 
@@ -679,5 +702,143 @@ fn full_board_includes_unfiltered_calibration_even_when_the_profile_is_missing()
     assert!(gemini["speed_ratio"].is_null());
     let live = crate::local::dashboard::snapshot(&app, "day", 0, "gemini_web", true)?;
     assert!(live.get("calibration").is_none());
+    Ok(())
+}
+
+#[test]
+fn current_attempt_streak_spans_efforts_without_reclassifying_history() -> Result<()> {
+    let (_temp, app) = configured_app()?;
+    let sample = json!({
+        "provider":"dot","model":"gpt-6.4-sol","prompt_version":3,"group_final":true,
+        "outcome":"completed","sample_quality":"ok","terminal_reason":"ok",
+        "identity_status":"unconfirmed_receipt","experience_valid":true,"baseline_eligible":false,
+        "load_changed":true,"requested_effort":"low","verified_effort":"low",
+        "marginal_tps":72.0,"marginal_cps":96.0,"target_tokens":6000,
+    });
+    app.write(|tx| {
+        use crate::sampling::records::insert;
+        let source = |name: &str, group: &str| {
+            json!({
+                "sample_id":format!("smp_{name}"),"sample_group_id":group,
+                "sample_kind":"dot_progress_diff","concurrent_tasks":1
+            })
+        };
+        insert(tx, &source("valid", "group_valid"), sample.clone(), STAMP)?;
+        let mut first_failure = sample.clone();
+        first_failure["outcome"] = json!("timeout");
+        first_failure["sample_quality"] = json!("failed");
+        first_failure["terminal_reason"] = json!("timeout");
+        first_failure["experience_valid"] = json!(false);
+        first_failure["verified_effort"] = Value::Null;
+        first_failure["marginal_tps"] = Value::Null;
+        insert(
+            tx,
+            &source("first", "group_first"),
+            first_failure.clone(),
+            STAMP + 1,
+        )?;
+        let mut legacy_failure = first_failure.clone();
+        legacy_failure
+            .as_object_mut()
+            .unwrap()
+            .remove("experience_valid");
+        legacy_failure
+            .as_object_mut()
+            .unwrap()
+            .remove("identity_status");
+        legacy_failure["prompt_version"] = json!(2);
+        insert(
+            tx,
+            &source("legacy", "group_legacy"),
+            legacy_failure,
+            STAMP + 2,
+        )?;
+        let mut retry = first_failure;
+        retry["retry_of_group_id"] = json!("group_first");
+        retry["requested_effort"] = json!("ultra");
+        retry["identity_status"] = json!("verified");
+        retry["verified_effort"] = json!("ultra");
+        insert(
+            tx,
+            &source("retry", "group_retry"),
+            retry.clone(),
+            STAMP + 4,
+        )?;
+        insert(tx, &source("duplicate", "group_retry"), sample, STAMP + 3)?;
+        retry["group_final"] = json!(false);
+        insert(tx, &source("pending", "group_pending"), retry, STAMP + 5)?;
+        Ok(())
+    })?;
+    let result = app.read(|tx| view(&app, tx, &crate::sampling::samples(tx, 20)?))?;
+    let attempts = result["providers"]["dot"]["latest_attempts"]
+        .as_array()
+        .unwrap();
+    let attempt = &attempts[0];
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempt["model"], "gpt-6.4-sol");
+    assert_eq!(attempt["invalid_streak"], 2);
+    assert_eq!(attempt["current_invalid_streak"], 2);
+    assert_eq!(attempt["legacy_attempts"], 1);
+    assert_eq!(attempt["failure_denominator"], 3);
+    assert_eq!(attempt["failed_attempts"], 2);
+    assert_eq!(attempt["first_attempts"], 2);
+    assert_eq!(attempt["retry_attempts"], 1);
+    assert_eq!(attempt["latest"]["at"], STAMP + 4);
+    assert_eq!(attempt["latest"]["attempt_role"], "retry");
+    assert_eq!(attempt["latest"]["actual_effort"], "ultra");
+    assert_eq!(attempt["last_valid"]["at"], STAMP);
+    assert_eq!(attempt["last_valid"]["tps"], 72.0);
+    assert_eq!(attempt["last_valid"]["cps"], 96.0);
+    assert_eq!(attempt["last_valid"]["load_status"], "changed");
+    assert_eq!(attempt["last_valid"]["tokenizer_version"], "tok_est_v2");
+    assert_eq!(
+        attempt["last_valid"]["identity_status"],
+        "unconfirmed_receipt"
+    );
+    assert!(attempt["last_valid"]["actual_effort"].is_null());
+    assert_eq!(attempt["last_valid"]["requested_effort"], "low");
+    assert_eq!(attempt["last_valid"]["terminal_reason"], "ok");
+    Ok(())
+}
+
+#[test]
+fn opaque_dot_catalog_ids_are_grouped_without_exposing_labels() -> Result<()> {
+    let (_temp, mut app) = configured_app()?;
+    let config = std::sync::Arc::make_mut(&mut app.config);
+    let private_label = "Unpublished fixture runtime unit";
+    config["dot_defaults"] = json!({"model":"runtime buddy","effort":"low"});
+    config["model_catalog"] = json!({"dot":[{"id":private_label,"aliases":["runtime buddy"]}]});
+    app.write(|tx| {
+        crate::sampling::records::insert(
+            tx,
+            &json!({
+                "sample_id":"smp_opaque","sample_kind":"dot_progress_diff","target_bytes":6000,
+                "concurrent_tasks":0,
+            }),
+            json!({
+                "provider":"dot","model":private_label,"verified_effort":"low","prompt_version":3,
+                "group_final":true,"experience_valid":true,"baseline_eligible":true,
+                "identity_status":"verified","sample_quality":"ok","outcome":"completed",
+                "marginal_tps":90.0,"untrusted":"fixture-free-text-sentinel",
+            }),
+            STAMP,
+        )
+    })?;
+    let data = app.read(|tx| view(&app, tx, &crate::sampling::samples(tx, 0)?))?;
+    let dot = &data["providers"]["dot"];
+    let label = dot["default_model"].as_str().unwrap();
+    assert!(label.starts_with("dot_model_"));
+    assert_eq!(dot["latest_attempts"][0]["model"], label);
+    assert_eq!(
+        dot["latest_attempts"][0]["last_valid"]["actual_model"],
+        label
+    );
+    assert_eq!(dot["sample"]["actual_model"], label);
+    assert_eq!(dot["v_cloud"], 90.0);
+    assert_eq!(dot["v_cloud_tokenizer_version"], "tok_est_v2");
+    let serialized = data.to_string();
+    for forbidden in [private_label, "runtime buddy", "fixture-free-text-sentinel"] {
+        assert!(!serialized.contains(forbidden));
+    }
     Ok(())
 }

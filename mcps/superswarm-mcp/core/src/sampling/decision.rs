@@ -1,9 +1,79 @@
-use crate::{Tx, phase, text};
+use crate::{Tx, text};
 use anyhow::{Result, ensure};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 const RETRIES: &str = "speed:retryable";
 const RETRY_WINDOW_MS: u64 = 15 * 60_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum IdentityStatus {
+    Verified,
+    UnconfirmedReceipt,
+    Mismatch,
+}
+
+fn identity(record: &Value) -> IdentityStatus {
+    if record["provider"] == "dot" {
+        if record["runtime_mismatch"] == true || record["sample_quality"] == "runtime_mismatch" {
+            return IdentityStatus::Mismatch;
+        }
+        if record["runtime_verified"] == true && record["model_reported"] == true {
+            return IdentityStatus::Verified;
+        }
+        return IdentityStatus::UnconfirmedReceipt;
+    }
+    let model_matches = record["model"]
+        .as_str()
+        .zip(record["observed_model"].as_str())
+        .map(|(expected, observed)| super::gemini_models_match(expected, observed));
+    let effort = record["observed_effort"].as_str();
+    if model_matches == Some(false)
+        || record["requested_effort"]
+            .as_str()
+            .zip(effort)
+            .is_some_and(|(expected, observed)| expected != observed)
+    {
+        IdentityStatus::Mismatch
+    } else if model_matches == Some(true) && effort.is_some_and(crate::gemini::effort) {
+        IdentityStatus::Verified
+    } else {
+        IdentityStatus::UnconfirmedReceipt
+    }
+}
+
+fn classify(source: &Value, record: &mut Value) {
+    let dot = record["provider"] == "dot";
+    let status = identity(record);
+    let rate = if dot {
+        "marginal_tps"
+    } else {
+        "steady_est_tps"
+    };
+    let valid = record["group_final"] == true
+        && record["released"] == true
+        && record["outcome"] == "completed"
+        && record["sample_quality"] == "ok"
+        && record["terminal_reason"] == "ok"
+        && status != IdentityStatus::Mismatch
+        && record[rate]
+            .as_f64()
+            .is_some_and(|speed| speed.is_finite() && speed > 0.0);
+    if !source["concurrent_tasks"].is_u64() {
+        record["load_unknown"] = json!(true);
+    }
+    let idle = source["concurrent_tasks"] == 0
+        && (source["sample_kind"] != "dot_result_long" || source["first_concurrent_tasks"] == 0)
+        && record["load_unknown"] != true
+        && record["load_changed"] != true;
+    record["identity_status"] = json!(status);
+    if status == IdentityStatus::Verified {
+        record["identity_source"] = json!(if dot { "worker_report" } else { "runner_dom" });
+    }
+    record["experience_valid"] = json!(valid);
+    record["baseline_eligible"] = json!(valid && idle && status == IdentityStatus::Verified);
+}
 
 pub(super) fn verified_capture(record: &Value) -> bool {
     record["dispatch_stage"] == "stopped_settled"
@@ -62,12 +132,13 @@ fn gemini_retry(record: &Value) -> bool {
         Some("completed") => {
             verified_capture(record)
                 && reason.is_none()
-                && record["dup_ngram_ratio"]
-                    .as_f64()
-                    .is_some_and(|ratio| ratio <= 0.25)
+                && (record["tokenizer_version"] == "tok_est_v2"
+                    || record["dup_ngram_ratio"]
+                        .as_f64()
+                        .is_some_and(|ratio| ratio <= 0.25))
                 && matches!(
                     record["terminal_reason"].as_str(),
-                    Some("short_output" | "bursty" | "load_changed")
+                    Some("short_output" | "bursty")
                 )
         }
         _ => false,
@@ -102,11 +173,15 @@ fn terminal_reason(record: &Value) -> &str {
         return reason;
     }
     match record["sample_quality"].as_str() {
-        Some("ok") if record["load_changed"] == true => "load_changed",
-        Some("ok") if record["load_unknown"] == true => "load_unknown",
+        Some("ok") if legacy_dot(record) && record["load_changed"] == true => "load_changed",
+        Some("ok") if legacy_dot(record) && record["load_unknown"] == true => "load_unknown",
         Some(quality) => quality,
         None => "failed",
     }
+}
+
+fn legacy_dot(record: &Value) -> bool {
+    record["provider"] == "dot" && record["prompt_version"].as_u64().unwrap_or(1) < 3
 }
 
 pub(super) fn conclude(tx: &mut Tx<'_>, source: &Value, record: &mut Value, at: u64) -> Result<()> {
@@ -121,20 +196,17 @@ pub(super) fn conclude(tx: &mut Tx<'_>, source: &Value, record: &mut Value, at: 
     record["group_final"] = json!(terminal);
     record["released"] = json!(released);
     record["terminal_reason"] = json!(terminal_reason(record));
+    if !legacy_dot(record) {
+        classify(source, record);
+    }
     if source["retry_of_group_id"].is_string() {
         record["retry_of_group_id"] = source["retry_of_group_id"].clone();
     }
-    let eligible = released
+    let eligible = !dot
+        && released
         && record["retry_of_group_id"].is_null()
-        && if dot {
-            phase(source) == "completed"
-                && record["runtime_verified"] == true
-                && record["model_reported"] == true
-                && record["load_changed"] == true
-                && record["sample_quality"] == "ok"
-        } else {
-            gemini_retry(record)
-        };
+        && record["identity_status"] != "mismatch"
+        && gemini_retry(record);
     record["retry_eligible"] = json!(eligible);
     if eligible {
         let group = text(source, "sample_group_id")?;
@@ -142,17 +214,10 @@ pub(super) fn conclude(tx: &mut Tx<'_>, source: &Value, record: &mut Value, at: 
         if let Some(entries) = tickets.as_object_mut() {
             entries.retain(|_, item| item["expires_at"].as_u64().is_some_and(|end| end > at));
         }
-        let length = record["long"]["target_tokens"]
-            .as_u64()
-            .or_else(|| record["target_tokens"].as_u64());
-        let effort = if dot {
-            &record["effort"]
-        } else {
-            &record["requested_effort"]
-        };
         tickets[group] = json!({
-            "provider": record["provider"], "model":record["model"], "effort":effort,
-            "kind":source["sample_kind"], "target":length, "order":record["sample_order"],
+            "provider": record["provider"], "model":record["model"], "effort":record["requested_effort"],
+            "kind":source["sample_kind"], "target":record["target_tokens"],
+            "max_duration_sec":source["max_duration_sec"],
             "expires_at":at.saturating_add(RETRY_WINDOW_MS)
         });
         tx.put(RETRIES, &tickets)?;
@@ -160,12 +225,7 @@ pub(super) fn conclude(tx: &mut Tx<'_>, source: &Value, record: &mut Value, at: 
     Ok(())
 }
 
-pub(super) fn consume(
-    tx: &mut Tx<'_>,
-    parent: &str,
-    sample: &Value,
-    at: u64,
-) -> Result<Option<&'static str>> {
+pub(super) fn consume(tx: &mut Tx<'_>, parent: &str, sample: &Value, at: u64) -> Result<()> {
     let mut tickets = tx.get(RETRIES)?.unwrap_or_else(|| json!({}));
     let ticket = tickets
         .as_object_mut()
@@ -173,29 +233,20 @@ pub(super) fn consume(
     let Some(ticket) = ticket else {
         anyhow::bail!("SAMPLE_RETRY_NOT_ALLOWED");
     };
-    let order = match ticket["order"].as_str() {
-        Some("SL") => Some("SL"),
-        Some("LS") => Some("LS"),
-        _ => None,
-    };
-    let dot = sample["provider"] == "dot";
-    let (model, effort) = if dot {
-        (&sample["model"], &sample["effort"])
-    } else {
-        (&sample["requested_model"], &sample["requested_effort"])
-    };
     ensure!(
         ticket["expires_at"].as_u64().is_some_and(|end| at < end)
+            && sample["provider"] == "gemini_web"
             && ticket["provider"] == sample["provider"]
             && ticket["kind"] == sample["sample_kind"]
-            && &ticket["model"] == model
-            && &ticket["effort"] == effort
+            && ticket["model"] == sample["requested_model"]
+            && ticket["effort"] == sample["requested_effort"]
             && ticket["target"] == sample["target_tokens"]
-            && (!dot || order.is_some()),
+            && ticket["max_duration_sec"].as_u64().unwrap_or(180)
+                == sample["max_duration_sec"].as_u64().unwrap_or(180),
         "SAMPLE_RETRY_NOT_ALLOWED"
     );
     tx.put(RETRIES, &tickets)?;
-    Ok(order)
+    Ok(())
 }
 
 #[test]

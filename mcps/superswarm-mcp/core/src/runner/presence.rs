@@ -410,6 +410,7 @@ pub(super) fn register(
         machine_role: request.machine_role,
         gemini_v2_models: request.capabilities["gemini_v2_models"] == true,
         gemini_chat_effort: request.capabilities["gemini_chat_effort"] == true,
+        gemini_speed_v2: request.capabilities["gemini_speed_v2"] == true,
         session_gen,
         boot_first_session_gen,
         boot_instance_id: request.boot_instance_id,

@@ -5,7 +5,10 @@ mod sample;
 #[cfg(test)]
 mod tests;
 
-use super::records::{GEMINI_STREAM, Load, gemini_effort_bucket, gemini_sample_mode, timestamp};
+use super::records::{
+    GEMINI_STREAM, Load, gemini_effort_bucket, gemini_sample_mode, identity_status, timestamp,
+    tokenizer,
+};
 use crate::gemini;
 use crate::ledger::usage::{self, Calibration, Work};
 use anyhow::Result;
@@ -16,6 +19,10 @@ const PROVIDERS: [&str; 2] = ["dot", "gemini_web"];
 const SCENARIOS: [&str; 3] = ["unscaled", "fixed_work", "proportional"];
 const DISCLAIMER: &str =
     "基于本机同类型精确账本的离线迁移估算，仅用于量级参考，非官方用量或计费凭证。";
+
+pub(super) fn safe_quality(value: &Value) -> Option<&'static str> {
+    sample::quality(value)
+}
 
 #[derive(Clone, Copy, Default, Serialize)]
 struct Totals {
@@ -93,12 +100,14 @@ fn provider_view(
     work: &Work,
     selection: sample::Selection,
 ) -> (Value, [Option<Estimate>; 3]) {
-    let cloud = selection
+    let cloud_group = selection
         .group
         .as_ref()
-        .filter(|group| group.calibration_eligible)
-        .and_then(|group| group.median_tps);
-    let loaded_only = cloud.is_none() && selection.loaded_group.is_some();
+        .filter(|group| group.calibration_eligible);
+    let cloud = cloud_group.and_then(|group| group.baseline_median_tps);
+    let cloud_kind = cloud_group.map(|group| group.sample_kind);
+    let cloud_tokenizer = cloud_group.map(|group| group.tokenizer_version);
+    let loaded_only = selection.loaded_group.is_some() && !selection.has_other_rate;
     let seconds = work.seconds();
     let mut data = json!({
         "active_agent_seconds": seconds,
@@ -107,8 +116,11 @@ fn provider_view(
         "default_model": selection.model,
         "sample": selection.group,
         "loaded_sample": selection.loaded_group,
+        "sample_layers": selection.layers,
         "load_changed": selection.load_changed,
         "v_cloud": cloud,
+        "v_cloud_sample_kind": cloud_kind,
+        "v_cloud_tokenizer_version": cloud_tokenizer,
         "v_local": null,
         "speed_ratio": null,
         "calibration_source": null,
@@ -233,11 +245,8 @@ fn aggregate(
     combined
 }
 
-fn gemini_chat_sample(row: &Value) -> Option<Value> {
-    if row["provider"] != "gemini_web"
-        || row["sample_kind"] != GEMINI_STREAM
-        || gemini_sample_mode(row) != "chat"
-    {
+fn gemini_layer(row: &Value) -> Option<Value> {
+    if row["provider"] != "gemini_web" || row["sample_kind"] != GEMINI_STREAM {
         return None;
     }
     let model = gemini::historical(row["model"].as_str()?)?;
@@ -250,9 +259,10 @@ fn gemini_chat_sample(row: &Value) -> Option<Value> {
         return None;
     }
     let load_changed = load.changed() || row["quality_flag"] == "load_changed";
+    let current = row["failure_denominator"].as_u64().unwrap_or_default() > 0;
     let median_tps = row["median_tps"].as_f64().filter(|rate| {
         count != 0
-            && !load_changed
+            && (current || !load_changed)
             && row["interval_crosses_zero"] != true
             && !matches!(
                 row["quality_flag"].as_str(),
@@ -260,24 +270,59 @@ fn gemini_chat_sample(row: &Value) -> Option<Value> {
             )
             && positive(*rate)
     });
-    Some(json!({
+    let mut layer = json!({
         "model": model,
-        "mode": "chat",
+        "actual_model": row["actual_model"].as_str().and_then(gemini::historical),
+        "mode": gemini_sample_mode(row),
         "effort": gemini_effort_bucket(&row["effort"]),
+        "requested_effort": row["requested_effort"].as_str()
+            .filter(|effort| gemini::EFFORTS.contains(effort)),
+        "identity_status": identity_status(row),
         "sample_kind": GEMINI_STREAM,
         "concurrent_tasks": load.concurrent_tasks,
         "first_concurrent_tasks": row["first_concurrent_tasks"].as_u64(),
+        "end_concurrent_tasks": row["end_concurrent_tasks"].as_u64(),
         "load_changed": load_changed,
+        "load_unknown": load.unknown,
+        "load_status": if load_changed {"changed"} else {load.status()},
         "n": count,
         "total": total,
         "rejected": rejected,
         "median_tps": median_tps,
+        "median_cps": row["median_cps"].as_f64().filter(|rate| median_tps.is_some() && positive(*rate)),
         "latest_at": latest_at,
         "last_observed_at": timestamp(&row["last_observed_at"]),
         "last_valid_at": timestamp(&row["last_valid_at"]),
         "prompt_version": row["prompt_version"].as_u64(),
+        "tokenizer_version": tokenizer(&row["tokenizer_version"]),
         "target_tokens": row["target_tokens"].as_u64(),
-    }))
+    });
+    let baseline_n = row["baseline_n"].as_u64().unwrap_or_default();
+    let baseline_at = timestamp(&row["last_baseline_at"]);
+    let baseline = row["baseline_median_tps"].as_f64().filter(|rate| {
+        row["baseline_eligible"] == true
+            && identity_status(row) == Some("verified")
+            && !load_changed
+            && load.status() == "stable_idle"
+            && baseline_n > 0
+            && baseline_n <= count
+            && baseline_at.is_some()
+            && positive(*rate)
+    });
+    layer["baseline_eligible"] = json!(baseline.is_some());
+    layer["baseline_n"] = json!(if baseline.is_some() { baseline_n } else { 0 });
+    layer["baseline_median_tps"] = json!(baseline);
+    layer["last_baseline_at"] = json!(baseline_at.filter(|_| baseline.is_some()));
+    for field in [
+        "first_attempts",
+        "retry_attempts",
+        "failure_denominator",
+        "failed_attempts",
+        "legacy_attempts",
+    ] {
+        layer[field] = json!(row[field].as_u64());
+    }
+    Some(layer)
 }
 
 pub(crate) fn view(app: &crate::App, tx: &crate::Tx<'_>, samples: &Value) -> Result<Value> {
@@ -305,14 +350,19 @@ pub(crate) fn view(app: &crate::App, tx: &crate::Tx<'_>, samples: &Value) -> Res
         let selection = sample::select(&app.config, provider, samples);
         let (mut detail, amounts) = provider_view(profile, provider, &work[index], selection);
         if provider == "gemini_web" {
+            let layers = samples["summary"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(gemini_layer)
+                .collect::<Vec<_>>();
             detail["chat_samples"] = json!(
-                samples["summary"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(gemini_chat_sample)
+                layers
+                    .iter()
+                    .filter(|row| row["mode"] == "chat")
                     .collect::<Vec<_>>()
             );
+            detail["sample_layers"] = json!(layers);
         }
         detail["latest_attempts"] = json!(recent);
         data["providers"][provider] = detail;

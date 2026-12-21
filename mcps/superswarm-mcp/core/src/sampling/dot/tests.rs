@@ -10,6 +10,12 @@ fn probe(kind: &str, role: &str, order: &str, target: u64) -> Value {
     })
 }
 
+fn with_v2(mut task: Value) -> Value {
+    task["sample_prompt_version"] = json!(3);
+    task["tokenizer_version"] = json!("tok_est_v2");
+    task
+}
+
 fn progress(task: &mut Value, summary: &str, percent: u64, elapsed: Option<u64>) {
     step(
         task,
@@ -391,6 +397,8 @@ fn terminal_match_does_not_erase_a_ready_runtime_conflict_or_an_existing_fault()
     );
 }
 
+mod receipts;
+
 #[test]
 fn progress_both_orders_pair_only_after_close() {
     let short = payload(&han(0, 170), END_SHORT);
@@ -431,6 +439,62 @@ fn progress_both_orders_pair_only_after_close() {
 }
 
 #[test]
+fn v2_progress_measures_both_legs_and_rejects_beyond_the_wire_limit() {
+    let mut task = with_v2(probe("dot_progress_diff", "single", "SL", 20000));
+    ready(&mut task);
+    let short = payload(&format!("{}OK", han(0, 170)), END_SHORT);
+    let long = payload(&format!("{}OK", han(1000, 6666)), END_LONG);
+    progress(&mut task, &short, 35, Some(2000));
+
+    let exact = payload(&"Z".repeat(SUMMARY_LIMIT - END_LONG.len() - 1), END_LONG);
+    assert_eq!(exact.len(), 24576);
+    let mut companion = task.clone();
+    progress(&mut companion, &exact, 85, Some(10000));
+    let before = task.clone();
+    assert!(
+        step(
+            &mut task,
+            "report_progress",
+            &json!({"summary":format!("{exact}\n"),"percent":85}),
+            Some(10000),
+        )
+        .is_err()
+    );
+    assert_eq!(task, before);
+
+    progress(&mut task, &long, 85, Some(10000));
+    complete(&mut task, DONE, None);
+    let pair = pair(&task["measurement"], &Value::Null);
+    assert_eq!(pair["quality_flag"], "ok");
+    assert_eq!(pair["tokenizer_version"], "tok_est_v2");
+    assert_eq!(pair["short"]["utf8_bytes"], 512);
+    assert_eq!(pair["short"]["est_tokens"], 154);
+    assert_eq!(pair["short"]["chars_per_sec"], 86.0);
+    assert_eq!(pair["long"]["utf8_bytes"], 20000);
+    assert_eq!(pair["long"]["est_tokens"], 6000);
+    assert_eq!(pair["long"]["elapsed_ms"], 10000);
+    assert_eq!(pair["delta_chars"], 6496);
+    assert_eq!(pair["marginal_cps"], 812.0);
+    assert_eq!(pair["marginal_tps"], 730.75);
+}
+
+#[test]
+fn v2_spec_enforces_byte_target_range_and_cannot_change_mid_sample() {
+    for (target, accepted) in [(1023, false), (1024, true), (20000, true), (20001, false)] {
+        let mut task = with_v2(probe("dot_progress_diff", "single", "SL", target));
+        let ready = json!({"summary":READY,"percent":5});
+        assert_eq!(
+            step(&mut task, "report_progress", &ready, None).is_ok(),
+            accepted
+        );
+        if accepted {
+            task["tokenizer_version"] = json!("tok_est_v1");
+            assert!(step(&mut task, "report_progress", &ready, None).is_err());
+        }
+    }
+}
+
+#[test]
 fn independent_results_pair_in_chronological_order() {
     for order in ["SL", "LS"] {
         let short = result("short", order, 600, &han(0, 500), Some(2000));
@@ -453,6 +517,47 @@ fn independent_results_pair_in_chronological_order() {
         assert_eq!(reversed["marginal_tps"], Value::Null);
         assert_eq!(pair(first, &Value::Null)["quality_flag"], "incomplete");
     }
+}
+
+#[test]
+fn legacy_unmarked_and_v2_half_samples_never_mix() {
+    let mut legacy = result("short", "SL", 1, "abcdefghij", Some(500));
+    legacy["short"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tokenizer_version");
+    legacy["short"]
+        .as_object_mut()
+        .unwrap()
+        .remove("chars_per_sec");
+    let old_long = result("long", "SL", 1, &han(1000, 20), Some(1000));
+    assert_eq!(pair(&legacy, &old_long)["marginal_tps"], 22.0);
+
+    let mut task = with_v2(probe("dot_result_long", "long", "SL", 1));
+    ready(&mut task);
+    complete(&mut task, &payload(&han(1000, 5), END_LONG), Some(1000));
+    let current = &task["measurement"];
+    let mixed = pair(&legacy, current);
+    assert_eq!(mixed["quality_flag"], "invalid_pair");
+    for field in [
+        "delta_tokens",
+        "delta_ms",
+        "delta_chars",
+        "marginal_tps",
+        "marginal_cps",
+    ] {
+        assert!(mixed[field].is_null(), "{field}");
+    }
+    assert_eq!(mixed["short"]["tokenizer_version"], "tok_est_v1");
+    assert_eq!(mixed["long"]["tokenizer_version"], "tok_est_v2");
+    let mut new_short = with_v2(probe("dot_result_long", "short", "SL", 1));
+    ready(&mut new_short);
+    complete(&mut new_short, &payload("abcdefghij", END_SHORT), Some(500));
+    let negative_chars = pair(&new_short["measurement"], current);
+    assert_eq!(negative_chars["delta_chars"], -5);
+    assert_eq!(negative_chars["delta_tokens"], 2);
+    assert_eq!(negative_chars["marginal_tps"], 4.0);
+    assert!(negative_chars["marginal_cps"].is_null());
 }
 
 #[test]
@@ -615,6 +720,10 @@ fn length_repeat_and_clock_gates_keep_evidence() {
     assert_eq!(untimed["delta_ms"], Value::Null);
     assert_eq!(untimed["marginal_tps"], Value::Null);
     assert_eq!(untimed["long"]["unique_word_ratio"], 2.0 / 3.0);
+    let zero = result("short", "SL", 1, "abcabca", Some(0));
+    assert_eq!(zero["short"]["elapsed_ms"], 0);
+    assert_eq!(zero["quality_flag"], "missing_clock");
+    assert!(zero["short"]["chars_per_sec"].is_null());
 }
 
 #[test]
@@ -797,7 +906,7 @@ fn prompts_use_equal_length_inputs_and_explicit_tail_markers() {
         assert!(body.contains(READY));
         assert!(body.contains(END_SHORT));
         assert!(body.contains(END_LONG));
-        assert!(body.contains("与当前执行者使用相同的 model 和 effort"));
+        assert!(body.contains("按 requested_runtime 里的 model 和已指定的 effort 派发"));
         assert!(body.contains("不再派发、并发或转派"));
         assert!(body.contains("主代理只转交，不补写"));
         assert!(body.contains("不能当作子代理证据"));
@@ -815,14 +924,34 @@ fn prompts_use_equal_length_inputs_and_explicit_tail_markers() {
     assert!(progress.contains("预留的 1 席不算子代理"));
     assert!(!progress.contains("每单恰好启动"));
     assert!(progress.contains("长段约 6000 UTF-8 字节"));
-    assert!(progress.contains("8192"));
+    assert!(progress.contains("24576"));
     assert!(progress.contains(DONE));
     for body in [&short, &long, &progress] {
         assert!(body.starts_with("【纯文本取样特例】"));
         assert!(body.contains("outbox 只读、无需附件或普通任务默认免派都不是退单理由"));
         assert!(body.contains("不改变账号或宿主的更高层权限"));
+        assert!(body.contains("流畅的中文工程技术散文"));
+        assert!(body.contains("不等补证，照常按时交卷"));
+        assert!(body.contains("verification_source=platform_receipt"));
         assert!(!body.contains('+'));
         assert!(body.lines().all(|line| !line.starts_with(' ')));
     }
     assert!(!prompt("dot_progress_diff", "short", "SL", 6000).contains(READY));
+}
+
+#[test]
+fn prompt_for_saved_tasks_keeps_their_original_sampling_protocol() {
+    let old_direct = probe("dot_progress_diff", "single", "SL", 512);
+    let old_prompt = prompt_for_task(&old_direct);
+    assert!(old_prompt.contains("中英混合段落"));
+    assert!(old_prompt.contains("8192"));
+    assert!(!old_prompt.contains("platform_receipt"));
+    assert!(!prompt_for_task(&with_v2(old_direct)).contains(READY));
+    let new_direct = with_v2(probe("dot_progress_diff", "single", "LS", 20000));
+    assert_eq!(
+        prompt_for_task(&new_direct),
+        prompt("dot_progress_diff", "single", "LS", 20000)
+    );
+    let old_second = probe("dot_result_long", "long", "SL", 5000);
+    assert!(prompt_for_task(&old_second).contains("与当前执行者使用相同的 model 和 effort"));
 }

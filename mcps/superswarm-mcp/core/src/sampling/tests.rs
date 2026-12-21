@@ -8,6 +8,8 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+mod experience;
+
 const SLOT: &str = "isolated";
 const MODEL: &str = "GPT-6.3 Astra";
 
@@ -44,6 +46,51 @@ fn remote(app: &App, name: &str, arguments: Value) -> Result<Value> {
     lifecycle::call(app, &json!({"principal_id":SLOT}), name, &arguments, 111)
 }
 
+fn legacy_pair(app: &App) -> Result<Value> {
+    let receipt = trigger(app, "dot_result_long")?;
+    let first = format!("task:{}", text(&receipt, "task_id")?);
+    let queued = format!("speed:next:{}", text(&receipt, "sample_group_id")?);
+    app.write(|tx| {
+        for key in [&first, &queued] {
+            let mut task = tx.require(key)?;
+            task["sample_prompt_version"] = json!(2);
+            task.as_object_mut().unwrap().remove("tokenizer_version");
+            tx.put(key, &task)?;
+        }
+        Ok(())
+    })?;
+    Ok(receipt)
+}
+
+fn passage(count: u32) -> String {
+    (0..count)
+        .map(|index| char::from_u32(0x4e00 + index * 127 % 19001).unwrap())
+        .collect()
+}
+
+async fn measured(
+    app: &App,
+    clock: &std::sync::Arc<super::timing::Clock>,
+    name: &str,
+    args: Value,
+) -> Result<Value> {
+    let (trace, body) =
+        super::timing::Exchange::start(clock, Body::from(serde_json::to_vec(&args)?));
+    let size = to_bytes(body, 128 * 1024).await?.len();
+    let trace = trace.received();
+    let result = lifecycle::call_http(
+        app,
+        &json!({"principal_id":SLOT}),
+        name,
+        &args,
+        size as u64,
+        Some(&trace),
+    )?;
+    let reply = axum::response::Response::new(Body::from(serde_json::to_vec(&result)?));
+    to_bytes(trace.observe_response(reply).into_body(), 128 * 1024).await?;
+    Ok(result)
+}
+
 fn assert_clean(app: &App) -> Result<()> {
     app.read(|tx| {
         let account = tx.require("acct:isolated")?;
@@ -66,12 +113,14 @@ fn assert_clean(app: &App) -> Result<()> {
 fn changing_load_and_incomplete_pairs_do_not_count_as_steady() {
     use super::records::Load;
     assert!(
-        Load::read(&json!({"first_concurrent_tasks":1,"concurrent_tasks":1,"load_changed":true}))
-            .unwrap()
-            .changed()
+        Load::observed(
+            &json!({"first_concurrent_tasks":1,"concurrent_tasks":1,"load_changed":true})
+        )
+        .changed()
     );
-    assert!(Load::read(&json!({"concurrent_tasks":0,"load_unknown":true})).is_none());
-    assert!(!Load::read(&json!({})).unwrap().changed());
+    assert!(Load::observed(&json!({"concurrent_tasks":0,"load_unknown":true})).unknown);
+    let empty = Load::observed(&json!({}));
+    assert!(!empty.changed() && empty.unknown);
 }
 
 #[test]
@@ -252,17 +301,21 @@ async fn manual_samples_share_one_lane_and_use_only_one_spare_seat() -> Result<(
         "SAMPLE_BUSY"
     );
     let token = remote(&app, "claim_task", json!({"task_id":sample}))?;
-    remote(
+    let clock = Default::default();
+    measured(
         &app,
+        &clock,
         "report_progress",
         json!({"task_id":sample,"lease_token":token["lease_token"],"summary":"PROBE_READY","percent":5}),
-    )?;
-    remote(
+    ).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    measured(
         &app,
+        &clock,
         "complete_task",
-        json!({"task_id":sample,"lease_token":token["lease_token"],"result":"first\nPROBE_END_SHORT",
+        json!({"task_id":sample,"lease_token":token["lease_token"],"result":format!("{}\nPROBE_END_SHORT",passage(340)),
             "verified_runtime":{"model":MODEL,"effort":"max","subagent_count":1}}),
-    )?;
+    ).await?;
     assert_eq!(
         trigger(&app, "dot_progress_diff").unwrap_err().to_string(),
         "SAMPLE_BUSY"
@@ -314,11 +367,13 @@ async fn one_seat_one_successor_and_no_payload_in_ledger() -> Result<()> {
     let first = text(&manual, "task_id")?;
     let grant = remote(&app, "claim_task", json!({"task_id":first}))?;
     let ready = json!({"task_id":first,"lease_token":grant["lease_token"],"summary":"PROBE_READY","percent":5});
-    remote(&app, "report_progress", ready)?;
+    let clock = Default::default();
+    measured(&app, &clock, "report_progress", ready).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let complete = json!({"task_id":first,"lease_token":grant["lease_token"],
-        "result":"SECRET_INLINE_PAYLOAD_229\nPROBE_END_SHORT",
+        "result":format!("SECRET_INLINE_PAYLOAD_229{}\nPROBE_END_SHORT",passage(340)),
         "verified_runtime":{"model":MODEL,"effort":"max","subagent_count":1}});
-    let result = remote(&app, "complete_task", complete.clone())?;
+    let result = measured(&app, &clock, "complete_task", complete.clone()).await?;
     assert_eq!(result, remote(&app, "complete_task", complete.clone())?);
     let tasks = app.read(|tx| tx.active_tasks())?;
     assert_eq!(tasks.len(), 1);
@@ -396,7 +451,7 @@ async fn no_implicit_legacy_default_or_unverifiable_second_leg() -> Result<()> {
         .sample_admission(|tx| control::trigger(&app, tx, &request))
         .unwrap_err();
     assert_eq!(error.to_string(), "MODEL_UNAVAILABLE");
-    let receipt = trigger(&app, "dot_result_long")?;
+    let receipt = legacy_pair(&app)?;
     let first = text(&receipt, "task_id")?;
     let token = remote(&app, "claim_task", json!({"task_id":first}))?;
     remote(
@@ -427,7 +482,7 @@ async fn no_implicit_legacy_default_or_unverifiable_second_leg() -> Result<()> {
 #[tokio::test]
 async fn v2_stops_after_first_leg_when_only_ready_reports_effort() -> Result<()> {
     let (_directory, app) = fixture().await?;
-    let receipt = trigger(&app, "dot_result_long")?;
+    let receipt = legacy_pair(&app)?;
     let first = text(&receipt, "task_id")?;
     let group = text(&receipt, "sample_group_id")?;
     let successor = app.read(|tx| tx.require(&format!("speed:next:{group}")))?;

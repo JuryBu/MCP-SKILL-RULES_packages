@@ -7,28 +7,42 @@ pub(crate) fn pair(first: &Value, second: &Value) -> Value {
     let first_read = decode(first);
     let second_read = decode(second);
     let first_leg = |role| leg(first_read.as_ref(), role);
-    let second_leg = |role| {
-        if first_read
-            .as_ref()
-            .is_some_and(|measurement| measurement.spec.sample_kind == Kind::DotProgressDiff)
-        {
-            None
-        } else {
-            leg(second_read.as_ref(), role)
-        }
-    };
+    let second_leg = |role| leg(second_read.as_ref(), role);
     let short = first_leg(Role::Short).or_else(|| second_leg(Role::Short));
     let long = first_leg(Role::Long).or_else(|| second_leg(Role::Long));
-    let delta_tokens = difference(
-        long.map(|leg| leg.est_tokens),
-        short.map(|leg| leg.est_tokens),
-    );
-    let delta_ms = difference(
-        long.and_then(|leg| leg.elapsed_ms),
-        short.and_then(|leg| leg.elapsed_ms),
-    );
-
-    let mut quality = pair_shape(first, second, first_read.as_ref(), second_read.as_ref());
+    let compatible = first_read.as_ref().is_some_and(|initial| {
+        same_tokenizer(initial)
+            && if second.is_null() {
+                true
+            } else {
+                second_read.as_ref().is_some_and(|next| {
+                    initial.spec.sample_kind == Kind::DotResultLong
+                        && next.spec.sample_kind == initial.spec.sample_kind
+                        && next.spec.tokenizer_version == initial.spec.tokenizer_version
+                        && same_tokenizer(next)
+                })
+            }
+    });
+    let (delta_tokens, delta_ms, delta_chars) = if compatible {
+        (
+            difference(
+                long.map(|leg| leg.est_tokens),
+                short.map(|leg| leg.est_tokens),
+            ),
+            difference(
+                long.and_then(|leg| leg.elapsed_ms),
+                short.and_then(|leg| leg.elapsed_ms),
+            ),
+            difference(long.map(Leg::chars), short.map(Leg::chars)),
+        )
+    } else {
+        (None, None, None)
+    };
+    let mut quality = if first_read.is_some() && !compatible {
+        Quality::InvalidPair
+    } else {
+        pair_shape(first, second, first_read.as_ref(), second_read.as_ref())
+    };
     if quality == Quality::Ok {
         quality = first_read
             .iter()
@@ -36,6 +50,14 @@ pub(crate) fn pair(first: &Value, second: &Value) -> Value {
             .map(|measurement| measurement.quality_flag)
             .find(|flag| *flag != Quality::Ok)
             .unwrap_or(Quality::Ok);
+    }
+    if quality == Quality::Ok
+        && [short, long]
+            .into_iter()
+            .flatten()
+            .any(|leg| leg.elapsed_ms == Some(0))
+    {
+        quality = Quality::MissingClock;
     }
     if quality == Quality::Ok {
         quality = match (delta_tokens, delta_ms) {
@@ -51,14 +73,27 @@ pub(crate) fn pair(first: &Value, second: &Value) -> Value {
         (Quality::Ok, Some(tokens), Some(elapsed)) => Some(1000.0 * tokens as f64 / elapsed as f64),
         _ => None,
     };
+    let marginal_cps = match (quality, delta_chars, delta_ms) {
+        (Quality::Ok, Some(chars), Some(elapsed)) if chars > 0 => {
+            Some(1000.0 * chars as f64 / elapsed as f64)
+        }
+        _ => None,
+    };
+    let tokenizer_version = first_read
+        .as_ref()
+        .filter(|_| compatible)
+        .map(|measurement| measurement.spec.tokenizer_version);
 
     json!({
         "sample_kind": first_read.as_ref().map(|measurement| measurement.spec.sample_kind),
         "sample_order": first_read.as_ref().map(|measurement| measurement.spec.sample_order),
+        "tokenizer_version": tokenizer_version,
         "marginal_tps": marginal_tps,
+        "marginal_cps": marginal_cps,
         "quality_flag": quality,
         "delta_ms": number(delta_ms),
         "delta_tokens": number(delta_tokens),
+        "delta_chars": number(delta_chars),
         "short": short,
         "long": long,
         "ttft_ms": Value::Null,
@@ -68,6 +103,13 @@ pub(crate) fn pair(first: &Value, second: &Value) -> Value {
             "second": second_read.as_ref().map(evidence)
         }
     })
+}
+
+fn same_tokenizer(measurement: &Measurement) -> bool {
+    [&measurement.short, &measurement.long]
+        .into_iter()
+        .flatten()
+        .all(|leg| leg.tokenizer_version == measurement.spec.tokenizer_version)
 }
 
 fn decode(value: &Value) -> Option<Measurement> {
@@ -137,6 +179,7 @@ fn pair_shape(
 fn evidence(measurement: &Measurement) -> Value {
     json!({
         "sample_role": measurement.spec.sample_role,
+        "tokenizer_version": measurement.spec.tokenizer_version,
         "ready": measurement.ready,
         "terminal": measurement.terminal,
         "quality_flag": measurement.quality_flag,

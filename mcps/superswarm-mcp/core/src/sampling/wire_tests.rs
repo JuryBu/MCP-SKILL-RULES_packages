@@ -306,3 +306,131 @@ async fn no_dispatch_expires_at_the_admission_deadline() -> Result<()> {
         Ok(())
     })
 }
+
+#[tokio::test]
+async fn extended_duration_distinguishes_a_busy_new_runner_from_a_legacy_slot() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    ready_runner(&app, &["carbon"], true, true).await?;
+    app.write(|tx| {
+        let mut account = tx.require(&format!("acct:{SLOT}"))?;
+        account["principal_id"] = json!("busy-web");
+        account["queue"] = json!("busy-queue");
+        tx.put("acct:busy-web", &account)?;
+        let mut device = tx.require(&format!("device:{RUNNER}"))?;
+        device["slots"] = json!(["busy-web"]);
+        tx.put("device:busy-owner", &device)?;
+        let mut owner = tx.require(&format!("runner:{RUNNER}"))?;
+        owner["runner_id"] = json!("busy-owner");
+        owner["slots"][0]["slot_id"] = json!("busy-web");
+        owner["slots"][0]["state"] = json!("busy");
+        owner["counters"]["browser_active_pages"] = json!(1);
+        owner["gemini_speed_v2"] = json!(true);
+        tx.put("runner:busy-owner", &owner)
+    })?;
+    let mut body = json!({"provider":"gemini_web","requested_model":"carbon","requested_effort":"low","sample_kind":"gemini_cdp_stream","max_duration_sec":360});
+    let (status, error) = trigger(&app, &body, "any-busy").await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"]["code"], "SAMPLE_BUSY");
+    body["slot_id"] = json!(SLOT);
+    let (status, error) = trigger(&app, &body, "only-old").await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "SAMPLE_DURATION_UNSUPPORTED");
+    assert!(app.read(|tx| tx.get("speed:pending"))?.is_none());
+    body["max_duration_sec"] = json!(300);
+    assert_eq!(trigger(&app, &body, "old-ready").await?.0, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn extended_duration_requires_owner_capability_and_binds_retry() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let session = ready_runner(&app, &["neon"], true, true).await?;
+    let mut body = json!({
+        "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
+        "requested_model":"neon","requested_effort":"high","max_duration_sec":360
+    });
+    for duration in [0, 59, 361, u64::MAX] {
+        body["max_duration_sec"] = json!(duration);
+        assert_eq!(
+            trigger(&app, &body, "bad-duration").await?.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    body["max_duration_sec"] = json!(360);
+    let (status, failure) = trigger(&app, &body, "old-owner").await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(failure["error"]["code"], "SAMPLE_DURATION_UNSUPPORTED");
+    assert!(app.read(|tx| tx.get("speed:pending"))?.is_none());
+    app.write(|tx| {
+        let key = format!("runner:{RUNNER}");
+        let mut runner = tx.require(&key)?;
+        runner["gemini_speed_v2"] = json!(true);
+        tx.put(&key, &runner)
+    })?;
+    let (status, original) = trigger(&app, &body, "long-first").await?;
+    assert_eq!(status, StatusCode::OK, "{original}");
+    let pending = app.read(|tx| tx.require("speed:pending"))?;
+    assert_eq!(pending["report_budget_ms"], 390_000);
+    let dispatch = heartbeat(&app, session, 2).await?;
+    let probe = &dispatch["speed_probes"][0];
+    assert_eq!(probe["max_duration_sec"], 360);
+    assert_eq!(probe["tokenizer_version"], "tok_est_v2");
+    assert_eq!(probe["requested_effort"], "high");
+    app.write(|tx| {
+        let pending = tx.require("speed:pending")?;
+        super::finish_gemini(
+            tx,
+            &pending,
+            &json!({
+                "outcome":"failed","sample_quality":"failed","observed_model":"neon",
+                "observed_effort":"high","skip_or_error_reason":"network_error",
+                "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
+                "short_answer_class":"platform_transient_error","page_closed_confirmed":true
+            }),
+            crate::now(),
+        )
+    })?;
+    body["retry_of_group_id"] = original["sample_group_id"].clone();
+    body["max_duration_sec"] = json!(300);
+    assert_eq!(
+        trigger(&app, &body, "bad-retry").await?.0,
+        StatusCode::CONFLICT
+    );
+    body["max_duration_sec"] = json!(360);
+    assert_eq!(trigger(&app, &body, "good-retry").await?.0, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn variable_load_is_not_a_retry_reason_or_an_idle_baseline() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let session = ready_runner(&app, &["carbon"], true, true).await?;
+    let body = json!({"provider":"gemini_web","sample_kind":"gemini_cdp_stream","requested_model":"carbon"});
+    let (status, receipt) = trigger(&app, &body, "variable-load").await?;
+    assert_eq!(status, StatusCode::OK);
+    heartbeat(&app, session, 2).await?;
+    app.write(|tx| {
+        let mut pending=tx.require("speed:pending")?;
+        pending["load_changed"]=json!(true);
+        super::finish_gemini(tx,&pending,&json!({
+            "outcome":"completed","sample_quality":"ok","observed_model":"carbon",
+            "observed_effort":"low","dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
+            "short_answer_class":"none","page_closed_confirmed":true,"nonce_matched":true,"text_regressed":false,
+            "finish_basis":"toolbar","prompt_version":2,"steady_est_tps":48.75,"dup_ngram_ratio":0.08
+        }),crate::now())
+    })?;
+    let result = app.read(|tx| {
+        tx.require(&format!(
+            "sample:{}",
+            receipt["sample_id"].as_str().unwrap()
+        ))
+    })?;
+    assert_eq!(result["experience_valid"], true);
+    assert_eq!(result["baseline_eligible"], false);
+    assert_eq!(result["load_changed"], true);
+    assert_eq!(result["retry_eligible"], false);
+    assert_eq!(result["terminal_reason"], "ok");
+    assert_eq!(result["identity_status"], "verified");
+    assert!(app.read(|tx| tx.get("speed:retryable"))?.is_none());
+    Ok(())
+}

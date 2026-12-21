@@ -1,16 +1,10 @@
-use super::{Quality, Role};
+use super::{Quality, Role, Tokenizer};
 use anyhow::Result;
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, io::Write};
 
 mod repetition;
-
-#[derive(Deserialize, Serialize)]
-enum Tokenizer {
-    #[serde(rename = "tok_est_v1")]
-    TokEstV1,
-}
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Leg {
@@ -20,7 +14,10 @@ pub(super) struct Leg {
     chars_cjk: u64,
     chars_ascii: u64,
     chars_other: u64,
-    tokenizer_version: Tokenizer,
+    #[serde(default)]
+    pub(super) tokenizer_version: Tokenizer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chars_per_sec: Option<f64>,
     dup_ngram_ratio: f64,
     unique_word_ratio: f64,
     gzip_ratio: Option<f64>,
@@ -44,12 +41,19 @@ pub(super) fn tail(payload: &str) -> Option<(&str, Role)> {
 }
 
 impl Leg {
+    pub(super) fn chars(&self) -> u64 {
+        self.chars_cjk
+            .saturating_add(self.chars_ascii)
+            .saturating_add(self.chars_other)
+    }
+
     pub(super) fn measure(
         role: Role,
         payload: &str,
         elapsed_ms: Option<u64>,
         target_tokens: Option<u64>,
         target_utf8_bytes: Option<u64>,
+        tokenizer_version: Tokenizer,
     ) -> Result<Self> {
         let marker = tail(payload);
         let tail_marker_ok = marker.is_some_and(|(_, actual)| actual == role);
@@ -70,7 +74,12 @@ impl Leg {
                 _ => chars_other += 1,
             }
         }
-        let est_tokens = crate::sampling::estimate(chars_cjk, chars_ascii, chars_other);
+        let est_tokens = match tokenizer_version {
+            Tokenizer::TokEstV1 => crate::sampling::estimate(chars_cjk, chars_ascii, chars_other),
+            Tokenizer::TokEstV2 => {
+                crate::sampling::estimate_v2("dot", chars_cjk, chars_ascii, chars_other)
+            }
+        };
         let windows = chars.len().saturating_sub(3);
         let distinct_windows = chars.windows(4).collect::<HashSet<_>>().len();
         let duplicate_windows = windows - distinct_windows;
@@ -93,17 +102,21 @@ impl Leg {
         let too_short = target_tokens.is_some_and(|target| below_40_percent(est_tokens, target))
             || target_utf8_bytes.is_some_and(|target| below_40_percent(utf8_bytes, target))
             || body.is_empty();
+        let positive_elapsed = elapsed_ms.filter(|elapsed| *elapsed > 0);
         let quality_flag = if !tail_marker_ok {
             Quality::MissingTailMarker
         } else if too_short {
             Quality::ShortOutput
         } else if repetition::low_entropy(&chars, dup_ngram_ratio) {
             Quality::LowEntropy
-        } else if elapsed_ms.is_none() {
+        } else if positive_elapsed.is_none() {
             Quality::MissingClock
         } else {
             Quality::Ok
         };
+        let chars_per_sec = positive_elapsed
+            .filter(|_| quality_flag == Quality::Ok)
+            .map(|elapsed| 1000.0 * chars.len() as f64 / elapsed as f64);
         Ok(Self {
             elapsed_ms,
             est_tokens,
@@ -111,7 +124,8 @@ impl Leg {
             chars_cjk,
             chars_ascii,
             chars_other,
-            tokenizer_version: Tokenizer::TokEstV1,
+            tokenizer_version,
+            chars_per_sec,
             dup_ngram_ratio,
             unique_word_ratio,
             gzip_ratio,

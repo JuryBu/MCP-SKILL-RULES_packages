@@ -417,13 +417,20 @@ pub(crate) fn sample_slot(
     requested: &str,
     slot: Option<&str>,
     effort: Option<&str>,
+    duration_sec: u64,
 ) -> Result<(Value, String)> {
-    Pool::load(app, tx)?.sample_account(tx, provider, requested, slot, effort)
+    Pool::load(app, tx)?.sample_account(tx, provider, requested, slot, effort, duration_sec)
 }
 
-pub(crate) fn sample_task(app: &App, tx: &Tx<'_>, account: &Value, model: &str) -> Result<Value> {
+pub(crate) fn sample_task(
+    app: &App,
+    tx: &Tx<'_>,
+    account: &Value,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<Value> {
     let request = json!({
-        "provider":"dot", "model":model, "prompt":"PROBE", "subagent_count":1
+        "provider":"dot", "model":model, "prompt":"PROBE", "subagent_count":1, "effort":effort
     });
     let parsed = SpawnRequest::parse(&request, &app.config)?;
     parsed.create(

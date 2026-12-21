@@ -157,6 +157,42 @@ fn accepts_exact_diagnostic_enums_and_rejects_non_whitelisted_data() -> Result<(
 }
 
 #[test]
+fn v2_recomputes_the_mixed_codepoint_estimate_and_keeps_reported_entropy() -> Result<()> {
+    let mut report = diagnostic_report();
+    report["tokenizer_version"] = json!("tok_est_v2");
+    report["net_anchor_mode"] = json!("preconnected_stream");
+    report["chars_cjk"] = json!(601);
+    report["chars_ascii"] = json!(399);
+    report["utf8_bytes"] = json!(3002);
+    report["est_tokens"] = json!(681);
+    report["steady_est_tps"] = json!(544.8);
+    report["dup_ngram_ratio"] = json!(0.40);
+    let measured = metrics(&report)?;
+    assert_eq!(measured["sample_quality"], "ok");
+    assert_eq!(measured["chars_other"], 200);
+    assert_eq!(measured["net_anchor_mode"], "preconnected_stream");
+    assert_eq!(measured["dup_ngram_ratio"], 0.40);
+    for (field, value) in [
+        ("est_tokens", json!(721)),
+        ("chars_cjk", json!(900)),
+        ("utf8_bytes", json!(3003)),
+        ("steady_est_tps", json!(544.802)),
+        ("steady_cps", json!(0)),
+        ("prompt_version", Value::Null),
+    ] {
+        let mut invalid = report.clone();
+        invalid[field] = value;
+        assert_eq!(metrics(&invalid)?["sample_quality"], "failed", "{field}");
+    }
+    report["dup_ngram_ratio"] = json!(0.01);
+    report["sample_quality"] = json!("low_entropy");
+    assert_eq!(metrics(&report)?["sample_quality"], "low_entropy");
+    report["tokenizer_version"] = json!("tok_est_v1");
+    assert!(decode(&report).is_err());
+    Ok(())
+}
+
+#[test]
 fn non_completed_reports_keep_only_the_observations_they_have() -> Result<()> {
     for (outcome, reason, stage, short_class) in [
         ("failed", "network_error", "sent_no_response_dom", "none"),
@@ -262,7 +298,7 @@ fn diagnostic_quality_checks_growth_duration_and_rates_without_changing_legacy_q
         ("max_chunk_jump_ratio", json!(0.301), "bursty"),
         ("steady_cps", json!(0), "failed"),
         ("steady_est_tps", json!(240.001), "failed"),
-        ("observed_model", Value::Null, "failed"),
+        ("observed_model", Value::Null, "ok"),
     ] {
         let mut report = diagnostic_report();
         report[key] = value;

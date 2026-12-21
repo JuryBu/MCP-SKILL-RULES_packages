@@ -27,6 +27,8 @@ pub(super) struct Trigger {
     requested_model: Option<String>,
     requested_effort: Option<String>,
     target_tokens: Option<u64>,
+    target_bytes: Option<u64>,
+    max_duration_sec: Option<u64>,
     order: Option<String>,
     retry_of_group_id: Option<String>,
 }
@@ -76,6 +78,14 @@ async fn run(op: impl FnOnce() -> Result<Value> + Send + 'static) -> Reply {
         }
         Ok(Err(error)) => match error.to_string().split_whitespace().next() {
             Some("INVALID_ARGUMENT") => Err(failure("INVALID_ARGUMENT", StatusCode::BAD_REQUEST)),
+            Some("EFFORT_UNSUPPORTED_FOR_MODEL") => Err(failure(
+                "EFFORT_UNSUPPORTED_FOR_MODEL",
+                StatusCode::BAD_REQUEST,
+            )),
+            Some("SAMPLE_DURATION_UNSUPPORTED") => Err(failure(
+                "SAMPLE_DURATION_UNSUPPORTED",
+                StatusCode::BAD_REQUEST,
+            )),
             Some("MODEL_UNAVAILABLE") => Err(failure("MODEL_UNAVAILABLE", StatusCode::BAD_REQUEST)),
             Some("ACCOUNT_COOLDOWN") => {
                 Err(failure("ACCOUNT_COOLDOWN", StatusCode::TOO_MANY_REQUESTS))
@@ -156,6 +166,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     let kind = request.sample_kind.as_str();
     let provider = request.provider.as_str();
     let is_long = kind == "dot_result_long";
+    let direct = kind == "dot_progress_diff";
     let (requested, length) = match (provider, kind) {
         ("gemini_web", "gemini_cdp_stream") => {
             (request.requested_model.as_deref().unwrap_or("carbon"), 3500)
@@ -178,6 +189,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
         "INVALID_ARGUMENT"
     );
     let effort = request.requested_effort.as_deref();
+    let duration_sec = request.max_duration_sec.unwrap_or(180);
     ensure!(
         provider != "gemini_web" || !gemini::retired(requested),
         "MODEL_UNAVAILABLE {}",
@@ -186,28 +198,33 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     ensure!(
         safe_model(requested)
             && request.slot_id.as_deref().is_none_or(ident)
-            && effort.is_none_or(|effort| provider == "gemini_web" && gemini::effort(effort)),
+            && effort.is_none_or(|effort| provider == "dot" || gemini::effort(effort))
+            && (request.max_duration_sec.is_none() || provider == "gemini_web")
+            && (60..=360).contains(&duration_sec)
+            && (request.target_bytes.is_none() || (direct && request.target_tokens.is_none())),
         "INVALID_ARGUMENT"
     );
-    let mut order = match request.order.as_deref().unwrap_or("auto") {
+    let order = match request.order.as_deref().unwrap_or("auto") {
         "auto" if rand::random::<bool>() => "SL",
         "auto" => "LS",
         "SL" => "SL",
         "LS" => "LS",
         _ => bail!("INVALID_ARGUMENT"),
     };
-    let target = request.target_tokens.unwrap_or(length);
+    let target = request
+        .target_bytes
+        .or(request.target_tokens)
+        .unwrap_or(length);
     ensure!(
-        (1..=8000).contains(&target)
-            && (!is_long || (4000..=8000).contains(&target))
-            && (provider != "gemini_web" || (600..=7000).contains(&target)),
+        if direct {
+            (1024..=20_000).contains(&target)
+        } else if is_long {
+            (4000..=8000).contains(&target)
+        } else {
+            (600..=7000).contains(&target)
+        },
         "INVALID_ARGUMENT"
     );
-    let target = if kind == "dot_progress_diff" {
-        6000
-    } else {
-        target
-    };
     ensure!(
         tx.get("speed:pending")?.is_none() && !tx.active_tasks()?.iter().any(super::is_sample),
         "SAMPLE_BUSY"
@@ -219,6 +236,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
         requested,
         request.slot_id.as_deref(),
         effort,
+        duration_sec,
     )?;
     let slot = text(&account, "principal_id")?;
     ensure!(safe_model(&model), "MODEL_UNAVAILABLE");
@@ -238,7 +256,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
             "sample_kind":kind,"sample_role":"single","created_at":created,"provider":provider,
             "slot_id":slot,"requested_model":model,"requested_effort":effort,"mode":"chat",
             "prompt_profile":"high_entropy_zh_en_v1","target_tokens":target,
-            "max_duration_sec":180,"expires_at":created+35_000,"report_budget_ms":210_000
+            "max_duration_sec":duration_sec,"expires_at":created+35_000,"report_budget_ms":(duration_sec+30)*1000
         });
         if let Some(parent) = parent {
             super::decision::consume(tx, parent, &pending, created)?;
@@ -246,20 +264,13 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
         }
         tx.put("speed:pending", &pending)?;
     } else {
-        let mut template = tasks::sample_task(app, tx, &account, &model)?;
+        ensure!(parent.is_none(), "SAMPLE_RETRY_NOT_ALLOWED");
+        let mut template = tasks::sample_task(app, tx, &account, &model, effort)?;
         template["sample_kind"] = json!(kind);
         template["target_tokens"] = json!(target);
-        if let Some(parent) = parent {
-            template["retry_of_group_id"] = json!(parent);
-            order = super::decision::consume(tx, parent, &template, created)?
-                .ok_or_else(|| anyhow::anyhow!("SAMPLE_RETRY_NOT_ALLOWED"))?;
-            ensure!(
-                request
-                    .order
-                    .as_deref()
-                    .is_none_or(|value| value == "auto" || value == order),
-                "SAMPLE_RETRY_NOT_ALLOWED"
-            );
+        if direct {
+            template["target_bytes"] = json!(target);
+            receipt["target_bytes"] = json!(target);
         }
         let roles = match (is_long, order) {
             (false, _) => &["single"][..],
@@ -271,12 +282,11 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
             let mut task = if index == 0 {
                 template.clone()
             } else {
-                tasks::sample_task(app, tx, &account, &model)?
+                tasks::sample_task(app, tx, &account, &model, effort)?
             };
-            if let Some(parent) = parent {
-                task["retry_of_group_id"] = json!(parent);
-            }
-            task["sample_prompt_version"] = json!(2);
+            task["sample_prompt_version"] = json!(3);
+            task["tokenizer_version"] = json!("tok_est_v2");
+            task["requested_effort"] = task["requested_runtime"]["effort"].clone();
             let id = if index == 0 {
                 sample.clone()
             } else {

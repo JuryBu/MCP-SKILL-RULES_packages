@@ -23,6 +23,7 @@ pub(crate) fn is_sample(task: &Value) -> bool {
 
 const DOT_LOAD: &str = "speed:dot-load";
 pub(crate) const CLOSE_WAIT_MS: u64 = 15 * 60_000;
+const REPORT_CLOCK_TOLERANCE_MS: u64 = 5_000;
 
 pub(crate) fn business_count(tx: &Tx<'_>, slot: &str) -> Result<u64> {
     Ok(tx
@@ -61,13 +62,18 @@ pub(crate) fn estimate(cjk: u64, ascii: u64, other: u64) -> u64 {
     weighted.div_ceil(20).min(u128::from(u64::MAX)) as u64
 }
 
+pub(crate) fn estimate_v2(provider: &str, cjk: u64, ascii: u64, other: u64) -> u64 {
+    let cjk_weight = match provider {
+        "dot" => 18,
+        "gemini_web" => 16,
+        _ => return 0,
+    };
+    let weighted = cjk_weight * u128::from(cjk) + 5 * u128::from(ascii) + 10 * u128::from(other);
+    weighted.div_ceil(20).min(u128::from(u64::MAX)) as u64
+}
+
 pub(crate) fn instructions(task: &Value) -> String {
-    dot::prompt(
-        task["sample_kind"].as_str().unwrap_or_default(),
-        task["sample_role"].as_str().unwrap_or_default(),
-        task["sample_order"].as_str().unwrap_or_default(),
-        task["target_tokens"].as_u64().unwrap_or_default(),
-    )
+    dot::prompt_for_task(task)
 }
 
 pub(crate) fn observe(
@@ -105,6 +111,10 @@ pub(crate) fn finish_gemini(
     record["mode"] = pending["mode"].clone();
     record["requested_effort"] = pending["requested_effort"].clone();
     record["observed_effort"] = metrics["observed_effort"].clone();
+    record["max_duration_sec"] = pending["max_duration_sec"].clone();
+    if let Some(version) = pending["tokenizer_version"].as_str() {
+        record["tokenizer_version"] = json!(version);
+    }
     if let Some(count) = pending["concurrent_tasks"].as_u64() {
         let end = business_count(tx, text(pending, "slot_id")?)?;
         record["end_concurrent_tasks"] = json!(end);
@@ -116,13 +126,20 @@ pub(crate) fn finish_gemini(
     }
     record["target_tokens"] = pending["target_tokens"].clone();
     record["sample_quality"] = metrics["sample_quality"].clone();
-    if record["outcome"] == "completed"
-        && !pending["requested_model"]
+    if record["outcome"] == "completed" {
+        if pending["requested_model"]
             .as_str()
             .zip(metrics["observed_model"].as_str())
-            .is_some_and(|(expected, actual)| gemini_models_match(expected, actual))
-    {
-        record["sample_quality"] = json!("model_mismatch");
+            .is_some_and(|(expected, actual)| !gemini_models_match(expected, actual))
+        {
+            record["sample_quality"] = json!("model_mismatch");
+        } else if pending["requested_effort"]
+            .as_str()
+            .zip(metrics["observed_effort"].as_str())
+            .is_some_and(|(expected, actual)| expected != actual)
+        {
+            record["sample_quality"] = json!("runtime_mismatch");
+        }
     }
     if record["sample_quality"] == "ok" {
         if record["page_closed_confirmed"] == false {
@@ -131,6 +148,15 @@ pub(crate) fn finish_gemini(
             && !decision::verified_capture(&record)
         {
             record["sample_quality"] = json!("capture_unverified");
+        } else if record["tokenizer_version"] == "tok_est_v2"
+            && let Some(started) = pending["dispatched_at"].as_u64()
+            && record["t_total_ms"].as_u64().is_some_and(|elapsed| {
+                elapsed
+                    > at.saturating_sub(started)
+                        .saturating_add(REPORT_CLOCK_TOLERANCE_MS)
+            })
+        {
+            record["sample_quality"] = json!("timing_inconsistent");
         }
     }
     decision::conclude(tx, pending, &mut record, at)?;
@@ -214,9 +240,13 @@ fn can_continue(tx: &Tx<'_>, task: &Value, at: u64) -> Result<bool> {
         || account["queue"] != task["queue"]
         || account["cooldown_until"].as_u64().unwrap_or(0) > at
         || account["hard_cap"].as_u64() == Some(0)
-        || account["models"]
-            .as_array()
-            .is_some_and(|models| !models.is_empty() && !models.contains(&task["model"]))
+        || account["models"].as_array().is_some_and(|models| {
+            !models.iter().any(|item| {
+                item.as_str()
+                    .zip(task["model"].as_str())
+                    .is_some_and(|(name, model)| name.trim().eq_ignore_ascii_case(model))
+            })
+        })
         || account["scopes"]
             .as_array()
             .is_some_and(|scopes| !scopes.iter().any(|scope| scope == "work"))
@@ -232,17 +262,38 @@ fn can_continue(tx: &Tx<'_>, task: &Value, at: u64) -> Result<bool> {
     Ok(held < account["hard_cap"].as_u64().unwrap_or(1))
 }
 
+fn unavailable_leg(task: &Value) -> Option<&str> {
+    let measurement = &task["measurement"];
+    let quality = measurement["quality_flag"]
+        .as_str()
+        .unwrap_or("missing_sample");
+    if quality != "ok" {
+        return Some(quality);
+    }
+    let role = task["sample_role"].as_str()?;
+    if !measurement[role]["elapsed_ms"]
+        .as_u64()
+        .is_some_and(|elapsed| elapsed > 0)
+    {
+        return Some("missing_clock");
+    }
+    None
+}
+
 pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
     let at = task["completed_at"].as_u64().unwrap_or_else(now);
     let group = text(task, "sample_group_id")?;
     let long_pair = task["sample_kind"] == "dot_result_long";
     let first_key = format!("speed:first:{group}");
     let is_first = long_pair && task["sample_index"] == 0;
+    let legacy = task["sample_prompt_version"].as_u64().unwrap_or(1) < 3;
     let mut record = json!({
         "provider":"dot", "model":task["model"], "effort":task["effort"],
+        "requested_effort":task["effort"],
         "model_reported":task["sample_model_reported"]==true,
         "verified_effort": task["sample_verified_effort"],
         "runtime_verified": task["sample_runtime_verified"] == true,
+        "runtime_mismatch":task["sample_runtime_mismatch"] == true,
         "runtime_evidence": task["sample_runtime_evidence"],
         "prompt_version": task["sample_prompt_version"],
         "outcome":phase(task), "sample_order":task["sample_order"],
@@ -252,18 +303,26 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         "ttft_reason":"not_observable", "measurement":task["measurement"],
         "sample_quality":task["measurement"]["quality_flag"]
     });
+    if !legacy {
+        record["tokenizer_version"] = task["tokenizer_version"].clone();
+        if !long_pair {
+            record["target_bytes"] = task["target_bytes"].clone();
+        }
+    }
     let mut fault = task["sample_fault"].clone();
     let mut source = task.clone();
     if let Some(load) = tx.get(DOT_LOAD)?
         && load["sample_id"] == task["sample_id"]
     {
-        if load["changed"] == true
-            || task["concurrent_tasks"] != business_count(tx, text(task, "slot_id")?)?
-        {
+        let end = business_count(tx, text(task, "slot_id")?)?;
+        record["end_concurrent_tasks"] = json!(end);
+        if load["changed"] == true || task["concurrent_tasks"] != end {
             source["load_changed"] = json!(true);
         }
         source["concurrent_tasks"] = load["peak"].clone();
         tx.del(DOT_LOAD)?;
+    } else {
+        record["load_unknown"] = json!(true);
     }
     if phase(task) != "completed" {
         fault = json!(if task["error"]["code"] == "RATE_LIMITED" {
@@ -276,11 +335,17 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         let next_key = format!("speed:next:{group}");
         let mut next = tx.require(&next_key)?;
         tx.del(&next_key)?;
-        if fault.is_null() && record["model_reported"] != true {
+        if fault.is_null() && legacy && record["model_reported"] != true {
             fault = json!("model_unverified");
         }
         if fault.is_null() && record["prompt_version"] == 2 && record["runtime_verified"] != true {
             fault = json!("runtime_unverified");
+        }
+        if !legacy
+            && fault.is_null()
+            && let Some(reason) = unavailable_leg(task)
+        {
+            fault = json!(reason);
         }
         if fault.is_null() && can_continue(tx, task, at)? {
             tx.put(
@@ -293,6 +358,7 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
             )?;
             next["created_at"] = json!(at);
             next["first_concurrent_tasks"] = source["concurrent_tasks"].clone();
+            next["first_load_unknown"] = json!(record["load_unknown"] == true);
             next["load_changed"] = source["load_changed"].clone();
             next["concurrent_tasks"] = json!(business_count(tx, text(&next, "slot_id")?)?);
             tx.save_task(&next)?;
@@ -310,11 +376,12 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
                 record["runtime_verified"] = json!(false);
             }
             if first["verified_effort"] != record["verified_effort"] {
-                if first["verified_effort"].is_string()
-                    && record["verified_effort"].is_string()
-                    && fault.is_null()
-                {
-                    fault = json!("runtime_mismatch");
+                if first["verified_effort"].is_string() && record["verified_effort"].is_string() {
+                    record["runtime_mismatch"] = json!(true);
+                    record["conflict_fields"] = json!(["effort"]);
+                    if fault.is_null() {
+                        fault = json!("runtime_mismatch");
+                    }
                 }
                 record["verified_effort"] = Value::Null;
                 record["runtime_verified"] = json!(false);
@@ -328,8 +395,10 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         };
         for key in [
             "marginal_tps",
+            "marginal_cps",
             "delta_ms",
             "delta_tokens",
+            "delta_chars",
             "short",
             "long",
             "quality_evidence",
@@ -338,7 +407,10 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         }
         record["sample_quality"] = pair["quality_flag"].clone();
     }
-    if long_pair && !is_first && !source["first_concurrent_tasks"].is_u64() {
+    if long_pair
+        && !is_first
+        && (!source["first_concurrent_tasks"].is_u64() || source["first_load_unknown"] == true)
+    {
         record["load_unknown"] = json!(true);
     }
     if source["load_changed"] == true
@@ -349,7 +421,8 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
     {
         record["load_changed"] = json!(true);
     }
-    if fault.is_null()
+    if legacy
+        && fault.is_null()
         && record["pair_pending"] != true
         && record["model_reported"] != true
         && record["sample_quality"] == "ok"
@@ -365,8 +438,12 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         fault = json!("runtime_unverified");
     }
     if let Some(flag) = fault.as_str() {
+        if flag == "runtime_mismatch" {
+            record["runtime_mismatch"] = json!(true);
+        }
         record["sample_quality"] = json!(flag);
         record["marginal_tps"] = Value::Null;
+        record["marginal_cps"] = Value::Null;
     }
     record["quality_flag"] = record["sample_quality"].clone();
     decision::conclude(tx, &source, &mut record, at)?;

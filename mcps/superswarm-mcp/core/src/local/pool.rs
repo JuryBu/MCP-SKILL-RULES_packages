@@ -129,6 +129,7 @@ impl Runner {
             "capabilities": {
                 "gemini_v2_models": self.state["gemini_v2_models"] == true,
                 "gemini_chat_effort": self.state["gemini_chat_effort"] == true,
+                "gemini_speed_v2": self.state["gemini_speed_v2"] == true,
             },
             "machine_role": self.device["machine_role"],
             "enabled": self.device["enabled"],
@@ -281,7 +282,7 @@ fn normalized(model: &str) -> String {
         .collect()
 }
 
-pub(super) fn validate_dot_effort(model: &str, effort: &str) -> Result<()> {
+pub(crate) fn validate_dot_effort(model: &str, effort: &str) -> Result<()> {
     let allowed = if matches!(normalized(model).as_str(), "gpt62astra" | "gpt62sol") {
         &DOT_62_EFFORTS
     } else {
@@ -525,6 +526,7 @@ impl<'config> Pool<'config> {
         requested: &str,
         slot: Option<&str>,
         effort: Option<&str>,
+        duration_sec: u64,
     ) -> Result<(Value, String)> {
         let model = if provider == "gemini_web" {
             self.gemini_choice(requested)?.1
@@ -532,12 +534,15 @@ impl<'config> Pool<'config> {
             self.resolve(provider, requested)
         }
         .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?;
-        if provider == "dot"
-            && model != "GPT-6.3 Astra"
-            && self.config["dot_defaults"]["model"] != model
-            && !self.catalog(provider).contains(&model)
-        {
-            anyhow::bail!("MODEL_UNAVAILABLE");
+        if provider == "dot" {
+            if self.config["dot_defaults"]["model"] != model
+                && !self.catalog(provider).contains(&model)
+            {
+                bail!("MODEL_UNAVAILABLE");
+            }
+            if let Some(effort) = effort {
+                validate_dot_effort(&model, effort)?;
+            }
         }
         let gemini = provider == "gemini_web";
         if gemini
@@ -549,12 +554,35 @@ impl<'config> Pool<'config> {
             bail!("SAMPLE_BUSY");
         }
         let mut loaded = Vec::new();
+        let mut duration_unsupported = false;
+        let mut duration_supported = false;
         for account in std::mem::take(&mut self.accounts) {
             let Some(id) = account["principal_id"].as_str() else {
                 continue;
             };
             if account["provider"] != provider || slot.is_some_and(|expected| id != expected) {
                 continue;
+            }
+            if gemini && duration_sec > 300 {
+                if !can_work(&account) || !model_allowed(&account, &model) {
+                    continue;
+                }
+                let mut supported = false;
+                for runner in self
+                    .runners
+                    .iter()
+                    .filter(|runner| runner.serves(id) && runner.supports(&model, effort))
+                {
+                    if runner.state["gemini_speed_v2"] == true {
+                        supported = true;
+                    } else {
+                        duration_unsupported = true;
+                    }
+                }
+                if !supported {
+                    continue;
+                }
+                duration_supported = true;
             }
             let held = self.held.get(id);
             if held.is_some_and(|load| load.tasks != load.claimed) {
@@ -566,14 +594,21 @@ impl<'config> Pool<'config> {
                     || !self.runners.iter().any(|runner| {
                         runner.ready(id)
                             && runner.supports(&model, effort)
+                            && (duration_sec <= 300 || runner.state["gemini_speed_v2"] == true)
                             && runner.active_pages() == 0
                             && runner.state["admit_new_dispatch"] == true
                             && runner.state["avail_ram_mb"].as_u64().unwrap_or_default()
                                 >= crate::runner::SAMPLE_RAM_MB
                             && slot_state(&runner.state["slots"], id) == Some("ready")
                     })
-                    || !crate::runner::sample_slot_available(
-                        tx, id, count, self.time, &model, effort,
+                    || !crate::runner::sample_slot_available_for(
+                        tx,
+                        id,
+                        count,
+                        self.time,
+                        &model,
+                        effort,
+                        duration_sec,
                     )?)
             {
                 continue;
@@ -592,6 +627,9 @@ impl<'config> Pool<'config> {
             return Ok((account, model));
         }
         self.accounts.extend(loaded);
+        if self.accounts.is_empty() && duration_unsupported && !duration_supported {
+            bail!("SAMPLE_DURATION_UNSUPPORTED");
+        }
         let (account, _) = self.choose(&candidates, 1, effort)?;
         Ok((account, model))
     }
