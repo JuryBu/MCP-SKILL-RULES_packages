@@ -540,7 +540,7 @@ export class LogicalIngressHttpClient {
       const baseUrl = this.getActiveIngressUrl();
       const targetUrl = `${baseUrl}${normalizedPath}`;
       const isHttps = targetUrl.startsWith('https:');
-      const tmpPath = `${destPath}.part.${process.pid}.${Date.now()}.${attempt}`;
+      const tmpPath = `${destPath}.part.${process.pid}.${Date.now()}.${attempt}.${crypto.randomBytes(6).toString('hex')}`;
 
       try {
         const result = await performRawRequest(targetUrl, {
@@ -577,29 +577,81 @@ export class LogicalIngressHttpClient {
               return;
             }
 
+            // 先校验 Abort 再建流，避免已中止请求无谓创建 .part 与 WriteStream
+            if (signal?.aborted) {
+              res.on('error', () => {});
+              res.destroy();
+              const abortErr = new Error('附件下载已被主动中止');
+              abortErr.code = 'ABORT_ERR';
+              reject(abortErr);
+              return;
+            }
+
             const hash = crypto.createHash('sha256');
             const out = fs.createWriteStream(tmpPath);
             let totalBytes = 0;
             let settled = false;
+            let onStreamAbort = null;
 
-            const cleanupTmp = () => {
-              unlinkPartSafeSync(tmpPath);
+            const cleanupTmpNonBlocking = () => {
+              try {
+                if (fs.existsSync(tmpPath)) {
+                  fs.unlinkSync(tmpPath);
+                }
+              } catch {}
             };
 
+            const detachSignal = () => {
+              if (signal && onStreamAbort) {
+                signal.removeEventListener('abort', onStreamAbort);
+              }
+            };
+
+            // 等待 out 真正 close（附 250ms 兜底）后再 unlink 与 reject，彻底避免 Windows 未关句柄 EBUSY 及 Atomics.wait 阻塞事件循环
             const fail = (err) => {
               if (settled) return;
               settled = true;
+              detachSignal();
               res.destroy();
-              if (!out.destroyed) {
-                out.once('close', cleanupTmp);
-                out.destroy();
+              let finished = false;
+              const finishFail = () => {
+                if (finished) return;
+                finished = true;
+                clearTimeout(closeGuard);
+                cleanupTmpNonBlocking();
+                reject(err);
+              };
+              const closeGuard = setTimeout(finishFail, 250);
+              if (typeof closeGuard.unref === 'function') closeGuard.unref();
+              if (out.closed) {
+                finishFail();
+              } else {
+                out.once('close', finishFail);
+                if (!out.destroyed) {
+                  out.destroy();
+                }
               }
-              cleanupTmp();
-              reject(err);
             };
 
+            // 紧贴 createWriteStream 立即挂载 error 监听，杜绝任何早期 abort/destroy 路径产生 Unhandled error 崩进程
+            res.on('error', fail);
+            out.on('error', fail);
+
+            onStreamAbort = () => {
+              const abortErr = new Error('附件下载已被主动中止');
+              abortErr.code = 'ABORT_ERR';
+              fail(abortErr);
+            };
+            if (signal) {
+              if (signal.aborted) {
+                onStreamAbort();
+                return;
+              }
+              signal.addEventListener('abort', onStreamAbort, { once: true });
+            }
+
             res.on('data', (chunk) => {
-              if (settled) return;
+              if (settled || signal?.aborted) return;
               totalBytes += chunk.length;
               if (totalBytes > maxBytes) {
                 const err = new Error(`附件超过单文件硬上限 ${maxBytes} 字节`);
@@ -610,7 +662,9 @@ export class LogicalIngressHttpClient {
               hash.update(chunk);
               if (!out.write(chunk)) {
                 res.pause();
-                out.once('drain', () => res.resume());
+                out.once('drain', () => {
+                  if (!settled && !signal?.aborted) res.resume();
+                });
               }
             });
 
@@ -629,7 +683,10 @@ export class LogicalIngressHttpClient {
             });
 
             res.on('end', () => {
-              if (settled) return;
+              if (settled || signal?.aborted) {
+                if (!settled) onStreamAbort();
+                return;
+              }
               if (!res.complete) {
                 const err = new Error('附件下载响应未完整结束即触发 end（aborted）');
                 err.code = 'ECONNRESET';
@@ -637,11 +694,16 @@ export class LogicalIngressHttpClient {
                 return;
               }
               out.end(() => {
-                if (settled) return;
+                if (settled || signal?.aborted) {
+                  cleanupTmpNonBlocking();
+                  if (!settled) onStreamAbort();
+                  return;
+                }
                 const actualSha256 = hash.digest('hex');
                 if (!expectedSha256 || !/^[0-9a-f]{64}$/i.test(String(expectedSha256))) {
                   settled = true;
-                  cleanupTmp();
+                  detachSignal();
+                  cleanupTmpNonBlocking();
                   const err = new Error('附件缺少合法 64 位 SHA-256 预期哈希，拒绝落盘');
                   err.code = ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH;
                   reject(err);
@@ -649,14 +711,24 @@ export class LogicalIngressHttpClient {
                 }
                 if (actualSha256.toLowerCase() !== String(expectedSha256).toLowerCase()) {
                   settled = true;
-                  cleanupTmp();
+                  detachSignal();
+                  cleanupTmpNonBlocking();
                   const err = new Error(`附件 SHA-256 校验不匹配（期望 ${expectedSha256}，实际 ${actualSha256}）`);
                   err.code = ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH;
                   reject(err);
                   return;
                 }
+                try {
+                  replaceFileSafeSync(tmpPath, destPath);
+                } catch (replaceErr) {
+                  settled = true;
+                  detachSignal();
+                  cleanupTmpNonBlocking();
+                  reject(replaceErr);
+                  return;
+                }
                 settled = true;
-                replaceFileSafeSync(tmpPath, destPath);
+                detachSignal();
                 resolve({
                   destPath,
                   totalBytes,
@@ -666,14 +738,15 @@ export class LogicalIngressHttpClient {
                 });
               });
             });
-
-            res.on('error', fail);
-            out.on('error', fail);
           }),
         });
         return result;
       } catch (err) {
-        unlinkPartSafeSync(tmpPath);
+        try {
+          if (fs.existsSync(tmpPath)) {
+            fs.unlinkSync(tmpPath);
+          }
+        } catch {}
         if (err && typeof err === 'object') {
           err.downloadAttempts = attemptsUsed;
         }

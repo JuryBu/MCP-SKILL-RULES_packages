@@ -3790,7 +3790,8 @@ test('V2.2.1 纯 Bug 根修必红回归：辅助心跳统一消费回包防吞�
   // 1. DEFAULT_PROMPT_PROFILE 严格对齐核心 wire.rs 枚举 high_entropy_zh_en_v1
   assert.equal(SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE, 'high_entropy_zh_en_v1');
   const defaultPrompt = buildSpeedSamplePrompt({ targetTokens: 1200 });
-  assert.ok(defaultPrompt.includes('high_entropy_zh_en_v1'), '默认测速提示词档位应与核心 high_entropy_zh_en_v1 对齐');
+  assert.ok(!defaultPrompt.includes('high_entropy_zh_en_v1'), 'V2.2.12+ 提示词正文不再暴露英文档位名防与纯中文要求冲突');
+  assert.match(defaultPrompt, /RUN_NONCE=[a-f0-9]+/i);
   const defaultSkipReport = buildNonCompletedSampleReport({
     sessionGen: 1,
     probeId: 'spd_prof_check',
@@ -14180,6 +14181,7 @@ test('V2.2.11 双审全项 P0/P1/P2 必红回归：低熵 Rust 对齐、防驱�
     assert.notEqual(finDeep4.tThinkRel, null, '浅层操作按钮不得短路深层显式思考按钮');
     assert.ok(finDeep4.finalAnswerText.includes('深层思考按钮旁的正文'));
   } finally {
+    try { globalThis.window?.__superswarmSpeedProbe?.finalize(); } catch {}
     globalThis.window = savedW;
     globalThis.document = savedD;
     globalThis.MutationObserver = savedM;
@@ -14492,6 +14494,492 @@ test('V2.2.11 双审全项 P0/P1/P2 必红回归：低熵 Rust 对齐、防驱�
     );
     assert.notEqual(cliCheck.status, 0, 'CLI 裸写 --max-duration-sec 不得静默按 15s 执行');
     assert.match(`${cliCheck.stderr || ''}${cliCheck.stdout || ''}`, /max-duration-sec|有效正数|config/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.12+ 三项清账必红回归：Neon Markdown 微缩容差防误杀、Carbon 兜底拒答拦截与无冲突题干、附件 SHA-256 缓存复用与并发限流', async () => {
+  // === 1. Neon Markdown 闭合微抖动 vs 真回滚：页内探针 + computeStreamingMetrics 双端对齐 ===
+  const makeSimpleNode = (tag, attrs = {}, text = '', children = []) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [],
+      childNodes: [],
+      firstChild: null,
+      nextSibling: null,
+      _style: { display: 'block', visibility: 'visible', opacity: '' },
+      _rect: { width: 240, height: 36 },
+      classList: { contains: () => false },
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+      getBoundingClientRect: () => el._rect,
+      contains(target) {
+        let cur = target;
+        while (cur) { if (cur === el) return true; cur = cur.parentElement; }
+        return false;
+      },
+      matches(sel) {
+        return String(sel).split(',').map((s) => s.trim()).some((part) => {
+          if (part === '[data-test-id="model-response"]') return attrMap.get('data-test-id') === 'model-response';
+          return el.tagName === part.toUpperCase();
+        });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement; }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (c.matches(sel)) res.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return res;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      _relink() {
+        el.firstChild = el.childNodes[0] || null;
+        for (let i = 0; i < el.childNodes.length; i += 1) el.childNodes[i].nextSibling = el.childNodes[i + 1] || null;
+      },
+      _appendText(t) {
+        const tn = { nodeType: 3, nodeValue: String(t), parentElement: el, nextSibling: null };
+        el.childNodes.push(tn);
+        el._relink();
+      },
+      _appendEl(c) { c.parentElement = el; el.children.push(c); el.childNodes.push(c); el._relink(); },
+      _setText(t) { el.children = []; el.childNodes = []; el._appendText(t); },
+      get textContent() { return el.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join(''); },
+    };
+    if (text) el._appendText(text);
+    for (const c of children) el._appendEl(c);
+    return el;
+  };
+
+  const savedW = globalThis.window;
+  const savedD = globalThis.document;
+  const savedM = globalThis.MutationObserver;
+  try {
+    globalThis.window = {
+      getComputedStyle: (n) => n?._style || { display: 'block', visibility: 'visible', opacity: '' },
+      setTimeout, clearTimeout, setInterval, clearInterval,
+    };
+    globalThis.MutationObserver = class { observe() {} disconnect() {} };
+
+    // 1A. 页内探针：Markdown **标题** / ### / 列表换行闭合重排微缩（连续 4 次各缩 4~8 字）绝不误标 textRegressed、不清空 samples
+    const mdP = makeSimpleNode('p', {}, '');
+    const mdResp = makeSimpleNode('section', { 'data-test-id': 'model-response' }, '', [mdP]);
+    const body1 = makeSimpleNode('body', {}, '', [mdResp]);
+    globalThis.document = { body: body1, querySelectorAll: (s) => body1.querySelectorAll(s) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: 'aabb11223344',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const basePara = Array.from({ length: 80 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 29 + 5) % 18000))).join('');
+    // 初始带 ### 与 ** 未闭合 Markdown
+    mdP._setText(`RUN_NONCE=aabb11223344\n### **1. ${basePara}**`);
+    globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    const samplesBeforeMdClose = globalThis.window.__superswarmSpeedProbe.getLightStatus().sampleCount;
+    // 网页 Markdown 闭合剥除 ### ** ** 并插入列表换行（长度减少 8 字、裸前 20 字符改变但剥格式符后完全一致）
+    mdP._setText(`RUN_NONCE=aabb11223344\n1.\n\n${basePara}`);
+    const stAfterMdClose = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    assert.equal(stAfterMdClose.textRegressed, false, 'Markdown 闭合剥除 ** / ### 与换行重排绝不可误判 prefixReplaced 或 textRegressed');
+    assert.equal(stAfterMdClose.sampleCount, samplesBeforeMdClose, '微幅抖动不得清空既有 samples');
+
+    // 继续增长并再出现 3 次微幅闭合抖动（均 <= 24 字且 <= 1.5%）
+    let grown = `1.\n\n${basePara}`;
+    for (let k = 0; k < 4; k += 1) {
+      const seg = Array.from({ length: 120 }, (_, i) => String.fromCharCode(0x4e00 + ((k * 200 + i * 31 + 7) % 18000))).join('');
+      mdP._setText(`RUN_NONCE=aabb11223344\n${grown}\n### **${seg}**`);
+      globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      grown = `${grown}\n${seg}`;
+      mdP._setText(`RUN_NONCE=aabb11223344\n${grown}`);
+      globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    }
+    const finMd = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finMd.textRegressed, false, '多次 Markdown 闭合微抖动绝不可触发 textRegressed=true');
+    assert.ok(finMd.samples.length >= 5, `微抖动期间 samples 应持续累积不被清空，实得 ${finMd.samples.length}`);
+
+    // 1B. 页内探针真大幅回滚（从 400 字骤降 60 字 > max(24, floor(400*0.015)=6)）必须必红 textRegressed=true
+    const bigP = makeSimpleNode('p', {}, '');
+    const bigResp = makeSimpleNode('section', { 'data-test-id': 'model-response' }, '', [bigP]);
+    const body2 = makeSimpleNode('body', {}, '', [bigResp]);
+    globalThis.document = { body: body2, querySelectorAll: (s) => body2.querySelectorAll(s) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: 'ccdd55667788',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const text400 = Array.from({ length: 400 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 19 + 3) % 18000))).join('');
+    bigP._setText(`RUN_NONCE=ccdd55667788\n${text400}`);
+    globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    bigP._setText(`RUN_NONCE=ccdd55667788\n${text400.slice(0, 340)}`);
+    const finBigDrop = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finBigDrop.textRegressed, true, '大幅回滚 60 字必须严判 textRegressed=true');
+    assert.equal(finBigDrop.samples.length, 1, '真回滚必须重建 samples 轨迹');
+
+    // 1C. 慢速累积作弊（连缩 17 次每次缩 2 字，或者相对峰值累计跌超容差 24 字）必须严判 textRegressed=true
+    const creepP = makeSimpleNode('p', {}, '');
+    const creepResp = makeSimpleNode('section', { 'data-test-id': 'model-response' }, '', [creepP]);
+    const body3 = makeSimpleNode('body', {}, '', [creepResp]);
+    globalThis.document = { body: body3, querySelectorAll: (s) => body3.querySelectorAll(s) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: 'eeff99001122',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const text300 = Array.from({ length: 300 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 23 + 11) % 18000))).join('');
+    creepP._setText(`RUN_NONCE=eeff99001122\n${text300}`);
+    globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    for (let step = 1; step <= 13; step += 1) {
+      // 每次仅缩 2 字，但第 13 次相对峰值 300 已跌 26 > 24 字，必触发真回滚
+      creepP._setText(`RUN_NONCE=eeff99001122\n${text300.slice(0, 300 - step * 2)}`);
+      globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    }
+    const finCreep = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finCreep.textRegressed, true, '慢速连续微缩跌超历史峰值容差必须被严判 textRegressed=true');
+
+    // 1C-2. P1-1 反例：短文 45->21 全文撤回重写 + 20->1 短回滚均必须必红拦下，绝不被 24 字下限放过或覆写基准前缀
+    const shortP = makeSimpleNode('p', {}, '');
+    const shortResp = makeSimpleNode('section', { 'data-test-id': 'model-response' }, '', [shortP]);
+    const bodyShort = makeSimpleNode('body', {}, '', [shortResp]);
+    globalThis.document = { body: bodyShort, querySelectorAll: (s) => bodyShort.querySelectorAll(s) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: '112233445566',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    shortP._setText(`RUN_NONCE=112233445566\n${'旧'.repeat(45)}`);
+    globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    shortP._setText(`RUN_NONCE=112233445566\n${'新'.repeat(21)}`);
+    globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    shortP._setText(`RUN_NONCE=112233445566\n${'新'.repeat(121)}`);
+    const finShortRewrite = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finShortRewrite.textRegressed, true, '短文 45->21 撤回重写必须严判 textRegressed=true');
+
+    const tinyP = makeSimpleNode('p', {}, '');
+    const tinyResp = makeSimpleNode('section', { 'data-test-id': 'model-response' }, '', [tinyP]);
+    const bodyTiny = makeSimpleNode('body', {}, '', [tinyResp]);
+    globalThis.document = { body: bodyTiny, querySelectorAll: (s) => bodyTiny.querySelectorAll(s) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: '665544332211',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    tinyP._setText('旧'.repeat(20));
+    globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    tinyP._setText('新');
+    const finTinyDrop = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finTinyDrop.textRegressed, true, '20->1 短回滚必须严判 textRegressed=true');
+
+    // 1C-3. P1-2 正例：<ol><li> / <ul><li> 列表升级吞掉行首 "1. " / "- " 不得误判 prefixReplaced
+    const listP = makeSimpleNode('p', {}, '');
+    const listResp = makeSimpleNode('section', { 'data-test-id': 'model-response' }, '', [listP]);
+    const bodyList = makeSimpleNode('body', {}, '', [listResp]);
+    globalThis.document = { body: bodyList, querySelectorAll: (s) => bodyList.querySelectorAll(s) };
+    installInPageStreamProbeScript({
+      baselineResponseCount: 0,
+      throttleMs: 1,
+      runNonce: '778899aabbcc',
+      promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+      promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+    });
+    const listText = '高海拔液冷数据中心两相沸腾微通道压降控制与热阻边界机理剖析要点说明';
+    listP._setText(`RUN_NONCE=778899aabbcc\n1. ${listText}`);
+    globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    listP._setText(`RUN_NONCE=778899aabbcc\n${listText}补充长段落续写内容`);
+    const finListUpgrade = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finListUpgrade.textRegressed, false, '行首有序列表符号被 ::marker 吞掉不得误杀 prefixReplaced');
+  } finally {
+    try { globalThis.window?.__superswarmSpeedProbe?.finalize(); } catch {}
+    globalThis.window = savedW;
+    globalThis.document = savedD;
+    globalThis.MutationObserver = savedM;
+  }
+
+  // 1D. computeStreamingMetrics 纯函数侧微缩容差（正例 ok、微缩后爬坡 17 帧不误杀、带 NONCE 尾微缩不误杀、超限回滚 bursty）
+  const body2000 = Array.from({ length: 2000 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 19 + 5) % 18000))).join('');
+  const jitterSamples = [
+    { t_ms: 1000, answer_chars: 100 },
+    { t_ms: 1300, answer_chars: 250 },
+    { t_ms: 1600, answer_chars: 400 },
+    { t_ms: 1700, answer_chars: 394 }, // -6 微抖
+    { t_ms: 1900, answer_chars: 550 },
+    { t_ms: 2200, answer_chars: 700 },
+    { t_ms: 2500, answer_chars: 850 },
+    { t_ms: 2800, answer_chars: 1000 },
+    { t_ms: 2900, answer_chars: 982 }, // -18 微抖，随后 17 帧逐步正向爬回峰值（P1-3 反例：爬坡帧不得计为微缩）
+    ...Array.from({ length: 17 }, (_, k) => ({ t_ms: 2905 + k * 5, answer_chars: 983 + k })),
+    { t_ms: 3100, answer_chars: 1150 },
+    { t_ms: 3400, answer_chars: 1300 },
+    { t_ms: 3700, answer_chars: 1450 },
+    { t_ms: 4000, answer_chars: 1600 },
+    { t_ms: 4300, answer_chars: 1750 },
+    { t_ms: 4600, answer_chars: 1900 },
+    { t_ms: 4900, answer_chars: 2008 }, // 尾端比最终 2000 多 8 字（<= 30 容差）
+  ];
+  const mMicroOk = computeStreamingMetrics({
+    tReqMs: 0,
+    tAnswerMs: 1000,
+    tDomEndMs: 4900,
+    samples: jitterSamples,
+    answerText: body2000,
+    tokenizerVersion: 'tok_est_v2',
+  });
+  assert.equal(mMicroOk._diagnostics.text_regressed, false, 'computeStreamingMetrics 应对微幅抖动及后续正向爬坡恢复放行');
+  assert.equal(mMicroOk.sample_quality, SAMPLE_QUALITIES.OK, '高线性度微抖样本必须保持 ok 而非误杀为 bursty');
+
+  // 1D-2. 带 RUN_NONCE 样本且末拍闭合缩 8 字时不得因 peakRawChars > normalizedRawTotalChars 误杀
+  const nonceLine = 'RUN_NONCE=aabbcc112233\n';
+  const noncePrefixLen = Array.from(nonceLine).length;
+  const nonceSamples = jitterSamples.map((pt) => ({ t_ms: pt.t_ms, answer_chars: pt.answer_chars + noncePrefixLen }));
+  const mNonceTailOk = computeStreamingMetrics({
+    tReqMs: 0,
+    tAnswerMs: 1000,
+    tDomEndMs: 4900,
+    samples: nonceSamples,
+    answerText: `${nonceLine}${body2000}`,
+    runNonce: 'aabbcc112233',
+    tokenizerVersion: 'tok_est_v2',
+  });
+  assert.equal(mNonceTailOk._diagnostics.text_regressed, false, '带 RUN_NONCE 前缀且末尾微缩 8 字不得误杀');
+  assert.equal(mNonceTailOk.sample_quality, SAMPLE_QUALITIES.OK);
+
+  // 1D-3. P2-1 长文 3000 字发生 17 次 -4 字加粗闭合不得被 16 次硬顶误杀；但 8750 字骤跌 60 字超 40 封顶必须必红
+  const body3000 = Array.from({ length: 3000 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 13 + 7) % 18000))).join('');
+  const manyBoldSamples = [];
+  for (let i = 1; i <= 18; i += 1) {
+    const base = i * 165;
+    manyBoldSamples.push({ t_ms: 1000 + i * 200, answer_chars: base });
+    manyBoldSamples.push({ t_ms: 1000 + i * 200 + 20, answer_chars: base - 4 });
+  }
+  manyBoldSamples.push({ t_ms: 5000, answer_chars: 3000 });
+  const mManyBoldOk = computeStreamingMetrics({
+    tReqMs: 0,
+    tAnswerMs: 1200,
+    tDomEndMs: 5000,
+    samples: manyBoldSamples,
+    answerText: body3000,
+    tokenizerVersion: 'tok_est_v2',
+  });
+  assert.equal(mManyBoldOk._diagnostics.text_regressed, false, '3000 字长文 18 次 -4 字加粗闭合不应被误杀');
+
+  const bigDropSamples = [
+    ...jitterSamples.slice(0, 8),
+    { t_ms: 2950, answer_chars: 840 }, // 相对峰值 1000 骤跌 160 > 24
+    ...jitterSamples.slice(26),
+  ];
+  const mBigBad = computeStreamingMetrics({
+    tReqMs: 0,
+    tAnswerMs: 1000,
+    tDomEndMs: 4900,
+    samples: bigDropSamples,
+    answerText: body2000,
+    tokenizerVersion: 'tok_est_v2',
+  });
+  assert.equal(mBigBad._diagnostics.text_regressed, true, '大幅回缩 160 字必须严格触发 text_regressed=true');
+  assert.equal(mBigBad.sample_quality, SAMPLE_QUALITIES.BURSTY, '真回滚必须严格判为 bursty');
+
+  // === 2. Carbon 兜底拒答精确拦截（含全部 P1-4 变体 + P2-4 词边界防误杀）+ 提示词无英文自相矛盾 ===
+  for (const refusalText of [
+    '我只是一个文本 AI，在这方面没法帮到你。',
+    '我只是一个大语言模型，在这方面没法帮到你。',
+    '我是一个文本 AI，无法为你提供帮助。',
+    '作为一个语言模型，我无法回答这个问题。',
+    '我只是一个语言模型，还没有学习如何处理这方面的问题，因此无法提供帮助。',
+    '我只是一個純文字 AI，在這方面沒辦法幫到你。',
+    '我只是一个文字型AI，在这方面帮不到你。',
+    "I'm a text-based AI, and that is outside of my capabilities.",
+    "I'm an AI, and I can't help with that.",
+    "I'm just an AI language model, so I can't help you with that.",
+    'I am a text-based AI, and that is outside of my capabilities.',
+    "I'm a large language model, so I can't help with that.",
+    'As an AI language model, I cannot assist with that.',
+    "I'm just a language model and cannot answer that.",
+  ]) {
+    const cls = classifySpeedAnswerErrorOrRateLimit(refusalText, { runNonce: 'a1b2c3d4e5f6' });
+    assert.ok(cls, `必须拦截 Google 兜底拒答短句：${refusalText}`);
+    assert.equal(cls.category, 'answer_policy_refusal', `应归类为 policy_refusal 而非 unclassified_short：${refusalText}`);
+    assert.equal(cls.outcome, SAMPLE_OUTCOMES.FAILED);
+  }
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('We claim a language model cannot help with realtime hardware control.', {
+      runNonce: 'a1b2c3d4e5f6',
+    }),
+    null,
+    'P2-4：含 claim 的正常英文技术短句不得因缺词边界被误判为拒答',
+  );
+  for (let i = 0; i < 60; i += 1) {
+    const prompt = buildSpeedSamplePrompt({ targetTokens: 2400, nonce: 'aabbcc112233', tokenizerVersion: 'tok_est_v2' });
+    assert.ok(!prompt.includes('EMI'), '专题库不得残留英文 EMI');
+    assert.ok(!prompt.includes('high_entropy'), '正文提示词不得暴露英文档位名 high_entropy_zh_en_v1');
+    assert.ok(!prompt.includes('严禁'), '温和科普提示词不应含对抗性严禁措辞');
+    assert.ok(prompt.includes('RUN_NONCE=aabbcc112233') && prompt.includes('唯一 ASCII 例外') && prompt.includes('不要加任何引号'));
+  }
+
+  // === 3. 附件本地 SHA-256 缓存复用 + 多附件有界并发 (concurrency=3) + 失败即中止同批在途 ===
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2212plus-att-'));
+  try {
+    const payloads = Array.from({ length: 5 }, (_, idx) => {
+      const buf = Buffer.from(`attachment-content-${idx}-` + 'x'.repeat(256 + idx * 37), 'utf8');
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      return {
+        file_id: `file_att_${idx}`,
+        rel_path: `img_${idx}.bin`,
+        total_bytes: buf.length,
+        sha256,
+        buf,
+      };
+    });
+
+    let activeDownloads = 0;
+    let maxConcurrentDownloads = 0;
+    let httpCallCount = 0;
+    let failFileId = null;
+
+    const attServer = http.createServer((req, res) => {
+      httpCallCount += 1;
+      activeDownloads += 1;
+      if (activeDownloads > maxConcurrentDownloads) maxConcurrentDownloads = activeDownloads;
+      const m = String(req.url || '').match(/\/attachments\/([^/?]+)/);
+      const fid = m ? decodeURIComponent(m[1]) : '';
+      const item = payloads.find((p) => p.file_id === fid);
+      const timer = setTimeout(() => {
+        activeDownloads -= 1;
+        if (!item || fid === failFileId) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'NOT_FOUND' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(item.buf.length) });
+        res.end(item.buf);
+      }, 60);
+      req.on('close', () => {
+        if (!res.writableEnded) {
+          clearTimeout(timer);
+          activeDownloads = Math.max(0, activeDownloads - 1);
+        }
+      });
+    });
+    await new Promise((resolve) => attServer.listen(0, '127.0.0.1', resolve));
+    const port = attServer.address().port;
+    try {
+      const cfg = loadConfig({
+        dataRoot: tmpDir,
+        runnerId: 'runner-att-cache-test',
+        logicalIngressUrls: [`http://127.0.0.1:${port}`],
+        allowHttpLocalhost: true,
+        runnerToken: 'tok-att-test',
+        slots: [{ slot_id: 'gemini-1', cdp_port: 19243, keep_warm: true }],
+      });
+      const evLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+      const gwClient = new GatewayClient({ config: cfg, eventLogger: evLogger });
+      const engine = new RunnerEngine({
+        config: cfg,
+        gateway: gwClient,
+        ledger: new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath, eventLogger: evLogger }),
+        memoryGuard: { evaluate: () => ({ admitNewDispatch: true, availRamMb: 12000, memLoadPct: 45, minAvailRamMb: 3584, reason: 'ok' }) },
+        chromePool: { getSlot: () => null },
+        driver: { hasActivePage: () => false, getActivePageCount: () => 0, listActiveTaskIds: () => [] },
+        jobLauncher: { killAll: async () => {} },
+        eventLogger: evLogger,
+      });
+
+      const attSpecs = payloads.map(({ buf: _b, ...rest }) => rest);
+      // 3A. 首轮 5 附件并行下载：严格保序且最大并发不超过 3
+      const paths1 = await engine.downloadFallbackAttachments({
+        taskId: 'task_att_parallel_1',
+        leaseGeneration: 1,
+        attachments: attSpecs,
+      });
+      assert.equal(paths1.length, 5);
+      for (let i = 0; i < 5; i += 1) {
+        assert.ok(paths1[i].endsWith(`file_att_${i}_img_${i}.bin`), '并发下载必须严格保留原附件顺序');
+      }
+      assert.ok(maxConcurrentDownloads >= 2 && maxConcurrentDownloads <= 3, `并发度应在 2..3 之间，实测 ${maxConcurrentDownloads}`);
+      assert.equal(httpCallCount, 5);
+
+      // 3B. 第二轮跨代重派（gen=2）：5 个附件全部命中本地 SHA-256 缓存，0 次 HTTP 请求
+      const paths2 = await engine.downloadFallbackAttachments({
+        taskId: 'task_att_parallel_1',
+        leaseGeneration: 2,
+        attachments: attSpecs,
+      });
+      assert.deepEqual(paths2, paths1);
+      assert.equal(httpCallCount, 5, '本地已校验大小与 SHA-256 命中时必须 0 次重复 HTTP 拉取');
+
+      // 3C. 篡改第 3 个本地缓存文件内容（同字节数但哈希失效）：必须仅重下该 1 个文件并恢复正确内容
+      fs.writeFileSync(paths1[2], Buffer.alloc(payloads[2].buf.length, 0x7a));
+      const paths3 = await engine.downloadFallbackAttachments({
+        taskId: 'task_att_parallel_1',
+        leaseGeneration: 3,
+        attachments: attSpecs,
+      });
+      assert.equal(httpCallCount, 6, '仅篡改 1 个缓存文件时必须精准只重下该文件');
+      assert.deepEqual(fs.readFileSync(paths3[2]), payloads[2].buf, '重下后应覆盖修复被篡改的缓存');
+
+      // 3C-2. P1-5 同批重复附件 singleflight 去重 + 下划线碰撞 (a, b_c.png) vs (a_b, c.png) 零互相覆写 + 空串 size 不误判
+      const dupPaths = await engine.downloadFallbackAttachments({
+        taskId: 'task_att_parallel_1',
+        leaseGeneration: 4,
+        attachments: [
+          { ...attSpecs[0], total_bytes: '' },
+          { ...attSpecs[0], total_bytes: false },
+        ],
+      });
+      assert.equal(dupPaths.length, 2);
+      assert.equal(dupPaths[0], dupPaths[1]);
+      assert.equal(httpCallCount, 6, '重复项与空串/布尔 size 必须全部命中本地缓存且 0 新增 HTTP');
+
+      const colA = Buffer.from('collision-payload-A', 'utf8');
+      const colB = Buffer.from('collision-payload-B-different', 'utf8');
+      payloads.push(
+        { file_id: 'a', rel_path: 'b_c.png', total_bytes: colA.length, sha256: crypto.createHash('sha256').update(colA).digest('hex'), buf: colA },
+        { file_id: 'a_b', rel_path: 'c.png', total_bytes: colB.length, sha256: crypto.createHash('sha256').update(colB).digest('hex'), buf: colB },
+      );
+      const colPaths = await engine.downloadFallbackAttachments({
+        taskId: 'task_att_collision_3',
+        leaseGeneration: 1,
+        attachments: payloads.slice(-2).map(({ buf: _b, ...rest }) => rest),
+      });
+      assert.notEqual(colPaths[0], colPaths[1], '下划线拼接歧义附件必须隔离到不同本地文件');
+      assert.deepEqual(fs.readFileSync(colPaths[0]), colA);
+      assert.deepEqual(fs.readFileSync(colPaths[1]), colB);
+
+      // 3D. 未缓存任务中某附件 404 时正确抛错并等待句柄关闭后允许立即清理任务目录零 EBUSY
+      failFileId = 'file_att_1';
+      await assert.rejects(
+        () => engine.downloadFallbackAttachments({
+          taskId: 'task_att_fail_2',
+          leaseGeneration: 1,
+          attachments: attSpecs,
+        }),
+        /HTTP 404/,
+      );
+      const failedDir = engine.resolveSafeTaskAttachmentDir('task_att_fail_2');
+      fs.rmSync(failedDir, { recursive: true, force: true });
+      assert.equal(fs.existsSync(failedDir), false, 'P1-6：失败返回后句柄必须已完全关闭，任务目录应立即可删零 EBUSY');
+    } finally {
+      await new Promise((resolve) => attServer.close(resolve));
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

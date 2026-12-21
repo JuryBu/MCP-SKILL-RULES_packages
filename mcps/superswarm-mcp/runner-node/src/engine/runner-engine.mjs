@@ -3372,47 +3372,104 @@ export class RunnerEngine {
   async downloadFallbackAttachments({ taskId, leaseGeneration, attachments }) {
     if (!attachments || attachments.length === 0) return [];
     const safeDir = this.resolveSafeTaskAttachmentDir(taskId);
-    const paths = [];
-    for (const att of attachments) {
+    const total = attachments.length;
+    const results = new Array(total);
+    const batchAbort = new AbortController();
+    // 对同批重复附件做 in-flight singleflight 合并，严禁多 worker 并发写同一落盘文件
+    const uniqueWork = [];
+    const workByKey = new Map();
+    for (let idx = 0; idx < total; idx += 1) {
+      const att = attachments[idx];
       const fileId = String(att?.file_id || 'unknown');
-      try {
-        const dl = await this.gateway.downloadAttachment({
-          taskId,
-          leaseGeneration,
-          attachment: att,
-          destDir: safeDir,
-        });
-        if (Number(dl?.downloadAttempts) > 1) {
-          this.eventLogger?.emit(
-            'attachment_download_retried',
-            {
-              task_id: taskId,
-              lease_generation: leaseGeneration,
-              file_id: fileId,
-              download_attempts: Number(dl.downloadAttempts),
-              total_bytes: Number(dl.totalBytes) || 0,
-            },
-            'info',
-          );
-        }
-        paths.push(dl.destPath);
-      } catch (err) {
-        this.eventLogger?.emit(
-          'attachment_download_failed',
-          {
-            task_id: taskId,
-            lease_generation: leaseGeneration,
-            file_id: fileId,
-            download_attempts: Number(err?.downloadAttempts) || 1,
-            error_code: err?.code || null,
-            status_code: Number.isInteger(err?.statusCode) ? err.statusCode : null,
-          },
-          'warn',
-        );
-        throw err;
+      const relPath = String(att?.rel_path || '');
+      const shaLower = String(att?.sha256 || '').toLowerCase();
+      const dedupeKey = shaLower ? `${fileId}\0${relPath}\0${shaLower}` : `idx:${idx}`;
+      const existing = workByKey.get(dedupeKey);
+      if (existing) {
+        existing.indices.push(idx);
+      } else {
+        const entry = { att, fileId, indices: [idx] };
+        workByKey.set(dedupeKey, entry);
+        uniqueWork.push(entry);
       }
     }
-    return paths;
+
+    const concurrency = Math.min(3, uniqueWork.length);
+    let nextWorkIdx = 0;
+    let firstError = null;
+
+    const worker = async () => {
+      while (!firstError) {
+        const wIdx = nextWorkIdx;
+        nextWorkIdx += 1;
+        if (wIdx >= uniqueWork.length) return;
+        const { att, fileId, indices } = uniqueWork[wIdx];
+        try {
+          const dl = await this.gateway.downloadAttachment({
+            taskId,
+            leaseGeneration,
+            attachment: att,
+            destDir: safeDir,
+            signal: batchAbort.signal,
+          });
+          if (dl?.cacheHit) {
+            this.eventLogger?.emit(
+              'attachment_download_cache_hit',
+              {
+                task_id: taskId,
+                lease_generation: leaseGeneration,
+                file_id: fileId,
+                total_bytes: Number(dl.totalBytes) || 0,
+              },
+              'info',
+            );
+          } else if (Number(dl?.downloadAttempts) > 1) {
+            this.eventLogger?.emit(
+              'attachment_download_retried',
+              {
+                task_id: taskId,
+                lease_generation: leaseGeneration,
+                file_id: fileId,
+                download_attempts: Number(dl.downloadAttempts),
+                total_bytes: Number(dl.totalBytes) || 0,
+              },
+              'info',
+            );
+          }
+          for (const outIdx of indices) {
+            results[outIdx] = dl.destPath;
+          }
+        } catch (err) {
+          if (!firstError) {
+            firstError = err;
+            batchAbort.abort();
+            this.eventLogger?.emit(
+              'attachment_download_failed',
+              {
+                task_id: taskId,
+                lease_generation: leaseGeneration,
+                file_id: fileId,
+                download_attempts: Number(err?.downloadAttempts) || 1,
+                error_code: err?.code || null,
+                status_code: Number.isInteger(err?.statusCode) ? err.statusCode : null,
+              },
+              'warn',
+            );
+          }
+          return;
+        }
+      }
+    };
+
+    const workers = [];
+    for (let w = 0; w < concurrency; w += 1) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+    if (firstError) {
+      throw firstError;
+    }
+    return results;
   }
 
   resolveSafeTaskAttachmentDir(taskId) {

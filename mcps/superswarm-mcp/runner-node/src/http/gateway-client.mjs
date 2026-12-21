@@ -4,12 +4,15 @@
  * 并在发送前执行隐私不离机断言（严禁任何 chat_url、profileDir 或账号邮箱出站）。
  */
 
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   ADMIT_REASONS,
   APPROVAL_CLEAR_REASONS,
   APPROVAL_KINDS,
   APPROVAL_OUTCOMES,
+  DEFAULTS,
   GEMINI_CHAT_EFFORTS,
   GEMINI_MODELS,
   GEMINI_MODES,
@@ -569,6 +572,157 @@ export class GatewayHttpError extends Error {
   }
 }
 
+async function tryVerifyCachedAttachment(
+  destPath,
+  expectedSha256,
+  expectedSize = null,
+  signal = null,
+  maxBytes = DEFAULTS.ATTACHMENT_MAX_BYTES,
+) {
+  if (signal?.aborted) {
+    const abortErr = new Error('附件缓存校验已中止');
+    abortErr.code = 'ABORT_ERR';
+    throw abortErr;
+  }
+  const expectedLower = String(expectedSha256 || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expectedLower)) {
+    return null;
+  }
+  const parsedExpectedSize =
+    typeof expectedSize === 'number'
+      ? expectedSize
+      : typeof expectedSize === 'string' && expectedSize.trim() !== ''
+        ? Number(expectedSize)
+        : null;
+  const hasExpectedSize =
+    parsedExpectedSize !== null &&
+    Number.isInteger(parsedExpectedSize) &&
+    parsedExpectedSize >= 0;
+
+  let lstat;
+  try {
+    lstat = fs.lstatSync(destPath);
+  } catch {
+    return null;
+  }
+  if (!lstat.isFile() || lstat.isSymbolicLink()) {
+    return null;
+  }
+
+  let fd = null;
+  let fstat = null;
+  try {
+    fd = fs.openSync(destPath, 'r');
+    fstat = fs.fstatSync(fd);
+  } catch {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    return null;
+  }
+  const effectiveMaxBytes = Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULTS.ATTACHMENT_MAX_BYTES;
+  if (
+    !fstat.isFile() ||
+    (Number.isInteger(fstat.nlink) && fstat.nlink > 1) ||
+    fstat.size > effectiveMaxBytes ||
+    (hasExpectedSize && fstat.size !== parsedExpectedSize)
+  ) {
+    try { fs.closeSync(fd); } catch {}
+    return null;
+  }
+  if (signal?.aborted) {
+    try { fs.closeSync(fd); } catch {}
+    const abortErr = new Error('附件缓存校验已中止');
+    abortErr.code = 'ABORT_ERR';
+    throw abortErr;
+  }
+
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const rs = fs.createReadStream(null, { fd, autoClose: true });
+    let bytesRead = 0;
+    let settled = false;
+    let onAbort = null;
+
+    const cleanup = () => {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    };
+
+    // 紧贴 createReadStream 立即绑定 error 监听，杜绝 destroy/abort 时触发 Unhandled error 崩进程
+    rs.on('error', () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(null);
+    });
+
+    onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const abortErr = new Error('附件缓存校验已中止');
+      abortErr.code = 'ABORT_ERR';
+      let done = false;
+      const finishAbort = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(closeGuard);
+        reject(abortErr);
+      };
+      const closeGuard = setTimeout(finishAbort, 250);
+      if (typeof closeGuard.unref === 'function') closeGuard.unref();
+      if (rs.closed) {
+        finishAbort();
+      } else {
+        rs.once('close', finishAbort);
+        rs.destroy();
+      }
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    rs.on('data', (chunk) => {
+      if (settled) return;
+      bytesRead += chunk.length;
+      if (bytesRead > effectiveMaxBytes) {
+        settled = true;
+        cleanup();
+        rs.destroy();
+        resolve(null);
+        return;
+      }
+      hash.update(chunk);
+    });
+    rs.on('end', () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (bytesRead !== fstat.size) {
+        resolve(null);
+        return;
+      }
+      const actualSha256 = hash.digest('hex').toLowerCase();
+      if (actualSha256 !== expectedLower) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        destPath,
+        totalBytes: bytesRead,
+        sha256: actualSha256,
+        ingressUrl: 'local_cache',
+        downloadAttempts: 0,
+        cacheHit: true,
+      });
+    });
+  });
+}
+
 export class GatewayClient {
   constructor({ config, httpClient = null }) {
     this.config = config;
@@ -709,10 +863,21 @@ export class GatewayClient {
       throw new Error(`附件 download_path 超出允许路由前缀，已拒绝：${routePath}`);
     }
     const safeBaseName = path.basename(String(attachment.rel_path || rawFileId)).replace(/[<>:"/\\|?*]/g, '_');
+    // 引入 12 位稳定键哈希彻底隔绝 (a, b_c) vs (a_b, c) 下划线拼接与 Windows NTFS 大小写不敏感碰撞，同时同项重试 100% 命中同一路径
+    const fileKeyHash = crypto
+      .createHash('sha256')
+      .update(`${rawFileId}\0${String(attachment.rel_path || '')}\0${String(attachment.sha256).toLowerCase()}`)
+      .digest('hex')
+      .slice(0, 12);
     const resolvedDir = path.resolve(destDir);
-    const destPath = path.resolve(resolvedDir, `${rawFileId}_${safeBaseName}`);
+    const destPath = path.resolve(resolvedDir, `${fileKeyHash}_${rawFileId}_${safeBaseName}`);
     if (!destPath.startsWith(resolvedDir + path.sep)) {
       throw new Error('附件目标落盘路径越界，已拒绝写入');
+    }
+    const expectedSize = attachment.total_bytes ?? attachment.size_bytes ?? attachment.size ?? null;
+    const cached = await tryVerifyCachedAttachment(destPath, attachment.sha256, expectedSize, signal);
+    if (cached) {
+      return cached;
     }
     return this.http.downloadStreamToFile(routePath, {
       destPath,

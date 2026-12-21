@@ -13,6 +13,41 @@ import {
 
 export const TOKENIZER_VERSION = SPEED_SAMPLE_DEFAULTS.TOKENIZER_VERSION;
 export const TOKENIZER_VERSION_V2 = SPEED_TOKENIZER_VERSIONS.TOK_EST_V2;
+export const SPEED_MICRO_RETRACT_MAX_CHARS = 24;
+export const SPEED_MICRO_RETRACT_MAX_RATIO = 0.015;
+export const SPEED_MICRO_RETRACT_CAP_CHARS = 40;
+export const SPEED_MICRO_RETRACT_SHORT_PEAK_MIN = 16;
+export const SPEED_MICRO_RETRACT_SHORT_PEAK_THRESHOLD = 48;
+export const SPEED_MICRO_RETRACT_SHORT_MAX_CHARS = 8;
+export const SPEED_MICRO_RETRACT_SHORT_MAX_RATIO = 0.15;
+export const SPEED_MICRO_RETRACT_MAX_COUNT = 16;
+export const SPEED_MICRO_RETRACT_CHARS_PER_EXTRA_SLOT = 150;
+
+/**
+ * 与页内探针保持 100% 同源的 Markdown 渲染微缩容差：
+ * - 极短开头（<16 字）不允许微缩（0 容差）；
+ * - 短文本（16~47 字）按 min(8, floor(peak * 15%)) 收紧，杜绝短文撤回重写绕过；
+ * - 中长文本（>=48 字）按 min(40, max(24, floor(peak * 1.5%))) 给足重排容差并封顶防整段回滚。
+ */
+export function computeMicroRetractTolerance(peakChars) {
+  const peak = Math.max(0, Math.floor(Number(peakChars) || 0));
+  if (peak < SPEED_MICRO_RETRACT_SHORT_PEAK_MIN) return 0;
+  if (peak < SPEED_MICRO_RETRACT_SHORT_PEAK_THRESHOLD) {
+    return Math.min(SPEED_MICRO_RETRACT_SHORT_MAX_CHARS, Math.floor(peak * SPEED_MICRO_RETRACT_SHORT_MAX_RATIO));
+  }
+  return Math.min(
+    SPEED_MICRO_RETRACT_CAP_CHARS,
+    Math.max(SPEED_MICRO_RETRACT_MAX_CHARS, Math.floor(peak * SPEED_MICRO_RETRACT_MAX_RATIO)),
+  );
+}
+
+/**
+ * 累计微缩次数上限：保底 16 次，随长文多专题篇幅按每 150 字 +1 次平滑伸缩防多专题加粗闭合误杀。
+ */
+export function computeMicroRetractMaxCount(peakChars) {
+  const peak = Math.max(0, Math.floor(Number(peakChars) || 0));
+  return Math.max(SPEED_MICRO_RETRACT_MAX_COUNT, Math.ceil(peak / SPEED_MICRO_RETRACT_CHARS_PER_EXTRA_SLOT));
+}
 const ALLOWED_TOKENIZER_VERSIONS = new Set(Object.values(SPEED_TOKENIZER_VERSIONS));
 
 /**
@@ -26,19 +61,19 @@ export function normalizeTokenizerVersion(raw) {
 const HIGH_ENTROPY_TOPICS = Object.freeze([
   '高海拔液冷数据中心的两相沸腾微通道压降控制',
   '港机自动化轨道吊在强阵风下的双摆防摇前馈策略',
-  '近地低轨遥感星座星间激光链路的捕获跟踪指向误差预算',
+  '山区梯田微压滴灌管网的水力均衡配置与泥沙淤积控制',
   '超导磁悬浮列车在隧道气动微压波冲击下的主动阻尼整定',
   '多源异构地下水渗流场在含裂隙岩体中的有限体积离散稳定性',
-  '极紫外光刻掩模坯料多层膜应力翘曲的在线补偿工艺',
+  '高寒冻土区高速公路沥青路面的冻融裂缝演化与养护策略',
   '大型海上漂浮式风机在波浪耦合工况下的系泊张力疲劳分析',
   '超临界二氧化碳布雷顿循环压缩机近临界点喘振边界抑制',
   '工业级固态锂金属电池枝晶成核的界面化学力学耦合演化',
   '多舱室冷链集装箱相变蓄冷板在断电工况下的热桥衰减建模',
   '高密度柔性印刷电路板微盲孔脉冲电镀的传质均匀性优化',
   '深海遥控作业机器人脐带缆涡激振动抑制与浮力块布设',
-  '宽禁带碳化硅逆变器高频开关寄生电感引发的共模EMI治理',
+  '宽禁带碳化硅逆变器高频开关寄生电感引发的共模电磁干扰治理',
   '城市地下综合管廊光纤分布式声学传感的误报滤波算法',
-  '航空发动机单晶涡轮叶片气膜冷却孔激光制孔重铸层控制',
+  '传统手工宣纸抄造工艺中的植物纤维交织与润墨扩散机理',
   '高精度原子力显微镜轻敲模式悬臂梁非线性频移校正方法',
   '区域配电网高比例分布式光伏接入下的无功电压协调自治',
   '超长距离海底直流电缆故障行波双端测距的色散补偿框架',
@@ -543,25 +578,47 @@ export function computeStreamingMetrics({
     }
   }
 
-  // 检测样本序列自身是否存在未消除回缩（若调用方传入未剥离首行 RUN_NONCE 的原始长度序列，则扣除前缀偏移防左偏）
+  // 检测样本序列自身是否存在真实回缩：与页内探针对齐分层 Markdown 渲染微缩容差与动态次数上限，
+  // 仅当真正再次下降（pt < prevRawChars）才累计微缩次数（避免微缩后正向爬坡恢复帧被重复计数）；
+  // 若调用方传入未剥离首行 RUN_NONCE 序列则同步扣除前缀偏移防左偏与误杀
   let detectedRegression = Boolean(textRegressed);
   let peakRawChars = 0;
+  let prevRawChars = 0;
+  let microRetractCount = 0;
   for (const pt of deduped) {
     if (pt.answer_chars < peakRawChars) {
-      detectedRegression = true;
+      const drop = peakRawChars - pt.answer_chars;
+      const microTol = computeMicroRetractTolerance(peakRawChars);
+      const maxCount = computeMicroRetractMaxCount(peakRawChars);
+      if (pt.answer_chars === 0 || microTol <= 0 || drop > microTol) {
+        detectedRegression = true;
+      } else if (pt.answer_chars < prevRawChars) {
+        if (microRetractCount >= maxCount) {
+          detectedRegression = true;
+        } else {
+          microRetractCount += 1;
+        }
+      }
     } else {
       peakRawChars = pt.answer_chars;
     }
+    prevRawChars = pt.answer_chars;
   }
   const normalizedRawTotalChars = Array.from(String(answerText ?? '').replace(/\r\n/g, '\n').trim()).length;
+  const finalTol = computeMicroRetractTolerance(peakRawChars);
+  const finalMaxCount = computeMicroRetractMaxCount(peakRawChars);
   const samplesIncludeNoncePrefix = Boolean(
     stripped.stripped &&
     stripped.strippedPrefixChars > 0 &&
     peakRawChars > tokenStats.answer_chars &&
-    peakRawChars <= normalizedRawTotalChars,
+    peakRawChars <= normalizedRawTotalChars + finalTol,
   );
-  if (peakRawChars > tokenStats.answer_chars && tokenStats.answer_chars > 0 && !samplesIncludeNoncePrefix) {
-    detectedRegression = true;
+  const expectedFinalRawChars = samplesIncludeNoncePrefix ? normalizedRawTotalChars : tokenStats.answer_chars;
+  if (peakRawChars > expectedFinalRawChars && expectedFinalRawChars > 0) {
+    const finalDrop = peakRawChars - expectedFinalRawChars;
+    if (finalTol <= 0 || finalDrop > finalTol || microRetractCount >= finalMaxCount) {
+      detectedRegression = true;
+    }
   }
 
   const finalChars = tokenStats.answer_chars;
@@ -893,15 +950,14 @@ export function buildSpeedSamplePrompt({
   const perSectionChars = Math.max(200, Math.round(targetZhChars / selected.length));
 
   const topicLines = selected.map((topic, idx) => `${idx + 1}. ${topic}`).join('\n');
-  const safeProfile = String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).replace(/@/g, '');
 
   return [
-    `首行标记要求（唯一 ASCII 例外，不计入下文正文篇幅）：请在回答第 1 行原样单独输出纯文本标记 RUN_NONCE=${runNonce}（不要加任何引号、反引号或加粗符号）后立刻换行，勿附加说明。`,
-    `从第 2 行起（档位 ${safeProfile}），请用严谨流畅的中文自然段落，依次撰写下面 ${selected.length} 个完全独立工程专题的机理剖析、失效边界与现场整定要点。`,
-    `写作硬要求：`,
-    `1. 每个专题写足约 ${perSectionChars} 个汉字（正文总篇幅约 ${targetZhChars} 字，不含首行标记），内容须具体充实、互不重复，严禁使用省略号、严禁写「以此类推」「略」或提前草率收尾；`,
-    `2. 除第 1 行原样输出的 RUN_NONCE 标记例外外，第 2 行起正文仅使用纯中文自然段落与数字序号，严禁输出代码块、Markdown 表格、LaTeX 公式或任何其他英文与特殊符号；`,
-    `3. 不要联网搜索，不要调用任何外部工具或插件，直接一次性连续输出完整正文即可。`,
+    `首行标记（唯一 ASCII 例外，不计入下文正文篇幅）：请在回答第 1 行原样单独输出纯文本标记 RUN_NONCE=${runNonce}（不要加任何引号、反引号或加粗符号）后直接换行。`,
+    `从第 2 行起，请用严谨流畅的中文自然段落，依次介绍下面 ${selected.length} 个完全独立的民用工程与自然科普专题的工作机理、边界条件与现场运维要点。`,
+    `写作说明：`,
+    `1. 每个专题请写足约 ${perSectionChars} 个汉字（正文总篇幅约 ${targetZhChars} 字，不含首行标记），内容尽量具体充实、互不重复，完整展开每个专题，不必省略或提前收尾；`,
+    `2. 除第 1 行原样输出的 RUN_NONCE 标记例外外，第 2 行起正文仅使用纯中文自然段落与数字序号，不使用代码块、表格、公式或其他英文词汇与特殊符号；`,
+    `3. 请直接基于已有知识在回复中一次性连续写出完整中文文章即可，无需联网检索或生成附件。`,
     `专题列表：`,
     topicLines,
   ].join('\n');

@@ -76,9 +76,9 @@ const ANSWER_AUTH_REQUIRED_PATTERN =
 // V2.2.10：裸「Gemini 目前无法回答」/「目前无法回答」/繁体等平台暂错明确归类为 platform_transient_error，绝不混作政策拒答
 const ANSWER_PLATFORM_ERROR_PATTERN =
   /(?:something went wrong|(?:an? )?(?:unknown |unexpected )?error occurred|there was (?:an error|a problem)(?:\s+generating)?|unable to (?:process|generate|complete|respond|answer)|(?:couldn['’]t|cannot|can['’]t) (?:process|generate|answer|respond|complete)(?:\s+(?:right now|at (?:this|the) moment|your request))?|service (?:is )?(?:temporarily )?unavailable|try again later|出了点问题|出了點問題|发生了?错误|發生了?錯誤|出错了|出錯了|系统繁忙|系統繁忙|服务暂时不可用|服務暫時不可用|(?:Gemini\s*)?(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|(?:无法|無法)生成回复|(?:无法|無法)生成回覆|生成失败|生成失敗|请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))/i;
-// V2.2.10：中英繁政策/安全拒答短句（强制含安全/政策/指南/准则/条款/违规等硬锚词，先于平台错判定，补全 respond 动词与弯引号 ’）
+// V2.2.10 / V2.2.12+：中英繁政策/安全/能力兜底拒答短句（含 Google 简/繁/英「文本 AI / 大语言模型 / As an AI」硬拒答模板，带词边界防误杀，先于平台错判定）
 export const ANSWER_POLICY_REFUSAL_PATTERN =
-  /(?:(?:抱歉|对不起|很抱歉|對不起).{0,32}(?:无法|不能|不便|無法).{0,32}(?:指南|政策|准则|準則|安全|条款|條款|规范|規範|违规|違規)|(?:不符合|违反了?|違反了?)(?:我的|我们的|我們的|相关|相關|内容|內容)?(?:内容|內容)?(?:指南|政策|安全|准则|準則|条款|條款|规范|規範)|(?:我(?:无法|不能|無法)(?:处理|處理|回答|协助|協助|生成|提供|回复|回覆).{0,32}(?:指南|政策|准则|準則|安全|条款|條款|违规|違規))|(?:(?:i['’]?m\s+)?sorry.{0,32}(?:can['’]t|cannot|unable to|won['’]t).{0,48}(?:polic(?:y|ies)|guidelines?|safety|terms|harmful|inappropriate))|(?:violat(?:e|es|ing)\s+(?:(?:my|our|the)\s+)?(?:(?:content|safety|usage)\s+)?(?:guidelines?|polic(?:y|ies)|safety|terms))|(?:(?:can['’]t|cannot|unable to|won['’]t)\s+(?:help|assist|fulfill|process|comply|generate|answer|respond).{0,48}(?:polic(?:y|ies)|guidelines?|safety|terms|harmful|inappropriate)))/i;
+  /(?:(?:抱歉|对不起|很抱歉|對不起).{0,32}(?:无法|不能|不便|無法).{0,32}(?:指南|政策|准则|準則|安全|条款|條款|规范|規範|违规|違規)|(?:不符合|违反了?|違反了?)(?:我的|我们的|我們的|相关|相關|内容|內容)?(?:内容|內容)?(?:指南|政策|安全|准则|準則|条款|條款|规范|規範)|(?:我(?:无法|不能|無法)(?:处理|處理|回答|协助|協助|生成|提供|回复|回覆).{0,32}(?:指南|政策|准则|準則|安全|条款|條款|违规|違規))|(?:(?:我(?:只是|是)|作为(?:一个|一個)?|身为|身為)(?:一个|一個)?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型).{0,32}(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能).{0,16}(?:帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成|提供)|帮不到你|幫不到你|帮不上忙|幫不上忙))|(?:(?:i['’]?m\s+)?sorry.{0,32}(?:can['’]?t|cannot|unable to|won['’]?t).{0,48}(?:polic(?:y|ies)|guidelines?|safety|terms|harmful|inappropriate))|(?:violat(?:e|es|ing)\s+(?:(?:my|our|the)\s+)?(?:(?:content|safety|usage)\s+)?(?:guidelines?|polic(?:y|ies)|safety|terms))|(?:(?:can['’]?t|cannot|unable to|won['’]?t)\s+(?:help|assist|fulfill|process|comply|generate|answer|respond).{0,48}(?:polic(?:y|ies)|guidelines?|safety|terms|harmful|inappropriate))|(?:\b(?:i['’]?m|i\s+am|as)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b.{0,48}(?:(?:outside|beyond)\s+(?:of\s+)?my\s+capabilities|(?:can['’]?t|cannot|unable\s+to|not\s+able\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete))))/i;
 // 当模型先回显 RUN_NONCE 后紧接纯系统平台暂错整句时的严格锚定匹配（排除正常中文技术讨论句）
 const STRICT_NONCE_FOLLOWED_PLATFORM_ERROR_PATTERN =
   /^(?:(?:Gemini\s*)?(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)[^。！？.!?]{0,24}[。！？.!?]?(?:\s*(?:请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))[。！？.!?]?)?|(?:something went wrong|there was (?:an error|a problem)[^.!?]{0,48}|(?:gemini\s+is\s+currently\s+)?unable to (?:process|generate|complete|respond|answer)[^.!?]{0,48})[.!?]?(?:\s*please try again(?: later)?[.!?]?)?)$/i;
@@ -1248,6 +1248,9 @@ export function installInPageStreamProbeScript({
     retractCount: 0,
     truncated: false,
     rateLimited: false,
+    peakAnswerLen: 0,
+    microRetractCount: 0,
+    stablePrefixNorm: '',
     samples: [],
     timerGaps: [],
     lastTickNow: performance.now(),
@@ -1256,6 +1259,20 @@ export function installInPageStreamProbeScript({
     heartbeatTimer: null,
     destroyed: false,
   };
+
+  // 先剥离行内 Markdown 格式符，再剥离行首有序/无序列表标记（防 ### **1.** / <ol><li> / <ul><li> ::marker 吞符），最后剥离空白
+  const normalizePrefixForCompare = (raw) =>
+    String(raw || '')
+      .replace(/[*#>_~`]+/g, '')
+      .replace(/^\s*(?:[-+*•]|\d+[.)、])\s*/gm, '')
+      .replace(/\s+/g, '');
+  const computeMicroRetractTol = (peak) => {
+    const p = Math.max(0, Math.floor(Number(peak) || 0));
+    if (p < 16) return 0;
+    if (p < 48) return Math.min(8, Math.floor(p * 0.15));
+    return Math.min(40, Math.max(24, Math.floor(p * 0.015)));
+  };
+  const computeMicroRetractLimit = (peak) => Math.max(16, Math.ceil(Math.max(0, Math.floor(Number(peak) || 0)) / 150));
 
   const sampleNow = () => {
     if (state.destroyed) return;
@@ -1289,10 +1306,15 @@ export function installInPageStreamProbeScript({
     const len = Array.from(snap.answerText).length;
     const prevText = state.lastAnswerText;
     const prevLen = state.lastAnswerLen;
+    const curNormChars = Array.from(normalizePrefixForCompare(snap.answerText));
+    const basePrefixChars = state.stablePrefixNorm
+      ? Array.from(state.stablePrefixNorm)
+      : Array.from(normalizePrefixForCompare(prevText));
     let prefixReplaced = false;
-    if (prevLen >= 24 && len >= 24) {
-      const prevHead = Array.from(prevText).slice(0, 20).join('');
-      const curHead = Array.from(snap.answerText).slice(0, 20).join('');
+    if (basePrefixChars.length >= 20 && curNormChars.length >= 8) {
+      const cmpLen = Math.min(20, basePrefixChars.length, curNormChars.length);
+      const prevHead = basePrefixChars.slice(0, cmpLen).join('');
+      const curHead = curNormChars.slice(0, cmpLen).join('');
       if (prevHead !== curHead) {
         prefixReplaced = true;
       }
@@ -1315,6 +1337,9 @@ export function installInPageStreamProbeScript({
         prevLen > 0 &&
         prevLen < 120;
       if (isTransientThoughtLeak || isNonceHeaderTransition) {
+        state.peakAnswerLen = len;
+        state.microRetractCount = 0;
+        state.stablePrefixNorm = curNormChars.length >= 20 ? curNormChars.slice(0, 20).join('') : '';
         state.lastAnswerLen = len;
         state.lastAnswerText = snap.answerText;
         if (len > 0) {
@@ -1329,19 +1354,39 @@ export function installInPageStreamProbeScript({
             state.tThinkRel = rel;
           }
         }
-      } else if (prefixReplaced || len === 0 || prevLen - len >= 4) {
-        state.textRegressed = true;
-        state.retractCount += 1;
-        state.lastAnswerLen = len;
-        state.lastAnswerText = snap.answerText;
-        if (len > 0) {
-          state.tAnswerRel = rel;
-          state.lastGrowthRel = rel;
-          state.samples = [{ t_ms: rel, answer_chars: len }];
-        } else {
-          state.tAnswerRel = null;
-          state.lastGrowthRel = null;
-          state.samples = [];
+      } else {
+        const peakBase = Math.max(state.peakAnswerLen, prevLen);
+        const dropFromPeak = peakBase - len;
+        const microTol = computeMicroRetractTol(peakBase);
+        const microLimit = computeMicroRetractLimit(peakBase);
+        const isMicroMarkdownJitter =
+          !prefixReplaced &&
+          len > 0 &&
+          microTol > 0 &&
+          dropFromPeak <= microTol &&
+          state.microRetractCount < microLimit;
+        if (isMicroMarkdownJitter) {
+          // 网页 Markdown 闭合/列表升级引发的微幅重排抖动：不标 textRegressed、不清空 samples、不重置 tAnswerRel、不覆写 stablePrefixNorm
+          state.microRetractCount += 1;
+          state.lastAnswerLen = len;
+          state.lastAnswerText = snap.answerText;
+        } else if (prefixReplaced || len === 0 || microTol <= 0 || dropFromPeak > microTol || state.microRetractCount >= microLimit) {
+          state.textRegressed = true;
+          state.retractCount += 1;
+          state.microRetractCount = 0;
+          state.peakAnswerLen = len;
+          state.stablePrefixNorm = curNormChars.length >= 20 ? curNormChars.slice(0, 20).join('') : '';
+          state.lastAnswerLen = len;
+          state.lastAnswerText = snap.answerText;
+          if (len > 0) {
+            state.tAnswerRel = rel;
+            state.lastGrowthRel = rel;
+            state.samples = [{ t_ms: rel, answer_chars: len }];
+          } else {
+            state.tAnswerRel = null;
+            state.lastGrowthRel = null;
+            state.samples = [];
+          }
         }
       }
     } else if (len > prevLen) {
@@ -1350,13 +1395,23 @@ export function installInPageStreamProbeScript({
       }
       state.lastAnswerLen = len;
       state.lastAnswerText = snap.answerText;
+      // 微抖后再补吐字即使尚未超过历史峰值也属真实正文增长，需更新 lastGrowthRel 防 t_total_ms 少计尾段耗时
       state.lastGrowthRel = rel;
-      // 扩容至 12000 覆盖 360s 长测速（50ms 节流上限 7200 点），杜绝 200s 后截断导致 idx90=-1
-      if (state.samples.length < 12000) {
-        state.samples.push({ t_ms: rel, answer_chars: len });
+      if (len > state.peakAnswerLen) {
+        state.peakAnswerLen = len;
+        if (curNormChars.length >= 20 && !state.stablePrefixNorm) {
+          state.stablePrefixNorm = curNormChars.slice(0, 20).join('');
+        }
+        // 扩容至 12000 覆盖 360s 长测速（50ms 节流上限 7200 点），杜绝 200s 后截断导致 idx90=-1
+        if (state.samples.length < 12000) {
+          state.samples.push({ t_ms: rel, answer_chars: len });
+        }
       }
     } else if (len > 0) {
       state.lastAnswerText = snap.answerText;
+      if (curNormChars.length >= 20 && !state.stablePrefixNorm) {
+        state.stablePrefixNorm = curNormChars.slice(0, 20).join('');
+      }
     }
 
     if (!state.truncated && hasTruncatedContinueBtn()) {
