@@ -8,7 +8,19 @@ use axum::http::HeaderMap;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::task::{JoinSet, spawn_blocking};
+use std::{
+    io::Write,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+use tokio::{
+    runtime::Handle,
+    sync::{Mutex, OwnedMutexGuard},
+    task::{JoinSet, spawn_blocking},
+};
 
 const DUE_PREFIX: &str = "event_due:";
 const LOCK_MS: u64 = 120_000;
@@ -16,6 +28,157 @@ const MAX_ATTEMPTS: u32 = 8;
 const PAGE_SIZE: usize = 64;
 const MAX_LANES: usize = 4;
 const MAX_PER_SUBSCRIPTION: usize = 2;
+const AUDIT_PER_MINUTE: u32 = 60;
+const AUDIT_PER_DAY: u32 = 4096;
+const AUDIT_MINUTES_PER_DAY: u64 = 24 * 60;
+static AUDIT_STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+static EVENT_AUDIT: LazyLock<EventAudit> = LazyLock::new(EventAudit::default);
+
+#[derive(Default)]
+struct AuditBudget {
+    minute: u64,
+    written: u32,
+    daily: u32,
+    needs_newline: bool,
+}
+
+impl AuditBudget {
+    fn take(&mut self, minute: u64) -> bool {
+        if minute > self.minute {
+            if minute / AUDIT_MINUTES_PER_DAY != self.minute / AUDIT_MINUTES_PER_DAY {
+                self.daily = 0;
+            }
+            self.minute = minute;
+            self.written = 0;
+        }
+        if self.written >= AUDIT_PER_MINUTE || self.daily >= AUDIT_PER_DAY {
+            return false;
+        }
+        self.written += 1;
+        self.daily += 1;
+        true
+    }
+}
+
+#[derive(Default)]
+struct EventAudit {
+    writer: Arc<Mutex<AuditBudget>>,
+    suppressed: AtomicU64,
+}
+
+impl EventAudit {
+    fn admit(&self, minute: u64) -> Option<(OwnedMutexGuard<AuditBudget>, u64)> {
+        if let Ok(mut writer) = Arc::clone(&self.writer).try_lock_owned()
+            && writer.take(minute)
+        {
+            return Some((writer, self.suppressed.swap(0, Ordering::Relaxed)));
+        }
+        self.suppress(1);
+        None
+    }
+
+    fn suppress(&self, amount: u64) {
+        let _ = self
+            .suppressed
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                Some(count.saturating_add(amount))
+            });
+    }
+
+    fn write(
+        &self,
+        writer: &mut AuditBudget,
+        mut output: impl Write,
+        record: &Value,
+        suppressed: u64,
+    ) {
+        let prefix = if writer.needs_newline { "\n" } else { "" };
+        let line = format!("{prefix}superswarm_event {record}\n");
+        writer.needs_newline = output.write_all(line.as_bytes()).is_err();
+        if writer.needs_newline {
+            self.suppress(suppressed.saturating_add(1));
+        }
+    }
+}
+
+enum AuditTarget<'a> {
+    Slot(&'a str),
+    Subscription(&'a str),
+}
+
+fn safe_reason(reason: &str) -> &str {
+    if !reason.is_empty()
+        && reason.len() <= 48
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        reason
+    } else {
+        "unknown"
+    }
+}
+
+fn audit_record(time_ms: u64, target: AuditTarget<'_>, reason: &str, suppressed: u64) -> Value {
+    let reason = safe_reason(reason);
+    let mut entry = match target {
+        AuditTarget::Slot(principal_id) => {
+            let digest = crate::sha(principal_id);
+            serde_json::json!({
+                "time_ms": time_ms,
+                "slot_hash": &digest[..8],
+                "reason": reason,
+            })
+        }
+        AuditTarget::Subscription(sub_id) => {
+            let digest = crate::sha(sub_id);
+            serde_json::json!({
+                "time_ms": time_ms,
+                "sub_id_hash": &digest[..8],
+                "reason": reason,
+            })
+        }
+    };
+    if suppressed > 0 {
+        entry["suppressed"] = serde_json::json!(suppressed);
+    }
+    entry
+}
+
+fn audit_event(stamp: u64, target: AuditTarget<'_>, reason: &str) {
+    let Some((mut writer, suppressed)) = EVENT_AUDIT.admit(AUDIT_STARTED.elapsed().as_secs() / 60)
+    else {
+        return;
+    };
+    let record = audit_record(stamp, target, reason, suppressed);
+    if let Ok(handle) = Handle::try_current() {
+        let _ = handle.spawn_blocking(move || {
+            EVENT_AUDIT.write(&mut writer, std::io::stderr().lock(), &record, suppressed);
+            drop(writer);
+        });
+    } else {
+        EVENT_AUDIT.write(&mut writer, std::io::stderr().lock(), &record, suppressed);
+    }
+}
+
+fn audit_dead_delivery(
+    tx: &Tx<'_>,
+    stamp: u64,
+    sub_id: &str,
+    known_principal: Option<&str>,
+    reason: Option<&str>,
+) {
+    let reason = reason.unwrap_or("unknown");
+    if let Some(principal_id) = known_principal {
+        audit_event(stamp, AuditTarget::Slot(principal_id), reason);
+        return;
+    }
+    if let Ok(Some(sub)) = read_subscription(tx, sub_id) {
+        audit_event(stamp, AuditTarget::Slot(&sub.principal_id), reason);
+    } else {
+        audit_event(stamp, AuditTarget::Subscription(sub_id), reason);
+    }
+}
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,8 +337,7 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
             continue;
         }
         let Some(sub) = read_subscription(tx, sub_id)?.filter(|sub| {
-            sub.live(stamp)
-                && sub.tenant == TENANT
+            sub.tenant == TENANT
                 && sub.id == sub_id
                 && sub.principal_id == principal_id
                 && sub.provider == provider
@@ -184,6 +346,14 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
         }) else {
             continue;
         };
+        if !sub.live(stamp) {
+            audit_event(
+                stamp,
+                AuditTarget::Slot(principal_id),
+                "subscription_expired",
+            );
+            continue;
+        }
         let receipt = format!(
             "event_once:{}:{}:{task_id}:{revision}",
             sub.id, sub.generation
@@ -299,6 +469,13 @@ fn reserve(tx: &mut Tx<'_>, id: &str, at: u64, stamp: u64) -> Result<Option<(Del
             "authorization_changed".into()
         });
         save(tx, &delivery, Some(at))?;
+        audit_dead_delivery(
+            tx,
+            stamp,
+            &delivery.sub_id,
+            None,
+            delivery.last_reason.as_deref(),
+        );
         return Ok(None);
     };
     delivery.state = State::Sending;
@@ -365,6 +542,7 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
     };
     let last_action = delivery.next_action();
     delivery.lock_until = 0;
+    let mut deactivated_principal = None::<String>;
     let (reason, retry) = match attempt {
         Attempt::Http(200..=299) => (None, false),
         Attempt::Http(410) => {
@@ -375,6 +553,7 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
                     && sub.generation == delivery.generation
             }) {
                 deactivate(tx, &mut sub)?;
+                deactivated_principal = Some(sub.principal_id);
             }
             (Some("http_410".into()), false)
         }
@@ -399,7 +578,24 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
         State::Dead
     };
     delivery.last_reason = reason;
-    save(tx, &delivery, last_action)
+    save(tx, &delivery, last_action)?;
+    if let Some(principal_id) = deactivated_principal.as_deref() {
+        audit_event(
+            stamp,
+            AuditTarget::Slot(principal_id),
+            "deactivated_http_410",
+        );
+    }
+    if delivery.state == State::Dead {
+        audit_dead_delivery(
+            tx,
+            stamp,
+            &delivery.sub_id,
+            deactivated_principal.as_deref(),
+            delivery.last_reason.as_deref(),
+        );
+    }
+    Ok(())
 }
 
 struct Lane {
@@ -524,6 +720,25 @@ pub async fn pump(app: &App) -> Result<()> {
         .await
         .context("EVENT_SCAN_WORKER_FAILED")??;
     deliver_lanes(app, lanes, send_delivery).await
+}
+
+#[cfg(test)]
+pub(super) fn deliver_http_410_for_test(app: &App) -> Result<()> {
+    let pending = app.read(|tx| {
+        tx.scan("event_outbox:")?
+            .into_iter()
+            .map(|(_, row)| serde_json::from_value::<Delivery>(row).map_err(Into::into))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let first = pending
+        .into_iter()
+        .find(|row| row.state == State::Pending)
+        .ok_or_else(|| anyhow!("NO_PENDING_DELIVERY"))?;
+    let stamp = now().max(first.due_at);
+    let (reserved, _) = app
+        .write(|tx| reserve(tx, &first.id, first.due_at, stamp))?
+        .ok_or_else(|| anyhow!("RESERVE_FAILED"))?;
+    app.write(|tx| settle(tx, &reserved, Attempt::Http(410), stamp))
 }
 
 #[cfg(test)]
@@ -1045,6 +1260,132 @@ mod tests {
             app.read(|tx| read_subscription(tx, &queued.sub_id))?
                 .unwrap()
                 .active
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn event_audit_redacts_sensitive_fields_and_bounds_budget() -> Result<()> {
+        let slot_secret = "private-dot-account-slot";
+        let sub_secret = "sub_private_subscription_id";
+        let slot_entry = audit_record(
+            1_700_000_000_000,
+            AuditTarget::Slot(slot_secret),
+            "subscription_expired",
+            0,
+        );
+        let expected_slot_hash = crate::sha(slot_secret);
+        assert_eq!(
+            slot_entry,
+            json!({
+                "time_ms": 1_700_000_000_000_u64,
+                "slot_hash": &expected_slot_hash[..8],
+                "reason": "subscription_expired"
+            })
+        );
+        assert!(!slot_entry.to_string().contains(slot_secret));
+
+        let sub_entry = audit_record(
+            1_700_000_000_001,
+            AuditTarget::Subscription(sub_secret),
+            "attempts_exhausted",
+            5,
+        );
+        let expected_sub_hash = crate::sha(sub_secret);
+        assert_eq!(
+            sub_entry,
+            json!({
+                "time_ms": 1_700_000_000_001_u64,
+                "sub_id_hash": &expected_sub_hash[..8],
+                "reason": "attempts_exhausted",
+                "suppressed": 5
+            })
+        );
+        assert!(!sub_entry.to_string().contains(sub_secret));
+
+        let too_long = "a".repeat(49);
+        for dirty in [
+            "",
+            "https://callback.example.com/secret?token=whsec_abc",
+            "BAD_UPPER",
+            "reason with space",
+            too_long.as_str(),
+        ] {
+            let entry = audit_record(1_700_000_000_002, AuditTarget::Slot(slot_secret), dirty, 0);
+            assert_eq!(entry["reason"], "unknown");
+            let text = entry.to_string();
+            assert!(!text.contains("https://"));
+            assert!(!text.contains("whsec_"));
+            assert!(!text.contains(slot_secret));
+        }
+
+        let audit = EventAudit::default();
+        for _ in 0..AUDIT_PER_MINUTE {
+            let (writer, skipped) = audit.admit(0).context("within minute")?;
+            assert_eq!(skipped, 0);
+            drop(writer);
+        }
+        for _ in 0..9 {
+            assert!(audit.admit(0).is_none());
+        }
+        let (mut writer, skipped) = audit.admit(1).context("next minute")?;
+        assert_eq!(skipped, 9);
+        let mut partial = [0_u8; 6];
+        audit.write(&mut writer, &mut partial[..], &slot_entry, skipped);
+        assert!(writer.needs_newline);
+        drop(writer);
+
+        let (mut writer, recovered) = audit.admit(1).context("recovered writer")?;
+        assert_eq!(recovered, 10);
+        let mut output = Vec::new();
+        audit.write(&mut writer, &mut output, &slot_entry, recovered);
+        let rendered = String::from_utf8(output)?;
+        assert!(rendered.starts_with("\nsuperswarm_event "));
+        assert!(rendered.ends_with('\n'));
+        assert!(!rendered.contains(slot_secret));
+        assert!(!writer.needs_newline);
+        drop(writer);
+
+        let held = audit.admit(1).context("held lock")?;
+        assert!(audit.admit(2).is_none());
+        drop(held);
+        assert_eq!(audit.admit(2).context("after release")?.1, 1);
+
+        let daily_audit = EventAudit::default();
+        for index in 0..AUDIT_PER_DAY {
+            let minute = u64::from(index / AUDIT_PER_MINUTE);
+            let (writer, skipped) = daily_audit.admit(minute).context("within day")?;
+            assert_eq!(skipped, 0);
+            drop(writer);
+        }
+        assert!(daily_audit.admit(AUDIT_MINUTES_PER_DAY - 1).is_none());
+        assert_eq!(
+            daily_audit
+                .admit(AUDIT_MINUTES_PER_DAY)
+                .context("next day")?
+                .1,
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_route_skips_enqueue_and_marks_health_not_live() -> Result<()> {
+        let (_directory, app) = crate::test_app()?;
+        let principal = account(&app, "dot-a")?;
+        let reply = subscribe(&app, &principal, &params(17), echo).await?;
+        let id = reply["id"].as_str().unwrap();
+        let past = now().saturating_sub(1);
+        app.write(|tx| {
+            let mut sub = read_subscription(tx, id)?.unwrap();
+            sub.expires_at = past;
+            save_subscription(tx, &sub)
+        })?;
+        app.write(|tx| tx.save_task(&task("task_expired_sub", "dot-a", 1)))?;
+        assert!(records(&app)?.is_empty());
+        assert_eq!(
+            app.read(|tx| crate::events::slot_subscription_health(tx, "dot-a", now()))?,
+            json!({"live": false, "active_count": 0, "expires_at": null})
         );
         Ok(())
     }

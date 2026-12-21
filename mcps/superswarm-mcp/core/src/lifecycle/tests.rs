@@ -416,3 +416,253 @@ fn old_tasks_and_explicit_lease_lengths_keep_their_priorities() {
         7_200_050
     );
 }
+
+#[test]
+fn release_task_refreshes_runtime_mismatch_and_preserves_existing_when_omitted() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let tick = now();
+    let runtime_task = |id: &str| {
+        json!({
+            "id": id,
+            "slot_id": "source",
+            "queue": "source-work",
+            "provider": "dot",
+            "model": "astra",
+            "effort": "high",
+            "requested_runtime": {"model": "astra", "effort": "high"},
+            "internal_phase": "queued",
+            "lease_generation": 0,
+            "message_seq": 0,
+            "subagent_count": 1,
+            "revision": 1,
+            "created_at": tick,
+        })
+    };
+    app.write(|tx| {
+        stalled_slot_accounts(tx)?;
+        for id in [
+            "mismatch_model",
+            "mismatch_effort",
+            "keep_existing",
+            "retry_clears",
+        ] {
+            tx.save_task(&runtime_task(id))?;
+        }
+        let mut sample = runtime_task("smp_release_runtime");
+        sample["purpose"] = json!("speed_sample");
+        sample["sample_id"] = json!("smp_release_runtime");
+        sample["sample_group_id"] = json!("release-runtime-test");
+        sample["sample_kind"] = json!("dot_progress_diff");
+        sample["sample_role"] = json!("single");
+        sample["sample_order"] = json!("SL");
+        sample["target_tokens"] = json!(6000);
+        tx.save_task(&sample)
+    })?;
+    let principal = json!({"principal_id": "source"});
+
+    let claimed = call(
+        &app,
+        &principal,
+        "claim_task",
+        &json!({"task_id": "mismatch_model"}),
+        0,
+    )?;
+    let lease = claimed["lease_token"].as_str().unwrap().to_owned();
+    call(
+        &app,
+        &principal,
+        "report_progress",
+        &json!({
+            "task_id": "mismatch_model",
+            "lease_token": lease,
+            "summary": "claimed with matching runtime",
+            "verified_runtime": {"model": "astra", "effort": "high"},
+        }),
+        0,
+    )?;
+    app.read(|tx| {
+        let before = tx.require("task:mismatch_model")?;
+        assert_eq!(before["runtime_mismatch"], false);
+        assert_eq!(
+            before["verified_runtime"],
+            json!({"model": "astra", "effort": "high"})
+        );
+        Ok(())
+    })?;
+    let released = call(
+        &app,
+        &principal,
+        "release_task",
+        &json!({
+            "task_id": "mismatch_model",
+            "lease_token": lease,
+            "verified_runtime": {"model": "sol"},
+            "error": {"code": "TASK_FAILED", "reason_code": "RUNTIME_MISMATCH"},
+        }),
+        0,
+    )?;
+    assert_eq!(released["task"]["internal_phase"], "failed");
+    assert_eq!(released["task"]["error"]["reason_code"], "RUNTIME_MISMATCH");
+    assert_eq!(
+        released["task"]["verified_runtime"],
+        json!({"model": "sol", "effort": "high"})
+    );
+    app.read(|tx| {
+        let stored = tx.require("task:mismatch_model")?;
+        assert_eq!(stored["runtime_mismatch"], true);
+        assert_eq!(
+            stored["verified_runtime"],
+            json!({"model": "sol", "effort": "high"})
+        );
+        assert_eq!(stored["verification_source"], "worker_report");
+        assert_eq!(stored["error"]["reason_code"], "RUNTIME_MISMATCH");
+        Ok(())
+    })?;
+
+    let claimed = call(
+        &app,
+        &principal,
+        "claim_task",
+        &json!({"task_id": "mismatch_effort"}),
+        0,
+    )?;
+    let lease = claimed["lease_token"].as_str().unwrap().to_owned();
+    call(
+        &app,
+        &principal,
+        "report_progress",
+        &json!({
+            "task_id": "mismatch_effort",
+            "lease_token": lease,
+            "summary": "initial match",
+            "verified_runtime": {"model": "astra", "effort": "high"},
+        }),
+        0,
+    )?;
+    call(
+        &app,
+        &principal,
+        "release_task",
+        &json!({
+            "task_id": "mismatch_effort",
+            "lease_token": lease,
+            "verified_runtime": {"effort": "low"},
+            "error": {"code": "TASK_FAILED", "reason_code": "RUNTIME_MISMATCH"},
+        }),
+        0,
+    )?;
+    app.read(|tx| {
+        let stored = tx.require("task:mismatch_effort")?;
+        assert_eq!(stored["runtime_mismatch"], true);
+        assert_eq!(
+            stored["verified_runtime"],
+            json!({"model": "astra", "effort": "low"})
+        );
+        Ok(())
+    })?;
+
+    let claimed = call(
+        &app,
+        &principal,
+        "claim_task",
+        &json!({"task_id": "keep_existing"}),
+        0,
+    )?;
+    let lease = claimed["lease_token"].as_str().unwrap().to_owned();
+    call(
+        &app,
+        &principal,
+        "report_progress",
+        &json!({
+            "task_id": "keep_existing",
+            "lease_token": lease,
+            "summary": "verified before blocked release",
+            "verified_runtime": {"model": "astra", "effort": "high"},
+        }),
+        0,
+    )?;
+    let released = call(
+        &app,
+        &principal,
+        "release_task",
+        &json!({
+            "task_id": "keep_existing",
+            "lease_token": lease,
+            "error": {"code": "WORKER_BLOCKED"},
+        }),
+        0,
+    )?;
+    assert_eq!(
+        released["task"]["verified_runtime"],
+        json!({"model": "astra", "effort": "high"})
+    );
+    app.read(|tx| {
+        let stored = tx.require("task:keep_existing")?;
+        assert_eq!(stored["internal_phase"], "failed");
+        assert_eq!(stored["runtime_mismatch"], false);
+        assert_eq!(
+            stored["verified_runtime"],
+            json!({"model": "astra", "effort": "high"})
+        );
+        assert_eq!(stored["verification_source"], "worker_report");
+        Ok(())
+    })?;
+
+    let claimed = call(
+        &app,
+        &principal,
+        "claim_task",
+        &json!({"task_id": "retry_clears"}),
+        0,
+    )?;
+    let lease = claimed["lease_token"].as_str().unwrap().to_owned();
+    call(
+        &app,
+        &principal,
+        "release_task",
+        &json!({
+            "task_id": "retry_clears",
+            "lease_token": lease,
+            "retry": true,
+            "verified_runtime": {"model": "sol"},
+            "error": {"code": "MODEL_UNAVAILABLE"},
+        }),
+        0,
+    )?;
+    app.read(|tx| {
+        let stored = tx.require("task:retry_clears")?;
+        assert_eq!(stored["internal_phase"], "queued");
+        assert!(stored["verified_runtime"].is_null());
+        assert!(stored["runtime_mismatch"].is_null());
+        assert_eq!(stored["verification_source"], "unverified");
+        Ok(())
+    })?;
+
+    let claimed = call(
+        &app,
+        &principal,
+        "claim_task",
+        &json!({"task_id": "smp_release_runtime"}),
+        0,
+    )?;
+    let lease = claimed["lease_token"].as_str().unwrap().to_owned();
+    call(
+        &app,
+        &principal,
+        "release_task",
+        &json!({
+            "task_id": "smp_release_runtime",
+            "lease_token": lease,
+            "verified_runtime": {"model": "sol"},
+            "error": {"code": "TASK_FAILED"},
+        }),
+        0,
+    )?;
+    app.read(|tx| {
+        let stored = tx.require("task:smp_release_runtime")?;
+        assert_eq!(stored["internal_phase"], "failed");
+        assert!(stored["verified_runtime"].is_null());
+        assert!(stored["runtime_mismatch"].is_null());
+        Ok(())
+    })
+}

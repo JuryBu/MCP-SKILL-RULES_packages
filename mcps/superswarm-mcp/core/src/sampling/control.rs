@@ -28,6 +28,7 @@ pub(super) struct Trigger {
     requested_effort: Option<String>,
     target_tokens: Option<u64>,
     order: Option<String>,
+    retry_of_group_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +85,9 @@ async fn run(op: impl FnOnce() -> Result<Value> + Send + 'static) -> Reply {
             }
             Some("SAMPLE_BUSY" | "NO_FREE_SLOTS") => {
                 Err(failure("SAMPLE_BUSY", StatusCode::CONFLICT))
+            }
+            Some("SAMPLE_RETRY_NOT_ALLOWED") => {
+                Err(failure("SAMPLE_RETRY_NOT_ALLOWED", StatusCode::CONFLICT))
             }
             Some("IDEMPOTENCY_CONFLICT") => {
                 Err(failure("IDEMPOTENCY_CONFLICT", StatusCode::CONFLICT))
@@ -152,17 +156,27 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     let kind = request.sample_kind.as_str();
     let provider = request.provider.as_str();
     let is_long = kind == "dot_result_long";
-    let (default, length) = match (provider, kind) {
-        ("gemini_web", "gemini_cdp_stream") => ("carbon", 3500),
+    let (requested, length) = match (provider, kind) {
+        ("gemini_web", "gemini_cdp_stream") => {
+            (request.requested_model.as_deref().unwrap_or("carbon"), 3500)
+        }
         ("dot", "dot_result_long" | "dot_progress_diff") => (
-            app.config["dot_defaults"]["model"]
-                .as_str()
-                .unwrap_or("GPT-6.3 Astra"),
+            request
+                .requested_model
+                .as_deref()
+                .or_else(|| app.config["dot_defaults"]["model"].as_str())
+                .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?,
             6000,
         ),
         _ => bail!("INVALID_ARGUMENT"),
     };
-    let requested = request.requested_model.as_deref().unwrap_or(default);
+    let parent = request.retry_of_group_id.as_deref();
+    ensure!(
+        parent.is_none_or(|id| id.strip_prefix("grp_").is_some_and(|suffix| {
+            suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })),
+        "INVALID_ARGUMENT"
+    );
     let effort = request.requested_effort.as_deref();
     ensure!(
         provider != "gemini_web" || !gemini::retired(requested),
@@ -175,7 +189,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
             && effort.is_none_or(|effort| provider == "gemini_web" && gemini::effort(effort)),
         "INVALID_ARGUMENT"
     );
-    let order = match request.order.as_deref().unwrap_or("auto") {
+    let mut order = match request.order.as_deref().unwrap_or("auto") {
         "auto" if rand::random::<bool>() => "SL",
         "auto" => "LS",
         "SL" => "SL",
@@ -184,7 +198,9 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     };
     let target = request.target_tokens.unwrap_or(length);
     ensure!(
-        (1..=8000).contains(&target) && (!is_long || (4000..=8000).contains(&target)),
+        (1..=8000).contains(&target)
+            && (!is_long || (4000..=8000).contains(&target))
+            && (provider != "gemini_web" || (600..=7000).contains(&target)),
         "INVALID_ARGUMENT"
     );
     let target = if kind == "dot_progress_diff" {
@@ -211,17 +227,40 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     let created = now();
     let mut receipt =
         json!({"ok":true,"sample_id":sample,"sample_group_id":group,"sample_kind":kind});
+    if let Some(parent) = parent {
+        receipt["retry_of_group_id"] = json!(parent);
+    }
     if provider == "gemini_web" {
         let model =
             gemini::canonical(&model).ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?;
-        tx.put("speed:pending",&json!({
+        let mut pending = json!({
             "purpose":"speed_sample","sample_id":sample,"probe_id":sample,"sample_group_id":group,
-            "sample_kind":kind,"sample_role":"single","created_at":created,
+            "sample_kind":kind,"sample_role":"single","created_at":created,"provider":provider,
             "slot_id":slot,"requested_model":model,"requested_effort":effort,"mode":"chat",
             "prompt_profile":"high_entropy_zh_en_v1","target_tokens":target,
-            "max_duration_sec":180,"expires_at":created+210_000
-        }))?;
+            "max_duration_sec":180,"expires_at":created+35_000,"report_budget_ms":210_000
+        });
+        if let Some(parent) = parent {
+            super::decision::consume(tx, parent, &pending, created)?;
+            pending["retry_of_group_id"] = json!(parent);
+        }
+        tx.put("speed:pending", &pending)?;
     } else {
+        let mut template = tasks::sample_task(app, tx, &account, &model)?;
+        template["sample_kind"] = json!(kind);
+        template["target_tokens"] = json!(target);
+        if let Some(parent) = parent {
+            template["retry_of_group_id"] = json!(parent);
+            order = super::decision::consume(tx, parent, &template, created)?
+                .ok_or_else(|| anyhow::anyhow!("SAMPLE_RETRY_NOT_ALLOWED"))?;
+            ensure!(
+                request
+                    .order
+                    .as_deref()
+                    .is_none_or(|value| value == "auto" || value == order),
+                "SAMPLE_RETRY_NOT_ALLOWED"
+            );
+        }
         let roles = match (is_long, order) {
             (false, _) => &["single"][..],
             (true, "SL") => &["short", "long"][..],
@@ -229,7 +268,15 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
         };
         let mut ids = Vec::new();
         for (index, role) in roles.iter().enumerate() {
-            let mut task = tasks::sample_task(app, tx, &account, &model)?;
+            let mut task = if index == 0 {
+                template.clone()
+            } else {
+                tasks::sample_task(app, tx, &account, &model)?
+            };
+            if let Some(parent) = parent {
+                task["retry_of_group_id"] = json!(parent);
+            }
+            task["sample_prompt_version"] = json!(2);
             let id = if index == 0 {
                 sample.clone()
             } else {

@@ -1,4 +1,4 @@
-use super::super::records::Load;
+use super::super::records::{Load, dot_effort, timestamp};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -40,15 +40,25 @@ const QUALITY: &[&str] = &[
     "non_positive_delta_tokens",
     "non_positive_delta_ms",
     "nonpositive_delta_ms",
+    "delta_ms_too_small",
     "runtime_mismatch",
     "model_mismatch",
     "model_unverified",
+    "capture_unverified",
+    "runtime_unverified",
     "unexpected_heartbeat",
     "workspace_attempt",
     "slot_changed",
     "rate_limited",
     "expired",
     "cancelled",
+    "timeout",
+    "auth_required",
+    "policy_refusal",
+    "platform_transient_error",
+    "unclassified_short",
+    "page_close_unconfirmed",
+    "send_unconfirmed",
     "unknown",
 ];
 const GROUP_QUALITY: &[&str] = &["ok", "interval_crosses_zero", "no_valid_sample"];
@@ -62,9 +72,15 @@ pub(super) struct Group {
     total: u64,
     rejected: u64,
     pub(super) median_tps: Option<f64>,
+    pub(super) calibration_eligible: bool,
+    effort: Option<&'static str>,
+    prompt_version: Option<u64>,
+    target_tokens: Option<u64>,
     latest_quality: Option<&'static str>,
     quality_flag: Option<&'static str>,
     latest_at: u64,
+    last_observed_at: Option<u64>,
+    last_valid_at: Option<u64>,
 }
 
 pub(super) struct Selection {
@@ -75,10 +91,13 @@ pub(super) struct Selection {
 }
 
 impl Group {
-    fn priority(&self) -> (bool, u64, bool) {
+    fn priority(&self) -> (bool, bool, u64, bool) {
         (
+            self.calibration_eligible,
             self.median_tps.is_some(),
-            self.latest_at,
+            self.last_valid_at
+                .or(self.last_observed_at)
+                .unwrap_or(self.latest_at),
             self.sample_kind == "dot_result_long",
         )
     }
@@ -92,27 +111,21 @@ fn key(model: &str) -> String {
         .collect()
 }
 
-fn canonical(models: &'static [&'static str], model: &str) -> Option<&'static str> {
+pub(super) fn dot_model(model: &str) -> Option<&'static str> {
     if !model.is_ascii() || model.len() > 80 {
         return None;
     }
     let normalized = key(model);
-    models
+    DOT_MODELS
         .iter()
         .copied()
         .find(|known| key(known) == normalized)
 }
 
-fn configured_model(
-    config: &Value,
-    provider: &str,
-    defaults: &str,
-    fallback: &'static str,
-    models: &'static [&'static str],
-) -> Option<&'static str> {
-    let requested = config[defaults]["model"].as_str().unwrap_or(fallback);
+fn configured_dot_model(config: &Value) -> Option<&'static str> {
+    let requested = config["dot_defaults"]["model"].as_str()?;
     let normalized = key(requested);
-    let aliases = config["model_aliases"][provider].as_object();
+    let aliases = config["model_aliases"]["dot"].as_object();
     let actual = aliases.and_then(|aliases| {
         aliases.iter().find_map(|(alias, value)| {
             (key(alias) == normalized)
@@ -120,23 +133,28 @@ fn configured_model(
                 .flatten()
         })
     });
-    canonical(models, actual.unwrap_or(requested))
+    dot_model(actual.unwrap_or(requested))
 }
 
-fn read_group(provider: &str, row: &Value) -> Option<Group> {
-    if Load::read(row)?.changed() || row["quality_flag"] == "load_changed" {
+pub(super) fn quality(value: &Value) -> Option<&'static str> {
+    QUALITY.iter().copied().find(|quality| value == *quality)
+}
+
+fn read_group(row: &Value, expected_effort: Option<&str>) -> Option<Group> {
+    let load = Load::observed(row);
+    if load.changed() || row["quality_flag"] == "load_changed" {
         return None;
     }
-    let sample_kind = match (provider, row["sample_kind"].as_str()) {
-        ("dot", Some("dot_progress_diff")) => "dot_progress_diff",
-        ("dot", Some("dot_result_long")) => "dot_result_long",
+    let sample_kind = match row["sample_kind"].as_str() {
+        Some("dot_progress_diff") => "dot_progress_diff",
+        Some("dot_result_long") => "dot_result_long",
         _ => return None,
     };
     let n = row["n"].as_u64()?;
     let total = row["total"].as_u64()?;
     let rejected = row["rejected"].as_u64()?;
-    let latest_at = row["latest_at"].as_u64()?;
-    if n.checked_add(rejected)? > total || !(1..=8_640_000_000_000_000).contains(&latest_at) {
+    let latest_at = timestamp(&row["latest_at"])?;
+    if n.checked_add(rejected)? > total {
         return None;
     }
     let quality_flag = GROUP_QUALITY
@@ -152,80 +170,79 @@ fn read_group(provider: &str, row: &Value) -> Option<Group> {
             )
             && row["interval_crosses_zero"] != true
     });
-    let latest_quality = QUALITY
-        .iter()
-        .copied()
-        .find(|quality| row["latest_quality"] == *quality);
+    let effort = dot_effort(&row["effort"]);
+    let last_valid_at = timestamp(&row["last_valid_at"]);
+    let prompt_version = row["prompt_version"].as_u64();
+    let target_tokens = row["target_tokens"].as_u64().filter(|target| *target > 0);
+    let calibration_eligible = row["calibration_eligible"] == true
+        && load.concurrent_tasks == Some(0)
+        && expected_effort.is_some()
+        && effort == expected_effort
+        && prompt_version == Some(2)
+        && target_tokens.is_some()
+        && last_valid_at.is_some()
+        && median_tps.is_some();
     Some(Group {
         sample_kind,
-        concurrent_tasks: row["concurrent_tasks"].as_u64(),
+        concurrent_tasks: load.concurrent_tasks,
         n,
         total,
         rejected,
         median_tps,
-        latest_quality,
+        calibration_eligible,
+        effort,
+        prompt_version,
+        target_tokens,
+        latest_quality: quality(&row["latest_quality"]),
         quality_flag,
         latest_at,
+        last_observed_at: timestamp(&row["last_observed_at"]),
+        last_valid_at,
     })
 }
 
 pub(super) fn select(config: &Value, provider: &str, samples: &Value) -> Selection {
-    let (defaults, fallback, models) = match provider {
-        "dot" => ("dot_defaults", "GPT-6.3 Astra", DOT_MODELS),
-        "gemini_web" => {
-            let requested = config["gemini_defaults"]["model"]
-                .as_str()
-                .unwrap_or("carbon");
-            return Selection {
-                model: crate::local::pool::gemini_target(config, requested)
+    let model = match provider {
+        "dot" => configured_dot_model(config),
+        "gemini_web" => config["gemini_defaults"]["model"]
+            .as_str()
+            .and_then(|requested| {
+                crate::local::pool::gemini_target(config, requested)
                     .ok()
-                    .flatten(),
-                group: None,
-                loaded_group: None,
-                load_changed: false,
-            };
-        }
-        _ => {
-            return Selection {
-                model: None,
-                group: None,
-                loaded_group: None,
-                load_changed: false,
-            };
-        }
+                    .flatten()
+            }),
+        _ => None,
     };
-    let model = configured_model(config, provider, defaults, fallback, models);
     let mut selection = Selection {
         model,
         group: None,
         loaded_group: None,
         load_changed: false,
     };
-    let Some(model) = model else {
+    let Some(model) = model.filter(|_| provider == "dot") else {
         return selection;
     };
+    let effort = dot_effort(&config["dot_defaults"]["effort"]);
+    let mut unknown_load = None;
     for row in samples["summary"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|row| {
-            row["provider"] == provider
-                && row["model"].as_str().and_then(|raw| canonical(models, raw)) == Some(model)
+            row["provider"] == provider && row["model"].as_str().and_then(dot_model) == Some(model)
         })
     {
-        if provider == "dot"
-            && row["sample_kind"] == "dot_result_long"
-            && Load::read(row).is_some_and(Load::changed)
-        {
+        if Load::observed(row).changed() || row["quality_flag"] == "load_changed" {
             selection.load_changed = true;
             continue;
         }
-        let Some(group) = read_group(provider, row) else {
+        let Some(group) = read_group(row, effort) else {
             continue;
         };
         let target = match group.concurrent_tasks {
-            None | Some(0) => &mut selection.group,
+            Some(0) => &mut selection.group,
             Some(_) if group.median_tps.is_some() => &mut selection.loaded_group,
+            None => &mut unknown_load,
             Some(_) => continue,
         };
         if target
@@ -234,6 +251,9 @@ pub(super) fn select(config: &Value, provider: &str, samples: &Value) -> Selecti
         {
             *target = Some(group);
         }
+    }
+    if selection.group.is_none() {
+        selection.group = unknown_load;
     }
     selection
 }

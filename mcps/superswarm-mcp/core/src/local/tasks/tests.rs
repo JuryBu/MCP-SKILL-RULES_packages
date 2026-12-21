@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 const MODEL: &str = "dot-test-model";
 const RESTRICTED: &str = "only-test-model";
 
+mod budget;
 mod weighted;
 
 #[test]

@@ -12,6 +12,8 @@ const SOFT_CAP: &str = "soft_cap";
 const HARD_CAP: &str = "hard_cap";
 const WEIGHT: &str = "weight";
 const PRIORITY: &str = "priority";
+const DAILY_BUDGET_HOURS: &str = "daily_budget_hours";
+const DAILY_BUDGET_SECONDS: &str = "daily_budget_seconds";
 const DEFAULT_WEIGHT: u64 = 1;
 const MAX_WEIGHT: u64 = 100;
 const DEFAULT_PRIORITY: i64 = 0;
@@ -20,7 +22,7 @@ const SLOT_ID: &str = "slot_id";
 const PRINCIPAL_IDS: &str = "principal_ids";
 const SLOTS: &str = "slots";
 const ARGUMENTS: &str = "arguments";
-const ACTION_FIELDS: [&str; 9] = [
+const ACTION_FIELDS: [&str; 10] = [
     "action",
     PRINCIPAL_ID,
     SLOT_ID,
@@ -30,6 +32,7 @@ const ACTION_FIELDS: [&str; 9] = [
     HARD_CAP,
     WEIGHT,
     PRIORITY,
+    DAILY_BUDGET_HOURS,
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +54,8 @@ enum Problem {
     SoftRange,
     Weight,
     Priority,
+    Budget,
+    BudgetProvider,
 }
 
 impl Problem {
@@ -59,7 +64,7 @@ impl Problem {
             Self::Arguments => ("参数必须是对象", "请传入 set_slot_caps 的参数对象。"),
             Self::UnknownField => (
                 "含有此操作不支持的字段",
-                "只使用 action、principal_id、slot_id、principal_ids、slots、soft_cap、hard_cap、weight、priority。",
+                "只使用 action、principal_id、slot_id、principal_ids、slots、soft_cap、hard_cap、weight、priority、daily_budget_hours。",
             ),
             Self::MissingTarget => (
                 "缺少要调整的账号标识",
@@ -86,7 +91,7 @@ impl Problem {
             ),
             Self::MissingSettings => (
                 "缺少容量或分流设置",
-                "请至少提供 soft_cap、hard_cap、weight、priority 中的一个整数。",
+                "请至少提供 soft_cap、hard_cap、weight、priority、daily_budget_hours 中的一项。",
             ),
             Self::MissingStoredCap => (
                 "账号缺少有效的已存容量",
@@ -102,6 +107,14 @@ impl Problem {
             Self::Priority => (
                 "优先级须为有符号 64 位整数",
                 "请填写整数，不要传字符串或小数；可用负数。",
+            ),
+            Self::Budget => (
+                "24 小时预算上限须为 0（清除）或 1 至 168 小时内的有限数值",
+                "请传 0 清除预算，或传 1 至 168 之间的数值（如 28、13.5、11.8）。",
+            ),
+            Self::BudgetProvider => (
+                "仅 dot 平台账号支持设置 24 小时线程时预算",
+                "请仅对 dot 槽位设置 daily_budget_hours（传 0 可清除）。",
             ),
         }
     }
@@ -297,6 +310,49 @@ fn requested_priority(args: &Value) -> Result<Option<i64>, CapsError> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BudgetUpdate {
+    Clear,
+    Set(u64),
+}
+
+fn requested_budget(args: &Value) -> Result<Option<BudgetUpdate>, CapsError> {
+    match &args[DAILY_BUDGET_HOURS] {
+        Value::Null => Ok(None),
+        value => {
+            let hours = value
+                .as_f64()
+                .filter(|hours| hours.is_finite())
+                .ok_or_else(|| CapsError::new(DAILY_BUDGET_HOURS, Problem::Budget))?;
+            if hours == 0.0 {
+                return Ok(Some(BudgetUpdate::Clear));
+            }
+            if !(1.0..=168.0).contains(&hours) {
+                return Err(CapsError::new(DAILY_BUDGET_HOURS, Problem::Budget).bounded(1, 168));
+            }
+            let seconds = (hours * 3600.0).round() as u64;
+            if !(pool::budget::MIN_BUDGET_SECONDS..=pool::budget::MAX_BUDGET_SECONDS)
+                .contains(&seconds)
+            {
+                return Err(CapsError::new(DAILY_BUDGET_HOURS, Problem::Budget).bounded(1, 168));
+            }
+            Ok(Some(BudgetUpdate::Set(seconds)))
+        }
+    }
+}
+
+pub(super) fn initial_budget(args: &Value, provider: &str) -> Result<Option<u64>> {
+    match requested_budget(args)? {
+        None | Some(BudgetUpdate::Clear) => Ok(None),
+        Some(BudgetUpdate::Set(seconds)) => {
+            if provider != "dot" {
+                return Err(CapsError::new(DAILY_BUDGET_HOURS, Problem::BudgetProvider).into());
+            }
+            Ok(Some(seconds))
+        }
+    }
+}
+
 pub(super) fn initial_scheduling(args: &Value) -> Result<(u64, i64)> {
     Ok((
         requested_weight(args)?.unwrap_or(DEFAULT_WEIGHT),
@@ -370,8 +426,9 @@ pub(super) fn set_slot_caps(app: &App, args: &Value) -> Result<Value> {
     let soft = requested_cap(args, SOFT_CAP)?;
     let weight = requested_weight(args)?;
     let priority = requested_priority(args)?;
+    let budget = requested_budget(args)?;
     let changes_caps = hard.is_some() || soft.is_some();
-    if !changes_caps && weight.is_none() && priority.is_none() {
+    if !changes_caps && weight.is_none() && priority.is_none() && budget.is_none() {
         return Err(CapsError::new(SOFT_CAP, Problem::MissingSettings).into());
     }
     app.write(|tx| {
@@ -421,6 +478,11 @@ pub(super) fn set_slot_caps(app: &App, args: &Value) -> Result<Value> {
             let changed_priority = priority.is_some_and(|priority| {
                 account[PRIORITY].as_i64().unwrap_or(DEFAULT_PRIORITY) != priority
             });
+            if matches!(budget, Some(BudgetUpdate::Set(_))) && provider != "dot" {
+                return Err(CapsError::new(DAILY_BUDGET_HOURS, Problem::BudgetProvider)
+                    .at(index)
+                    .into());
+            }
             let mut row = json!({"principal_id": target, "soft_cap": soft, "hard_cap": hard});
             if changes_caps {
                 account[SOFT_CAP] = json!(soft);
@@ -433,6 +495,20 @@ pub(super) fn set_slot_caps(app: &App, args: &Value) -> Result<Value> {
             if let Some(priority) = priority {
                 account[PRIORITY] = json!(priority);
                 row[PRIORITY] = json!(priority);
+            }
+            if let Some(update) = budget {
+                match update {
+                    BudgetUpdate::Clear => {
+                        if let Some(fields) = account.as_object_mut() {
+                            fields.remove(DAILY_BUDGET_SECONDS);
+                        }
+                        row[DAILY_BUDGET_HOURS] = Value::Null;
+                    }
+                    BudgetUpdate::Set(seconds) => {
+                        account[DAILY_BUDGET_SECONDS] = json!(seconds);
+                        row[DAILY_BUDGET_HOURS] = json!(((seconds as f64 / 360.0).round()) / 10.0);
+                    }
+                }
             }
             if changed_weight || changed_priority || (!was_open && schedule_open(&account, time)) {
                 reset_stride(&mut account);

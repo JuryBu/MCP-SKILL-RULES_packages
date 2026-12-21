@@ -470,7 +470,9 @@ fn nullable_report_effort_requires_known_values_and_completed_observation() -> R
         report["outcome"] = json!(outcome);
         report["requested_effort"] = json!("high");
         report["observed_effort"] = json!("high");
-        assert!(decode(&report).is_err(), "{outcome}");
+        let metrics = decode(&report)?.metrics(3500, Some("high"));
+        assert_eq!(metrics["observed_effort"], "high");
+        assert_ne!(metrics["sample_quality"], "ok");
         report["observed_effort"] = Value::Null;
         decode(&report)?;
         report.as_object_mut().unwrap().remove("observed_effort");
@@ -679,7 +681,7 @@ fn dispatch_defers_for_business_and_never_replays_across_sessions() -> Result<()
         json!([{
             "probe_id": PROBE, "slot_id": SLOT, "requested_model": "4_carbon", "mode": "chat",
             "prompt_profile": "high_entropy_zh_en_v1", "target_tokens": 3500,
-            "max_duration_sec": 180, "expires_at": START + 210_000
+            "max_duration_sec": 180, "expires_at": START + 210_000, "diagnostics_v2": true
         }])
     );
     let pending = fixture.app.read(|tx| tx.require(PENDING))?;
@@ -692,6 +694,97 @@ fn dispatch_defers_for_business_and_never_replays_across_sessions() -> Result<()
     assert!(fixture.beat(2, 1, START + 9, 4608, 0, "ready")?["speed_probes"].is_null());
     assert!(!fixture.submit(&example(), START + 10)?);
     assert_eq!(fixture.app.read(|tx| tx.require(PENDING))?, pending);
+    let mut current = example();
+    current["session_gen"] = json!(2);
+    assert!(fixture.submit(&current, START + 62_100)?);
+    assert!(!fixture.submit(&current, START + 62_101)?);
+    assert_eq!(fixture.app.read(|tx| tx.scan("sample:"))?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_close_blocks_home_slot_across_reconnect() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
+    let mut report = example();
+    report["page_closed_confirmed"] = json!(false);
+    assert!(fixture.submit(&report, START + 62_100)?);
+    assert!(!fixture.submit(&report, START + 62_101)?);
+    assert_eq!(fixture.register(START + 62_102)?, 2);
+    fixture.beat(2, 1, START + 62_103, 4608, 0, "busy")?;
+    fixture.app.read(|tx| {
+        assert!(reservation(tx)?.unwrap().matches_slot(SLOT));
+        let record = tx.require(&format!("sample:{PROBE}"))?;
+        assert_eq!(record["retry_eligible"], false);
+        assert_eq!(record["released"], false);
+        assert_eq!(record["terminal_reason"], "page_close_unconfirmed");
+        Ok(())
+    })?;
+    fixture.beat(2, 2, START + 62_104, 4608, 0, "ready")?;
+    fixture.expire(EXPIRES + 10)?;
+    assert!(fixture.app.read(|tx| reservation(tx))?.is_some());
+    report["page_closed_confirmed"] = json!(true);
+    assert!(!fixture.submit(&report, EXPIRES + 12)?);
+    report["session_gen"] = json!(2);
+    report["slot_id"] = json!(OTHER);
+    assert!(!fixture.submit(&report, EXPIRES + 13)?);
+    assert!(fixture.app.read(|tx| reservation(tx))?.is_some());
+    report["slot_id"] = json!(SLOT);
+    assert!(!fixture.submit(&report, EXPIRES + 14)?);
+    assert!(!fixture.submit(&report, EXPIRES + 15)?);
+    assert_eq!(fixture.app.read(|tx| tx.scan("sample:"))?.len(), 1);
+    assert!(fixture.app.read(|tx| reservation(tx))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn new_boot_frees_unconfirmed_reservation_without_rewriting_the_attempt() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
+    let mut report = example();
+    report["page_closed_confirmed"] = json!(false);
+    assert!(fixture.submit(&report, START + 62_100)?);
+    let saved = fixture.app.read(|tx| tx.scan("sample:"))?;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(fixture.register_boot("new-boot", START + 62_101)?, 2);
+    assert!(fixture.app.read(|tx| reservation(tx))?.is_none());
+    report["page_closed_confirmed"] = json!(true);
+    report["session_gen"] = json!(2);
+    assert!(!fixture.submit(&report, START + 62_102)?);
+    assert_eq!(fixture.app.read(|tx| tx.scan("sample:"))?, saved);
+    Ok(())
+}
+
+#[test]
+fn close_quarantine_has_a_deadline_even_if_busy_or_from_a_legacy_ledger() -> Result<()> {
+    for legacy in [false, true] {
+        let fixture = Fixture::new(START, 1)?;
+        fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
+        let mut report = example();
+        report["page_closed_confirmed"] = json!(false);
+        let sent = START + 62_100;
+        assert!(fixture.submit(&report, sent)?);
+        let until = fixture.app.write(|tx| {
+            let mut held = tx.require(PENDING)?;
+            assert_eq!(held["expires_at"], sent + 900_000);
+            if legacy {
+                held.as_object_mut().unwrap().remove("close_pending_at");
+                held["expires_at"] = json!(u64::MAX);
+                tx.put(PENDING, &held)?;
+                Ok(held["dispatched_at"].as_u64().unwrap() + 900_000)
+            } else {
+                Ok(sent + 900_000)
+            }
+        })?;
+        fixture.beat(1, 2, until - 2, 4608, 1, "busy")?;
+        fixture.expire(until - 1)?;
+        assert!(fixture.app.read(|tx| reservation(tx))?.is_some());
+        fixture.expire(until)?;
+        assert!(fixture.app.read(|tx| reservation(tx))?.is_none());
+        assert!(!fixture.submit(&report, until + 1)?);
+        assert_eq!(fixture.app.read(|tx| tx.scan("sample:"))?.len(), 1);
+        assert!(fixture.app.read(|tx| tx.get("speed:retryable"))?.is_none());
+    }
     Ok(())
 }
 
@@ -764,7 +857,35 @@ fn only_current_pending_can_apply_and_rate_limit_does_not_replay() -> Result<()>
         Ok(())
     })?;
     expired.beat(1, 4, START + 213_000, 4608, 0, "ready")?;
+    assert!(expired.app.read(|tx| tx.get(PENDING))?.is_some());
+    expired.beat(1, 5, START + 214_000, 4608, 1, "busy")?;
+    expired.beat(1, 6, START + 215_000, 4608, 0, "ready")?;
+    assert!(expired.app.read(|tx| tx.get(PENDING))?.is_some());
+    expired.beat(1, 7, START + 216_000, 4608, 0, "ready")?;
     assert!(expired.app.read(|tx| tx.get(PENDING))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn only_reports_with_diagnostics_require_a_close_field() -> Result<()> {
+    for diagnostic in [false, true] {
+        let fixture = Fixture::new(START, 1)?;
+        fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
+        let mut report = example();
+        if diagnostic {
+            report["prompt_version"] = json!(2);
+        }
+        assert!(fixture.submit(&report, START + 62_100)?);
+        assert_eq!(
+            fixture.app.read(|tx| reservation(tx))?.is_some(),
+            diagnostic
+        );
+        if diagnostic {
+            report["page_closed_confirmed"] = json!(true);
+            assert!(!fixture.submit(&report, START + 62_101)?);
+            assert!(fixture.app.read(|tx| reservation(tx))?.is_none());
+        }
+    }
     Ok(())
 }
 

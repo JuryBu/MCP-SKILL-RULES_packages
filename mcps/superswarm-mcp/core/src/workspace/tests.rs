@@ -945,3 +945,287 @@ fn archived_outbox_is_read_only_fallback_and_requires_flag() -> Result<()> {
     assert_eq!(original_read.proof()?, original_write.proof()?);
     Ok(())
 }
+
+#[test]
+fn workspace_overwrite_clears_readonly_on_regular_file_and_keeps_outbox_immutable() -> Result<()> {
+    let (_root, app) = test_app()?;
+    let workspace = tempfile::tempdir()?;
+    fs::create_dir(workspace.path().join("allowed"))?;
+    let target = workspace.path().join("allowed/copied.txt");
+    fs::write(&target, b"from-outbox")?;
+    let mut permissions = fs::metadata(&target)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&target, permissions)?;
+    assert!(fs::metadata(&target)?.permissions().readonly());
+
+    let mut record = task("readonly_overwrite");
+    record["workspace"] = json!({
+        "root_path": workspace.path(),
+        "access": "rw",
+        "write_globs": ["allowed/*.txt"],
+    });
+    stage(
+        &app,
+        &mut record,
+        "ro_file",
+        "workspace",
+        "allowed/copied.txt",
+        0,
+        b"updated-body",
+    )?;
+    let mut commit = commit_args(
+        "ro_file",
+        "workspace",
+        "allowed/copied.txt",
+        b"updated-body",
+    );
+    rejected(
+        invoke(
+            &app,
+            &mut record,
+            "workspace_commit_artifact",
+            commit.clone(),
+        ),
+        "INVALID_ARGUMENT expected_base_sha256",
+    );
+    assert_eq!(fs::read(&target)?, b"from-outbox");
+    assert!(fs::metadata(&target)?.permissions().readonly());
+
+    commit["expected_base_sha256"] = json!(sha(b"wrong-base"));
+    rejected(
+        invoke(
+            &app,
+            &mut record,
+            "workspace_commit_artifact",
+            commit.clone(),
+        ),
+        "WORKSPACE_BASE_MISMATCH",
+    );
+    assert_eq!(fs::read(&target)?, b"from-outbox");
+    assert!(fs::metadata(&target)?.permissions().readonly());
+
+    commit["expected_base_sha256"] = json!(sha(b"from-outbox"));
+    let artifact = invoke(
+        &app,
+        &mut record,
+        "workspace_commit_artifact",
+        commit.clone(),
+    )?;
+    assert_eq!(artifact["sha256"], sha(b"updated-body"));
+    assert_eq!(artifact["total_bytes"], 12);
+    assert_eq!(artifact["target_root"], "workspace");
+    assert_eq!(fs::read(&target)?, b"updated-body");
+    assert_eq!(verify_artifacts(&app, &record)?, vec![artifact.clone()]);
+    assert_eq!(
+        invoke(&app, &mut record, "workspace_commit_artifact", commit)?,
+        artifact
+    );
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+            SetFileInformationByHandle,
+        };
+        let pure_target = workspace.path().join("allowed/pure_readonly.txt");
+        fs::write(&pure_target, b"pure-ro")?;
+        let handle = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(&pure_target)?;
+        let info = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: FILE_ATTRIBUTE_READONLY,
+        };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle.as_raw_handle().cast(),
+                FileBasicInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        ensure!(ok != 0, "TEST_SET_PURE_READONLY_FAILED");
+        drop(handle);
+        assert_eq!(
+            fs::metadata(&pure_target)?.file_attributes() & FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_READONLY
+        );
+        stage(
+            &app,
+            &mut record,
+            "pure_ro_file",
+            "workspace",
+            "allowed/pure_readonly.txt",
+            0,
+            b"pure-updated",
+        )?;
+        let mut pure_commit = commit_args(
+            "pure_ro_file",
+            "workspace",
+            "allowed/pure_readonly.txt",
+            b"pure-updated",
+        );
+        pure_commit["expected_base_sha256"] = json!(sha(b"pure-ro"));
+        invoke(&app, &mut record, "workspace_commit_artifact", pure_commit)?;
+        assert_eq!(fs::read(&pure_target)?, b"pure-updated");
+    }
+
+    stage(
+        &app,
+        &mut record,
+        "outbox_v1",
+        "outbox",
+        "result.txt",
+        0,
+        b"sealed-v1",
+    )?;
+    invoke(
+        &app,
+        &mut record,
+        "workspace_commit_artifact",
+        commit_args("outbox_v1", "outbox", "result.txt", b"sealed-v1"),
+    )?;
+    let outbox_file = app
+        .root()
+        .join("workspaces/readonly_overwrite/outbox/result.txt");
+    assert!(fs::metadata(&outbox_file)?.permissions().readonly());
+    stage(
+        &app,
+        &mut record,
+        "outbox_v2",
+        "outbox",
+        "result.txt",
+        0,
+        b"sealed-v2",
+    )?;
+    rejected(
+        invoke(
+            &app,
+            &mut record,
+            "workspace_commit_artifact",
+            commit_args("outbox_v2", "outbox", "result.txt", b"sealed-v2"),
+        ),
+        "ARTIFACT_CONFLICT",
+    );
+    assert_eq!(fs::read(&outbox_file)?, b"sealed-v1");
+    assert!(fs::metadata(&outbox_file)?.permissions().readonly());
+    Ok(())
+}
+
+#[test]
+fn readonly_hardlink_target_never_clears_readonly_attribute() -> Result<()> {
+    let (_root, app) = test_app()?;
+    let outside = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    let sealed = outside.path().join("sealed.txt");
+    fs::write(&sealed, b"immutable")?;
+    let mut permissions = fs::metadata(&sealed)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&sealed, permissions)?;
+    let linked = workspace.path().join("linked.txt");
+    fs::hard_link(&sealed, &linked)?;
+
+    let mut record = task("readonly_hardlink");
+    record["workspace"] = json!({"root_path": workspace.path(), "access": "rw"});
+    rejected(
+        stage(
+            &app,
+            &mut record,
+            "link_id",
+            "workspace",
+            "linked.txt",
+            0,
+            b"tampered",
+        ),
+        "WORKSPACE_OUT_OF_BOUNDS",
+    );
+    assert_eq!(fs::read(&sealed)?, b"immutable");
+    assert!(fs::metadata(&sealed)?.permissions().readonly());
+    assert!(fs::metadata(&linked)?.permissions().readonly());
+
+    #[cfg(windows)]
+    {
+        use crate::workspace::write_with_effect;
+        use std::cell::Cell;
+
+        let race_target = workspace.path().join("race.txt");
+        let race_sibling = workspace.path().join("race_link.txt");
+        fs::write(&race_target, b"base-ro")?;
+        let mut ro = fs::metadata(&race_target)?.permissions();
+        ro.set_readonly(true);
+        fs::set_permissions(&race_target, ro)?;
+
+        stage(
+            &app,
+            &mut record,
+            "race_id",
+            "workspace",
+            "race.txt",
+            0,
+            b"new-body",
+        )?;
+        let mut commit = commit_args("race_id", "workspace", "race.txt", b"new-body");
+        commit["expected_base_sha256"] = json!(sha(b"base-ro"));
+        let calls = Cell::new(0);
+        rejected(
+            app.file_write(None, |tx| {
+                write_with_effect(
+                    &app,
+                    tx,
+                    &mut record,
+                    "workspace_commit_artifact",
+                    &commit,
+                    &|_| {
+                        let step = calls.get();
+                        calls.set(step + 1);
+                        if step == 1 {
+                            fs::hard_link(&race_target, &race_sibling)?;
+                        }
+                        Ok(())
+                    },
+                )
+            }),
+            "WORKSPACE_OUT_OF_BOUNDS",
+        );
+        assert_eq!(calls.get(), 2);
+        assert_eq!(fs::read(&race_target)?, b"base-ro");
+        assert!(fs::metadata(&race_target)?.permissions().readonly());
+        assert!(fs::metadata(&race_sibling)?.permissions().readonly());
+
+        let single_target = workspace.path().join("single_check.txt");
+        fs::write(&single_target, b"check")?;
+        let mut single_ro = fs::metadata(&single_target)?.permissions();
+        single_ro.set_readonly(true);
+        fs::set_permissions(&single_target, single_ro)?;
+        let parent = paths::Dir::absolute(workspace.path())?;
+        let proof = paths::publication_proof(&fs::File::open(&single_target)?)?;
+        rejected(
+            paths::clear_readonly_for_replace(&parent, "single_check.txt", &json!([0, "00"])),
+            "WORKSPACE_BASE_MISMATCH",
+        );
+        assert!(fs::metadata(&single_target)?.permissions().readonly());
+
+        let saved_attrs = paths::clear_readonly_for_replace(&parent, "single_check.txt", &proof)?
+            .expect("只读常规单链接文件应返回原属性");
+        assert!(!fs::metadata(&single_target)?.permissions().readonly());
+        assert_eq!(
+            paths::clear_readonly_for_replace(&parent, "single_check.txt", &proof)?,
+            None
+        );
+        paths::restore_readonly_after_failed_replace(
+            &parent,
+            "single_check.txt",
+            &proof,
+            saved_attrs,
+        );
+        assert!(fs::metadata(&single_target)?.permissions().readonly());
+    }
+    Ok(())
+}

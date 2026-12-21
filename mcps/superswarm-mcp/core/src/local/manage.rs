@@ -179,6 +179,7 @@ fn add_account(app: &App, args: &Value) -> Result<Value> {
     let scopes = scopes(args)?;
     let (soft, hard) = caps::initial_caps(&app.config, args, provider)?;
     let (weight, priority) = caps::initial_scheduling(args)?;
+    let daily_budget_seconds = caps::initial_budget(args, provider)?;
     let models = models(args, provider)?;
     let enabled = flag(args, "enabled", true)?;
     let static_token = optional_text(args, "static_token", 512)?;
@@ -206,6 +207,9 @@ fn add_account(app: &App, args: &Value) -> Result<Value> {
         let mut record = json!({ "principal_id": id, "provider": provider, "queue": queue,
             "enabled": enabled, "scopes": scopes, "soft_cap": soft, "hard_cap": hard,
             "weight": weight, "priority": priority, "cooldown_until": 0 });
+        if let Some(seconds) = daily_budget_seconds {
+            record["daily_budget_seconds"] = json!(seconds);
+        }
         if let Some(models) = models {
             record["models"] = json!(models);
         }

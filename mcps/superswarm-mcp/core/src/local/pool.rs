@@ -23,6 +23,7 @@ pub(super) const GEMINI_MODES: [&str; 2] = ["chat", "task"];
 pub(super) const INGRESS_MAX: usize = 8;
 const INGRESS_FRESH_MS: u64 = 120_000;
 
+pub(super) mod budget;
 mod stride;
 #[cfg(test)]
 mod tests;
@@ -57,6 +58,9 @@ pub(crate) struct Pool<'config> {
     pub(super) accounts: Vec<Value>,
     config: &'config Value,
     held: BTreeMap<String, Held>,
+    active_claimed_ms: BTreeMap<String, u128>,
+    budgets: BTreeMap<String, budget::AccountBudget>,
+    subscriptions: BTreeMap<String, Value>,
     providers: BTreeMap<String, Held>,
     runners: Vec<Runner>,
     ingress: Vec<Value>,
@@ -436,6 +440,9 @@ impl<'config> Pool<'config> {
             config: &app.config,
             time,
             held: BTreeMap::new(),
+            active_claimed_ms: BTreeMap::new(),
+            budgets: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
             providers: BTreeMap::new(),
             runners: runners(tx, time)?,
             ingress: ingress_snapshot(app, tx, time)?,
@@ -461,6 +468,15 @@ impl<'config> Pool<'config> {
             pending["internal_phase"] = json!("lease_reserved");
             pool.record(&pending);
         }
+        pool.budgets = budget::load_dot_budgets(tx, &pool.accounts, &pool.active_claimed_ms, time)?;
+        for account in &pool.accounts {
+            if account["provider"] == "dot"
+                && let Some(slot) = account["principal_id"].as_str().filter(|slot| ident(slot))
+            {
+                let health = crate::events::slot_subscription_health(tx, slot, time)?;
+                pool.subscriptions.insert(slot.to_owned(), health);
+            }
+        }
         Ok(pool)
     }
 
@@ -472,6 +488,16 @@ impl<'config> Pool<'config> {
                 .entry(slot.to_owned())
                 .or_default()
                 .record(task, units);
+            if provider == "dot"
+                && !crate::sampling::is_sample(task)
+                && phase(task) == "claimed_by_model"
+                && let Some(claimed_at) = task["claimed_at"].as_u64()
+            {
+                let elapsed =
+                    u128::from(self.time.saturating_sub(claimed_at).min(budget::WINDOW_MS));
+                let total = self.active_claimed_ms.entry(slot.to_owned()).or_default();
+                *total = total.saturating_add(elapsed);
+            }
             let totals = self.providers.entry(provider.to_owned()).or_default();
             if crate::sampling::is_sample(task) {
                 totals.units = totals.units.saturating_add(units);
@@ -749,6 +775,7 @@ impl<'config> Pool<'config> {
         let mut awaiting_reconciliation = false;
         let mut missing_capability = false;
         let mut groups = BTreeMap::<_, stride::Cohort>::new();
+        let mut budgeted_groups = BTreeSet::new();
         for (index, account) in self.accounts.iter().enumerate() {
             let provider = account["provider"].as_str().unwrap_or_default();
             let Some((preference, (_, model))) = candidates
@@ -812,23 +839,46 @@ impl<'config> Pool<'config> {
                 hot = true;
                 continue;
             }
-            let load = used.saturating_mul(1_000) / stride::weight(account);
+            if self.budgets.contains_key(slot) {
+                budgeted_groups.insert(group);
+            }
             let last_assigned_seq = account["last_assigned_seq"].as_u64().unwrap_or_default();
-            let rank = (projected > soft, preference, priority, load);
+            let over_soft = projected > soft;
             let tie = (projected, last_assigned_seq, slot);
-            choices.push((rank, group, tie, account));
+            choices.push((
+                over_soft, preference, priority, group, used, projected, tie, account,
+            ));
         }
-        if let Some((_, group, _, chosen)) =
-            choices
-                .into_iter()
-                .min_by_key(|(rank, group, tie, account)| {
+        if let Some((_, _, _, group, _, _, _, chosen)) = choices.into_iter().min_by_key(
+            |(over_soft, preference, priority, group, used, projected, tie, account)| {
+                let slot = tie.2;
+                let (tier, pressure, over_ms) = if budgeted_groups.contains(group) {
+                    let weight = stride::weight(account);
+                    let (band, (pressure, over_ms)) = match self.budgets.get(slot) {
+                        Some(b) => (b.band, b.pressure(*projected, weight)),
+                        None => (
+                            0,
+                            budget::AccountBudget::unbudgeted_pressure(*projected, weight),
+                        ),
+                    };
                     (
-                        *rank,
-                        groups.get(group).map(|cohort| cohort.pass(account)),
-                        *tie,
+                        budget::AccountBudget::tier(band, *over_soft),
+                        pressure,
+                        over_ms,
                     )
-                })
-        {
+                } else {
+                    let tier = budget::AccountBudget::tier(0, *over_soft);
+                    let load = u128::from(*used).saturating_mul(1_000)
+                        / u128::from(stride::weight(account).max(1));
+                    (tier, load, 0)
+                };
+                (
+                    (tier, *preference, *priority, pressure, over_ms),
+                    groups.get(group).map(|cohort| cohort.pass(account)),
+                    *tie,
+                )
+            },
+        ) {
             if !self.ingress_usable() {
                 bail!("INGRESS_UNHEALTHY 没有可用的逻辑入口");
             }
@@ -882,6 +932,14 @@ impl<'config> Pool<'config> {
             "soft_free": if available { soft.saturating_sub(used) } else { 0 },
             "hard_free": if available { hard.saturating_sub(used) } else { 0 },
         });
+        if let Some(budget) = self.budgets.get(slot) {
+            view["budget"] = budget.view();
+        }
+        if account["provider"] == "dot"
+            && let Some(sub) = self.subscriptions.get(slot)
+        {
+            view["subscription"] = sub.clone();
+        }
         if until > self.time
             && matches!(
                 account["cooldown_reason"].as_str(),

@@ -1,5 +1,6 @@
 pub(crate) mod calibration;
 pub(crate) mod control;
+mod decision;
 mod dot;
 mod records;
 pub(crate) mod timing;
@@ -21,8 +22,9 @@ pub(crate) fn is_sample(task: &Value) -> bool {
 }
 
 const DOT_LOAD: &str = "speed:dot-load";
+pub(crate) const CLOSE_WAIT_MS: u64 = 15 * 60_000;
 
-fn business_count(tx: &Tx<'_>, slot: &str) -> Result<u64> {
+pub(crate) fn business_count(tx: &Tx<'_>, slot: &str) -> Result<u64> {
     Ok(tx
         .active_tasks()?
         .iter()
@@ -78,23 +80,7 @@ pub(crate) fn observe(
         task["sample_fault"] = json!("unexpected_heartbeat");
         return Ok(());
     }
-    let actual = &args["verified_runtime"];
-    let requested = &task["requested_runtime"];
-    let effort_mismatch = requested["effort"]
-        .as_str()
-        .is_some_and(|effort| !effort.trim().is_empty())
-        && !actual["effort"].is_null()
-        && actual["effort"] != requested["effort"];
-    if effort_mismatch
-        || ["model", "provider", "subagent_count"]
-            .iter()
-            .any(|key| !actual[*key].is_null() && actual[*key] != requested[*key])
-    {
-        task["sample_fault"] = json!("runtime_mismatch");
-    }
-    if actual["model"].is_string() && actual["model"] == task["model"] {
-        task["sample_model_reported"] = json!(true);
-    }
+    dot::observe_runtime(task, args, name == "complete_task");
     let elapsed = trace.and_then(|exchange| exchange.measure(task, name == "report_progress"));
     dot::step(task, name, args, elapsed)
 }
@@ -118,11 +104,16 @@ pub(crate) fn finish_gemini(
     record["model"] = pending["requested_model"].clone();
     record["mode"] = pending["mode"].clone();
     record["requested_effort"] = pending["requested_effort"].clone();
-    record["observed_effort"] = if record["outcome"] == "completed" {
-        metrics["observed_effort"].clone()
+    record["observed_effort"] = metrics["observed_effort"].clone();
+    if let Some(count) = pending["concurrent_tasks"].as_u64() {
+        let end = business_count(tx, text(pending, "slot_id")?)?;
+        record["end_concurrent_tasks"] = json!(end);
+        if end != count || pending["load_changed"] == true {
+            record["load_changed"] = json!(true);
+        }
     } else {
-        Value::Null
-    };
+        record["load_unknown"] = json!(true);
+    }
     record["target_tokens"] = pending["target_tokens"].clone();
     record["sample_quality"] = metrics["sample_quality"].clone();
     if record["outcome"] == "completed"
@@ -133,18 +124,44 @@ pub(crate) fn finish_gemini(
     {
         record["sample_quality"] = json!("model_mismatch");
     }
+    if record["sample_quality"] == "ok" {
+        if record["page_closed_confirmed"] == false {
+            record["sample_quality"] = json!("page_close_unconfirmed");
+        } else if (record["prompt_version"] == 2 || record["dispatch_stage"].is_string())
+            && !decision::verified_capture(&record)
+        {
+            record["sample_quality"] = json!("capture_unverified");
+        }
+    }
+    decision::conclude(tx, pending, &mut record, at)?;
     records::insert(tx, pending, record, at)?;
     tx.del("speed:pending")
 }
 
+pub(crate) fn pending_expired(pending: &Value, at: u64) -> bool {
+    let deadline = pending["expires_at"].as_u64().unwrap_or_default();
+    if pending["awaiting_close"] != true {
+        return at >= deadline;
+    }
+    let since = pending["close_pending_at"]
+        .as_u64()
+        .or_else(|| pending["dispatched_at"].as_u64())
+        .unwrap_or_default();
+    at >= deadline.min(since.saturating_add(CLOSE_WAIT_MS))
+}
+
 pub(crate) fn expire(tx: &mut Tx<'_>, at: u64) -> Result<()> {
     if let Some(mut pending) = tx.get("speed:pending")?
-        && pending["expires_at"].as_u64().unwrap_or_default() <= at
+        && pending_expired(&pending, at)
     {
+        if pending["awaiting_close"] == true {
+            return tx.del("speed:pending");
+        }
         let keep_page = pending["dispatched_at"].is_u64()
             && crate::runner::owner_may_hold_sample_page(tx, &pending, at)?;
         if pending["timed_out"] == true {
-            if !keep_page {
+            let expired = pending["expires_at"].as_u64().unwrap_or_default();
+            if !keep_page || at >= expired.saturating_add(CLOSE_WAIT_MS) {
                 tx.del("speed:pending")?;
             }
             return Ok(());
@@ -164,7 +181,12 @@ pub(crate) fn expire(tx: &mut Tx<'_>, at: u64) -> Result<()> {
             &pending,
             &json!({
                 "outcome":"timeout", "sample_quality":"failed",
-                "skip_or_error_reason":"probe_expired"
+                "skip_or_error_reason": if pending["report_budget_ms"].is_u64()
+                    && !pending["dispatched_at"].is_u64() {
+                    "dispatch_expired"
+                } else {
+                    "probe_expired"
+                }
             }),
             at,
         )?;
@@ -219,6 +241,10 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
     let mut record = json!({
         "provider":"dot", "model":task["model"], "effort":task["effort"],
         "model_reported":task["sample_model_reported"]==true,
+        "verified_effort": task["sample_verified_effort"],
+        "runtime_verified": task["sample_runtime_verified"] == true,
+        "runtime_evidence": task["sample_runtime_evidence"],
+        "prompt_version": task["sample_prompt_version"],
         "outcome":phase(task), "sample_order":task["sample_order"],
         "target_tokens": task["target_tokens"],
         "application_timing":task["application_timing"],
@@ -250,11 +276,20 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         let next_key = format!("speed:next:{group}");
         let mut next = tx.require(&next_key)?;
         tx.del(&next_key)?;
+        if fault.is_null() && record["model_reported"] != true {
+            fault = json!("model_unverified");
+        }
+        if fault.is_null() && record["prompt_version"] == 2 && record["runtime_verified"] != true {
+            fault = json!("runtime_unverified");
+        }
         if fault.is_null() && can_continue(tx, task, at)? {
             tx.put(
                 &first_key,
                 &json!({"measurement":task["measurement"],"sample_id":task["sample_id"],
-                "model_reported":record["model_reported"]}),
+                "model_reported":record["model_reported"],
+                "runtime_verified":record["runtime_verified"],
+                "runtime_evidence":record["runtime_evidence"],
+                "verified_effort":record["verified_effort"]}),
             )?;
             next["created_at"] = json!(at);
             next["first_concurrent_tasks"] = source["concurrent_tasks"].clone();
@@ -270,6 +305,20 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
             let first = tx.get(&first_key)?.unwrap_or(Value::Null);
             tx.del(&first_key)?;
             record["paired_sample_id"] = first["sample_id"].clone();
+            record["first_runtime_evidence"] = first["runtime_evidence"].clone();
+            if first["runtime_verified"] != true {
+                record["runtime_verified"] = json!(false);
+            }
+            if first["verified_effort"] != record["verified_effort"] {
+                if first["verified_effort"].is_string()
+                    && record["verified_effort"].is_string()
+                    && fault.is_null()
+                {
+                    fault = json!("runtime_mismatch");
+                }
+                record["verified_effort"] = Value::Null;
+                record["runtime_verified"] = json!(false);
+            }
             if first["model_reported"] != true {
                 record["model_reported"] = json!(false);
             }
@@ -307,10 +356,19 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
     {
         fault = json!("model_unverified");
     }
+    if fault.is_null()
+        && record["pair_pending"] != true
+        && record["prompt_version"] == 2
+        && record["runtime_verified"] != true
+        && record["sample_quality"] == "ok"
+    {
+        fault = json!("runtime_unverified");
+    }
     if let Some(flag) = fault.as_str() {
         record["sample_quality"] = json!(flag);
         record["marginal_tps"] = Value::Null;
     }
     record["quality_flag"] = record["sample_quality"].clone();
+    decision::conclude(tx, &source, &mut record, at)?;
     records::insert(tx, &source, record, at)
 }

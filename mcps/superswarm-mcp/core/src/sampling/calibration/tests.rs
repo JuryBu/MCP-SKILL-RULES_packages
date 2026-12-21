@@ -51,14 +51,32 @@ fn save(app: &crate::App, profile: &Value) -> Result<()> {
     Ok(())
 }
 
+fn configured_app() -> Result<(tempfile::TempDir, crate::App)> {
+    let (temp, mut app) = crate::test_app()?;
+    let config = std::sync::Arc::make_mut(&mut app.config);
+    config["dot_defaults"] = json!({"model":"GPT-6.3 Astra", "effort":"ultra"});
+    config["gemini_defaults"] = json!({"model":"carbon"});
+    Ok((temp, app))
+}
+
 fn row(provider: &str, kind: &str, model: &str, stamp: u64, speed: Option<f64>) -> Value {
     let n = u8::from(speed.is_some());
-    json!({
+    let mut sample = json!({
         "provider": provider, "model": model, "sample_kind": kind, "n": n,
         "total": 1, "rejected": 1 - n, "median_tps": speed,
         "latest_quality": if speed.is_some() { "ok" } else { "bursty" },
-        "latest_at": stamp, "email": "PRIVATE_OWNER_SENTINEL",
-    })
+        "latest_at": stamp, "last_observed_at": speed.map(|_| stamp),
+        "email": "PRIVATE_OWNER_SENTINEL",
+    });
+    if provider == "dot" {
+        sample["concurrent_tasks"] = json!(0);
+        sample["effort"] = json!("ultra");
+        sample["prompt_version"] = json!(2);
+        sample["target_tokens"] = json!(6000);
+        sample["calibration_eligible"] = json!(speed.is_some());
+        sample["last_valid_at"] = json!(speed.map(|_| stamp));
+    }
+    sample
 }
 
 fn samples() -> Value {
@@ -102,7 +120,7 @@ fn near(actual: &Value, expected: f64) {
 
 #[test]
 fn estimates_use_success_time_without_scaling_gemini_from_chat() -> Result<()> {
-    let (_temp, app) = crate::test_app()?;
+    let (_temp, app) = configured_app()?;
     save(&app, &calibration_profile())?;
     app.write(|tx| {
         add_usage(tx, "dot-completed", "dot", "completed", Some(10.0))?;
@@ -182,7 +200,7 @@ fn estimates_use_success_time_without_scaling_gemini_from_chat() -> Result<()> {
 #[test]
 fn missing_alpha_does_not_disable_proportional_and_incomplete_time_is_not_extrapolated()
 -> Result<()> {
-    let (_temp, app) = crate::test_app()?;
+    let (_temp, app) = configured_app()?;
     let mut profile = calibration_profile();
     profile["strata"]["codex"]["all_combined"]["effective_duty_alpha"] = Value::Null;
     profile["provider_defaults"]["dot"]["local_speed_baseline_tps"] = json!(162.0);
@@ -319,7 +337,7 @@ fn updated_unicode_example_uses_2700_tokens() {
 
 #[test]
 fn dot_displays_the_current_quality_codes_and_does_not_use_a_crossing_interval() -> Result<()> {
-    let (_temp, app) = crate::test_app()?;
+    let (_temp, app) = configured_app()?;
     let mut crossing = row("dot", "dot_result_long", "gpt-6.3-astra", STAMP, Some(81.0));
     crossing["quality_flag"] = json!("interval_crosses_zero");
     crossing["latest_quality"] = json!("non_positive_delta_ms");
@@ -346,8 +364,164 @@ fn dot_displays_the_current_quality_codes_and_does_not_use_a_crossing_interval()
 }
 
 #[test]
+fn calibration_requires_an_explicit_model_and_a_verified_matching_idle_cohort() -> Result<()> {
+    let (_temp, app) = configured_app()?;
+    let unconfigured = json!({});
+    assert_eq!(sample::select(&unconfigured, "dot", &samples()).model, None);
+    assert_eq!(
+        sample::select(&unconfigured, "gemini_web", &samples()).model,
+        None
+    );
+    let mut known = row("dot", "dot_result_long", "GPT-6.3 Astra", STAMP, Some(90.0));
+    known["latest_at"] = json!(STAMP + 10);
+    known["latest_quality"] = json!("short_output");
+    let mut legacy = row(
+        "dot",
+        "dot_result_long",
+        "GPT-6.3 Astra",
+        STAMP + 20,
+        Some(70.0),
+    );
+    legacy.as_object_mut().unwrap().remove("concurrent_tasks");
+    legacy["calibration_eligible"] = json!(false);
+    legacy["last_valid_at"] = Value::Null;
+    let mut other_effort = row(
+        "dot",
+        "dot_result_long",
+        "GPT-6.3 Astra",
+        STAMP + 30,
+        Some(900.0),
+    );
+    other_effort["effort"] = json!("max");
+    let result =
+        app.read(|tx| view(&app, tx, &json!({"summary":[known, legacy, other_effort]})))?;
+    let dot = &result["providers"]["dot"];
+    near(&dot["v_cloud"], 90.0);
+    assert_eq!(dot["sample"]["latest_at"], STAMP + 10);
+    assert_eq!(dot["sample"]["last_valid_at"], STAMP);
+    assert_eq!(dot["sample"]["effort"], "ultra");
+    let different_effort = app.read(|tx| view(&app, tx, &json!({"summary":[other_effort]})))?;
+    let dot = &different_effort["providers"]["dot"];
+    near(&dot["sample"]["median_tps"], 900.0);
+    assert_eq!(dot["sample"]["calibration_eligible"], false);
+    assert!(dot["v_cloud"].is_null());
+    Ok(())
+}
+
+#[test]
+fn latest_attempts_reads_past_two_display_windows_and_counts_terminal_groups() -> Result<()> {
+    let (_temp, app) = configured_app()?;
+    let measured = json!({
+        "provider":"gemini_web","model":"carbon","observed_model":"4_carbon","mode":"chat",
+        "observed_effort":"high","sample_quality":"ok","outcome":"completed",
+        "steady_est_tps":90.0,"prompt_version":2,"group_final":true,"target_tokens":3500,
+    });
+    let with_sample = |id: &str, group: &str, load: Option<u64>| {
+        json!({
+            "sample_id":id,"sample_group_id":group,"sample_kind":GEMINI_STREAM,
+            "concurrent_tasks":load
+        })
+    };
+    use crate::sampling::records::insert;
+    app.write(|tx| {
+        let mut historical = measured.clone();
+        historical["prompt_version"] = Value::Null;
+        insert(
+            tx,
+            &with_sample("smp_history", "grp_history", None),
+            historical,
+            STAMP - 1,
+        )?;
+        insert(
+            tx,
+            &with_sample("smp_last_valid", "grp_valid", Some(0)),
+            measured.clone(),
+            STAMP,
+        )?;
+        let mut filler = measured.clone();
+        filler["model"] = json!("neon");
+        filler["observed_model"] = json!("neon");
+        for index in 1..=130 {
+            insert(
+                tx,
+                &with_sample(
+                    &format!("smp_filler_{index}"),
+                    &format!("grp_filler_{index}"),
+                    Some(2),
+                ),
+                filler.clone(),
+                STAMP + index,
+            )?;
+        }
+        let mut short = measured.clone();
+        short["model"] = json!("4_carbon");
+        short["observed_effort"] = Value::Null;
+        short["requested_effort"] = json!("high");
+        short["sample_quality"] = json!("short_output");
+        short["terminal_reason"] = json!("short_output");
+        short["steady_est_tps"] = Value::Null;
+        insert(
+            tx,
+            &with_sample("smp_short", "grp_short", Some(1)),
+            short,
+            STAMP + 131,
+        )?;
+        let mut timeout = measured.clone();
+        timeout["outcome"] = json!("timeout");
+        timeout["sample_quality"] = json!("failed");
+        timeout["terminal_reason"] = json!("timeout");
+        timeout["steady_est_tps"] = Value::Null;
+        timeout["retry_of_group_id"] = json!("grp_short");
+        insert(
+            tx,
+            &with_sample("smp_timeout", "grp_timeout", None),
+            timeout,
+            STAMP + 133,
+        )?;
+        insert(
+            tx,
+            &with_sample("smp_duplicate", "grp_timeout", Some(0)),
+            measured.clone(),
+            STAMP + 132,
+        )?;
+        let mut pending = measured.clone();
+        pending["group_final"] = json!(false);
+        insert(
+            tx,
+            &with_sample("smp_pending", "grp_pending", Some(0)),
+            pending,
+            STAMP + 134,
+        )?;
+        Ok(())
+    })?;
+    let result = app.read(|tx| {
+        let recent = crate::sampling::samples(tx, 50)?;
+        assert_eq!(recent["records"].as_array().unwrap().len(), 50);
+        view(&app, tx, &recent)
+    })?;
+    let gemini = &result["providers"]["gemini_web"];
+    let attempts = gemini["latest_attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["model"], "carbon");
+    assert_eq!(attempts[0]["mode"], "chat");
+    assert_eq!(attempts[0]["sample_kind"], GEMINI_STREAM);
+    assert_eq!(attempts[0]["terminal_reason"], "timeout");
+    assert_eq!(attempts[0]["latest_quality"], "failed");
+    assert_eq!(attempts[0]["latest_at"], STAMP + 133);
+    assert_eq!(attempts[0]["last_valid_at"], STAMP);
+    assert_eq!(attempts[0]["last_valid_tps"], 90.0);
+    assert_eq!(attempts[0]["last_valid_concurrent_tasks"], 0);
+    assert_eq!(attempts[0]["last_valid_effort"], "high");
+    assert_eq!(attempts[0]["invalid_streak"], 2);
+    assert_eq!(attempts[0]["n"], 2);
+    assert_eq!(attempts[0]["total"], 4);
+    assert!(gemini["v_cloud"].is_null());
+    Ok(())
+}
+
+#[test]
 fn loaded_speed_is_visible_without_replacing_idle_calibration() -> Result<()> {
-    let (_temp, app) = crate::test_app()?;
+    let (_temp, app) = configured_app()?;
     let mut profile = calibration_profile();
     profile["provider_defaults"]["dot"]["local_speed_baseline_tps"] = json!(115.0);
     save(&app, &profile)?;
@@ -386,7 +560,7 @@ fn loaded_speed_is_visible_without_replacing_idle_calibration() -> Result<()> {
     );
     let both = with(json!([loaded, rejected_idle, idle]))?;
     let service = &both["providers"]["dot"];
-    assert!(service["sample"].get("concurrent_tasks").is_none());
+    assert_eq!(service["sample"]["concurrent_tasks"], 0);
     near(&service["v_cloud"], 115.0);
     near(&service["speed_ratio"], 1.0);
     near(&service["loaded_sample"]["median_tps"], 46.0);
@@ -399,7 +573,7 @@ fn loaded_speed_is_visible_without_replacing_idle_calibration() -> Result<()> {
 
 #[test]
 fn a_dot_pair_with_different_load_in_either_direction_is_observation_only() -> Result<()> {
-    let (_temp, app) = crate::test_app()?;
+    let (_temp, app) = configured_app()?;
     let mut idle_then_loaded = row(
         "dot",
         "dot_result_long",
@@ -429,7 +603,7 @@ fn a_dot_pair_with_different_load_in_either_direction_is_observation_only() -> R
 
 #[test]
 fn full_board_includes_unfiltered_calibration_even_when_the_profile_is_missing() -> Result<()> {
-    let (_temp, app) = crate::test_app()?;
+    let (_temp, app) = configured_app()?;
     app.write(|tx| {
         add_usage(tx, "dot-old", "dot", "completed", Some(10.0))?;
         crate::sampling::records::insert(
@@ -474,6 +648,18 @@ fn full_board_includes_unfiltered_calibration_even_when_the_profile_is_missing()
     assert_eq!(dot["scenario_status"]["proportional"], "loaded_only");
     assert!(dot["v_cloud"].is_null());
     let gemini = &full["calibration"]["providers"]["gemini_web"];
+    let attempts = gemini["latest_attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    let legacy = attempts
+        .iter()
+        .find(|attempt| attempt["model"] == "4_hydrogen")
+        .unwrap();
+    assert_eq!(legacy["last_valid_tps"], 10.0);
+    assert_eq!(legacy["terminal_reason"], "ok");
+    assert_eq!(legacy["invalid_streak"], 0);
+    assert_eq!(legacy["n"], 1);
+    assert!(legacy["last_valid_effort"].is_null());
+    assert!(legacy["last_valid_concurrent_tasks"].is_null());
     let chat = gemini["chat_samples"].as_array().unwrap();
     assert_eq!(chat.len(), 3);
     for (model, effort, load, speed) in [

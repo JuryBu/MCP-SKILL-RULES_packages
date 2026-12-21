@@ -197,6 +197,48 @@ fn deactivate(tx: &mut Tx<'_>, sub: &mut Subscription) -> Result<()> {
     outbox::cancel_pending(tx, &sub.id)
 }
 
+pub(crate) fn slot_subscription_health(
+    tx: &Tx<'_>,
+    principal_id: &str,
+    stamp: u64,
+) -> Result<Value> {
+    if !ident(principal_id) {
+        return Ok(json!({
+            "live": false,
+            "active_count": 0,
+            "expires_at": null
+        }));
+    }
+    let prefix = route_prefix(principal_id, EventKind::Available);
+    let mut active_count = 0_u64;
+    let mut max_expires_at = None::<u64>;
+    for (key, _) in tx.scan(&prefix)? {
+        let Some(sub_id) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(sub) = read_subscription(tx, sub_id)?.filter(|sub| {
+            sub.live(stamp)
+                && sub.tenant == TENANT
+                && sub.id == sub_id
+                && sub.principal_id == principal_id
+                && sub.kind == EventKind::Available
+        }) else {
+            continue;
+        };
+        if !sub.authorized(tx)? {
+            continue;
+        }
+        active_count = active_count.saturating_add(1);
+        max_expires_at =
+            Some(max_expires_at.map_or(sub.expires_at, |current| current.max(sub.expires_at)));
+    }
+    Ok(json!({
+        "live": active_count > 0,
+        "active_count": active_count,
+        "expires_at": max_expires_at
+    }))
+}
+
 fn parse_spec<'request>(
     principal: &'request Value,
     params: &'request Value,

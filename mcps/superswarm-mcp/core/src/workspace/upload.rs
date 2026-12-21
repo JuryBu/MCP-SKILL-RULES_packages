@@ -640,6 +640,39 @@ fn retire_stage(
     ownership::forget_file(tx, id, "staging", name)
 }
 
+fn persist_workspace_replace(
+    temporary: tempfile::NamedTempFile,
+    request: &Request<'_>,
+    parent: &Dir,
+    name: &str,
+    before: &Snapshot,
+) -> Result<()> {
+    let target = parent.path().join(name);
+    let first_error = match temporary.persist(&target) {
+        Ok(_) => return Ok(()),
+        Err(error) => error,
+    };
+    if request.root == Root::Workspace
+        && first_error.error.kind() == ErrorKind::PermissionDenied
+        && let Some(original_attrs) =
+            paths::clear_readonly_for_replace(parent, name, &before.proof)?
+    {
+        match first_error.file.persist(&target) {
+            Ok(_) => return Ok(()),
+            Err(retry_error) => {
+                paths::restore_readonly_after_failed_replace(
+                    parent,
+                    name,
+                    &before.proof,
+                    original_attrs,
+                );
+                return Err(retry_error.error).context("WORKSPACE_IO_ERROR 原子覆盖未完成");
+            }
+        }
+    }
+    Err(first_error.error).context("WORKSPACE_IO_ERROR 原子覆盖未完成")
+}
+
 fn install_workspace(
     app: &App,
     tx: &mut Tx<'_>,
@@ -807,10 +840,8 @@ fn install_workspace(
         "WORKSPACE_BASE_MISMATCH 文件基线已变化"
     );
     guard(commit_effect(task, request, total, &entry)?)?;
-    if before.is_some() {
-        temporary
-            .persist(parent.path().join(name))
-            .context("WORKSPACE_IO_ERROR 原子覆盖未完成")?;
+    if let Some(old) = &before {
+        persist_workspace_replace(temporary, request, &parent, name, old)?;
     } else {
         temporary
             .persist_noclobber(parent.path().join(name))

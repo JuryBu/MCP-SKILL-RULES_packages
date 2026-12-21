@@ -86,7 +86,10 @@ fn token_weighting_counts_each_scalar_once() {
 async fn admission_requires_local_auth_and_replays_one_manual_request() -> Result<()> {
     let (_directory, app) = fixture().await?;
     let path = "/api/sample/trigger";
-    let body = json!({"provider":"dot","sample_kind":"dot_progress_diff"}).to_string();
+    let body = json!({
+        "provider":"dot","sample_kind":"dot_progress_diff","requested_model":MODEL
+    })
+    .to_string();
     let send = |secret: &str, host: &str, data: String| {
         let request = Request::post(path)
             .header("Host", host)
@@ -200,7 +203,7 @@ fn sample_compares_effort_only_when_a_value_was_requested() -> Result<()> {
             &mut task,
             "report_progress",
             &json!({"summary":"PROBE_READY","percent":5,
-                "verified_runtime":{"model":MODEL,"effort":observed,"provider":"dot","subagent_count":1}}),
+                "verified_runtime":{"model":MODEL,"effort":observed,"provider":"dot","subagent_count":0}}),
             None,
         )?;
         assert_eq!(task["sample_fault"] == "runtime_mismatch", mismatch);
@@ -257,7 +260,8 @@ async fn manual_samples_share_one_lane_and_use_only_one_spare_seat() -> Result<(
     remote(
         &app,
         "complete_task",
-        json!({"task_id":sample,"lease_token":token["lease_token"],"result":"first\nPROBE_END_SHORT"}),
+        json!({"task_id":sample,"lease_token":token["lease_token"],"result":"first\nPROBE_END_SHORT",
+            "verified_runtime":{"model":MODEL,"effort":"max","subagent_count":1}}),
     )?;
     assert_eq!(
         trigger(&app, "dot_progress_diff").unwrap_err().to_string(),
@@ -311,7 +315,9 @@ async fn one_seat_one_successor_and_no_payload_in_ledger() -> Result<()> {
     let grant = remote(&app, "claim_task", json!({"task_id":first}))?;
     let ready = json!({"task_id":first,"lease_token":grant["lease_token"],"summary":"PROBE_READY","percent":5});
     remote(&app, "report_progress", ready)?;
-    let complete = json!({"task_id":first,"lease_token":grant["lease_token"],"result":"SECRET_INLINE_PAYLOAD_229\nPROBE_END_SHORT"});
+    let complete = json!({"task_id":first,"lease_token":grant["lease_token"],
+        "result":"SECRET_INLINE_PAYLOAD_229\nPROBE_END_SHORT",
+        "verified_runtime":{"model":MODEL,"effort":"max","subagent_count":1}});
     let result = remote(&app, "complete_task", complete.clone())?;
     assert_eq!(result, remote(&app, "complete_task", complete.clone())?);
     let tasks = app.read(|tx| tx.active_tasks())?;
@@ -378,4 +384,82 @@ async fn samples_are_hidden_during_browse_rebuild_without_hiding_named_business_
         assert_eq!(active["rows"], json!([]));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn no_implicit_legacy_default_or_unverifiable_second_leg() -> Result<()> {
+    let (_directory, app) = fixture().await?;
+    let request = serde_json::from_value(json!({
+        "provider":"dot","sample_kind":"dot_result_long"
+    }))?;
+    let error = app
+        .sample_admission(|tx| control::trigger(&app, tx, &request))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "MODEL_UNAVAILABLE");
+    let receipt = trigger(&app, "dot_result_long")?;
+    let first = text(&receipt, "task_id")?;
+    let token = remote(&app, "claim_task", json!({"task_id":first}))?;
+    remote(
+        &app,
+        "report_progress",
+        json!({"task_id":first,"lease_token":token["lease_token"],"summary":"PROBE_READY",
+            "percent":5,"verified_runtime":{"model":MODEL}}),
+    )?;
+    remote(
+        &app,
+        "complete_task",
+        json!({"task_id":first,"lease_token":token["lease_token"],
+            "result":"first\nPROBE_END_SHORT","verified_runtime":{"model":"unknown"}}),
+    )?;
+    app.read(|tx| {
+        assert!(tx.active_tasks()?.is_empty());
+        assert!(tx.scan("speed:next:")?.is_empty());
+        let record = tx.require(&format!("sample:{}", text(&receipt, "sample_id")?))?;
+        assert_eq!(record["group_final"], true);
+        assert_eq!(record["released"], true);
+        assert_eq!(record["retry_eligible"], false);
+        assert_eq!(record["terminal_reason"], "model_unverified");
+        assert!(record["marginal_tps"].is_null());
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn v2_stops_after_first_leg_when_only_ready_reports_effort() -> Result<()> {
+    let (_directory, app) = fixture().await?;
+    let receipt = trigger(&app, "dot_result_long")?;
+    let first = text(&receipt, "task_id")?;
+    let group = text(&receipt, "sample_group_id")?;
+    let successor = app.read(|tx| tx.require(&format!("speed:next:{group}")))?;
+    let successor_id = text(&successor, "task_id")?;
+    let grant = remote(&app, "claim_task", json!({"task_id":first}))?;
+    remote(
+        &app,
+        "report_progress",
+        json!({"task_id":first,"lease_token":grant["lease_token"],"summary":"PROBE_READY",
+            "percent":5,"verified_runtime":{"model":MODEL,"effort":"max"}}),
+    )?;
+    remote(
+        &app,
+        "complete_task",
+        json!({"task_id":first,"lease_token":grant["lease_token"],"result":"first\nPROBE_END_SHORT",
+            "verified_runtime":{"model":MODEL,"subagent_count":1}}),
+    )?;
+    assert_clean(&app)?;
+    app.read(|tx| {
+        assert!(tx.active_tasks()?.is_empty());
+        assert!(tx.get(&format!("task:{successor_id}"))?.is_none());
+        assert!(tx.get(&format!("speed:next:{group}"))?.is_none());
+        assert!(tx.get(&format!("speed:first:{group}"))?.is_none());
+        let record = tx.require(&format!("sample:{}", text(&receipt, "sample_id")?))?;
+        assert_eq!(record["prompt_version"], 2);
+        assert_eq!(record["model_reported"], true);
+        assert_eq!(record["runtime_verified"], false);
+        assert_eq!(record["group_final"], true);
+        assert_eq!(record["released"], true);
+        assert_eq!(record["retry_eligible"], false);
+        assert_eq!(record["terminal_reason"], "runtime_unverified");
+        assert!(record["marginal_tps"].is_null());
+        Ok(())
+    })
 }

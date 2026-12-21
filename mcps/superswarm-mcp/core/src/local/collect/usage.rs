@@ -23,6 +23,8 @@ const DERIVED: TableDefinition<&str, &[u8]> = TableDefinition::new("usage_derive
 const SUMMARY: &str = "summary";
 const ALL_HISTORY: &str = "history:all";
 const TIME_UNITS: [u64; 4] = [86_400_000, 3_600_000, 60_000, 1_000];
+const ACCT_QUARTER_MS: u64 = 900_000;
+const ACCT_QTR_PREFIX: &str = "acct_qtr:";
 type UsageWriter<'transaction> = Table<'transaction, &'static str, &'static [u8]>;
 type UsageRange<'table> = Range<'table, &'static str, &'static [u8]>;
 
@@ -92,6 +94,51 @@ fn bucket_key(unit: u64, stamp: u64) -> String {
     format!("bucket:{unit}:{}", stamp / unit)
 }
 
+fn acct_quarter_key(slot_digest: &str, stamp: u64) -> String {
+    format!(
+        "{ACCT_QTR_PREFIX}{slot_digest}:{:020}",
+        stamp / ACCT_QUARTER_MS
+    )
+}
+
+fn acct_quarter_entry(record: &Value) -> Option<(String, u128)> {
+    if !terminal(record) || record["provider"] != "dot" {
+        return None;
+    }
+    if !record["purpose"].is_null() && record["purpose"] != "business" {
+        return None;
+    }
+    let stamp = record["completed_at"].as_u64()?;
+    let slot = record["slot_id"].as_str().filter(|slot| !slot.is_empty())?;
+    let millis = totals::claimed_millis(record).filter(|millis| *millis > 0)?;
+    Some((acct_quarter_key(slot, stamp), u128::from(millis)))
+}
+
+fn adjust_account_quarter(table: &mut UsageWriter<'_>, record: &Value, remove: bool) -> Result<()> {
+    let Some((key, millis)) = acct_quarter_entry(record) else {
+        return Ok(());
+    };
+    let current = table
+        .get(key.as_str())?
+        .and_then(|row| row.value().try_into().ok().map(u128::from_be_bytes))
+        .unwrap_or_default();
+    let updated = if remove {
+        current
+            .checked_sub(millis)
+            .ok_or_else(|| anyhow::anyhow!("USAGE_TOTAL_OUT_OF_RANGE"))?
+    } else {
+        current
+            .checked_add(millis)
+            .ok_or_else(|| anyhow::anyhow!("USAGE_TOTAL_OUT_OF_RANGE"))?
+    };
+    if updated == 0 {
+        table.remove(key.as_str())?;
+    } else {
+        table.insert(key.as_str(), updated.to_be_bytes().as_slice())?;
+    }
+    Ok(())
+}
+
 fn duration_key(id: &str, provider: &str, stamp: u64, kind: &str) -> String {
     format!("{}{id}", time_key(&format!("{kind}:{provider}:"), stamp))
 }
@@ -150,6 +197,7 @@ pub(super) fn rebuild(tx: &mut Tx<'_>) -> Result<()> {
     let records = writer.open_table(RECORDS)?;
     let mut summary = Summary::default();
     let mut histories: BTreeMap<String, HistoryTotals> = BTreeMap::new();
+    let mut acct_quarters: BTreeMap<String, u128> = BTreeMap::new();
     let end = prefix_end(PREFIX);
     for entry in records.range(PREFIX..end.as_str())? {
         let (key, raw) = entry?;
@@ -160,6 +208,12 @@ pub(super) fn rebuild(tx: &mut Tx<'_>) -> Result<()> {
         let record: Value = serde_json::from_slice(raw.value())?;
         summary.adjust(&record, false)?;
         index(&mut derived, id, &record, false)?;
+        if let Some((qkey, millis)) = acct_quarter_entry(&record) {
+            let entry = acct_quarters.entry(qkey).or_default();
+            *entry = entry
+                .checked_add(millis)
+                .ok_or_else(|| anyhow::anyhow!("USAGE_TOTAL_OUT_OF_RANGE"))?;
+        }
         if terminal(&record) {
             let buckets = record["completed_at"]
                 .as_u64()
@@ -176,6 +230,11 @@ pub(super) fn rebuild(tx: &mut Tx<'_>) -> Result<()> {
     for (bucket, totals) in histories {
         if !totals.is_empty() {
             store(&mut derived, &bucket, &totals)?;
+        }
+    }
+    for (qkey, millis) in acct_quarters {
+        if millis > 0 {
+            derived.insert(qkey.as_str(), millis.to_be_bytes().as_slice())?;
         }
     }
     store(&mut derived, SUMMARY, &summary)?;
@@ -199,6 +258,7 @@ pub(super) fn update(writer: &WriteTransaction, key: &str, encoded: Option<&[u8]
             summary.adjust(record, remove)?;
             index(&mut derived, id, record, remove)?;
             adjust_history(&mut derived, record, remove)?;
+            adjust_account_quarter(&mut derived, record, remove)?;
         }
     }
     store(&mut derived, SUMMARY, &summary)
@@ -212,6 +272,60 @@ pub(crate) fn pool_totals(tx: &Tx<'_>) -> Result<Value> {
 pub(crate) fn calibration(tx: &Tx<'_>) -> Result<Calibration> {
     let summary: Summary = Snapshot::open(tx)?.load(SUMMARY)?;
     Ok(summary.calibration)
+}
+
+fn sum_account_window(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    slot_digest: &str,
+    since_ms: u64,
+    until_ms: u64,
+) -> Result<u128> {
+    let start_q = since_ms / ACCT_QUARTER_MS;
+    let end_q = (until_ms / ACCT_QUARTER_MS).saturating_add(1);
+    let start = format!("{ACCT_QTR_PREFIX}{slot_digest}:{start_q:020}");
+    let end = format!("{ACCT_QTR_PREFIX}{slot_digest}:{end_q:020}");
+    let mut total = 0_u128;
+    for entry in table.range(start.as_str()..end.as_str())? {
+        let (_, raw) = entry?;
+        if let Ok(bytes) = raw.value().try_into() {
+            total = total.saturating_add(u128::from_be_bytes(bytes));
+        }
+    }
+    Ok(total)
+}
+
+pub(crate) fn account_window_claimed_ms(
+    tx: &Tx<'_>,
+    slot_digest: &str,
+    since_ms: u64,
+    until_ms: u64,
+) -> Result<u128> {
+    if until_ms < since_ms || slot_digest.is_empty() {
+        return Ok(0);
+    }
+    match tx.scope {
+        Scope::Reader(reader) => sum_account_window(
+            &reader.open_table(DERIVED)?,
+            slot_digest,
+            since_ms,
+            until_ms,
+        ),
+        Scope::Writer(writer, _) => sum_account_window(
+            &writer.open_table(DERIVED)?,
+            slot_digest,
+            since_ms,
+            until_ms,
+        ),
+        Scope::Staged(database, _) => {
+            let reader = database.begin_read()?;
+            sum_account_window(
+                &reader.open_table(DERIVED)?,
+                slot_digest,
+                since_ms,
+                until_ms,
+            )
+        }
+    }
 }
 
 fn checked_index_id<'key>(key: &'key str, prefix: &str) -> Result<&'key str> {

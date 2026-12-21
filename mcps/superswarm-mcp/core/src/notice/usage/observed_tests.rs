@@ -2,6 +2,14 @@ use super::*;
 use crate::lifecycle::record_observed;
 
 #[test]
+fn dot_usage_keeps_xhigh_but_not_unrecognized_effort() {
+    let accepted = json!({"effort":"xhigh"});
+    assert_eq!(runtime(|field| &accepted[field]), accepted);
+    let unknown = json!({"effort":"arbitrary"});
+    assert!(runtime(|field| &unknown[field]).is_null());
+}
+
+#[test]
 fn dom_usage_keeps_observed_fields_separate_from_requested_fields() -> Result<()> {
     let (_directory, app) = crate::test_app()?;
     let mut task = json!({

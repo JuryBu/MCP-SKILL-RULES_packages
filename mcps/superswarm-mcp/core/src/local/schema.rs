@@ -97,6 +97,7 @@ fn manage() -> Value {
             "hard_cap": {"$ref":"#/properties/soft_cap"},
             "weight": { "type": "integer", "minimum": 1, "maximum": 100, "default": 1 },
             "priority": { "type": "integer", "default": 0 },
+            "daily_budget_hours": { "type": "number", "minimum": 0, "maximum": 168 },
             "cooldown_until": { "type": "integer", "minimum": 0, "description": "Unix 毫秒。" },
             "cooldown_seconds": { "type": "integer", "minimum": 0, "maximum": 604800 },
             "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 3600, "default": 1800, "description": "审批码" },
@@ -140,7 +141,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "单发或批量。auto 无模型和模式用 Dot，仅传 mode 用 Gemini。Gemini 默认 carbon/task，task 禁 effort，subagent_count 建议 1～10，省略按需，占一席；chat 仅 1，effort 可选 low/medium/high。Gemini 看图用 attachments（建议≤10张），不用 workspace_read_image；动态读图用 dot。默认租期 task 1800 秒，其余 900 秒。软截止仅建议。读写缺省沿用 allowed_globs；只设一侧且无旧规则则禁另一侧。ro 禁写。",
+            "单发或批量。auto 默认 Dot，仅传 mode 用 Gemini。Gemini 默认 carbon/task，task 禁 effort，subagent_count 建议 1～10 占一席；chat 限 1，effort 可选 low/medium/high。Gemini 看图用 attachments（≤10张），不用 workspace_read_image；动态读图用 dot。默认租期 task 1800s，其余 900s；软截止仅建议。读写缺省沿 allowed_globs，仅设一侧则禁另一侧；ro 禁写。",
             spawn,
             false,
             false
@@ -152,7 +153,7 @@ pub(super) fn tools() -> Value {
                 json!({ "task_id": identifier(), "message": string(49152),
                     "attachments": list(attachment(), 0, 64), "idempotency_key": string(160),
                     "delivery_mode": { "type": "string", "enum": ["auto", "steer_only", "reopen_page"], "default": "auto",
-                        "description": "Gemini 已领单：auto 页开或空闲≤300秒随续租/进度回包，否则续聊；steer_only 仅回包；reopen_page 重开原页。返 delivery_route、idle_sec。" },
+                        "description": "Gemini 已领单：auto 页开或空闲≤300s 随回包，否则续聊；steer_only 仅回包；reopen_page 重开。返 delivery_route、idle_sec。" },
                 }),
                 &["task_id", "message"]
             ),
@@ -296,6 +297,11 @@ mod tests {
             manage["properties"]["priority"],
             serde_json::json!({"type": "integer", "default": 0})
         );
+        assert_eq!(
+            manage["properties"]["daily_budget_hours"],
+            serde_json::json!({"type": "number", "minimum": 0, "maximum": 168})
+        );
+        assert!(serde_json::to_vec(&local_tools).unwrap().len() < 10_240);
         assert_eq!(manage["required"], serde_json::json!(["action"]));
         assert_eq!(
             view["enum"],

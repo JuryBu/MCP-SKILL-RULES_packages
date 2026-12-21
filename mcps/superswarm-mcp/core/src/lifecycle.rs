@@ -636,7 +636,10 @@ fn call_at(
                     record_runtime(&mut task, args);
                 }
                 let at = clock();
-                let deadline = lease_deadline(at, &task, args);
+                let mut deadline = lease_deadline(at, &task, args);
+                if args["lease_seconds"].is_null() {
+                    deadline = deadline.max(task["lease_expires_at"].as_u64().unwrap_or_default());
+                }
                 io::explicit_renew(&mut task, at, deadline);
                 task["last_heartbeat_at"] = json!(at);
                 queued::reset_stalled_on_activity(tx, &task, at)?;
@@ -683,6 +686,9 @@ fn call_at(
                         "INVALID_ARGUMENT partial_artifacts"
                     );
                     task["partial_artifacts"] = items.clone();
+                }
+                if !sample {
+                    record_runtime(&mut task, args);
                 }
                 let rate_limited = cause["code"] == 429
                     || cause["code"] == "RATE_LIMITED"
@@ -748,6 +754,12 @@ fn call_at(
                 } else {
                     StopReason::release_record(cause)
                 };
+                if !sample
+                    && task["internal_phase"] == "failed"
+                    && task["error"]["reason_code"] == "RUNTIME_MISMATCH"
+                {
+                    task["runtime_mismatch"] = json!(true);
+                }
                 json!({"task":external(&task)})
             }
             "workspace_write_chunk" | "workspace_commit_artifact" => {
@@ -803,7 +815,7 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
         let mut due = runner::needs_tick(app, tx, &tasks, at)?
             || tx
                 .get("speed:pending")?
-                .is_some_and(|pending| pending["expires_at"].as_u64().unwrap_or_default() <= at)
+                .is_some_and(|pending| crate::sampling::pending_expired(&pending, at))
             || crate::local::reroute::can_redistribute(app, tx, &tasks)?;
         let mut check_files = Vec::new();
         for task in &tasks {

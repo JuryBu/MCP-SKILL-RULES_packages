@@ -1,6 +1,7 @@
 mod metrics;
 mod pairing;
 mod prompt;
+mod runtime;
 
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,7 @@ use serde_json::Value;
 use metrics::Leg;
 pub(crate) use pairing::pair;
 pub(crate) use prompt::prompt;
+pub(crate) use runtime::observe_runtime;
 
 const READY: &str = "PROBE_READY";
 const END_SHORT: &str = "PROBE_END_SHORT";
@@ -90,6 +92,7 @@ enum Quality {
     InvalidPair,
     NonPositiveDeltaTokens,
     NonPositiveDeltaMs,
+    DeltaMsTooSmall,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -246,8 +249,20 @@ impl Measurement {
         } else if self.spec.sample_kind != Kind::DotProgressDiff {
             self.reject(Quality::OutOfOrder);
         } else if let Some(expected) = self.next_progress_role() {
-            let actual = metrics::tail(summary).map_or(expected, |(_, role)| role);
-            if actual != expected && self.leg_mut(actual)?.is_none() {
+            let actual = if let Some((_, role)) = metrics::tail(summary) {
+                role
+            } else {
+                self.reject(Quality::MissingTailMarker);
+                expected
+            };
+            let expected_percent = if self.short.is_none() && self.long.is_none() {
+                35
+            } else {
+                85
+            };
+            if self.leg_mut(actual)?.is_none()
+                && (actual != expected || percent != Some(expected_percent))
+            {
                 self.reject(Quality::OutOfOrder);
             }
             self.record_leg(actual, summary, elapsed_ms)?;
@@ -273,7 +288,7 @@ impl Measurement {
                 if self.short.is_none() || self.long.is_none() {
                     self.reject(Quality::MissingSample);
                 }
-                if payload.trim().is_empty() || payload.len() > 64 {
+                if payload != DONE {
                     self.reject(Quality::UnexpectedResult);
                 }
             }

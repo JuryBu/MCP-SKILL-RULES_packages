@@ -19,6 +19,16 @@ fn digest(salt: &str, provider: &str, slot: &str) -> String {
     sha(format!("superswarm-usage-v1:{salt}:{provider}:{slot}"))
 }
 
+pub(crate) fn slot_digest(tx: &Tx<'_>, provider: &str, slot: &str) -> Result<Option<String>> {
+    let Some(salt) = tx.get(SALT_KEY)? else {
+        return Ok(None);
+    };
+    Ok(salt
+        .as_str()
+        .filter(|salt| !salt.is_empty())
+        .map(|salt| digest(salt, provider, slot)))
+}
+
 pub(crate) fn account_aliases(
     tx: &Tx<'_>,
     accounts: &[Value],
@@ -78,7 +88,15 @@ fn runtime<'value>(get_field: impl Fn(&str) -> &'value Value) -> Value {
         ("mode", &["chat", "task"][..]),
         (
             "effort",
-            &["low", "medium", "high", "max", "persistent", "ultra"][..],
+            &[
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "persistent",
+                "ultra",
+            ][..],
         ),
     ] {
         if let Some(value) = get_field(key)

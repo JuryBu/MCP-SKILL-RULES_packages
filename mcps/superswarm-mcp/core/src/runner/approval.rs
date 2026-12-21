@@ -14,6 +14,15 @@ const MAX_EXTENSIONS: u64 = 3;
 pub(super) const PAGE_RESERVATION_MS: u64 = 90_000;
 const NUDGE_COOLDOWN_MS: u64 = 180_000;
 pub(super) const NUDGE_LIMIT: u64 = 2;
+const NUDGE_MIN_REMAINING_MS: u64 = 900_000;
+const NUDGE_EXTEND_TO_MS: u64 = 1_200_000;
+const MAX_NUDGE_LEASE_EXTENDS: u64 = 2;
+const GENERATING_MIN_REMAINING_MS: u64 = 900_000;
+const GENERATING_EXTEND_MS: u64 = 900_000;
+const MAX_GENERATING_EXTENDS: u64 = 4;
+const IO_MIN_WINDOW_MS: u64 = 30_000;
+const IO_MAX_WINDOW_MS: u64 = 300_000;
+const IO_MAX_CREDIT_MS: u64 = 1_800_000;
 const NUDGE: &str = "原任务尚未收到交卷回执。请沿用当前任务和租约，先检查补充消息；若已完成，请将现有答复或 Canvas 成果按原要求交回并调用 complete_task，不要重做或重复提交。若仍在工作，请汇报进度；若确实受阻，请报告原因并按原规则退回。";
 
 pub(super) fn holds_page(task: &Value, runner: &super::Runner, at: u64) -> bool {
@@ -43,6 +52,12 @@ enum Outcome {
     PolicyRefusal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ClearReason {
+    Generating,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Report {
@@ -52,6 +67,8 @@ pub(super) struct Report {
     slot_id: String,
     outcome: Outcome,
     approval_kind: Value,
+    #[serde(default)]
+    pub(super) clear_reason: Option<ClearReason>,
 }
 
 impl Report {
@@ -69,7 +86,10 @@ impl Report {
                 Some("sandbox_run_command" | "superswarm_mcp_tool" | "cloud_tool_action")
             ),
         };
-        ensure!(valid, "INVALID_REQUEST");
+        ensure!(
+            valid && (self.outcome == Outcome::Clear || self.clear_reason.is_none()),
+            "INVALID_REQUEST"
+        );
         Ok(())
     }
 }
@@ -122,6 +142,38 @@ fn pending_probe(task: &Value, request: &Report, reference: Option<&str>, at: u6
         })
 }
 
+fn sync_io_window(task: &mut Value, at: u64, deadline: u64) {
+    let Some(generation) = task["lease_generation"]
+        .as_u64()
+        .filter(|generation| *generation != 0)
+    else {
+        return;
+    };
+    let Some(io) = task.get_mut("ws_io").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let valid_last_at = io
+        .get("last_at")
+        .is_some_and(|value| value.is_null() || value.is_u64());
+    let Some(window_ms) = io.get("window_ms").and_then(Value::as_u64) else {
+        return;
+    };
+    let Some(left_ms) = io.get("left_ms").and_then(Value::as_u64) else {
+        return;
+    };
+    if io.get("gen").and_then(Value::as_u64) != Some(generation)
+        || !valid_last_at
+        || !(IO_MIN_WINDOW_MS..=IO_MAX_WINDOW_MS).contains(&window_ms)
+        || left_ms > IO_MAX_CREDIT_MS
+    {
+        return;
+    }
+    let next_window = window_ms
+        .max(deadline.saturating_sub(at).min(IO_MAX_WINDOW_MS))
+        .clamp(IO_MIN_WINDOW_MS, IO_MAX_WINDOW_MS);
+    io.insert("window_ms".to_owned(), json!(next_window));
+}
+
 fn record_auto(task: &mut Value, generation: u64, at: u64, expires: u64) {
     let count = task["approval_auto_count"].as_u64().unwrap_or_default();
     task["approval_auto_count"] = json!(count.saturating_add(1));
@@ -146,6 +198,23 @@ pub(super) fn nudge_outcome(task: &Value) -> bool {
         task["runner_approval"]["outcome"].as_str(),
         Some("finished_without_complete" | "platform_transient_error")
     )
+}
+
+fn lease_extend_count(task: &Value, field: &str) -> u64 {
+    if task["lease_extend_generation"] == task["lease_generation"] {
+        task[field].as_u64().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn record_lease_extend(task: &mut Value, field: &str, count: u64) {
+    if task["lease_extend_generation"] != task["lease_generation"] {
+        task["lease_extend_generation"] = task["lease_generation"].clone();
+        task["nudge_lease_extends"] = Value::Null;
+        task["generating_lease_extends"] = Value::Null;
+    }
+    task[field] = json!(count);
 }
 
 pub(super) fn nudge(tx: &Tx<'_>, task: &mut Value, at: u64, retry: bool) -> Result<&'static str> {
@@ -176,6 +245,20 @@ pub(super) fn nudge(tx: &Tx<'_>, task: &mut Value, at: u64, retry: bool) -> Resu
     task["auto_nudge_count"] = json!(count + 1);
     task["last_auto_nudge_at"] = json!(at);
     task["last_auto_nudge_seq"] = json!(sequence);
+    let extends = lease_extend_count(task, "nudge_lease_extends");
+    if task["provider"] == "gemini_web"
+        && !crate::sampling::is_sample(task)
+        && let Some(expires) = task["lease_expires_at"].as_u64()
+        && expires
+            .checked_sub(at)
+            .is_some_and(|remaining| remaining > 0 && remaining < NUDGE_MIN_REMAINING_MS)
+        && extends < MAX_NUDGE_LEASE_EXTENDS
+    {
+        let new_deadline = at.saturating_add(NUDGE_EXTEND_TO_MS).max(expires);
+        task["lease_expires_at"] = json!(new_deadline);
+        record_lease_extend(task, "nudge_lease_extends", extends + 1);
+        sync_io_window(task, at, new_deadline);
+    }
     tx.recovery.issue(task, sequence, &operation, at)?;
     Ok("queued")
 }
@@ -352,6 +435,27 @@ pub(super) fn report(
         task["runner_approval"]["nudge_status"] = json!(status);
         if status == "queued" {
             task["last_auto_nudge_session_gen"] = json!(runner.session_gen);
+        }
+    } else if request.outcome == Outcome::Clear
+        && follow_up.is_none()
+        && task["provider"] == "gemini_web"
+        && !crate::sampling::is_sample(&task)
+        && request.clear_reason == Some(ClearReason::Generating)
+    {
+        task["runner_approval"]["clear_reason"] = json!(ClearReason::Generating);
+        let extends = lease_extend_count(&task, "generating_lease_extends");
+        if expires
+            .checked_sub(at)
+            .is_some_and(|remaining| remaining > 0 && remaining < GENERATING_MIN_REMAINING_MS)
+            && extends < MAX_GENERATING_EXTENDS
+        {
+            let new_deadline = expires
+                .saturating_add(GENERATING_EXTEND_MS)
+                .max(at.saturating_add(GENERATING_EXTEND_MS));
+            task["lease_expires_at"] = json!(new_deadline);
+            record_lease_extend(&mut task, "generating_lease_extends", extends + 1);
+            task["runner_approval"]["lease_extended"] = json!(true);
+            sync_io_window(&mut task, at, new_deadline);
         }
     }
     lease::save(tx, &mut task)?;

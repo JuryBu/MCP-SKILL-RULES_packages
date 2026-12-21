@@ -21,7 +21,7 @@ use wire::{Mode, PromptProfile, Report};
 
 const PENDING: &str = "speed:pending";
 pub(crate) const SAMPLE_RAM_MB: u64 = 4608;
-const SAMPLE_RESERVE_MS: u64 = 185_000;
+const SAMPLE_RESERVE_MS: u64 = 210_000;
 const RATE_LIMIT_SECONDS: u64 = 300;
 
 #[derive(Deserialize, Serialize)]
@@ -36,6 +36,8 @@ pub(super) struct Probe {
     target_tokens: u64,
     max_duration_sec: u64,
     expires_at: u64,
+    #[serde(default)]
+    diagnostics_v2: bool,
 }
 
 pub(super) struct Reservation {
@@ -107,17 +109,42 @@ pub(crate) fn owner_may_hold_sample_page(tx: &Tx<'_>, pending: &Value, at: u64) 
 }
 
 pub(super) fn confirm_idle(tx: &mut Tx<'_>, runner: &Runner, at: u64) -> Result<()> {
-    let Some(pending) = tx.get(PENDING)? else {
+    let Some(mut pending) = tx.get(PENDING)? else {
         return Ok(());
     };
-    if pending["timed_out"] == true
-        && runner.online(at)
-        && pending["runner_id"] == runner.runner_id.as_str()
-        && pending["session_gen"].as_u64().is_some_and(|generation| {
-            !runner.same_boot(generation) || runner.counters.browser_active_pages == 0
-        })
+    if pending["runner_id"] != runner.runner_id.as_str()
+        || !runner.online(at)
+        || pending["awaiting_close"] == true
     {
-        tx.del(PENDING)?;
+        return Ok(());
+    }
+    let Some(generation) = pending["session_gen"].as_u64() else {
+        return Ok(());
+    };
+    if pending["timed_out"] == true {
+        let idle = runner.counters.browser_active_pages == 0
+            && runner
+                .slots
+                .iter()
+                .any(|slot| pending["slot_id"] == slot.slot_id.as_str() && slot.state == "ready");
+        if !runner.same_boot(generation)
+            || (idle && pending["idle_session_gen"] == runner.session_gen)
+        {
+            tx.del(PENDING)?;
+        } else if idle {
+            pending["idle_session_gen"] = json!(runner.session_gen);
+            tx.put(PENDING, &pending)?;
+        } else if pending["idle_session_gen"].is_u64() {
+            pending["idle_session_gen"] = Value::Null;
+            tx.put(PENDING, &pending)?;
+        }
+    } else if runner.same_boot(generation)
+        && pending["load_changed"] != true
+        && let Some(initial) = pending["concurrent_tasks"].as_u64()
+        && sampling::business_count(tx, crate::text(&pending, "slot_id")?)? != initial
+    {
+        pending["load_changed"] = json!(true);
+        tx.put(PENDING, &pending)?;
     }
     Ok(())
 }
@@ -145,11 +172,21 @@ fn quiet_task(task: &Value, runner: &Runner, at: u64) -> Result<bool> {
     let waiting = observed["lease_generation"] == task["lease_generation"]
         && observed["outcome"] == "waiting_approval"
         && lifecycle::last_activity_at(task) <= observed["at"].as_u64();
-    let delivered = task["delivered_steer_seq"].as_u64().unwrap_or_default();
+    let acknowledged = task["acknowledged_steer_seq"].as_u64().unwrap_or_default();
+    let delivered = if !task["recovery_steers_through"].is_u64()
+        && task["lease_generation"].is_u64()
+        && task["steer_lease_generation"] == task["lease_generation"]
+    {
+        task["delivered_steer_seq"].as_u64().unwrap_or(acknowledged)
+    } else {
+        acknowledged
+    };
     let has_pending = task["steers"].as_array().is_some_and(|steers| {
         steers.iter().any(|steer| {
             steer["delivery_route"] == "pending_steers"
-                && steer["message_seq"]
+                && steer
+                    .get("heartbeat_seq")
+                    .unwrap_or(&steer["message_seq"])
                     .as_u64()
                     .is_some_and(|sequence| sequence > delivered)
         })
@@ -282,6 +319,11 @@ pub(super) fn dispatch(
     if probe.requested_effort.is_some() && !runner.gemini_chat_effort {
         return Ok(None);
     }
+    if let Some(budget) = pending["report_budget_ms"].as_u64() {
+        let deadline = at.saturating_add(budget.min(SAMPLE_RESERVE_MS));
+        probe.expires_at = deadline;
+        pending["expires_at"] = json!(deadline);
+    }
     if probe.expires_at.saturating_sub(at)
         < probe
             .max_duration_sec
@@ -364,6 +406,7 @@ pub(super) fn dispatch(
     pending["dispatched_at"] = json!(at);
     tx.put(PENDING, &pending)?;
     probe.requested_model = wire_model.to_owned();
+    probe.diagnostics_v2 = true;
     Ok(Some(probe))
 }
 
@@ -412,6 +455,17 @@ fn apply(tx: &mut Tx<'_>, credentials: &Credentials, request: &Report, at: u64) 
     }
     ensure!(paired.permits(&request.slot_id), "RUNNER_FORBIDDEN");
     sampling::expire(tx, at)?;
+    if let Some(held) = tx.get(PENDING)?
+        && held["awaiting_close"] == true
+        && held["runner_id"] == credentials.runner_id.as_str()
+        && held["probe_id"] == request.probe_id
+    {
+        let probe: Probe = serde_json::from_value(held)?;
+        if request.confirms_close(&probe) {
+            tx.del(PENDING)?;
+        }
+        return Ok(false);
+    }
     let late_key = format!("speed:late:{}", request.probe_id);
     let (pending, probe, late) = if request.rate_limited()
         && let Some(saved) = tx.get(&late_key)?
@@ -434,7 +488,9 @@ fn apply(tx: &mut Tx<'_>, credentials: &Credentials, request: &Report, at: u64) 
         (pending, probe, false)
     };
     if pending["runner_id"] != credentials.runner_id.as_str()
-        || pending["session_gen"] != request.session_gen
+        || !pending["session_gen"]
+            .as_u64()
+            .is_some_and(|generation| runner.same_boot(generation))
         || !pending["dispatched_at"].as_u64().is_some_and(|sent| {
             pending["created_at"]
                 .as_u64()
@@ -463,5 +519,13 @@ fn apply(tx: &mut Tx<'_>, credentials: &Credentials, request: &Report, at: u64) 
     }
     let metrics = request.metrics(probe.target_tokens, probe.requested_effort.as_deref());
     sampling::finish_gemini(tx, &pending, &metrics, at)?;
+    if request.requires_close_confirmation() {
+        let mut held = pending;
+        held["timed_out"] = json!(true);
+        held["awaiting_close"] = json!(true);
+        held["close_pending_at"] = json!(at);
+        held["expires_at"] = json!(at.saturating_add(sampling::CLOSE_WAIT_MS));
+        tx.put(PENDING, &held)?;
+    }
     Ok(true)
 }

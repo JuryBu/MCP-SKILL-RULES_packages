@@ -139,6 +139,12 @@ function renderLive(data) {
   find("time").textContent = new Date(data.at).toLocaleTimeString("zh-CN", {hour12:false}) + " 更新";
 }
 
+function runtimeLabel(mode, effort, fallback = "档位未核实") {
+  if (mode === "task") return "任务";
+  if (mode !== "chat") return effort;
+  return "对话 · " + (sampleLabel(effortLevels, effort) ?? fallback);
+}
+
 function record(row, expanded) {
   const item = element("details", null, "record");
   item.dataset.record = row.id;
@@ -199,10 +205,12 @@ const estimateReasons = {
   out_of_range: "数据超出可估范围"
 };
 const sampleKinds = {
-  dot_progress_diff: "进度回报长短段差分",
-  dot_result_long: "交卷长短文差分",
-  gemini_cdp_stream: "正文 10%–90% 可见速度"
+  dot_progress_diff: "应用端进度长短段差分",
+  dot_result_long: "应用端交卷长短文差分",
+  gemini_cdp_stream: "页面正文 10%–90% 可见速度"
 };
+const sampleModes = {persistent: "持久会话", chat: "对话", task: "任务"};
+const effortLevels = {low: "低", medium: "中", high: "高"};
 const sampleQuality = {
   ok: "通过", bursty: "分批跳出", render_lagged: "渲染滞后", short_output: "输出过短",
   truncated: "输出截断", low_entropy: "重复过多", dom_throttled: "页面节奏受限",
@@ -213,16 +221,32 @@ const sampleQuality = {
   non_text_result: "返回的不是纯文本", unexpected_result: "返回方式不符", contaminated: "出现额外操作",
   invalid_pair: "短长样本没有配对", non_positive_delta_tokens: "长段词元未超过短段",
   non_positive_delta_ms: "长段耗时未超过短段", nonpositive_delta_ms: "长段耗时未超过短段",
+  delta_ms_too_small: "两段耗时差太小",
+  capture_unverified: "正文或停笔证据不足", dispatch_expired: "等待派发超时",
   runtime_mismatch: "运行设置不匹配", model_mismatch: "实核型号不匹配",
   unexpected_heartbeat: "区间内多了一次心跳", workspace_attempt: "调用了文件工具",
   slot_changed: "样本未能沿原席位完成", rate_limited: "达到平台限额",
   expired: "已过期", cancelled: "已取消"
 };
+const sampleTerminalReasons = {
+  policy_refusal: "策略拒绝", auth_required: "需要重新认证", rate_limited: "达到平台限额",
+  platform_transient_error: "平台暂时出错", timeout: "取样超时", probe_expired: "取样超时",
+  report_timeout: "未按时收到取样报告", load_changed: "取样期间负载变化", load_unknown: "取样负载未核实",
+  sample_quality: "样本质量未通过", runtime_unverified: "运行设置未核实",
+  runner_restarted: "执行器重启", dom_error: "页面取样出错", network_error: "网络出错",
+  ram_below_threshold: "可用内存不足", queue_not_empty: "已有任务排队",
+  slot_busy: "席位正在使用", slot_not_ready: "席位尚未就绪", page_close_unconfirmed: "页面关闭未确认",
+  send_unconfirmed: "发送结果未确认", unclassified_short: "回复过短，原因未确认"
+};
+const sampleLabel = (labels, key) => typeof key === "string" && Object.hasOwn(labels, key) ? labels[key] : null;
 const compactTokens = new Intl.NumberFormat("zh-CN", {notation:"compact", maximumSignificantDigits:3});
 const percentFormat = new Intl.NumberFormat("zh-CN", {style:"percent", maximumFractionDigits:1});
 const formatTokens = value => compactTokens.format(value);
 const percent = fraction => fraction == null ? "未知" : percentFormat.format(fraction);
-const sampleSpeed = rate => "约 " + number(Number(rate.toFixed(1)), " 词元/秒");
+const validSpeed = rate => Number.isFinite(rate) && rate > 0;
+const sampleSpeed = rate => validSpeed(rate)
+  ? "约 " + number(Number(rate.toFixed(1)), " 词元/秒") : "暂无可用速度";
+const sampleDate = stamp => date(Number.isFinite(stamp) && stamp > 0 ? stamp : null);
 
 function usageMetric(label, value) {
   const block = element("div", null, "usage-metric");
@@ -230,33 +254,99 @@ function usageMetric(label, value) {
   return block;
 }
 
-function runtimeLabel(mode, effort, fallback = "档位未核实") {
-  if (mode === "task") return "任务";
-  if (mode !== "chat") return effort;
-  const levels = {low:"低", medium:"中", high:"高"};
-  return "对话 · " + (levels[effort] || fallback);
+function sampleLoad(count, changed = false) {
+  if (changed) return "负载有变";
+  if (count == null) return "负载未知";
+  return count === 0 ? "空载" : "带载（同槽 " + number(count, " 单并发）");
 }
 
-function chatSpeeds(block, groups, expanded) {
+function sampleEffort(effort, mode) {
+  if (typeof effort !== "string" || !effort.trim() || effort === "unknown" || effort === "unverified") return null;
+  const level = mode === "chat" ? sampleLabel(effortLevels, effort) : null;
+  return level == null ? effort : level + "档";
+}
+
+function attemptResult(attempt) {
+  const {invalid_streak: streak, latest_quality: quality, terminal_reason: reason} = attempt;
+  const passed = (streak === 0 || (streak == null && quality === "ok")) && (reason == null || reason === "ok");
+  if (passed) return "最近一次通过";
+  const qualityLabel = quality === "ok" ? null : sampleLabel(sampleQuality, quality);
+  const terminal = reason === "ok" ? null : sampleLabel(sampleTerminalReasons, reason) ?? sampleLabel(sampleQuality, reason);
+  const cause = reason === "failed" || reason === "sample_quality" ? qualityLabel ?? terminal : terminal ?? qualityLabel;
+  return "最近一次未通过：" + (cause ?? "原因未知");
+}
+
+function sampleAttempt(provider, attempt) {
+  const entry = element("section", null, "usage-metric");
+  entry.append(element("strong", attempt.model || "型号未核实"),
+    " · " + (sampleLabel(sampleModes, attempt.mode) ?? "模式未知") + " · ",
+    element("small", sampleLabel(sampleKinds, attempt.sample_kind) ?? "取样方法未知", "usage-meta"));
+  const latest = element("p", null, "usage-meta");
+  latest.append(element("strong", attemptResult(attempt), attempt.invalid_streak > 0 ? "warn" : ""),
+    " · " + sampleDate(attempt.latest_at));
+  if (attempt.invalid_streak > 0) latest.append(" · 连续 " + number(attempt.invalid_streak, " 次不合格"));
+  if (attempt.n != null && attempt.total != null) {
+    latest.append(" · 有效 " + number(attempt.n) + " / " + number(attempt.total));
+  }
+  const valid = element("p", "最近有效：", "usage-meta");
+  if (validSpeed(attempt.last_valid_tps) || (Number.isFinite(attempt.last_valid_at) && attempt.last_valid_at > 0)) {
+    const effort = sampleEffort(attempt.last_valid_effort, attempt.mode);
+    const runtime = provider === "gemini_web" && attempt.mode === "task" ? "任务模式不分档" :
+      effort == null ? "档位未核实" : "实核档位 " + effort;
+    valid.append(element("strong", sampleSpeed(attempt.last_valid_tps)), " · " + sampleDate(attempt.last_valid_at),
+      " · " + sampleLoad(attempt.last_valid_concurrent_tasks), " · " + runtime);
+  } else {
+    valid.append("暂无有效样本");
+  }
+  entry.append(latest, valid);
+  return entry;
+}
+
+function chatSpeeds(block, groups, expanded, legacy) {
   if (!groups.length) {
-    block.append(element("p", "对话模式待取样", "usage-meta"));
+    block.append(element("p", "对话历史中位：暂无可用样本", "usage-meta"));
     return;
   }
-  const ordered = [...groups].sort((left, right) => right.latest_at - left.latest_at);
+  const ordered = [...groups].sort((left, right) => legacy ? right.latest_at - left.latest_at :
+    Number(validSpeed(right.median_tps)) - Number(validSpeed(left.median_tps)) ||
+    (right.last_observed_at ?? right.latest_at) - (left.last_observed_at ?? left.latest_at));
   const more = element("details", null, "usage-company");
   more.open = expanded;
-  more.append(element("summary", "其余 " + (ordered.length - 1) + " 组对话测速"));
+  const visibleModels = new Set();
+  let folded = 0;
   for (const [index, group] of ordered.entries()) {
     const line = element("p");
-    const load = group.load_changed ? "负载有变" : group.concurrent_tasks == null ? "负载未知" :
-      group.concurrent_tasks === 0 ? "空载" : "带载（同槽 " + group.concurrent_tasks + " 单并发）";
-    const speed = group.median_tps == null ? "暂无可用速度" : sampleSpeed(group.median_tps);
-    line.append(element("b", speed), " · " + group.model + " · " + runtimeLabel("chat", group.effort));
-    const note = load + " · 通过 " + group.n + " / " + group.total + " · " + date(group.latest_at);
-    (index ? more : block).append(line, element("p", note, "usage-meta"));
+    const effort = sampleEffort(group.effort, "chat");
+    line.append("对话历史中位：", element("b", sampleSpeed(group.median_tps)), " · " + group.model,
+      " · " + (effort == null ? "档位未核实" : "记录档位 " + effort));
+    const note = sampleLoad(group.concurrent_tasks, group.load_changed) + " · 通过 " + group.n + " / " + group.total +
+      " · 本组末次记录 " + sampleDate(group.latest_at);
+    const hidden = legacy ? index > 0 : visibleModels.has(group.model);
+    visibleModels.add(group.model);
+    if (hidden) folded += 1;
+    (hidden ? more : block).append(line, element("p", note, "usage-meta"));
   }
-  if (ordered.length > 1) block.append(more);
-  block.append(element("p", "对话测速按思考等级分组，不用于估算任务模式。", "usage-meta"));
+  if (folded) {
+    more.prepend(element("summary", "其余 " + folded + " 组对话历史中位"));
+    block.append(more);
+  }
+}
+
+function historicalSpeed(block, model, group, rate, legacy) {
+  const line = element("p");
+  line.append("历史中位：", element("b", sampleSpeed(rate)), " · " + model);
+  if (group) line.append(" · " + sampleLoad(group.concurrent_tasks));
+  if (group?.calibration_eligible === true) line.append(" · 可用于标定");
+  if (group?.calibration_eligible === false && validSpeed(rate)) line.append(" · 仅供参考");
+  block.append(line);
+  if (!group) return;
+  const kind = sampleLabel(sampleKinds, group.sample_kind) ?? "取样方法未知";
+  const quality = sampleLabel(sampleQuality, group.latest_quality) ?? "未知";
+  const last = legacy ? " · 本组末次记录 " + sampleDate(group.latest_at) + "（" + quality + "）" : "";
+  block.append(element("p", kind + " · 通过 " + group.n + " / " + group.total + last, "usage-meta"));
+  if (group.quality_flag === "interval_crosses_zero") {
+    block.append(element("p", "这组差分跨过零点，不能换算成速度。", "usage-meta"));
+  }
 }
 
 function measuredBlock(provider, data, expanded) {
@@ -268,37 +358,26 @@ function measuredBlock(provider, data, expanded) {
   const loaded = data.loaded_sample;
   const model = data.default_model == null ? "默认型号未识别" : data.default_model;
   block.append(element("strong", services[provider]), measured);
-  if (provider === "gemini_web" && Array.isArray(data.chat_samples)) {
-    chatSpeeds(block, data.chat_samples, expanded);
-    return block;
+  const attempts = data.latest_attempts;
+  if (Array.isArray(attempts)) {
+    if (attempts.length) {
+      for (const attempt of attempts) block.append(sampleAttempt(provider, attempt));
+    } else {
+      block.append(element("p", "尚无已判定的取样尝试。", "usage-meta"));
+    }
   }
-  if (data.v_cloud != null || !loaded) {
-    const speed = element("p");
-    const rate = data.v_cloud == null
-      ? (sample ? "暂无可用速度" : "待取样")
-      : sampleSpeed(data.v_cloud);
-    speed.append(element("b", rate), " · " + model + (loaded ? " · 空载基线" : ""));
-    block.append(speed);
+  const hasChatHistory = provider === "gemini_web" && Array.isArray(data.chat_samples);
+  const legacy = !Array.isArray(attempts);
+  if (data.v_cloud != null || sample || (!loaded && !hasChatHistory)) {
+    historicalSpeed(block, model, sample, sample?.median_tps ?? data.v_cloud, legacy);
   }
   if (loaded) {
-    const speed = element("p");
-    speed.append(element("b", sampleSpeed(loaded.median_tps)),
-      " · " + model + " · 带载（同槽 " + loaded.concurrent_tasks + " 单并发）");
-    block.append(speed);
-  }
-  if (sample) {
-    const quality = sampleQuality[sample.latest_quality] ?? "未知";
-    const prefix = loaded ? "空载取样 · " : "";
-    block.append(element("p", prefix + sampleKinds[sample.sample_kind] + " · " + date(sample.latest_at), "usage-meta"),
-      element("p", "通过 " + sample.n + " / " + sample.total + "，未采纳 " + sample.rejected +
-        "；最近样本：" + quality, "usage-meta"));
-    if (sample.quality_flag === "interval_crosses_zero") {
-      block.append(element("p", "这组差分跨过零点，不能换算成速度。", "usage-meta"));
-    }
+    historicalSpeed(block, model, loaded, loaded.median_tps, legacy);
   }
   if (data.load_changed) {
     block.append(element("p", "长短差分负载变化，仅作观测", "usage-meta"));
   }
+  if (hasChatHistory) chatSpeeds(block, data.chat_samples, expanded, legacy);
   return block;
 }
 
@@ -346,6 +425,7 @@ function renderUsage(calibration) {
   for (const provider of providers) {
     measured.append(measuredBlock(provider, calibration.providers[provider], chatExpanded));
   }
+  estimate.append(element("p", "标定只用空载样本：取样方法须一致，分档模式须实核且档位一致。对话测速不用于任务模式。", "usage-meta"));
   gateway.append(
     usageMetric("网关接收", number(calibration.gateway.bytes_in, " 字节")),
     usageMetric("网关发出", number(calibration.gateway.bytes_out, " 字节")),

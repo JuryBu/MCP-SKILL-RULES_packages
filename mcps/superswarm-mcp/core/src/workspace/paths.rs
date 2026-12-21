@@ -650,3 +650,143 @@ pub(super) fn remove_file(path: &Path) -> Result<()> {
         Err(_) => bail!("{IO_ERROR}"),
     }
 }
+
+#[cfg(windows)]
+pub(super) fn clear_readonly_for_replace(
+    parent: &Dir,
+    name: &str,
+    expected_proof: &Value,
+) -> Result<Option<u32>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_WRITE_ATTRIBUTES,
+        FileBasicInfo, SetFileInformationByHandle,
+    };
+    ensure!(component_ok(name), "{OUTSIDE}");
+    let target = parent.path().join(name);
+    if regular_meta(&target)?.is_none() {
+        return Ok(None);
+    }
+    let file = match OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&target)
+    {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => bail!("{IO_ERROR}"),
+    };
+    let meta = file.metadata().context(IO_ERROR)?;
+    ensure!(meta.is_file() && !redirected(&meta), "{OUTSIDE}");
+    filename_matches(&target, name)?;
+    ensure!(file_identity(&file)?.1 == 1, "{OUTSIDE}");
+    ensure!(
+        &publication_proof(&file)? == expected_proof,
+        "WORKSPACE_BASE_MISMATCH 文件基线已变化"
+    );
+    let attrs = meta.file_attributes();
+    if attrs & FILE_ATTRIBUTE_READONLY == 0 {
+        return Ok(None);
+    }
+    let cleared = attrs & !FILE_ATTRIBUTE_READONLY;
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleared
+        },
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FileBasicInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    ensure!(ok != 0, "{IO_ERROR}");
+    Ok(Some(attrs))
+}
+
+#[cfg(not(windows))]
+pub(super) fn clear_readonly_for_replace(
+    _parent: &Dir,
+    _name: &str,
+    _expected_proof: &Value,
+) -> Result<Option<u32>> {
+    Ok(None)
+}
+
+#[cfg(windows)]
+pub(super) fn restore_readonly_after_failed_replace(
+    parent: &Dir,
+    name: &str,
+    expected_proof: &Value,
+    original_attrs: u32,
+) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        SetFileInformationByHandle,
+    };
+    if original_attrs & FILE_ATTRIBUTE_READONLY == 0 || !component_ok(name) {
+        return;
+    }
+    let target = parent.path().join(name);
+    let Ok(Some(_)) = regular_meta(&target) else {
+        return;
+    };
+    let Ok(file) = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&target)
+    else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if !meta.is_file()
+        || redirected(&meta)
+        || filename_matches(&target, name).is_err()
+        || !matches!(file_identity(&file), Ok((_, 1)))
+        || publication_proof(&file).ok().as_ref() != Some(expected_proof)
+    {
+        return;
+    }
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: original_attrs,
+    };
+    unsafe {
+        let _ = SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FileBasicInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn restore_readonly_after_failed_replace(
+    _parent: &Dir,
+    _name: &str,
+    _expected_proof: &Value,
+    _original_attrs: u32,
+) {
+}

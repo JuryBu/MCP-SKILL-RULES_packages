@@ -570,3 +570,432 @@ fn activity_sequence_changes_missed_probes_and_pending_input_break_refusal_strea
     }
     Ok(())
 }
+
+#[test]
+fn clear_reason_wire_validation_accepts_legacy_omission_and_rejects_misuse() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let mut claim = ApprovalClaim::single(&app, 1800)?;
+    let issued = claim.claimed_at + 90_000;
+    claim.expect_probe(issued, claim.claimed_at)?;
+
+    let legacy_omitted: crate::runner::approval::Report =
+        serde_json::from_value(claim.request("clear", Value::Null))?;
+    assert_eq!(legacy_omitted.clear_reason, None);
+
+    let mut explicit_null = claim.request("clear", Value::Null);
+    explicit_null["clear_reason"] = Value::Null;
+    let parsed_null: crate::runner::approval::Report = serde_json::from_value(explicit_null)?;
+    assert_eq!(parsed_null.clear_reason, None);
+
+    let mut generating = claim.request("clear", Value::Null);
+    generating["clear_reason"] = json!("generating");
+    let parsed_generating: crate::runner::approval::Report = serde_json::from_value(generating)?;
+    assert_eq!(
+        parsed_generating.clear_reason,
+        Some(crate::runner::approval::ClearReason::Generating)
+    );
+
+    let mut invalid_variant = claim.request("clear", Value::Null);
+    invalid_variant["clear_reason"] = json!("loading");
+    assert!(serde_json::from_value::<crate::runner::approval::Report>(invalid_variant).is_err());
+
+    let before = task(&app)?;
+    for (outcome, kind) in [
+        (TRANSIENT, Value::Null),
+        ("finished_without_complete", Value::Null),
+        (REFUSAL, Value::Null),
+        ("auto_approved", json!("sandbox_run_command")),
+        ("waiting_approval", json!("other_confirmation")),
+    ] {
+        let mut wrong = claim.request(outcome, kind);
+        wrong["clear_reason"] = json!("generating");
+        let error = claim
+            .runner
+            .report(wrong, issued + 1)
+            .expect_err("non-clear outcome with clear_reason must be rejected");
+        assert_eq!(error.to_string(), "INVALID_REQUEST");
+        assert_eq!(task(&app)?, before);
+    }
+
+    let applied = claim.apply("clear", Value::Null, issued + 2)?;
+    assert!(applied["runner_approval"].get("clear_reason").is_none());
+    assert!(applied["runner_approval"].get("lease_extended").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn clear_reason_http_route_rejects_unknown_and_non_clear_with_bad_request() -> Result<()> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let (_dir, app) = crate::test_app()?;
+    let mut claim = ApprovalClaim::single(&app, 1800)?;
+    let secret = token();
+    claim.runner.credentials.digest = sha(&secret);
+    let at = now();
+    amend(&app, |task| {
+        task["claimed_at"] = json!(at - 91_000);
+        task["last_heartbeat_at"] = json!(at - 91_000);
+        task["lease_expires_at"] = json!(at + 600_000);
+    })?;
+    let runner_id = claim.runner.credentials.runner_id.clone();
+    app.write(|tx| {
+        let key = format!("device:{runner_id}");
+        let mut device = tx.require(&key)?;
+        device["hash"] = json!(claim.runner.credentials.digest);
+        tx.put(&key, &device)
+    })?;
+    claim.expect_probe(at, at - 91_000)?;
+    let before = task(&app)?;
+    let service = crate::runner::router().with_state(app.clone());
+
+    let mut unknown_reason = claim.request("clear", Value::Null);
+    unknown_reason["clear_reason"] = json!("loading");
+    let mut wrong_outcome = claim.request(TRANSIENT, Value::Null);
+    wrong_outcome["clear_reason"] = json!("generating");
+
+    for payload in [unknown_reason, wrong_outcome] {
+        let request = Request::post("/runner/v1/approval_report")
+            .header("authorization", format!("Bearer {secret}"))
+            .header("content-type", "application/json")
+            .header("x-runner-id", &claim.runner.credentials.runner_id)
+            .header("x-approval-ref", format!("probe:{}", claim.runner.sequence))
+            .body(Body::from(payload.to_string()))?;
+        let response = service.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["error"]["code"], "INVALID_REQUEST");
+        assert_eq!(task(&app)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn nudge_extends_short_remaining_lease_safely_and_caps_at_two() -> Result<()> {
+    {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 1800)?;
+        let expires = task(&app)?["lease_expires_at"].as_u64().unwrap();
+        let issued = expires - 900_001;
+        claim.expect_probe(issued, claim.claimed_at)?;
+        let at = issued + 1;
+        assert_eq!(
+            claim
+                .runner
+                .report(claim.request(TRANSIENT, Value::Null), at)?["applied"],
+            true
+        );
+        let state = task(&app)?;
+        assert_eq!(state["runner_approval"]["nudge_status"], "queued");
+        assert_eq!(state["lease_expires_at"], expires);
+        assert!(state["nudge_lease_extends"].is_null());
+    }
+
+    let (_dir, app) = crate::test_app()?;
+    let mut claim = ApprovalClaim::single(&app, 1800)?;
+    let io_last_at = claim.claimed_at + 10_000;
+    amend(&app, |task| {
+        task["ws_io"] = json!({
+            "gen": task["lease_generation"],
+            "last_at": io_last_at,
+            "window_ms": 120_000,
+            "left_ms": 420_000
+        });
+    })?;
+    let initial_expires = task(&app)?["lease_expires_at"].as_u64().unwrap();
+    let first_issued = initial_expires - 480_000;
+    claim.expect_probe(first_issued, io_last_at)?;
+    let first_at = first_issued + 1;
+    assert_eq!(
+        claim
+            .runner
+            .report(claim.request(TRANSIENT, Value::Null), first_at)?["applied"],
+        true
+    );
+    let after_first = task(&app)?;
+    let first_deadline = first_at + 1_200_000;
+    assert_eq!(after_first["runner_approval"]["nudge_status"], "queued");
+    assert_eq!(after_first["auto_nudge_count"], 1);
+    assert_eq!(after_first["nudge_lease_extends"], 1);
+    assert_eq!(after_first["lease_expires_at"], first_deadline);
+    assert_eq!(
+        after_first["recovery_ticket"]["expires_at"],
+        first_at + 900_000
+    );
+    assert_eq!(after_first["ws_io"]["last_at"], io_last_at);
+    assert_eq!(after_first["ws_io"]["left_ms"], 420_000);
+    assert_eq!(after_first["ws_io"]["window_ms"], 300_000);
+    assert_eq!(lifecycle::last_activity_at(&after_first), Some(io_last_at));
+
+    let settle = |claim: &mut ApprovalClaim<'_>, seq: u64, tag: &str, at: u64| -> Result<()> {
+        let dispatch = claim.runner.pull(tag, at)?;
+        let op = dispatch["op_id"].as_str().unwrap();
+        assert_eq!(
+            begin(
+                &app,
+                &claim.runner.credentials,
+                claim.runner.session_gen,
+                &dispatch,
+                seq,
+                op,
+                at + 1
+            )?["permit_granted"],
+            true
+        );
+        report(
+            &app,
+            &claim.runner.credentials,
+            claim.runner.session_gen,
+            &dispatch,
+            seq,
+            op,
+            "prompt_sent_unconfirmed",
+            at + 2,
+        )?;
+        claim.ledger["message_seq"] = json!(seq);
+        claim.ledger["op_id"] = json!(op);
+        claim.heartbeat(at + 3)?;
+        Ok(())
+    };
+    settle(&mut claim, 1, "nudge_ext_1", first_at + 2)?;
+
+    let second_issued = first_deadline - 600_000;
+    claim.expect_probe(second_issued, io_last_at)?;
+    let second_at = second_issued + 1;
+    assert_eq!(
+        claim.runner.report(
+            claim.request("finished_without_complete", Value::Null),
+            second_at
+        )?["applied"],
+        true
+    );
+    let after_second = task(&app)?;
+    let second_deadline = second_at + 1_200_000;
+    assert_eq!(after_second["runner_approval"]["nudge_status"], "queued");
+    assert_eq!(after_second["auto_nudge_count"], 2);
+    assert_eq!(after_second["nudge_lease_extends"], 2);
+    assert_eq!(after_second["lease_expires_at"], second_deadline);
+    settle(&mut claim, 2, "nudge_ext_2", second_at + 2)?;
+
+    amend(&app, |task| {
+        task["auto_nudge_count"] = json!(1);
+    })?;
+    let capped_issued = second_deadline - 300_000;
+    claim.expect_probe(capped_issued, io_last_at)?;
+    let capped_at = capped_issued + 1;
+    assert_eq!(
+        claim
+            .runner
+            .report(claim.request(TRANSIENT, Value::Null), capped_at)?["applied"],
+        true
+    );
+    let after_capped = task(&app)?;
+    assert_eq!(after_capped["runner_approval"]["nudge_status"], "queued");
+    assert_eq!(after_capped["nudge_lease_extends"], 2);
+    assert_eq!(after_capped["lease_expires_at"], second_deadline);
+    Ok(())
+}
+
+#[test]
+fn generating_clear_extends_up_to_four_times_while_static_clear_never_extends() -> Result<()> {
+    {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 1800)?;
+        let expires = task(&app)?["lease_expires_at"].as_u64().unwrap();
+        let first_issued = expires - 300_000;
+        claim.expect_probe(first_issued, claim.claimed_at)?;
+        let first = claim.apply("clear", Value::Null, first_issued + 1)?;
+        assert_eq!(first["lease_expires_at"], expires);
+        assert!(first["generating_lease_extends"].is_null());
+        assert!(first["runner_approval"].get("clear_reason").is_none());
+        assert!(first["runner_approval"].get("lease_extended").is_none());
+
+        let second_issued = expires - 100_000;
+        claim.expect_probe(second_issued, claim.claimed_at)?;
+        let mut explicit_null = claim.request("clear", Value::Null);
+        explicit_null["clear_reason"] = Value::Null;
+        assert_eq!(
+            claim.runner.report(explicit_null, second_issued + 1)?["applied"],
+            true
+        );
+        let second = task(&app)?;
+        assert_eq!(second["lease_expires_at"], expires);
+        assert!(second["generating_lease_extends"].is_null());
+        assert!(second["runner_approval"].get("clear_reason").is_none());
+        assert!(second["runner_approval"].get("lease_extended").is_none());
+    }
+
+    {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 1800)?;
+        let expires = task(&app)?["lease_expires_at"].as_u64().unwrap();
+        let issued = expires - 900_001;
+        claim.expect_probe(issued, claim.claimed_at)?;
+        let mut generating = claim.request("clear", Value::Null);
+        generating["clear_reason"] = json!("generating");
+        assert_eq!(
+            claim.runner.report(generating, issued + 1)?["applied"],
+            true
+        );
+        let state = task(&app)?;
+        assert_eq!(state["lease_expires_at"], expires);
+        assert!(state["generating_lease_extends"].is_null());
+        assert_eq!(state["runner_approval"]["clear_reason"], "generating");
+        assert!(state["runner_approval"].get("lease_extended").is_none());
+    }
+
+    {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 1800)?;
+        let io_last_at = claim.claimed_at + 10_000;
+        amend(&app, |task| {
+            task["ws_io"] = json!({
+                "gen": task["lease_generation"],
+                "last_at": io_last_at,
+                "window_ms": 120_000,
+                "left_ms": 510_000
+            });
+        })?;
+        let mut expected_deadline = task(&app)?["lease_expires_at"].as_u64().unwrap();
+        for round in 1..=5_u64 {
+            let remaining = if round <= 4 { 600_000 } else { 300_000 };
+            let issued = expected_deadline - remaining;
+            claim.expect_probe(issued, io_last_at)?;
+            let at = issued + 1;
+            let mut generating = claim.request("clear", Value::Null);
+            generating["clear_reason"] = json!("generating");
+            assert_eq!(claim.runner.report(generating, at)?["applied"], true);
+            let state = task(&app)?;
+            assert_eq!(state["runner_approval"]["clear_reason"], "generating");
+            assert_eq!(state["ws_io"]["last_at"], io_last_at);
+            assert_eq!(state["ws_io"]["left_ms"], 510_000);
+            assert_eq!(state["ws_io"]["window_ms"], 300_000);
+            assert_eq!(lifecycle::last_activity_at(&state), Some(io_last_at));
+            if round <= 4 {
+                expected_deadline += 900_000;
+                assert!(expected_deadline >= at + 900_000);
+                assert_eq!(state["lease_expires_at"], expected_deadline);
+                assert_eq!(state["generating_lease_extends"], round);
+                assert_eq!(state["runner_approval"]["lease_extended"], true);
+            } else {
+                assert_eq!(state["lease_expires_at"], expected_deadline);
+                assert_eq!(state["generating_lease_extends"], 4);
+                assert!(state["runner_approval"].get("lease_extended").is_none());
+            }
+        }
+    }
+
+    {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 1800)?;
+        let expires = task(&app)?["lease_expires_at"].as_u64().unwrap();
+        let at = expires - 300_000;
+        claim
+            .runner
+            .heartbeat(at - 1, &[claim.ledger.clone()], false)?;
+        steer(&app, 1, "follow_up_gen", at)?;
+        let follow_up = claim.runner.pull("follow_up_gen_pull", at + 1)?;
+        assert_eq!(follow_up["action_kind"], "follow_up");
+        let mut generating = claim.request("clear", Value::Null);
+        generating["clear_reason"] = json!("generating");
+        assert_eq!(claim.runner.report(generating, at + 2)?["applied"], true);
+        let state = task(&app)?;
+        assert_eq!(state["lease_expires_at"], expires);
+        assert!(state["generating_lease_extends"].is_null());
+        assert!(state["runner_approval"].get("clear_reason").is_none());
+        assert!(state["runner_approval"].get("lease_extended").is_none());
+    }
+
+    {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 1800)?;
+        app.write(|tx| {
+            let key = format!("task:{FIRST}");
+            let mut current = tx.require(&key)?;
+            current["purpose"] = json!("speed_sample");
+            tx.put(&key, &current)
+        })?;
+        let expires = task(&app)?["lease_expires_at"].as_u64().unwrap();
+        let issued = expires - 300_000;
+        claim.expect_probe(issued, claim.claimed_at)?;
+        let mut generating = claim.request("clear", Value::Null);
+        generating["clear_reason"] = json!("generating");
+        assert_eq!(
+            claim.runner.report(generating, issued + 1)?["applied"],
+            true
+        );
+        let state = task(&app)?;
+        assert_eq!(state["lease_expires_at"], expires);
+        assert!(state["generating_lease_extends"].is_null());
+        assert!(state["runner_approval"].get("clear_reason").is_none());
+        assert!(state["runner_approval"].get("lease_extended").is_none());
+    }
+
+    // 红队 A-01 / A-04 回归：已过期死租约在 nudge 中绝不零值坍缩复活；换代 lease_generation 清零计数
+    {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 1800)?;
+        let expires = task(&app)?["lease_expires_at"].as_u64().unwrap();
+        app.write(|tx| {
+            let mut current = tx.require(&format!("task:{FIRST}"))?;
+            let status = crate::runner::approval::nudge(tx, &mut current, expires, false)?;
+            assert_eq!(status, "deferred");
+            assert_eq!(current["lease_expires_at"], expires);
+            assert!(current["nudge_lease_extends"].is_null());
+            Ok(())
+        })?;
+        // 模拟旧代(gen=0)已用满 4 次 generating 延租，当前新代(gen=1)自动清零并允许新代延租
+        amend(&app, |t| {
+            t["lease_extend_generation"] = json!(0);
+            t["generating_lease_extends"] = json!(4);
+        })?;
+        let issued = expires - 600_000;
+        claim.expect_probe(issued, claim.claimed_at)?;
+        let mut generating = claim.request("clear", Value::Null);
+        generating["clear_reason"] = json!("generating");
+        assert_eq!(
+            claim.runner.report(generating, issued + 1)?["applied"],
+            true
+        );
+        let after_gen = task(&app)?;
+        assert_eq!(after_gen["lease_extend_generation"], 1);
+        assert_eq!(after_gen["generating_lease_extends"], 1);
+        assert_eq!(after_gen["lease_expires_at"], expires + 900_000);
+    }
+
+    // 红队 A-03 回归：短默认 TTL (900s) 合法心跳不倒退砍短已软延长的租约
+    {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 900)?;
+        let expires = task(&app)?["lease_expires_at"].as_u64().unwrap();
+        let issued = expires - 600_000;
+        claim.expect_probe(issued, claim.claimed_at)?;
+        let at = issued + 1;
+        let mut generating = claim.request("clear", Value::Null);
+        generating["clear_reason"] = json!("generating");
+        assert_eq!(claim.runner.report(generating, at)?["applied"], true);
+        let extended = task(&app)?["lease_expires_at"].as_u64().unwrap();
+        assert_eq!(extended, expires + 900_000);
+        let account = app.read(|tx| tx.require(&format!("acct:{SLOT}")))?;
+        let lease_token = {
+            let token = crate::token();
+            amend(&app, |t| t["lease_hash"] = json!(crate::sha(&token)))?;
+            token
+        };
+        let hb = lifecycle::call(
+            &app,
+            &account,
+            "heartbeat_task",
+            &json!({"task_id": FIRST, "lease_token": lease_token}),
+            0,
+        )?;
+        assert!(
+            hb["lease_expires_at"].as_u64().unwrap() >= extended,
+            "默认心跳不应缩短软延租后的租约截止时间"
+        );
+    }
+    Ok(())
+}

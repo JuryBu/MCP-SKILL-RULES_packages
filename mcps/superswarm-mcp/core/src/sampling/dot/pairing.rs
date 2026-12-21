@@ -1,6 +1,8 @@
 use super::{Kind, Measurement, Quality, Role, metrics::Leg};
 use serde_json::{Value, json};
 
+const MIN_DELTA_MS: i128 = 250;
+
 pub(crate) fn pair(first: &Value, second: &Value) -> Value {
     let first_read = decode(first);
     let second_read = decode(second);
@@ -41,6 +43,7 @@ pub(crate) fn pair(first: &Value, second: &Value) -> Value {
             (Some(tokens), _) if tokens <= 0 => Quality::NonPositiveDeltaTokens,
             (_, None) => Quality::MissingClock,
             (_, Some(elapsed)) if elapsed <= 0 => Quality::NonPositiveDeltaMs,
+            (_, Some(elapsed)) if elapsed < MIN_DELTA_MS => Quality::DeltaMsTooSmall,
             _ => Quality::Ok,
         };
     }

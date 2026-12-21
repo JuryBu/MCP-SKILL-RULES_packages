@@ -66,6 +66,57 @@ enum Reason {
     Unknown,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DispatchStage {
+    BeforeSend,
+    SendUncertain,
+    SentNoResponseDom,
+    SentNoAnswerText,
+    PartialGeneratingAtExit,
+    StoppedSettled,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StopCheckState {
+    StoppedConfirmed,
+    StillGenerating,
+    ProbeTimeoutUnknown,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ShortAnswerClass {
+    None,
+    PlatformTransientError,
+    PolicyRefusal,
+    RateLimited,
+    AuthRequired,
+    UnclassifiedShort,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NetAnchorMode {
+    PrimaryStream,
+    FallbackStream,
+    None,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum FinishBasis {
+    Toolbar,
+    StopAndStable,
+    NetworkAndStable,
+    Truncated,
+    NoResponse,
+    Timeout,
+    Error,
+    Unknown,
+}
+
 fn required_nullable<'de, Input, Field>(input: Input) -> Result<Option<Field>, Input::Error>
 where
     Input: Deserializer<'de>,
@@ -127,6 +178,26 @@ pub(super) struct Report {
     #[serde(deserialize_with = "required_nullable")]
     dup_ngram_ratio: Option<f64>,
     observed_at: u64,
+    #[serde(default)]
+    dispatch_stage: Option<DispatchStage>,
+    #[serde(default)]
+    stop_check_state: Option<StopCheckState>,
+    #[serde(default)]
+    page_closed_confirmed: Option<bool>,
+    #[serde(default)]
+    nonce_matched: Option<bool>,
+    #[serde(default)]
+    short_answer_class: Option<ShortAnswerClass>,
+    #[serde(default)]
+    net_anchor_mode: Option<NetAnchorMode>,
+    #[serde(default)]
+    steady_points: Option<u64>,
+    #[serde(default)]
+    text_regressed: Option<bool>,
+    #[serde(default)]
+    finish_basis: Option<FinishBasis>,
+    #[serde(default)]
+    prompt_version: Option<u64>,
 }
 
 impl Report {
@@ -136,6 +207,7 @@ impl Report {
             "INVALID_REQUEST"
         );
         let report: Self = serde_json::from_slice(bytes).map_err(|_| anyhow!("INVALID_REQUEST"))?;
+        let has_diagnostics = report.has_diagnostics();
         ensure!(
             report.session_gen > 0
                 && report.observed_at > 0
@@ -150,37 +222,56 @@ impl Report {
                     .requested_effort
                     .as_deref()
                     .is_none_or(gemini::effort)
-                && report.observed_effort.as_deref().is_none_or(|effort| {
-                    report.outcome == Outcome::Completed && gemini::effort(effort)
-                })
+                && report.observed_effort.as_deref().is_none_or(gemini::effort)
+                && report.prompt_version.is_none_or(|version| version == 2)
                 && [report.max_chunk_jump_ratio, report.dup_ngram_ratio]
                     .into_iter()
                     .flatten()
                     .all(|ratio| (0.0..=1.0).contains(&ratio))
-                && report
-                    .ols_r2
-                    .is_none_or(|score| score.is_finite() && score <= 1.0)
+                && report.ols_r2.is_none_or(|score| {
+                    score.is_finite() && score <= 1.0 && (!has_diagnostics || score >= 0.0)
+                })
                 && [report.steady_cps, report.steady_est_tps]
                     .into_iter()
                     .flatten()
                     .all(|speed| speed.is_finite() && speed >= 0.0)
-                && (report.outcome != Outcome::Completed || report.completed_fields()),
+                && (report.outcome != Outcome::Completed
+                    || report.completed_fields(has_diagnostics)),
             "INVALID_REQUEST"
         );
         Ok(report)
     }
 
-    fn completed_fields(&self) -> bool {
+    fn has_diagnostics(&self) -> bool {
+        self.dispatch_stage.is_some()
+            || self.stop_check_state.is_some()
+            || self.page_closed_confirmed.is_some()
+            || self.nonce_matched.is_some()
+            || self.short_answer_class.is_some()
+            || self.net_anchor_mode.is_some()
+            || self.steady_points.is_some()
+            || self.text_regressed.is_some()
+            || self.finish_basis.is_some()
+            || self.prompt_version.is_some()
+    }
+
+    fn explicitly_truncated(&self) -> bool {
+        self.sample_quality == Quality::Truncated
+            || self.finish_basis == Some(FinishBasis::Truncated)
+    }
+
+    fn completed_fields(&self, has_diagnostics: bool) -> bool {
         let regression = [
             self.t_10_90_ms.is_some(),
             self.ols_r2.is_some(),
             self.steady_cps.is_some(),
             self.steady_est_tps.is_some(),
         ];
-        self.observed_model.is_some()
+        let regression_optional = has_diagnostics
+            || matches!(self.sample_quality, Quality::Bursty | Quality::ShortOutput);
+        (self.observed_model.is_some() || has_diagnostics)
             && (regression.iter().all(|present| *present)
-                || matches!(self.sample_quality, Quality::Bursty | Quality::ShortOutput)
-                    && !regression.contains(&true))
+                || regression_optional && !regression.contains(&true))
             && [
                 self.t_req_to_answer_ms,
                 self.t_total_ms,
@@ -211,11 +302,20 @@ impl Report {
             && self.prompt_profile == probe.prompt_profile
     }
 
-    pub(super) fn rate_limited(&self) -> bool {
-        self.skip_or_error_reason == Some(Reason::RateLimited)
+    pub(super) fn requires_close_confirmation(&self) -> bool {
+        self.has_diagnostics() && self.page_closed_confirmed != Some(true)
     }
 
-    fn consistent_observation(&self) -> bool {
+    pub(super) fn confirms_close(&self, probe: &Probe) -> bool {
+        self.page_closed_confirmed == Some(true) && self.matches_probe(probe)
+    }
+
+    pub(super) fn rate_limited(&self) -> bool {
+        self.skip_or_error_reason == Some(Reason::RateLimited)
+            || matches!(self.short_answer_class, Some(ShortAnswerClass::RateLimited))
+    }
+
+    fn consistent_observation(&self, has_diagnostics: bool) -> bool {
         let chars = self.answer_chars.unwrap_or_default();
         let cjk = self.chars_cjk.unwrap_or_default();
         let ascii = self.chars_ascii.unwrap_or_default();
@@ -229,10 +329,12 @@ impl Report {
         let other_wide = u128::from(other);
         let bytes = u128::from(self.utf8_bytes.unwrap_or_default());
         if !(fixed_bytes + 2 * other_wide..=fixed_bytes + 4 * other_wide).contains(&bytes)
-            || self.first_chunk_chars.unwrap_or_default() > chars
+            || (self.first_chunk_chars.unwrap_or_default() > chars
+                && self.text_regressed != Some(true))
             || self.t_req_to_think_ms > self.t_req_to_answer_ms
             || self.t_req_to_answer_ms > self.t_total_ms
-            || self.t_10_90_ms > self.t_total_ms
+            || (!has_diagnostics && self.t_10_90_ms > self.t_total_ms)
+            || (has_diagnostics && !self.consistent_diagnostic_window())
             || !self
                 .observed_model
                 .as_deref()
@@ -241,6 +343,29 @@ impl Report {
             return false;
         }
         self.est_tokens == Some(estimate(cjk, ascii, other))
+    }
+
+    fn consistent_diagnostic_window(&self) -> bool {
+        let total = u128::from(self.t_total_ms.unwrap_or_default());
+        let first_answer = u128::from(self.t_req_to_answer_ms.unwrap_or_default());
+        let span = u128::from(self.t_10_90_ms.unwrap_or_default());
+        first_answer + span <= total + 1
+            && self
+                .render_lag_ms
+                .is_none_or(|lag| u128::from(lag) <= total + 1)
+            && self
+                .steady_points
+                .is_none_or(|points| points <= self.chunk_count.unwrap_or_default())
+    }
+
+    fn consistent_rate(&self) -> bool {
+        let cps = self.steady_cps.unwrap_or_default();
+        let tps = self.steady_est_tps.unwrap_or_default();
+        let ratio = self.est_tokens.unwrap_or_default() as f64
+            / self.answer_chars.unwrap_or_default().max(1) as f64;
+        let expected = cps * ratio;
+        let tolerance = 0.0005 * (1.0 + ratio) + 1e-9;
+        self.t_10_90_ms != Some(0) && cps > 0.0 && tps > 0.0 && (tps - expected).abs() <= tolerance
     }
 
     fn quality(&self, target_tokens: u64, requested_effort: Option<&str>) -> Quality {
@@ -257,46 +382,64 @@ impl Report {
                 Quality::Failed
             };
         }
+        let has_diagnostics = self.has_diagnostics();
         if self.skip_or_error_reason.is_some()
-            || !self.consistent_observation()
+            || !self.consistent_observation(has_diagnostics)
             || requested_effort
                 .is_some_and(|effort| self.observed_effort.as_deref() != Some(effort))
         {
             return Quality::Failed;
         }
+        if has_diagnostics && self.explicitly_truncated() {
+            return Quality::Truncated;
+        }
         let short_threshold = (u128::from(target_tokens) * 35 / 100).max(200);
         if u128::from(self.est_tokens.unwrap_or_default()) < short_threshold {
             return Quality::ShortOutput;
         }
-        if self.ols_r2.unwrap_or_default() < 0.95
+        let bursty = self.ols_r2.unwrap_or_default() < 0.95
             || self.max_chunk_jump_ratio.unwrap_or_default() > 0.30
-            || self.chunk_count.unwrap_or_default() < 10
-        {
-            return Quality::Bursty;
+            || self.chunk_count.unwrap_or_default() < 10;
+        let render_lagged = self.render_lag_ms.unwrap_or_default() > 1500;
+        let low_entropy = self.dup_ngram_ratio.unwrap_or_default() > 0.25;
+        if has_diagnostics {
+            if self.text_regressed == Some(true) {
+                return Quality::Bursty;
+            }
+            if low_entropy {
+                return Quality::LowEntropy;
+            }
+            if self.sample_quality == Quality::DomThrottled {
+                return Quality::DomThrottled;
+            }
+            if render_lagged {
+                return Quality::RenderLagged;
+            }
+            if bursty
+                || self.steady_points.unwrap_or_default() < 6
+                || self.t_10_90_ms.unwrap_or_default() < 1000
+            {
+                return Quality::Bursty;
+            }
+        } else {
+            if bursty {
+                return Quality::Bursty;
+            }
+            if render_lagged {
+                return Quality::RenderLagged;
+            }
+            if low_entropy {
+                return Quality::LowEntropy;
+            }
         }
-        if self.render_lag_ms.unwrap_or_default() > 1500 {
-            return Quality::RenderLagged;
-        }
-        if self.dup_ngram_ratio.unwrap_or_default() > 0.25 {
-            return Quality::LowEntropy;
-        }
-        let ratio = self.est_tokens.unwrap_or_default() as f64
-            / self.answer_chars.unwrap_or_default().max(1) as f64;
-        let expected = self.steady_cps.unwrap_or_default() * ratio;
-        let tolerance = 0.0005 * (1.0 + ratio) + 1e-9;
-        if self.sample_quality == Quality::Ok
-            && (self.t_10_90_ms == Some(0)
-                || (self.steady_est_tps.unwrap_or_default() - expected).abs() > tolerance
-                || self.steady_cps.unwrap_or_default() <= 0.0
-                || self.steady_est_tps.unwrap_or_default() <= 0.0)
-        {
+        if self.sample_quality == Quality::Ok && !self.consistent_rate() {
             return Quality::Failed;
         }
         self.sample_quality
     }
 
     pub(super) fn metrics(&self, target_tokens: u64, requested_effort: Option<&str>) -> Value {
-        json!({
+        let mut metrics = json!({
             "observed_model": self.observed_model,
             "observed_effort": self.observed_effort,
             "outcome": self.outcome,
@@ -321,6 +464,26 @@ impl Report {
             "steady_est_tps": self.steady_est_tps,
             "dup_ngram_ratio": self.dup_ngram_ratio,
             "observed_at": self.observed_at
-        })
+        });
+        for (key, value) in [
+            ("dispatch_stage", json!(self.dispatch_stage)),
+            ("stop_check_state", json!(self.stop_check_state)),
+            ("page_closed_confirmed", json!(self.page_closed_confirmed)),
+            ("nonce_matched", json!(self.nonce_matched)),
+            ("short_answer_class", json!(self.short_answer_class)),
+            ("net_anchor_mode", json!(self.net_anchor_mode)),
+            ("steady_points", json!(self.steady_points)),
+            ("text_regressed", json!(self.text_regressed)),
+            ("finish_basis", json!(self.finish_basis)),
+            ("prompt_version", json!(self.prompt_version)),
+        ] {
+            if !value.is_null() {
+                metrics[key] = value;
+            }
+        }
+        metrics
     }
 }
+
+#[cfg(test)]
+mod tests;

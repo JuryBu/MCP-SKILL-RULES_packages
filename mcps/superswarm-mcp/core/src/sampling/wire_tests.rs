@@ -212,3 +212,97 @@ async fn another_runner_does_not_supply_capabilities_for_an_owned_slot() -> Resu
     assert_eq!(reply["speed_probes"][0]["requested_model"], "helium");
     Ok(())
 }
+
+#[tokio::test]
+async fn one_retry_only_for_confirmed_terminal_group_and_same_spec() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let session = ready_runner(&app, &["carbon"], true, true).await?;
+    let mut body = json!({
+        "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
+        "requested_model":"carbon","target_tokens":1500
+    });
+    let (status, receipt) = trigger(&app, &body, "initial").await?;
+    assert_eq!(status, StatusCode::OK);
+    let dispatch = heartbeat(&app, session, 2).await?;
+    let probe = &dispatch["speed_probes"][0];
+    assert_eq!(probe["diagnostics_v2"], true);
+    assert_eq!(probe["probe_id"], receipt["sample_id"]);
+    let transient = json!({
+        "outcome":"failed","sample_quality":"failed","observed_model":"carbon",
+        "observed_effort":"low","skip_or_error_reason":"network_error",
+        "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
+        "short_answer_class":"platform_transient_error","page_closed_confirmed":true
+    });
+    app.write(|tx| {
+        let pending = tx.require("speed:pending")?;
+        super::finish_gemini(tx, &pending, &transient, crate::now())
+    })?;
+    let first = app.read(|tx| {
+        tx.require(&format!(
+            "sample:{}",
+            receipt["sample_id"].as_str().unwrap()
+        ))
+    })?;
+    assert_eq!(first["group_final"], true);
+    assert_eq!(first["retry_eligible"], true);
+    assert_eq!(first["observed_effort"], "low");
+    body["retry_of_group_id"] = receipt["sample_group_id"].clone();
+    body["target_tokens"] = json!(600);
+    assert_eq!(
+        trigger(&app, &body, "wrong-spec").await?.0,
+        StatusCode::CONFLICT
+    );
+    body["target_tokens"] = json!(1500);
+    let (status, retry) = trigger(&app, &body, "one").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(trigger(&app, &body, "one").await?.1, retry);
+    assert_ne!(retry["sample_group_id"], receipt["sample_group_id"]);
+    heartbeat(&app, session, 3).await?;
+    app.write(|tx| {
+        let pending = tx.require("speed:pending")?;
+        super::finish_gemini(tx, &pending, &transient, crate::now())
+    })?;
+    let second =
+        app.read(|tx| tx.require(&format!("sample:{}", retry["sample_id"].as_str().unwrap())))?;
+    assert_eq!(second["retry_of_group_id"], receipt["sample_group_id"]);
+    assert_eq!(second["retry_eligible"], false);
+    assert_eq!(trigger(&app, &body, "two").await?.0, StatusCode::CONFLICT);
+    body["retry_of_group_id"] = retry["sample_group_id"].clone();
+    assert_eq!(trigger(&app, &body, "chain").await?.0, StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_dispatch_expires_at_the_admission_deadline() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    ready_runner(&app, &["helium"], true, true).await?;
+    let mut request = json!({
+        "provider":"gemini_web", "sample_kind":"gemini_cdp_stream", "requested_model":"helium"
+    });
+    for size in [599, 7001] {
+        request["target_tokens"] = json!(size);
+        assert_eq!(
+            trigger(&app, &request, "bad-size").await?.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    request["target_tokens"] = json!(7000);
+    let (status, _) = trigger(&app, &request, "good-size").await?;
+    assert_eq!(status, StatusCode::OK);
+    app.write(|tx| {
+        let pending = tx.require("speed:pending")?;
+        let created = pending["created_at"].as_u64().unwrap();
+        super::expire(tx, created + 30_000)?;
+        assert!(tx.get("speed:pending")?.is_some());
+        super::expire(tx, created + 35_000)?;
+        assert!(tx.get("speed:pending")?.is_none());
+        let sample = tx.require(&format!(
+            "sample:{}",
+            pending["sample_id"].as_str().unwrap()
+        ))?;
+        assert_eq!(sample["terminal_reason"], "dispatch_expired");
+        assert_eq!(sample["released"], true);
+        assert_eq!(sample["retry_eligible"], false);
+        Ok(())
+    })
+}

@@ -1,7 +1,7 @@
 use crate::{Tx, gemini, ident, notice, text};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 const HISTORY: &str = "speed:history:";
 const WINDOW: usize = 128;
@@ -11,7 +11,12 @@ pub(super) fn gemini_sample_mode(row: &Value) -> &'static str {
     match row["mode"].as_str() {
         Some("chat") => "chat",
         Some("task") => "task",
-        _ if row["mode"].is_null() && row["sample_kind"] == GEMINI_STREAM => "chat",
+        _ if row["mode"].is_null()
+            && row["prompt_version"].is_null()
+            && row["sample_kind"] == GEMINI_STREAM =>
+        {
+            "chat"
+        }
         _ => "unknown",
     }
 }
@@ -27,23 +32,35 @@ pub(super) fn gemini_effort_bucket(value: &Value) -> &'static str {
         .unwrap_or("unknown")
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct GeminiGroup {
-    mode: &'static str,
-    effort: &'static str,
+pub(super) fn dot_effort(value: &Value) -> Option<&'static str> {
+    [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "persistent",
+        "ultra",
+    ]
+    .into_iter()
+    .find(|effort| value == *effort)
 }
 
-impl GeminiGroup {
-    fn read(record: &Value) -> Self {
-        let mode = gemini_sample_mode(record);
-        Self {
-            mode,
-            effort: if mode == "chat" {
-                gemini_effort_bucket(&record["observed_effort"])
-            } else {
-                "unknown"
-            },
+pub(super) fn sample_mode(record: &Value) -> &'static str {
+    if record["provider"] == "dot" {
+        "task"
+    } else {
+        gemini_sample_mode(record)
+    }
+}
+
+pub(super) fn sample_effort(record: &Value) -> &'static str {
+    match record["provider"].as_str() {
+        Some("dot") => dot_effort(&record["verified_effort"]).unwrap_or("unknown"),
+        Some("gemini_web") if sample_mode(record) == "chat" => {
+            gemini_effort_bucket(&record["observed_effort"])
         }
+        _ => "unknown",
     }
 }
 
@@ -79,7 +96,7 @@ pub(super) fn insert(tx: &mut Tx<'_>, source: &Value, mut record: Value, at: u64
 
 #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Load {
-    pub(super) concurrent_tasks: u64,
+    pub(super) concurrent_tasks: Option<u64>,
     first_concurrent_tasks: Option<u64>,
     variable: bool,
 }
@@ -89,24 +106,151 @@ impl Load {
         if value["load_unknown"] == true {
             return None;
         }
-        let first = match value.get("first_concurrent_tasks") {
-            Some(count) => Some(count.as_u64()?),
-            None => None,
-        };
-        let concurrent_tasks = match value.get("concurrent_tasks") {
-            Some(count) => count.as_u64()?,
-            None if first.is_none() => 0,
-            None => return None,
-        };
+        let first = value["first_concurrent_tasks"].as_u64();
+        let concurrent_tasks = value["concurrent_tasks"].as_u64();
         Some(Self {
             concurrent_tasks,
-            first_concurrent_tasks: first.filter(|count| *count != concurrent_tasks),
+            first_concurrent_tasks: first
+                .filter(|count| concurrent_tasks.is_some_and(|last| *count != last)),
             variable: value["load_changed"] == true,
+        })
+    }
+
+    pub(super) fn observed(value: &Value) -> Self {
+        Self::read(value).unwrap_or_else(|| Self {
+            variable: value["load_changed"] == true,
+            ..Self::default()
         })
     }
 
     pub(super) fn changed(self) -> bool {
         self.first_concurrent_tasks.is_some() || self.variable
+    }
+}
+
+pub(super) fn terminal_group(record: &Value) -> Option<&str> {
+    if record["pair_pending"] == true
+        || record
+            .get("group_final")
+            .is_some_and(|finalized| finalized != true)
+    {
+        return None;
+    }
+    record["sample_group_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| record["sample_id"].as_str())
+}
+
+fn target_tokens(record: &Value) -> Option<u64> {
+    let target = if record["sample_kind"] == "dot_result_long" {
+        &record["long"]["target_tokens"]
+    } else {
+        &record["target_tokens"]
+    };
+    target.as_u64().filter(|target| *target > 0)
+}
+
+fn comparable(record: &Value, load: Load) -> bool {
+    if record["group_final"] != true
+        || record["prompt_version"] != 2
+        || load.concurrent_tasks.is_none()
+        || load.changed()
+        || target_tokens(record).is_none()
+        || sample_effort(record) == "unknown"
+    {
+        return false;
+    }
+    match record["provider"].as_str() {
+        Some("dot") => {
+            record["runtime_verified"] == true
+                && record["model_reported"] == true
+                && (record["sample_kind"] != "dot_result_long"
+                    || record["first_concurrent_tasks"].is_u64())
+        }
+        Some("gemini_web") => {
+            record["sample_kind"] == GEMINI_STREAM
+                && sample_mode(record) == "chat"
+                && record["model"]
+                    .as_str()
+                    .zip(record["observed_model"].as_str())
+                    .is_some_and(|(expected, observed)| {
+                        super::gemini_models_match(expected, observed)
+                    })
+        }
+        _ => false,
+    }
+}
+
+fn observed_rate(record: &Value, load: Load) -> Option<f64> {
+    if record["outcome"] != "completed" || record["sample_quality"] != "ok" || load.changed() {
+        return None;
+    }
+    let key = match record["provider"].as_str() {
+        Some("dot") if record["model_reported"] == true => "marginal_tps",
+        Some("gemini_web") => "steady_est_tps",
+        _ => return None,
+    };
+    record[key]
+        .as_f64()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+}
+
+pub(super) fn valid_rate(record: &Value, load: Load) -> Option<f64> {
+    if record["prompt_version"].is_null()
+        || record["prompt_version"] == 1
+        || comparable(record, load)
+    {
+        observed_rate(record, load)
+    } else {
+        None
+    }
+}
+
+pub(super) fn timestamp(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .filter(|at| (1..=8_640_000_000_000_000).contains(at))
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct Cohort {
+    provider: String,
+    model: String,
+    kind: String,
+    mode: &'static str,
+    effort: &'static str,
+    requested_effort: Option<&'static str>,
+    prompt_version: Option<u64>,
+    target_tokens: Option<u64>,
+    load: Load,
+    comparable: bool,
+}
+
+impl Cohort {
+    fn read(record: &Value, load: Load) -> Option<Self> {
+        let provider = record["provider"].as_str()?;
+        let raw_model = record["model"].as_str()?;
+        let model = if provider == "gemini_web" {
+            gemini::historical(raw_model).unwrap_or(raw_model)
+        } else {
+            raw_model
+        };
+        let effort = sample_effort(record);
+        Some(Self {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            kind: record["sample_kind"].as_str()?.to_owned(),
+            mode: sample_mode(record),
+            effort,
+            requested_effort: (provider == "dot" && effort == "unknown")
+                .then(|| dot_effort(&record["effort"]))
+                .flatten(),
+            prompt_version: record["prompt_version"].as_u64(),
+            target_tokens: target_tokens(record),
+            load,
+            comparable: comparable(record, load),
+        })
     }
 }
 
@@ -131,22 +275,18 @@ struct Group {
     latest_at: u64,
     latest_quality: String,
     failed: usize,
-    has_legacy: bool,
+    last_observed_at: Option<u64>,
 }
 
 impl Group {
     fn record(&mut self, record: &Value, load: Load) {
         let dot = record["provider"] == "dot";
-        if record["pair_pending"] == true {
-            return;
-        }
         let quality = record["sample_quality"].as_str().unwrap_or("failed");
         if self.total == 0 {
             self.latest_at = record["completed_at"].as_u64().unwrap_or_default();
             self.latest_quality = quality.to_owned();
         }
         self.total += 1;
-        self.has_legacy |= record.get("concurrent_tasks").is_none();
         if record["outcome"] != "completed" {
             self.failed += 1;
             return;
@@ -165,21 +305,16 @@ impl Group {
         {
             self.slopes.push(elapsed / tokens);
         }
-        let key = if dot {
-            "marginal_tps"
-        } else {
-            "steady_est_tps"
-        };
-        if quality == "ok"
-            && let Some(rate) = record[key]
-                .as_f64()
-                .filter(|rate| rate.is_finite() && *rate > 0.0)
-        {
+        if let Some(rate) = observed_rate(record, load) {
             self.values.push(rate);
+            if self.last_observed_at.is_none() {
+                self.last_observed_at = timestamp(&record["completed_at"]);
+            }
         }
     }
 
-    fn summary(mut self, provider: &str, model: &str, kind: &str, load: Load) -> Value {
+    fn summary(mut self, cohort: &Cohort) -> Value {
+        let load = cohort.load;
         self.slopes.sort_by(f64::total_cmp);
         let bounds = if self.slopes.len() >= 2 {
             let last = self.slopes.len() - 1;
@@ -194,15 +329,21 @@ impl Group {
             median(&mut self.values)
         };
         let mut summary = json!({
-            "provider":provider,"model":model,"sample_kind":kind,
+            "provider":cohort.provider,"model":cohort.model,"sample_kind":cohort.kind,
+            "mode":cohort.mode,"effort":cohort.effort,"requested_effort":cohort.requested_effort,
+            "prompt_version":cohort.prompt_version,"target_tokens":cohort.target_tokens,
             "n":self.values.len(),"total":self.total,"rejected":self.total-self.values.len(),
             "failed":self.failed,"median_tps":rate,"latest_quality":self.latest_quality,
             "latest_at":self.latest_at,"slope_ms_per_token_range":bounds,
+            "last_observed_at":self.last_observed_at,
+            "last_valid_at":if cohort.comparable && rate.is_some() {self.last_observed_at} else {None},
+            "calibration_eligible":cohort.provider == "dot" && cohort.comparable
+                && load.concurrent_tasks == Some(0) && rate.is_some(),
             "interval_crosses_zero":crossing,
             "quality_flag":if load.changed() {"load_changed"}else if crossing {"interval_crosses_zero"}else if rate.is_none(){"no_valid_sample"}else{"ok"}
         });
-        if !self.has_legacy {
-            summary["concurrent_tasks"] = json!(load.concurrent_tasks);
+        if let Some(count) = load.concurrent_tasks {
+            summary["concurrent_tasks"] = json!(count);
         }
         if let Some(first) = load.first_concurrent_tasks {
             summary["first_concurrent_tasks"] = json!(first);
@@ -214,37 +355,44 @@ impl Group {
     }
 }
 
+fn history_record(tx: &Tx<'_>, id: &Value) -> Result<Option<Value>> {
+    let Some(id) = id.as_str().filter(|id| ident(id)) else {
+        return Ok(None);
+    };
+    tx.get(&format!("sample:{id}"))
+}
+
+pub(super) fn visit_history(tx: &Tx<'_>, mut visit: impl FnMut(&Value)) -> Result<()> {
+    let mut cursor = HISTORY.to_owned();
+    loop {
+        let page = tx.page(HISTORY, &cursor, WINDOW)?;
+        let finished = page.len() < WINDOW;
+        for (key, id) in page {
+            cursor = key;
+            if let Some(record) = history_record(tx, &id)? {
+                visit(&record);
+            }
+        }
+        if finished {
+            return Ok(());
+        }
+    }
+}
+
 pub(crate) fn samples(tx: &Tx<'_>, limit: usize) -> Result<Value> {
-    let mut groups = BTreeMap::<(String, String, String, Option<GeminiGroup>, Load), Group>::new();
+    let mut groups = BTreeMap::<Cohort, Group>::new();
+    let mut seen = HashSet::new();
     let mut records = Vec::new();
     for (_, id) in tx.page(HISTORY, HISTORY, WINDOW)? {
-        let Some(id) = id.as_str().filter(|id| ident(id)) else {
+        let Some(record) = history_record(tx, &id)? else {
             continue;
         };
-        let Some(record) = tx.get(&format!("sample:{id}"))? else {
-            continue;
-        };
-        if record["pair_pending"] != true
-            && let Some(load) = Load::read(&record)
+        let load = Load::observed(&record);
+        if let Some(group) = terminal_group(&record)
+            && let Some(cohort) = Cohort::read(&record, load)
+            && seen.insert(group.to_owned())
         {
-            let provider = text(&record, "provider")?;
-            let raw_model = text(&record, "model")?;
-            let (model, runtime) = if provider == "gemini_web" {
-                (
-                    gemini::historical(raw_model).map_or(raw_model, |known| known),
-                    Some(GeminiGroup::read(&record)),
-                )
-            } else {
-                (raw_model, None)
-            };
-            let key = (
-                provider.to_owned(),
-                model.to_owned(),
-                text(&record, "sample_kind")?.to_owned(),
-                runtime,
-                load,
-            );
-            groups.entry(key).or_default().record(&record, load);
+            groups.entry(cohort).or_default().record(&record, load);
         }
         if records.len() < limit.min(100) {
             records.push(record);
@@ -252,14 +400,7 @@ pub(crate) fn samples(tx: &Tx<'_>, limit: usize) -> Result<Value> {
     }
     let summary = groups
         .into_iter()
-        .map(|((provider, model, kind, runtime, load), group)| {
-            let mut summary = group.summary(&provider, &model, &kind, load);
-            if let Some(runtime) = runtime {
-                summary["mode"] = json!(runtime.mode);
-                summary["effort"] = json!(runtime.effort);
-            }
-            summary
-        })
+        .map(|(cohort, group)| group.summary(&cohort))
         .collect::<Vec<_>>();
     Ok(json!({"ok":true,"records":records,"summary":summary,"summary_window":WINDOW}))
 }
@@ -282,7 +423,12 @@ mod tests {
                 load,
             );
         }
-        let summary = group.summary("dot", "m", "dot_progress_diff", load);
+        let cohort = Cohort::read(
+            &json!({"provider":"dot","model":"m","sample_kind":"dot_progress_diff"}),
+            load,
+        )
+        .unwrap();
+        let summary = group.summary(&cohort);
         assert_eq!(summary["total"], 3);
         assert_eq!(summary["n"], 2);
         assert!(summary["median_tps"].is_null());
@@ -290,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_legacy_idle_and_groups_constant_load_without_using_mixed_pairs() -> Result<()> {
+    fn separates_unknown_load_and_groups_constant_load_without_using_mixed_pairs() -> Result<()> {
         let (_temp, app) = crate::test_app()?;
         app.write(|tx| {
             for (index, (id, count, first, rate)) in [
@@ -332,21 +478,82 @@ mod tests {
         assert_eq!(records[4]["sample_id"], "smp_old");
         assert!(records[4].get("concurrent_tasks").is_none());
         let groups = data["summary"].as_array().unwrap();
-        assert_eq!(groups.len(), 4);
-        assert!(
-            groups
+        assert_eq!(groups.len(), 5);
+        for (load, rate) in [
+            (None, 70.0),
+            (Some(0), 90.0),
+            (Some(1), 50.0),
+            (Some(2), 20.0),
+        ] {
+            let group = groups
                 .iter()
-                .all(|group| group.get("mode").is_none() && group.get("effort").is_none())
-        );
-        assert!(groups[0].get("concurrent_tasks").is_none());
-        assert_eq!(groups[0]["median_tps"], 80.0);
-        assert_eq!(groups[1]["quality_flag"], "load_changed");
-        assert_eq!(groups[1]["n"], 0);
-        assert!(groups[1]["median_tps"].is_null());
-        assert_eq!(groups[2]["concurrent_tasks"], 1);
-        assert_eq!(groups[2]["median_tps"], 50.0);
-        assert_eq!(groups[3]["concurrent_tasks"], 2);
-        assert_eq!(groups[3]["median_tps"], 20.0);
+                .find(|group| {
+                    group["concurrent_tasks"].as_u64() == load
+                        && group["quality_flag"] != "load_changed"
+                })
+                .unwrap();
+            assert_eq!(group["median_tps"], rate);
+            assert_eq!(group["effort"], "unknown");
+            assert_eq!(group["calibration_eligible"], false);
+            assert!(group["last_valid_at"].is_null());
+        }
+        let mixed = groups
+            .iter()
+            .find(|group| group["quality_flag"] == "load_changed")
+            .unwrap();
+        assert_eq!(mixed["n"], 0);
+        assert!(mixed["median_tps"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn dot_stratifies_by_verified_effort_method_long_target_and_prompt_version() -> Result<()> {
+        let (_temp, app) = crate::test_app()?;
+        app.write(|tx| {
+            for (index, (kind, effort, version, long_target, leg_target, rate)) in [
+                ("dot_result_long", "ultra", 2, 6000, 6000, 90.0),
+                ("dot_result_long", "ultra", 2, 6000, 600, 110.0),
+                ("dot_result_long", "ultra", 2, 7000, 600, 130.0),
+                ("dot_result_long", "max", 2, 6000, 600, 150.0),
+                ("dot_result_long", "ultra", 1, 6000, 600, 170.0),
+                ("dot_progress_diff", "ultra", 2, 6000, 6000, 190.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                insert(
+                    tx,
+                    &json!({
+                        "sample_id":format!("smp_dot_{index}"),"sample_kind":kind,
+                        "concurrent_tasks":0,"first_concurrent_tasks":0
+                    }),
+                    json!({
+                        "provider":"dot","model":"gpt-6.2-sol","outcome":"completed",
+                        "model_reported":true,"runtime_verified":true,"sample_quality":"ok",
+                        "effort":"high","verified_effort":effort,"prompt_version":version,
+                        "group_final":true,"marginal_tps":rate,"target_tokens":leg_target,
+                        "long":{"target_tokens":long_target}
+                    }),
+                    (index + 1) as u64,
+                )?;
+            }
+            Ok(())
+        })?;
+        let payload = app.read(|tx| samples(tx, 50))?;
+        let groups = payload["summary"].as_array().unwrap();
+        assert_eq!(groups.len(), 5);
+        let merged = groups.iter().find(|group| group["n"] == 2).unwrap();
+        assert_eq!(merged["target_tokens"], 6000);
+        assert_eq!(merged["effort"], "ultra");
+        assert_eq!(merged["median_tps"], 100.0);
+        assert_eq!(merged["calibration_eligible"], true);
+        assert_eq!(merged["last_valid_at"], 2);
+        let old = groups
+            .iter()
+            .find(|group| group["prompt_version"] == 1)
+            .unwrap();
+        assert_eq!(old["median_tps"], 170.0);
+        assert_eq!(old["calibration_eligible"], false);
         Ok(())
     }
 

@@ -80,16 +80,20 @@ pub(crate) struct Totals {
     claimed_millis: KnownTotal,
 }
 
+pub(super) fn claimed_millis(record: &Value) -> Option<u64> {
+    record["claimed_duration_ms"].as_u64().or_else(|| {
+        record["active_agent_seconds"]
+            .as_f64()
+            .filter(|seconds| *seconds >= 0.0)
+            .map(|seconds| (seconds * 1000.0).round())
+            .filter(|millis| (0.0..u64::MAX as f64).contains(millis))
+            .map(|millis| millis as u64)
+    })
+}
+
 impl Totals {
     fn adjust(&mut self, record: &Value, remove: bool) -> Result<()> {
-        let claimed_millis = record["claimed_duration_ms"].as_u64().or_else(|| {
-            record["active_agent_seconds"]
-                .as_f64()
-                .filter(|seconds| *seconds >= 0.0)
-                .map(|seconds| (seconds * 1000.0).round())
-                .filter(|millis| (0.0..u64::MAX as f64).contains(millis))
-                .map(|millis| millis as u64)
-        });
+        let claimed_millis = claimed_millis(record);
         adjust_count(&mut self.records, 1, remove)?;
         adjust_count(
             &mut self.completed,

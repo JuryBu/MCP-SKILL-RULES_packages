@@ -46,6 +46,351 @@ fn result(role: &str, order: &str, target: u64, body: &str, elapsed: Option<u64>
     task["measurement"].take()
 }
 
+fn runtime_probe(kind: &str, role: &str) -> Value {
+    let mut task = probe(kind, role, "SL", 6000);
+    task["model"] = json!("GPT-6.2 Astra");
+    task["requested_runtime"] = json!({
+        "requested_model": "GPT-6.2 Astra",
+        "requested_effort": "ultra",
+        "provider": "dot",
+        "subagent_count": 1
+    });
+    task
+}
+
+fn sol_without_requested_effort(kind: &str, role: &str) -> Value {
+    let mut task = probe(kind, role, "SL", 6000);
+    task["model"] = json!("gpt-6.2-sol");
+    task["requested_runtime"] = json!({"model":"gpt-6.2-sol","effort":null});
+    task
+}
+
+#[test]
+fn progress_uses_reported_aliases_and_distinguishes_seats_from_subagents() {
+    let mut task = runtime_probe("dot_progress_diff", "single");
+    observe_runtime(
+        &mut task,
+        &json!({
+            "summary": READY,
+            "verified_runtime": {
+                "model": "UNKNOWN", "verified_model": "gpt-6.2-astra",
+                "effort": " unknown ", "verified_effort": "Ultra",
+                "subagent_count": "unknown"
+            }
+        }),
+        false,
+    );
+    assert_eq!(task["sample_model_reported"], true);
+    assert_eq!(task["sample_verified_effort"], "ultra");
+    assert_eq!(task["sample_runtime_verified"], false);
+    assert_eq!(task["sample_fault"], Value::Null);
+    assert_eq!(
+        task["sample_runtime_evidence"]["ready"]["missing_fields"],
+        json!(["subagent_count"])
+    );
+    observe_runtime(
+        &mut task,
+        &json!({"percent":35,"verified_runtime":{"verified_subagent_count":0}}),
+        false,
+    );
+    observe_runtime(&mut task, &json!({"result":DONE}), true);
+    assert_eq!(task["sample_runtime_verified"], false);
+    assert_eq!(
+        task["sample_runtime_evidence"]["progress_35"]["matched_fields"],
+        json!(["subagent_count"])
+    );
+    assert_eq!(
+        task["sample_runtime_evidence"]["terminal"]["missing_fields"],
+        json!(["model", "effort", "subagent_count"])
+    );
+    for percent in [35, 85] {
+        observe_runtime(
+            &mut task,
+            &json!({"percent":percent,"verified_runtime":{
+                "model":"gpt-6.2-astra","effort":"ultra","subagent_count":0
+            }}),
+            false,
+        );
+    }
+    assert_eq!(task["sample_runtime_verified"], true);
+}
+
+#[test]
+fn long_ready_is_not_terminal_subagent_evidence_for_either_leg() {
+    for role in ["short", "long"] {
+        let mut task = runtime_probe("dot_result_long", role);
+        observe_runtime(
+            &mut task,
+            &json!({"summary":READY,"verified_runtime":{
+                "model":"gpt-6.2-astra","effort":"ultra","subagent_count":1
+            }}),
+            false,
+        );
+        assert_eq!(task["sample_model_reported"], false);
+        assert_eq!(task["sample_verified_effort"], Value::Null);
+        assert_eq!(task["sample_runtime_verified"], false);
+
+        let mut reported_model_only = task.clone();
+        observe_runtime(
+            &mut reported_model_only,
+            &json!({"verified_runtime":{"verified_model":"gpt-6.2-astra"}}),
+            true,
+        );
+        assert_eq!(reported_model_only["sample_model_reported"], true);
+        assert_eq!(reported_model_only["sample_verified_effort"], Value::Null);
+        assert_eq!(reported_model_only["sample_runtime_verified"], false);
+        assert_eq!(
+            reported_model_only["sample_runtime_evidence"]["terminal"]["missing_fields"],
+            json!(["effort", "subagent_count"])
+        );
+        assert_eq!(reported_model_only["sample_fault"], Value::Null);
+
+        observe_runtime(
+            &mut task,
+            &json!({"verified_runtime":{
+                "verified_model":"gpt-6.2-astra","verified_effort":"ultra","verified_subagent_count":1
+            }}),
+            true,
+        );
+        assert_eq!(task["sample_model_reported"], true);
+        assert_eq!(task["sample_verified_effort"], "ultra");
+        assert_eq!(task["sample_runtime_verified"], true);
+    }
+}
+
+#[test]
+fn actual_model_effort_and_count_conflicts_remain_distinct() {
+    for (kind, role, reported, field, model_matches, effort) in [
+        (
+            "dot_result_long",
+            "short",
+            json!({"model":"gpt-6.3-astra","effort":"ultra","subagent_count":1}),
+            "model",
+            false,
+            "ultra",
+        ),
+        (
+            "dot_result_long",
+            "long",
+            json!({"model":"gpt-6.2-astra","effort":"max","subagent_count":1}),
+            "effort",
+            true,
+            "max",
+        ),
+        (
+            "dot_result_long",
+            "short",
+            json!({"model":"gpt-6.2-astra","effort":"ultra","subagent_count":0}),
+            "subagent_count",
+            true,
+            "ultra",
+        ),
+        (
+            "dot_progress_diff",
+            "single",
+            json!({"model":"gpt-6.2-astra","effort":"ultra","subagent_count":1}),
+            "subagent_count",
+            true,
+            "ultra",
+        ),
+        (
+            "dot_progress_diff",
+            "single",
+            json!({"model":"gpt-6.2-astra","verified_model":"gpt-6.3-astra","effort":"ultra"}),
+            "model",
+            false,
+            "ultra",
+        ),
+    ] {
+        let mut task = runtime_probe(kind, role);
+        observe_runtime(&mut task, &json!({"verified_runtime":reported}), true);
+        assert_eq!(task["sample_model_reported"], model_matches);
+        assert_eq!(task["sample_verified_effort"], effort);
+        assert_eq!(task["sample_runtime_verified"], false);
+        assert_eq!(task["sample_fault"], "runtime_mismatch");
+        assert_eq!(
+            task["sample_runtime_evidence"]["terminal"]["conflict_fields"],
+            json!([field])
+        );
+    }
+}
+
+#[test]
+fn unknown_and_request_fields_are_not_runtime_evidence() {
+    let mut task = runtime_probe("dot_progress_diff", "single");
+    task["sample_fault"] = json!("unexpected_heartbeat");
+    observe_runtime(
+        &mut task,
+        &json!({"summary":READY,"verified_runtime":{
+            "model":" Unknown ", "effort":"", "verified_subagent_count":null,
+            "requested_effort":"ultra", "extra":"SYNTHETIC_UNLISTED_VALUE"
+        }}),
+        false,
+    );
+    assert_eq!(task["sample_model_reported"], false);
+    assert_eq!(task["sample_verified_effort"], Value::Null);
+    assert_eq!(task["sample_runtime_verified"], false);
+    assert_eq!(task["sample_fault"], "unexpected_heartbeat");
+    assert_eq!(
+        task["sample_runtime_evidence"]["ready"]["missing_fields"],
+        json!(["model", "effort", "subagent_count"])
+    );
+    assert_eq!(
+        task["sample_runtime_evidence"]["ready"]["conflict_fields"],
+        json!([])
+    );
+    assert!(!task.to_string().contains("SYNTHETIC_UNLISTED_VALUE"));
+
+    task["requested_runtime"]["requested_effort"] = Value::Null;
+    observe_runtime(
+        &mut task,
+        &json!({"verified_runtime":{
+            "model":"gpt-6.2-astra","effort":"ultra","subagent_count":0
+        }}),
+        true,
+    );
+    assert_eq!(task["sample_model_reported"], true);
+    assert_eq!(task["sample_verified_effort"], "ultra");
+    assert_eq!(task["sample_runtime_verified"], false);
+    assert_eq!(task["sample_fault"], "unexpected_heartbeat");
+}
+
+#[test]
+fn ready_count_cannot_replace_measured_progress_counts() {
+    let mut task = sol_without_requested_effort("dot_progress_diff", "single");
+    let mut report = json!({"model":"gpt-6.2-sol","effort":"xhigh","subagent_count":0});
+    observe_runtime(
+        &mut task,
+        &json!({"summary":READY,"verified_runtime":report}),
+        false,
+    );
+    report.as_object_mut().unwrap().remove("subagent_count");
+    for percent in [35, 85] {
+        observe_runtime(
+            &mut task,
+            &json!({"percent":percent,"verified_runtime":report}),
+            false,
+        );
+    }
+    assert_eq!(task["sample_runtime_verified"], false);
+}
+
+#[test]
+fn omitted_sol_effort_verifies_only_consistent_progress_reports() {
+    let mut first = sol_without_requested_effort("dot_progress_diff", "single");
+    observe_runtime(
+        &mut first,
+        &json!({"percent":35,"verified_runtime":{
+            "model":"GPT-6.2 Sol","effort":"XHigh","subagent_count":0
+        }}),
+        false,
+    );
+    assert_eq!(first["sample_runtime_verified"], false);
+    for (second_effort, verified, fault) in [
+        ("xhigh", true, Value::Null),
+        ("unknown", false, Value::Null),
+        ("max", false, json!("runtime_mismatch")),
+    ] {
+        let mut task = first.clone();
+        observe_runtime(
+            &mut task,
+            &json!({"percent":85,"verified_runtime":{
+                "verified_model":"gpt-6.2-sol","verified_effort":second_effort,"subagent_count":0
+            }}),
+            false,
+        );
+        observe_runtime(&mut task, &json!({"result":DONE}), true);
+        assert_eq!(task["sample_runtime_verified"], verified, "{second_effort}");
+        assert_eq!(task["sample_fault"], fault, "{second_effort}");
+        if verified {
+            assert_eq!(task["sample_verified_effort"], "xhigh");
+            assert!(task["requested_runtime"]["effort"].is_null());
+        }
+    }
+}
+
+#[test]
+fn omitted_sol_effort_requires_legal_terminal_subagent_evidence_for_both_legs() {
+    for role in ["short", "long"] {
+        let mut ready = sol_without_requested_effort("dot_result_long", role);
+        observe_runtime(
+            &mut ready,
+            &json!({"summary":READY,"verified_runtime":{"model":"gpt-6.2-sol","effort":"xhigh"}}),
+            false,
+        );
+        assert_eq!(ready["sample_runtime_verified"], false);
+        assert!(ready["sample_verified_effort"].is_null());
+        for (efforts, verified, fault) in [
+            (json!({"verified_effort":"XHIGH"}), true, Value::Null),
+            (json!({}), false, Value::Null),
+            (json!({"effort":"unknown"}), false, Value::Null),
+            (json!({"effort":"max"}), false, json!("runtime_mismatch")),
+            (
+                json!({"effort":"persistent"}),
+                false,
+                json!("runtime_mismatch"),
+            ),
+            (
+                json!({"effort":"fictional"}),
+                false,
+                json!("runtime_mismatch"),
+            ),
+            (
+                json!({"effort":"max","verified_effort":"xhigh"}),
+                false,
+                json!("runtime_mismatch"),
+            ),
+            (
+                json!({"effort":5,"verified_effort":"xhigh"}),
+                false,
+                json!("runtime_mismatch"),
+            ),
+        ] {
+            let mut task = ready.clone();
+            let mut actual = efforts;
+            actual["model"] = json!("gpt-6.2-sol");
+            actual["subagent_count"] = json!(1);
+            observe_runtime(&mut task, &json!({"verified_runtime":actual}), true);
+            assert_eq!(task["sample_model_reported"], true);
+            assert_eq!(task["sample_runtime_verified"], verified, "{actual}");
+            assert_eq!(task["sample_fault"], fault, "{actual}");
+            assert_eq!(
+                task["sample_verified_effort"],
+                if verified {
+                    json!("xhigh")
+                } else {
+                    Value::Null
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_match_does_not_erase_a_ready_runtime_conflict_or_an_existing_fault() {
+    let mut task = runtime_probe("dot_result_long", "short");
+    task["sample_fault"] = json!("unexpected_heartbeat");
+    observe_runtime(
+        &mut task,
+        &json!({"summary":READY,"verified_runtime":{"model":"gpt-6.3-astra"}}),
+        false,
+    );
+    observe_runtime(
+        &mut task,
+        &json!({"verified_runtime":{
+            "model":"gpt-6.2-astra","effort":"ultra","subagent_count":1
+        }}),
+        true,
+    );
+    assert_eq!(task["sample_model_reported"], true);
+    assert_eq!(task["sample_runtime_verified"], false);
+    assert_eq!(task["sample_fault"], "unexpected_heartbeat");
+    assert_eq!(
+        task["sample_runtime_evidence"]["ready"]["conflict_fields"],
+        json!(["model"])
+    );
+}
+
 #[test]
 fn progress_both_orders_pair_only_after_close() {
     let short = payload(&han(0, 170), END_SHORT);
@@ -294,6 +639,48 @@ fn deltas_retain_negative_values_and_reject_zero() {
 }
 
 #[test]
+fn small_positive_clock_delta_keeps_signed_evidence_without_a_rate() {
+    let short = result("short", "SL", 1, &han(0, 100), Some(500));
+    let long = |elapsed| result("long", "SL", 1, &han(1000, 200), Some(elapsed));
+    let weak = pair(&short, &long(749));
+    assert_eq!(weak["delta_ms"], 249);
+    assert_eq!(weak["delta_tokens"], 70);
+    assert_eq!(weak["quality_flag"], "delta_ms_too_small");
+    assert_eq!(weak["marginal_tps"], Value::Null);
+    let accepted = pair(&short, &long(750));
+    assert_eq!(accepted["delta_ms"], 250);
+    assert_eq!(accepted["quality_flag"], "ok");
+    assert_eq!(accepted["marginal_tps"], 280.0);
+}
+
+#[test]
+fn progress_requires_both_percent_checkpoints_tail_line_and_exact_done() {
+    let short = payload(&han(0, 170), END_SHORT);
+    let long = payload(&han(1000, 2000), END_LONG);
+    let wrong_tail = format!("{}\n{END_SHORT} trailing text", han(0, 170));
+    for (first, first_percent, second_percent, result, quality) in [
+        (&short, Some(85), 85, DONE, "out_of_order"),
+        (&short, None, 85, DONE, "out_of_order"),
+        (&short, Some(35), 84, DONE, "out_of_order"),
+        (&wrong_tail, Some(35), 85, DONE, "missing_tail_marker"),
+        (&short, Some(35), 85, "done", "unexpected_result"),
+    ] {
+        let mut task = probe("dot_progress_diff", "single", "SL", 6000);
+        ready(&mut task);
+        let mut args = json!({"summary":first});
+        if let Some(percent) = first_percent {
+            args["percent"] = json!(percent);
+        }
+        step(&mut task, "report_progress", &args, Some(500)).unwrap();
+        progress(&mut task, &long, second_percent, Some(1000));
+        complete(&mut task, result, None);
+        let aggregate = pair(&task["measurement"], &Value::Null);
+        assert_eq!(aggregate["quality_flag"], quality);
+        assert_eq!(aggregate["marginal_tps"], Value::Null);
+    }
+}
+
+#[test]
 fn order_replays_and_missing_steps_do_not_report_a_speed() {
     let short = payload(&han(0, 170), END_SHORT);
     let long = payload(&han(1000, 2000), END_LONG);
@@ -413,6 +800,8 @@ fn prompts_use_equal_length_inputs_and_explicit_tail_markers() {
         assert!(body.contains("与当前执行者使用相同的 model 和 effort"));
         assert!(body.contains("不再派发、并发或转派"));
         assert!(body.contains("主代理只转交，不补写"));
+        assert!(body.contains("不能当作子代理证据"));
+        assert!(body.contains("只报产出正文的子代理实际 model、effort"));
         assert!(body.find(READY).unwrap() < body.find("每单恰好启动 1 名子代理").unwrap());
         assert!(!body.contains("不启动子代理"));
     }
@@ -422,6 +811,8 @@ fn prompts_use_equal_length_inputs_and_explicit_tail_markers() {
     assert!(progress.contains("顺序 LS"));
     assert!(progress_sl.contains("顺序 SL"));
     assert!(progress.contains("不启动子代理"));
+    assert!(progress.contains("subagent_count=0"));
+    assert!(progress.contains("预留的 1 席不算子代理"));
     assert!(!progress.contains("每单恰好启动"));
     assert!(progress.contains("长段约 6000 UTF-8 字节"));
     assert!(progress.contains("8192"));

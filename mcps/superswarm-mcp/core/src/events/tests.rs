@@ -207,3 +207,180 @@ async fn refresh_rechecks_secret_and_rotation_preserves_latest_key() -> Result<(
     assert_eq!(rotated.generation, first.generation);
     Ok(())
 }
+
+#[tokio::test]
+async fn slot_subscription_health_reports_absent_invalid_live_and_expired_states() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let principal = account(&app, "dot-a")?;
+    let other = account(&app, "dot-b")?;
+
+    let long_invalid = "a".repeat(97);
+    for invalid in ["", "dot-a:task.available", "dot a", long_invalid.as_str()] {
+        let health = app.read(|tx| slot_subscription_health(tx, invalid, now()))?;
+        assert_eq!(
+            health,
+            json!({"live": false, "active_count": 0, "expires_at": null})
+        );
+    }
+
+    for slot in ["dot-a", "dot-missing"] {
+        let health = app.read(|tx| slot_subscription_health(tx, slot, now()))?;
+        assert_eq!(
+            health,
+            json!({"live": false, "active_count": 0, "expires_at": null})
+        );
+    }
+
+    let mut updated_only = params(11);
+    updated_only["name"] = json!("task.updated");
+    subscribe(&app, &principal, &updated_only, echo).await?;
+    subscribe(&app, &other, &params(23), echo).await?;
+    assert_eq!(
+        app.read(|tx| slot_subscription_health(tx, "dot-a", now()))?,
+        json!({"live": false, "active_count": 0, "expires_at": null})
+    );
+
+    let secret_raw = format!("whsec_{}", STANDARD.encode([17; 32]));
+    let first_reply = subscribe(&app, &principal, &params(17), echo).await?;
+    let first_id = first_reply["id"].as_str().unwrap();
+    let first_sub = app.read(|tx| read_subscription(tx, first_id))?.unwrap();
+
+    let live_one =
+        app.read(|tx| slot_subscription_health(tx, "dot-a", first_sub.expires_at - 1))?;
+    assert_eq!(
+        live_one,
+        json!({
+            "live": true,
+            "active_count": 1,
+            "expires_at": first_sub.expires_at
+        })
+    );
+    let serialized = live_one.to_string();
+    assert!(!serialized.contains(CALLBACK));
+    assert!(!serialized.contains("callback.example.com"));
+    assert!(!serialized.contains("whsec_"));
+    assert!(!serialized.contains(&secret_raw));
+    assert!(!serialized.contains(&first_sub.sealed_key));
+    assert!(!serialized.contains(first_id));
+
+    for field in ["enabled", "scopes", "queue"] {
+        let mut changed = principal.clone();
+        changed[field] = match field {
+            "enabled" => json!(false),
+            "scopes" => json!(["work"]),
+            _ => json!("different-queue"),
+        };
+        app.write(|tx| tx.put("acct:dot-a", &changed))?;
+        let health = app.read(|tx| slot_subscription_health(tx, "dot-a", now()))?;
+        assert_eq!(
+            health,
+            json!({"live":false,"active_count":0,"expires_at":null})
+        );
+    }
+    app.write(|tx| tx.put("acct:dot-a", &principal))?;
+    assert_eq!(
+        app.read(|tx| slot_subscription_health(tx, "dot-a", now()))?,
+        live_one
+    );
+
+    let mut second_request = params(34);
+    second_request["delivery"]["url"] = json!("https://callback-second.example.com/events");
+    second_request["ttlMs"] = json!(60_000);
+    let second_reply = subscribe(&app, &principal, &second_request, echo).await?;
+    let second_id = second_reply["id"].as_str().unwrap();
+    let second_sub = app.read(|tx| read_subscription(tx, second_id))?.unwrap();
+    assert!(second_sub.expires_at < first_sub.expires_at);
+
+    assert_eq!(
+        app.read(|tx| slot_subscription_health(tx, "dot-a", second_sub.expires_at - 1))?,
+        json!({
+            "live": true,
+            "active_count": 2,
+            "expires_at": first_sub.expires_at
+        })
+    );
+    assert_eq!(
+        app.read(|tx| slot_subscription_health(tx, "dot-a", second_sub.expires_at))?,
+        json!({
+            "live": true,
+            "active_count": 1,
+            "expires_at": first_sub.expires_at
+        })
+    );
+
+    for expired_stamp in [first_sub.expires_at, first_sub.expires_at + 1] {
+        let expired = app.read(|tx| slot_subscription_health(tx, "dot-a", expired_stamp))?;
+        assert_eq!(
+            expired,
+            json!({"live": false, "active_count": 0, "expires_at": null})
+        );
+        let serialized = expired.to_string();
+        assert!(!serialized.contains(CALLBACK));
+        assert!(!serialized.contains("whsec_"));
+    }
+    assert_eq!(
+        app.read(|tx| tx.scan(&route_prefix("dot-a", EventKind::Available)))?
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn slot_subscription_health_turns_false_after_http_410_deactivation() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let principal = account(&app, "dot-a")?;
+    let reply = subscribe(&app, &principal, &params(17), echo).await?;
+    let id = reply["id"].as_str().unwrap();
+    let sub = app.read(|tx| read_subscription(tx, id))?.unwrap();
+    let active_stamp = sub.expires_at - 1;
+
+    assert_eq!(
+        app.read(|tx| slot_subscription_health(tx, "dot-a", active_stamp))?,
+        json!({
+            "live": true,
+            "active_count": 1,
+            "expires_at": sub.expires_at
+        })
+    );
+
+    app.write(|tx| {
+        tx.save_task(&json!({
+            "id": "task_410_health",
+            "slot_id": "dot-a",
+            "provider": "dot",
+            "queue": QUEUE,
+            "revision": 1,
+            "internal_phase": "queued",
+            "message_seq": 0,
+            "prompt": "not-in-health",
+            "instructions": "not-in-health",
+            "lease_token": "synthetic"
+        }))
+    })?;
+    outbox::deliver_http_410_for_test(&app)?;
+
+    let deactivated = app.read(|tx| read_subscription(tx, id))?.unwrap();
+    assert!(!deactivated.active);
+    let after_410 = app.read(|tx| slot_subscription_health(tx, "dot-a", active_stamp))?;
+    assert_eq!(
+        after_410,
+        json!({"live": false, "active_count": 0, "expires_at": null})
+    );
+    let serialized = after_410.to_string();
+    assert!(!serialized.contains(CALLBACK));
+    assert!(!serialized.contains("whsec_"));
+    assert!(!serialized.contains(&deactivated.sealed_key));
+
+    app.write(|tx| {
+        tx.put(
+            &format!("{}{}", route_prefix("dot-a", EventKind::Available), id),
+            &Value::Null,
+        )
+    })?;
+    assert_eq!(
+        app.read(|tx| slot_subscription_health(tx, "dot-a", active_stamp))?,
+        json!({"live": false, "active_count": 0, "expires_at": null})
+    );
+    Ok(())
+}

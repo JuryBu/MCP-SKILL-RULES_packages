@@ -1,10 +1,11 @@
+mod attempts;
 mod profile;
 mod sample;
 
 #[cfg(test)]
 mod tests;
 
-use super::records::{GEMINI_STREAM, Load, gemini_effort_bucket, gemini_sample_mode};
+use super::records::{GEMINI_STREAM, Load, gemini_effort_bucket, gemini_sample_mode, timestamp};
 use crate::gemini;
 use crate::ledger::usage::{self, Calibration, Work};
 use anyhow::Result;
@@ -92,7 +93,11 @@ fn provider_view(
     work: &Work,
     selection: sample::Selection,
 ) -> (Value, [Option<Estimate>; 3]) {
-    let cloud = selection.group.as_ref().and_then(|group| group.median_tps);
+    let cloud = selection
+        .group
+        .as_ref()
+        .filter(|group| group.calibration_eligible)
+        .and_then(|group| group.median_tps);
     let loaded_only = cloud.is_none() && selection.loaded_group.is_some();
     let seconds = work.seconds();
     let mut data = json!({
@@ -236,12 +241,12 @@ fn gemini_chat_sample(row: &Value) -> Option<Value> {
         return None;
     }
     let model = gemini::historical(row["model"].as_str()?)?;
-    let load = Load::read(row)?;
+    let load = Load::observed(row);
     let count = row["n"].as_u64()?;
     let total = row["total"].as_u64()?;
     let rejected = row["rejected"].as_u64()?;
-    let latest_at = row["latest_at"].as_u64()?;
-    if count.checked_add(rejected)? > total || !(1..=8_640_000_000_000_000).contains(&latest_at) {
+    let latest_at = timestamp(&row["latest_at"])?;
+    if count.checked_add(rejected)? > total {
         return None;
     }
     let load_changed = load.changed() || row["quality_flag"] == "load_changed";
@@ -260,7 +265,7 @@ fn gemini_chat_sample(row: &Value) -> Option<Value> {
         "mode": "chat",
         "effort": gemini_effort_bucket(&row["effort"]),
         "sample_kind": GEMINI_STREAM,
-        "concurrent_tasks": row["concurrent_tasks"].as_u64(),
+        "concurrent_tasks": load.concurrent_tasks,
         "first_concurrent_tasks": row["first_concurrent_tasks"].as_u64(),
         "load_changed": load_changed,
         "n": count,
@@ -268,6 +273,10 @@ fn gemini_chat_sample(row: &Value) -> Option<Value> {
         "rejected": rejected,
         "median_tps": median_tps,
         "latest_at": latest_at,
+        "last_observed_at": timestamp(&row["last_observed_at"]),
+        "last_valid_at": timestamp(&row["last_valid_at"]),
+        "prompt_version": row["prompt_version"].as_u64(),
+        "target_tokens": row["target_tokens"].as_u64(),
     }))
 }
 
@@ -288,7 +297,11 @@ pub(crate) fn view(app: &crate::App, tx: &crate::Tx<'_>, samples: &Value) -> Res
         "pool": {},
     });
     let mut estimates = [[None; 3]; 2];
-    for (index, provider) in PROVIDERS.into_iter().enumerate() {
+    for (index, (provider, recent)) in PROVIDERS
+        .into_iter()
+        .zip(attempts::collect(tx)?)
+        .enumerate()
+    {
         let selection = sample::select(&app.config, provider, samples);
         let (mut detail, amounts) = provider_view(profile, provider, &work[index], selection);
         if provider == "gemini_web" {
@@ -301,6 +314,7 @@ pub(crate) fn view(app: &crate::App, tx: &crate::Tx<'_>, samples: &Value) -> Res
                     .collect::<Vec<_>>()
             );
         }
+        detail["latest_attempts"] = json!(recent);
         data["providers"][provider] = detail;
         estimates[index] = amounts;
     }
