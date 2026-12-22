@@ -27,6 +27,10 @@ const MAX_SAMPLE_DURATION_SEC: u64 = 360;
 const SAMPLE_REPORT_MARGIN_MS: u64 = 30_000;
 const RATE_LIMIT_SECONDS: u64 = 300;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct Probe {
     probe_id: String,
@@ -41,6 +45,8 @@ pub(super) struct Probe {
     expires_at: u64,
     #[serde(default)]
     diagnostics_v2: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    short_turn_verify_supported: bool,
     #[serde(default, skip_serializing_if = "TokenizerVersion::is_legacy")]
     tokenizer_version: TokenizerVersion,
 }
@@ -456,9 +462,11 @@ pub(super) fn dispatch(
     pending["runner_id"] = json!(runner.runner_id);
     pending["session_gen"] = json!(runner.session_gen);
     pending["dispatched_at"] = json!(at);
+    pending["short_turn_verify_supported"] = json!(true);
     tx.put(PENDING, &pending)?;
     probe.requested_model = wire_model.to_owned();
     probe.diagnostics_v2 = true;
+    probe.short_turn_verify_supported = true;
     Ok(Some(probe))
 }
 

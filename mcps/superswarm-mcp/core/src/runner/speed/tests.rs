@@ -68,7 +68,7 @@ impl Fixture {
                     "mode": "chat", "prompt_profile": "high_entropy_zh_en_v1", "target_tokens": 3500,
                     "max_duration_sec": 180, "expires_at": at + 210_000, "created_at": at,
                     "sample_group_id": "grp_fixture", "sample_kind": "gemini_cdp_stream",
-                    "purpose": "speed_sample", "sample_role": "single"
+                    "purpose": "speed_sample", "sample_role": "single", "provider":"gemini_web"
                 }),
             )
         })?;
@@ -683,7 +683,8 @@ fn dispatch_defers_for_business_and_never_replays_across_sessions() -> Result<()
         json!([{
             "probe_id": PROBE, "slot_id": SLOT, "requested_model": "4_carbon", "mode": "chat",
             "prompt_profile": "high_entropy_zh_en_v1", "target_tokens": 3500,
-            "max_duration_sec": 180, "expires_at": START + 210_000, "diagnostics_v2": true
+            "max_duration_sec": 180, "expires_at": START + 210_000, "diagnostics_v2": true,
+            "short_turn_verify_supported": true
         }])
     );
     let pending = fixture.app.read(|tx| tx.require(PENDING))?;

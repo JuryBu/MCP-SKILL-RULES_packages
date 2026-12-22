@@ -198,6 +198,8 @@ pub(super) struct Report {
     #[serde(default)]
     short_answer_class: Option<ShortAnswerClass>,
     #[serde(default)]
+    short_turn_verified: Option<bool>,
+    #[serde(default)]
     net_anchor_mode: Option<NetAnchorMode>,
     #[serde(default)]
     steady_points: Option<u64>,
@@ -260,6 +262,7 @@ impl Report {
             || self.page_closed_confirmed.is_some()
             || self.nonce_matched.is_some()
             || self.short_answer_class.is_some()
+            || self.short_turn_verified.is_some()
             || self.net_anchor_mode.is_some()
             || self.steady_points.is_some()
             || self.text_regressed.is_some()
@@ -418,6 +421,10 @@ impl Report {
         }
         let short_threshold = (u128::from(target_tokens) * 35 / 100).max(200);
         if u128::from(self.est_tokens.unwrap_or_default()) < short_threshold {
+            if self.short_turn_verified == Some(true) && self.sample_quality != Quality::ShortOutput
+            {
+                return Quality::Failed;
+            }
             return Quality::ShortOutput;
         }
         let bursty = self.ols_r2.unwrap_or_default() < 0.95
@@ -493,6 +500,7 @@ impl Report {
             ("page_closed_confirmed", json!(self.page_closed_confirmed)),
             ("nonce_matched", json!(self.nonce_matched)),
             ("short_answer_class", json!(self.short_answer_class)),
+            ("short_turn_verified", json!(self.short_turn_verified)),
             ("net_anchor_mode", json!(self.net_anchor_mode)),
             ("steady_points", json!(self.steady_points)),
             ("text_regressed", json!(self.text_regressed)),

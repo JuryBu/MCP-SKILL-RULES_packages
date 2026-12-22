@@ -1,10 +1,7 @@
-use crate::{Tx, text};
-use anyhow::{Result, ensure};
+use crate::Tx;
+use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
-
-const RETRIES: &str = "speed:retryable";
-const RETRY_WINDOW_MS: u64 = 15 * 60_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,6 +181,40 @@ fn legacy_dot(record: &Value) -> bool {
     record["provider"] == "dot" && record["prompt_version"].as_u64().unwrap_or(1) < 3
 }
 
+fn unknown_short(record: &Value) -> bool {
+    record["outcome"] == "completed"
+        && record["sample_quality"] == "short_output"
+        && record["short_answer_class"] == "unclassified_short"
+        && record["nonce_matched"] == false
+        && matches!(record["answer_chars"].as_u64(), Some(1..=160))
+}
+
+fn gemini_unknown_short_retry(source: &Value, record: &Value) -> bool {
+    super::is_sample(source)
+        && source["provider"] == "gemini_web"
+        && source["sample_kind"] == "gemini_cdp_stream"
+        && source["mode"] == "chat"
+        && source["prompt_profile"] == "high_entropy_zh_en_v1"
+        && source["target_tokens"]
+            .as_u64()
+            .is_some_and(|target| target >= 1500)
+        && source["short_turn_verify_supported"] == true
+        && source["dispatched_at"].is_u64()
+        && record["prompt_version"] == 2
+        && record["terminal_reason"] == "unclassified_short"
+        && record["skip_or_error_reason"].is_null()
+        && record["short_turn_verified"] == true
+        && record["text_regressed"] == false
+        && record["dispatch_stage"] == "stopped_settled"
+        && record["stop_check_state"] == "stopped_confirmed"
+        && record["page_closed_confirmed"] == true
+        && matches!(
+            record["finish_basis"].as_str(),
+            Some("toolbar" | "stop_and_stable" | "network_and_stable")
+        )
+        && record["identity_status"] == "verified"
+}
+
 pub(super) fn conclude(tx: &mut Tx<'_>, source: &Value, record: &mut Value, at: u64) -> Result<()> {
     let dot = record["provider"] == "dot";
     let terminal = record["pair_pending"] != true;
@@ -202,50 +233,29 @@ pub(super) fn conclude(tx: &mut Tx<'_>, source: &Value, record: &mut Value, at: 
     if source["retry_of_group_id"].is_string() {
         record["retry_of_group_id"] = source["retry_of_group_id"].clone();
     }
-    let eligible = !dot
-        && released
-        && record["retry_of_group_id"].is_null()
-        && record["identity_status"] != "mismatch"
-        && gemini_retry(record);
-    record["retry_eligible"] = json!(eligible);
-    if eligible {
-        let group = text(source, "sample_group_id")?;
-        let mut tickets = tx.get(RETRIES)?.unwrap_or_else(|| json!({}));
-        if let Some(entries) = tickets.as_object_mut() {
-            entries.retain(|_, item| item["expires_at"].as_u64().is_some_and(|end| end > at));
-        }
-        tickets[group] = json!({
-            "provider": record["provider"], "model":record["model"], "effort":record["requested_effort"],
-            "kind":source["sample_kind"], "target":record["target_tokens"],
-            "max_duration_sec":source["max_duration_sec"],
-            "expires_at":at.saturating_add(RETRY_WINDOW_MS)
-        });
-        tx.put(RETRIES, &tickets)?;
+    record["retry_eligible"] = json!(false);
+    if record["provider"] != "gemini_web" || !terminal {
+        return Ok(());
     }
-    Ok(())
-}
-
-pub(super) fn consume(tx: &mut Tx<'_>, parent: &str, sample: &Value, at: u64) -> Result<()> {
-    let mut tickets = tx.get(RETRIES)?.unwrap_or_else(|| json!({}));
-    let ticket = tickets
-        .as_object_mut()
-        .and_then(|entries| entries.remove(parent));
-    let Some(ticket) = ticket else {
-        anyhow::bail!("SAMPLE_RETRY_NOT_ALLOWED");
+    if record["experience_valid"] == true {
+        return super::retry::reset(tx);
+    }
+    if !record["retry_of_group_id"].is_null() {
+        return Ok(());
+    }
+    let short = unknown_short(record);
+    if short && super::retry::record_short(tx)? {
+        record["retry_suppressed_reason"] = json!("consecutive_unclassified_short");
+        return Ok(());
+    }
+    let retryable = if short {
+        gemini_unknown_short_retry(source, record)
+    } else {
+        gemini_retry(record)
     };
-    ensure!(
-        ticket["expires_at"].as_u64().is_some_and(|end| at < end)
-            && sample["provider"] == "gemini_web"
-            && ticket["provider"] == sample["provider"]
-            && ticket["kind"] == sample["sample_kind"]
-            && ticket["model"] == sample["requested_model"]
-            && ticket["effort"] == sample["requested_effort"]
-            && ticket["target"] == sample["target_tokens"]
-            && ticket["max_duration_sec"].as_u64().unwrap_or(180)
-                == sample["max_duration_sec"].as_u64().unwrap_or(180),
-        "SAMPLE_RETRY_NOT_ALLOWED"
-    );
-    tx.put(RETRIES, &tickets)?;
+    if released && record["identity_status"] != "mismatch" && retryable {
+        record["retry_eligible"] = json!(super::retry::issue(tx, source, record, at, short)?);
+    }
     Ok(())
 }
 

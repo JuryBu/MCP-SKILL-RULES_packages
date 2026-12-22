@@ -131,6 +131,7 @@ impl Runner {
                 "gemini_v2_models": self.state["gemini_v2_models"] == true,
                 "gemini_chat_effort": self.state["gemini_chat_effort"] == true,
                 "gemini_speed_v2": self.state["gemini_speed_v2"] == true,
+                "gemini_short_turn_verify": self.state["gemini_short_turn_verify"] == true,
             },
             "machine_role": self.device["machine_role"],
             "enabled": self.device["enabled"],

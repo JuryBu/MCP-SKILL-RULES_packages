@@ -32,6 +32,26 @@ fn metrics(report: &Value) -> Result<Value> {
 }
 
 #[test]
+fn optional_short_proof_is_boolean_for_all_outcomes_without_permitting_extra_fields() -> Result<()>
+{
+    let mut report = diagnostic_report();
+    assert!(metrics(&report)?.get("short_turn_verified").is_none());
+    for outcome in ["completed", "failed", "timeout", "skipped"] {
+        report["outcome"] = json!(outcome);
+        report["short_turn_verified"] = json!(false);
+        assert_eq!(metrics(&report)?["short_turn_verified"], false);
+    }
+    for bad in [json!(1), json!("true"), json!({})] {
+        report["short_turn_verified"] = bad;
+        assert!(decode(&report).is_err());
+    }
+    report["short_turn_verified"] = json!(true);
+    report["unrecognized"] = json!(true);
+    assert!(decode(&report).is_err());
+    Ok(())
+}
+
+#[test]
 fn diagnostics_round_trip_independently_without_widening_legacy_metrics() -> Result<()> {
     let legacy = legacy_report();
     assert_eq!(legacy.as_object().unwrap().len(), 29);

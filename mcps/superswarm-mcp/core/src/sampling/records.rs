@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
-const HISTORY: &str = "speed:history:";
+pub(super) const HISTORY: &str = "speed:history:";
 const WINDOW: usize = 128;
 pub(super) const GEMINI_STREAM: &str = "gemini_cdp_stream";
 pub(super) const TOKENIZER_V1: &str = "tok_est_v1";

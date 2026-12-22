@@ -76,6 +76,16 @@ async fn run(op: impl FnOnce() -> Result<Value> + Send + 'static) -> Reply {
                 })),
             ))
         }
+        Ok(Err(error)) if error.is::<super::retry::Cooldown>() => {
+            let cooldown = error.downcast::<super::retry::Cooldown>().unwrap();
+            Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false, "error":{"code":"SAMPLE_RETRY_COOLDOWN"},
+                    "retry_after_sec":cooldown.retry_after_sec
+                })),
+            ))
+        }
         Ok(Err(error)) => match error.to_string().split_whitespace().next() {
             Some("INVALID_ARGUMENT") => Err(failure("INVALID_ARGUMENT", StatusCode::BAD_REQUEST)),
             Some("EFFORT_UNSUPPORTED_FOR_MODEL") => Err(failure(
@@ -259,7 +269,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
             "max_duration_sec":duration_sec,"expires_at":created+35_000,"report_budget_ms":(duration_sec+30)*1000
         });
         if let Some(parent) = parent {
-            super::decision::consume(tx, parent, &pending, created)?;
+            super::retry::consume(tx, parent, &pending, created)?;
             pending["retry_of_group_id"] = json!(parent);
         }
         tx.put("speed:pending", &pending)?;

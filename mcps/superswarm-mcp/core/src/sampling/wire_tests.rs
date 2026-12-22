@@ -213,6 +213,14 @@ async fn another_runner_does_not_supply_capabilities_for_an_owned_slot() -> Resu
     Ok(())
 }
 
+fn finish_before_cooldown(tx: &mut crate::Tx<'_>, metrics: &Value) -> Result<()> {
+    let mut pending = tx.require("speed:pending")?;
+    let finished = crate::now() - 60_001;
+    pending["created_at"] = json!(finished - 1000);
+    pending["dispatched_at"] = json!(finished - 900);
+    super::finish_gemini(tx, &pending, metrics, finished)
+}
+
 #[tokio::test]
 async fn one_retry_only_for_confirmed_terminal_group_and_same_spec() -> Result<()> {
     let (_dir, app) = test_app()?;
@@ -233,10 +241,7 @@ async fn one_retry_only_for_confirmed_terminal_group_and_same_spec() -> Result<(
         "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
         "short_answer_class":"platform_transient_error","page_closed_confirmed":true
     });
-    app.write(|tx| {
-        let pending = tx.require("speed:pending")?;
-        super::finish_gemini(tx, &pending, &transient, crate::now())
-    })?;
+    app.write(|tx| finish_before_cooldown(tx, &transient))?;
     let first = app.read(|tx| {
         tx.require(&format!(
             "sample:{}",
@@ -377,17 +382,14 @@ async fn extended_duration_requires_owner_capability_and_binds_retry() -> Result
     assert_eq!(probe["tokenizer_version"], "tok_est_v2");
     assert_eq!(probe["requested_effort"], "high");
     app.write(|tx| {
-        let pending = tx.require("speed:pending")?;
-        super::finish_gemini(
+        finish_before_cooldown(
             tx,
-            &pending,
             &json!({
                 "outcome":"failed","sample_quality":"failed","observed_model":"neon",
                 "observed_effort":"high","skip_or_error_reason":"network_error",
                 "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
                 "short_answer_class":"platform_transient_error","page_closed_confirmed":true
             }),
-            crate::now(),
         )
     })?;
     body["retry_of_group_id"] = original["sample_group_id"].clone();

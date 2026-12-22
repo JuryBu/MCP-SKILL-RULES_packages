@@ -18,6 +18,88 @@ fn version_two_report() -> Value {
     report
 }
 
+fn short_answer(session: u64) -> Value {
+    let mut report = version_two_report();
+    report["session_gen"] = json!(session);
+    report["observed_effort"] = json!("low");
+    report["nonce_matched"] = json!(false);
+    report["short_answer_class"] = json!("unclassified_short");
+    report["sample_quality"] = json!("short_output");
+    report["answer_chars"] = json!(24);
+    report["chars_cjk"] = json!(24);
+    report["chars_ascii"] = json!(0);
+    report["utf8_bytes"] = json!(72);
+    report["est_tokens"] = json!(20);
+    report["first_chunk_chars"] = json!(12);
+    report["chunk_count"] = json!(2);
+    report["steady_points"] = json!(2);
+    for key in ["ols_r2", "t_10_90_ms", "steady_cps", "steady_est_tps"] {
+        report[key] = Value::Null;
+    }
+    report
+}
+
+#[test]
+fn explicit_short_turn_evidence_is_required_recorded_and_applied_once() -> Result<()> {
+    for proof in [None, Some(false), Some(true)] {
+        let fixture = Fixture::new(START, 1)?;
+        let capabilities =
+            json!({"gemini_speed_v2":true,"gemini_short_turn_verify":proof.is_some()});
+        let session = fixture.register_with("boot", START, Some(capabilities))?;
+        let first = fixture.beat(session, 1, START + 1, 4608, 0, "ready")?;
+        let probe = &first["speed_probes"][0];
+        assert_eq!(probe["short_turn_verify_supported"], true);
+        let runner = fixture
+            .app
+            .read(|tx| tx.require(&format!("runner:{RUNNER}")))?;
+        assert_eq!(runner["gemini_short_turn_verify"], proof.is_some());
+        let mut report = short_answer(session);
+        if let Some(value) = proof {
+            report["short_turn_verified"] = json!(value);
+        }
+        assert!(fixture.submit(&report, START + 62_100)?);
+        assert!(!fixture.submit(&report, START + 62_101)?);
+        let row = fixture
+            .app
+            .read(|tx| tx.require(&format!("sample:{PROBE}")))?;
+        assert_eq!(row["terminal_reason"], "unclassified_short");
+        assert_eq!(row["short_turn_verified"].as_bool(), proof);
+        assert_eq!(row["retry_eligible"], proof == Some(true));
+        assert_eq!(row["experience_valid"], false);
+        assert_eq!(row["baseline_eligible"], false);
+        assert!(row["retry_suppressed_reason"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn short_turn_proof_does_not_override_capture_faults_or_bad_timing() -> Result<()> {
+    for (key, value) in [
+        ("t_total_ms", json!(90_000)),
+        ("finish_basis", json!("truncated")),
+        ("sample_quality", json!("low_entropy")),
+        ("sample_quality", json!("dom_throttled")),
+        ("text_regressed", json!(true)),
+        ("page_closed_confirmed", json!(false)),
+        ("short_answer_class", json!("policy_refusal")),
+    ] {
+        let fixture = Fixture::new(START, 1)?;
+        let session =
+            fixture.register_with("boot", START, Some(json!({"gemini_speed_v2":true})))?;
+        fixture.beat(session, 1, START + 1, 4608, 0, "ready")?;
+        let mut report = short_answer(session);
+        report["short_turn_verified"] = json!(true);
+        report[key] = value;
+        assert!(fixture.submit(&report, START + 62_100)?);
+        let row = fixture
+            .app
+            .read(|tx| tx.require(&format!("sample:{PROBE}")))?;
+        assert_eq!(row["retry_eligible"], false, "{key}");
+        assert_eq!(row["experience_valid"], false, "{key}");
+    }
+    Ok(())
+}
+
 #[test]
 fn only_explicit_speed_v2_capability_changes_dispatch_wire_version() -> Result<()> {
     for (capability, enabled) in [

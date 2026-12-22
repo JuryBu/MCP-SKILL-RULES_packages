@@ -3,6 +3,7 @@ pub(crate) mod control;
 mod decision;
 mod dot;
 mod records;
+mod retry;
 pub(crate) mod timing;
 
 use crate::{Tx, active, gemini, now, phase, text};
@@ -148,16 +149,19 @@ pub(crate) fn finish_gemini(
             && !decision::verified_capture(&record)
         {
             record["sample_quality"] = json!("capture_unverified");
-        } else if record["tokenizer_version"] == "tok_est_v2"
-            && let Some(started) = pending["dispatched_at"].as_u64()
-            && record["t_total_ms"].as_u64().is_some_and(|elapsed| {
-                elapsed
-                    > at.saturating_sub(started)
-                        .saturating_add(REPORT_CLOCK_TOLERANCE_MS)
-            })
-        {
-            record["sample_quality"] = json!("timing_inconsistent");
         }
+    }
+    if (record["sample_quality"] == "ok"
+        || (record["sample_quality"] == "short_output" && record["short_turn_verified"] == true))
+        && record["tokenizer_version"] == "tok_est_v2"
+        && let Some(started) = pending["dispatched_at"].as_u64()
+        && record["t_total_ms"].as_u64().is_some_and(|elapsed| {
+            elapsed
+                > at.saturating_sub(started)
+                    .saturating_add(REPORT_CLOCK_TOLERANCE_MS)
+        })
+    {
+        record["sample_quality"] = json!("timing_inconsistent");
     }
     decision::conclude(tx, pending, &mut record, at)?;
     records::insert(tx, pending, record, at)?;

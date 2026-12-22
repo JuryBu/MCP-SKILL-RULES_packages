@@ -266,6 +266,8 @@ struct Runner {
     gemini_chat_effort: bool,
     #[serde(default)]
     gemini_speed_v2: bool,
+    #[serde(default)]
+    gemini_short_turn_verify: bool,
     session_gen: u64,
     #[serde(default)]
     boot_first_session_gen: u64,
