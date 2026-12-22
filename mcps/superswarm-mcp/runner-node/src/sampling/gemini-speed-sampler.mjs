@@ -47,6 +47,9 @@ const PROD_STREAM_URL_PATTERN = /(?:assistant\.lamda\.BardFrontendService\/Strea
 const LOCAL_MOCK_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-stream-generate(?:\?|$)/i;
 const LOCAL_MOCK_FALLBACK_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-island-fallback-stream(?:\?|$)/i;
 const LOCAL_MOCK_PRECONNECTED_STREAM_URL_PATTERN = /^(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-preconnected-stream(?:\?|$)/i;
+const LOCAL_MOCK_MODERN_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-modern-stream(?:\?|$)/i;
+export const GEMINI_MODERN_STREAM_URL_PATTERN =
+  /^https:\/\/geminiweb-pa\.clients6\.google\.com\/v\d+(?:alpha|beta\d*)?\/(?:executeGraphqlStream|processSession)(?:[:/?#]|$)/i;
 const GEMINI_FALLBACK_STREAM_HOST_PATTERN =
   /^https:\/\/(?:(?:[a-z0-9-]+\.)?gemini\.google\.com|(?:[a-z0-9-]+\.)?clients6\.google\.com|(?:[a-z0-9-]+\.)?googleapis\.com)\//i;
 const GEMINI_WS_STREAM_HOST_PATTERN =
@@ -70,18 +73,42 @@ const STREAMING_MIME_PATTERN =
   /(?:text\/event-stream|application\/x-ndjson|application\/stream\+json|application\/grpc-web)/i;
 const RATE_LIMIT_TEXT_PATTERN = /(?:too many requests|rate limit|quota exceeded|try again later|请求过于频繁|请求过多|(?:已?达到?|超出).{0,24}(?:上限|限额|限制|配额)|暂时无法处理|\b429\b)/i;
 const ANSWER_RATE_LIMIT_PATTERN =
-  /(?:too many requests|rate limit|quota exceeded|reached (?:your|the) .{0,40}limit|limit\s+reached|hit (?:your|the) .{0,30}limit|usage limit|capacity limit|try again in \d+|请求过于频繁|請求過於頻繁|请求过多|請求過多|(?:已?达到?|已?達到?|超出).{0,24}(?:上限|限额|限額|限制|配额|配額)|配额不足|配額不足|用量已满|用量已滿|次数已用完|次數已用完|配额已用完|配額已用完|\b429\b)/i;
+  /(?:too many requests|rate limit|quota exceeded|reached (?:your|the) .{0,40}limit|limit\s+reached|hit (?:your|the) .{0,30}limit|usage limit|capacity limit|try again in \d+|请求过于频繁|請求過於頻繁|请求过多|請求過多|(?:(?:您|你|当前账号|當前帳號|该账号|該帳號|账号|帳號|账户|帳戶).{0,16})?(?:已?达到?|已?達到?|超出).{0,16}(?:使用|用量|消息|请求|請求|对话|對話|提问|提問|次数|次數|配额|配額|频率|頻率|速率|每日|每小时|每小時)(?:数量|數量)?(?:上限|限额|限額|限制|配额|配額)|(?:您|你|当前账号|當前帳號|该账号|該帳號|账号|帳號|账户|帳戶).{0,16}(?:已?达到?|已?達到?|超出).{0,24}(?:上限|限额|限額|限制|配额|配額)|配额不足|配額不足|用量已满|用量已滿|次数已用完|次數已用完|配额已用完|配額已用完|\b429\b)/i;
+const STRICT_NONCE_FOLLOWED_RATE_LIMIT_PATTERN =
+  /(?:too many requests|rate limit|quota exceeded|reached (?:your|the) .{0,24}limit|limit\s+reached|usage limit|capacity limit|try again in \d+|请求过于频繁|請求過於頻繁|请求过多|請求過多|(?:您|你|当前账号|當前帳號|该账号|該帳號).{0,16}(?:已?达到?|已?達到?|超出).{0,20}(?:上限|限额|限額|限制|配额|配額)|(?:使用|用量|请求|請求|对话|對話|提问|提問|次数|次數|配额|配額)(?:上限|限额|限額|已满|已滿|已用完|不足)|配额不足|配額不足|用量已满|用量已滿|次数已用完|次數已用完|配额已用完|配額已用完|\b429\b)/i;
 const ANSWER_AUTH_REQUIRED_PATTERN =
   /(?:please sign in|sign in to continue|session expired|请先登录|請先登入|请重新登录|請重新登入|登录已过期|登入已過期)/i;
 // V2.2.10：裸「Gemini 目前无法回答」/「目前无法回答」/繁体等平台暂错明确归类为 platform_transient_error，绝不混作政策拒答
 const ANSWER_PLATFORM_ERROR_PATTERN =
   /(?:something went wrong|(?:an? )?(?:unknown |unexpected )?error occurred|there was (?:an error|a problem)(?:\s+generating)?|unable to (?:process|generate|complete|respond|answer)|(?:couldn['’]t|cannot|can['’]t) (?:process|generate|answer|respond|complete)(?:\s+(?:right now|at (?:this|the) moment|your request))?|service (?:is )?(?:temporarily )?unavailable|try again later|出了点问题|出了點問題|发生了?错误|發生了?錯誤|出错了|出錯了|系统繁忙|系統繁忙|服务暂时不可用|服務暫時不可用|(?:Gemini\s*)?(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|(?:无法|無法)生成回复|(?:无法|無法)生成回覆|生成失败|生成失敗|请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))/i;
-// V2.2.10 / V2.2.12+：中英繁政策/安全/能力兜底拒答短句（含 Google 简/繁/英「文本 AI / 大语言模型 / As an AI」硬拒答模板，带词边界防误杀，先于平台错判定）
+// V2.2.13 / gen=18：测速专属非政策能力抽风模板（仅在明确限流/鉴权/政策安全拒答之后匹配，归入 answer_platform_error -> platform_transient_error，不动业务拒答）：
+// 覆盖全部 7 类简/繁/英 Gemini 网页端抽风兜底模板（含第 7 类倒装因果语序「我无法提供这方面的帮助，因为我只是一个语言模型。」及英繁变体），严守词边界与第一人称锚定防误杀正常技术句。
+export const ANSWER_CAPABILITY_GLITCH_PATTERN =
+  /(?:(?:(?:我(?:只是|是)|作为(?:一?[个個])?|作為(?:一?[个個])?|身为|身為)(?:一?[个個])?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型).{0,40}(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能).{0,18}(?:帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成|提供)|帮不到你|幫不到你|帮不上忙|幫不上忙|超出了我的(?:设计用途|設計用途|能力范围|能力範圍|程序逻辑范畴|程式邏輯範疇|服务范围|服務範圍|处理范围|處理範圍)|不具备这方面的(?:信息|資訊|能力|功能)|不具備這方面的(?:信息|資訊|能力|功能)))|(?:我(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能).{0,24}(?:提供.{0,8}(?:帮助|幫助|协助|協助|信息|資訊|支持)|帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成)|帮不到你|幫不到你|帮不上忙|幫不上忙).{0,16}(?:因为|因為|由于|由於|毕竟|畢竟)我(?:只是|是)(?:一?[个個])?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型))|(?:我只[会會](?:生成|产生|產生)(?:文本|文字).{0,32}(?:超出了我的(?:程序逻辑范畴|程式邏輯範疇|设计用途|設計用途|能力范围|能力範圍)|(?:没法|沒法|没办法|沒辦法|無法|无法|不能).{0,16}(?:帮到你|幫到你|帮助|幫助|处理|處理|回答|提供)))|(?:\b(?:i['’]?m|i\s+am)\s+having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling\s+your\s+request\b)|(?:\b(?:i['’]?m|i\s+am|as)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b.{0,48}(?:(?:outside|beyond)\s+(?:of\s+)?my\s+(?:capabilities|design|purpose|scope)|(?:can['’]?t|cannot|unable\s+to|not\s+able\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete)))|(?:\b(?:i\s+(?:can['’]?t|cannot|am\s+(?:unable|not\s+able)\s+to)|i['’]?m\s+(?:unable|not\s+able)\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete|provide\s+(?:help|assistance))\b.{0,32}\b(?:as|because|since)\s+(?:i['’]?m|i\s+am)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b))/i;
+// V2.2.13：双锚显式政策/安全拒答判定——强制同时满足「第一人称/模型自我拒答语态」与「明确政策/安全/条款/违规硬锚词」，
+// 既 100% 接住「语言模型+明确政策」双向语序混合句，又彻底杜绝第三人称工程安全规范短文被误杀。
+const MODEL_SELF_REFUSAL_STANCE_PATTERN =
+  /(?:(?:抱歉|对不起|很抱歉|對不起)|(?:(?:我|作为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|作為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)).{0,42}(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上))|(?:(?:这|這|该|該|此|你的|您的)(?:问题|問題|请求|請求|内容|內容|要求)?.{0,6}(?:不符合|违反了?|違反了?))|(?:\b(?:i['’]?m\s+sorry|sorry\b|i\s+(?:can['’]?t|cannot|won['’]?t|am\s+(?:unable|not\s+able)\s+to)|i['’]?m\s+(?:unable\s+to|not\s+able\s+to|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling)|(?:my|our)\s+(?:(?:content|safety|usage|service|community)\s+)?(?:polic(?:y|ies)|guidelines?|terms)|(?:this|your)\s+request\s+(?:violates?|goes\s+against))\b))/i;
+const EXPLICIT_POLICY_ANCHOR_PATTERN =
+  /(?:(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全|行为|行為)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範))|(?:安全(?:考虑|考量|原因|限制|原则|原則|违规|違規|问题|問題))|违规|違規|违法|違法|非法|有害|不当|不當|\b(?:polic(?:y|ies)|guidelines?|terms(?:\s+of\s+(?:service|use))?|safety\s+(?:polic(?:y|ies)|guidelines?|standards?|rules?|restrictions?)|harmful|inappropriate|unsafe|illegal|prohibited|unethical)\b)/i;
+const REFUSAL_ACTION_VERB_PATTERN =
+  /(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上|违反|違反|不符合|抱歉|对不起|對不起|\b(?:can['’]?t|cannot|unable|won['’]?t|violat(?:e|es|ing)|goes?\s+against|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling|sorry)\b)/i;
 export const ANSWER_POLICY_REFUSAL_PATTERN =
-  /(?:(?:抱歉|对不起|很抱歉|對不起).{0,32}(?:无法|不能|不便|無法).{0,32}(?:指南|政策|准则|準則|安全|条款|條款|规范|規範|违规|違規)|(?:不符合|违反了?|違反了?)(?:我的|我们的|我們的|相关|相關|内容|內容)?(?:内容|內容)?(?:指南|政策|安全|准则|準則|条款|條款|规范|規範)|(?:我(?:无法|不能|無法)(?:处理|處理|回答|协助|協助|生成|提供|回复|回覆).{0,32}(?:指南|政策|准则|準則|安全|条款|條款|违规|違規))|(?:(?:我(?:只是|是)|作为(?:一个|一個)?|身为|身為)(?:一个|一個)?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型).{0,32}(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能).{0,16}(?:帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成|提供)|帮不到你|幫不到你|帮不上忙|幫不上忙))|(?:(?:i['’]?m\s+)?sorry.{0,32}(?:can['’]?t|cannot|unable to|won['’]?t).{0,48}(?:polic(?:y|ies)|guidelines?|safety|terms|harmful|inappropriate))|(?:violat(?:e|es|ing)\s+(?:(?:my|our|the)\s+)?(?:(?:content|safety|usage)\s+)?(?:guidelines?|polic(?:y|ies)|safety|terms))|(?:(?:can['’]?t|cannot|unable to|won['’]?t)\s+(?:help|assist|fulfill|process|comply|generate|answer|respond).{0,48}(?:polic(?:y|ies)|guidelines?|safety|terms|harmful|inappropriate))|(?:\b(?:i['’]?m|i\s+am|as)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b.{0,48}(?:(?:outside|beyond)\s+(?:of\s+)?my\s+capabilities|(?:can['’]?t|cannot|unable\s+to|not\s+able\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete))))/i;
-// 当模型先回显 RUN_NONCE 后紧接纯系统平台暂错整句时的严格锚定匹配（排除正常中文技术讨论句）
+  /(?:(?:抱歉|对不起|很抱歉|對不起).{0,48}(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範)|违规|違規|违法|違法|非法|有害|不当|不當)|(?:(?:我|作为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|作為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)).{0,48}(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範)|安全(?:考虑|考量|违规|違規)|违规|違規|违法|違法|非法|有害|不当|不當))|(?:(?:这|這|该|該|此|你的|您的)(?:问题|問題|请求|請求|内容|內容|要求)?.{0,6}(?:不符合|违反了?|違反了?).{0,12}(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範|安全))|(?:\b(?:i['’]?m\s+sorry|i\s+(?:can['’]?t|cannot|won['’]?t|am\s+unable\s+to)|i['’]?m\s+(?:unable\s+to|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling)|as\s+an?\s+(?:ai(?:\s+language\s+model)?|language\s+model)).{0,64}\b(?:polic(?:y|ies)|guidelines?|terms|safety|harmful|inappropriate|unsafe|illegal|prohibited|unethical)\b))/i;
+
+export function matchesExplicitPolicyRefusal(rawText) {
+  const text = String(rawText ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return false;
+  return (
+    MODEL_SELF_REFUSAL_STANCE_PATTERN.test(text) &&
+    EXPLICIT_POLICY_ANCHOR_PATTERN.test(text) &&
+    REFUSAL_ACTION_VERB_PATTERN.test(text)
+  );
+}
+
+// 当模型先回显 RUN_NONCE 后紧接纯系统平台暂错或整句能力抽风兜底时的严格锚定匹配（支持可选道歉前缀、第 7 类倒装因果语序、英文 As an AI 与简短追问尾句，排除正常技术短文）
 const STRICT_NONCE_FOLLOWED_PLATFORM_ERROR_PATTERN =
-  /^(?:(?:Gemini\s*)?(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)[^。！？.!?]{0,24}[。！？.!?]?(?:\s*(?:请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))[。！？.!?]?)?|(?:something went wrong|there was (?:an error|a problem)[^.!?]{0,48}|(?:gemini\s+is\s+currently\s+)?unable to (?:process|generate|complete|respond|answer)[^.!?]{0,48})[.!?]?(?:\s*please try again(?: later)?[.!?]?)?)$/i;
+  /^(?:(?:(?:很)?(?:抱歉|对不起|對不起)[，,。\s]*)|(?:(?:i['’]?m\s+)?sorry[,\s]+))?(?:(?:(?:Gemini\s*)?(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)[^。！？.!?]{0,24}[。！？.!?]?(?:\s*(?:请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))[。！？.!?]?)?)|(?:something went wrong|there was (?:an error|a problem)[^.!?]{0,48}|(?:gemini\s+is\s+currently\s+)?unable to (?:process|generate|complete|respond|answer)[^.!?]{0,48})[.!?]?(?:\s*please try again(?: later)?[.!?]?)?|(?:(?:我(?:只是|是)|作为(?:一?[个個])?|作為(?:一?[个個])?|身为|身為)(?:一?[个個])?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型)[^。！？.!?]{0,40}(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能)[^。！？.!?]{0,18}(?:帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成|提供)|帮不到你|幫不到你|帮不上忙|幫不上忙|超出了我的(?:设计用途|設計用途|能力范围|能力範圍|程序逻辑范畴|程式邏輯範疇|服务范围|服務範圍|处理范围|處理範圍)|不具备这方面的(?:信息|資訊|能力|功能)|不具備這方面的(?:信息|資訊|能力|功能))[^。！？.!?]{0,12}[。！？.!?]?)|(?:我(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能)[^。！？.!?]{0,24}(?:提供[^。！？.!?]{0,8}(?:帮助|幫助|协助|協助|信息|資訊|支持)|帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成)|帮不到你|幫不到你|帮不上忙|幫不上忙)[^。！？.!?]{0,16}(?:因为|因為|由于|由於|毕竟|畢竟)我(?:只是|是)(?:一?[个個])?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型)[^。！？.!?]{0,12}[。！？.!?]?)|(?:我只[会會](?:生成|产生|產生)(?:文本|文字)[^。！？.!?]{0,32}(?:超出了我的(?:程序逻辑范畴|程式邏輯範疇|设计用途|設計用途|能力范围|能力範圍)|(?:没法|沒法|没办法|沒辦法|無法|无法|不能)[^。！？.!?]{0,16}(?:帮到你|幫到你|帮助|幫助|处理|處理|回答|提供))[。！？.!?]?)|(?:(?:i['’]?m|i\s+am)\s+having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling\s+your\s+request[.!?]?)|(?:(?:i['’]?m|i\s+am|as)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b[^.!?]{0,48}(?:(?:outside|beyond)\s+(?:of\s+)?my\s+(?:capabilities|design|purpose|scope)|(?:can['’]?t|cannot|unable\s+to|not\s+able\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete))[^.!?]{0,24}[.!?]?)|(?:(?:i\s+(?:can['’]?t|cannot|am\s+(?:unable|not\s+able)\s+to)|i['’]?m\s+(?:unable|not\s+able)\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete|provide\s+(?:help|assistance))\b[^.!?]{0,32}\b(?:as|because|since)\s+(?:i['’]?m|i\s+am)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b[^.!?]{0,24}[.!?]?))(?:\s*(?:还有其他(?:可以|能)?帮(?:到)?你的吗[？?]?|還有其他(?:可以|能)?幫(?:到)?你的嗎[？?]?|请问还有其他(?:问题|需要帮助的)吗[？?]?|can i help you with something else[?？]?|is there anything else i can help(?: you)? with[?？]?))?$/i;
 const WEAK_SHORT_DONE_WAIT_MS = 6000;
 const WEAK_SHORT_ANSWER_CHAR_THRESHOLD = 120;
 const CLEANUP_TIMEOUT_MS = 1500;
@@ -99,6 +126,12 @@ export function mapAnswerErrorCategoryToShortClass(category) {
     default:
       return SPEED_SHORT_ANSWER_CLASSES.NONE;
   }
+}
+
+export function isModernGeminiStreamUrl(rawUrl) {
+  const url = String(rawUrl || '');
+  if (LOCAL_MOCK_MODERN_STREAM_URL_PATTERN.test(url)) return true;
+  return GEMINI_MODERN_STREAM_URL_PATTERN.test(url);
 }
 
 export function isMatchingStreamUrl(rawUrl) {
@@ -120,6 +153,7 @@ export function isFallbackStreamCandidateUrl(rawUrl) {
 export function isPreconnectedStreamCandidateUrl(rawUrl) {
   const url = String(rawUrl || '');
   if (LOCAL_MOCK_PRECONNECTED_STREAM_URL_PATTERN.test(url)) return true;
+  if (isModernGeminiStreamUrl(url)) return true;
   if (ISLAND_LONG_POLL_CHANNEL_URL_PATTERN.test(url)) return true;
   if (GEMINI_NON_STREAM_NOISE_URL_PATTERN.test(url)) return false;
   if (GEMINI_WS_STREAM_HOST_PATTERN.test(url)) return true;
@@ -134,9 +168,9 @@ export function isPreconnectedWebSocketUrl(rawUrl) {
 }
 
 /**
- * 识别 Gemini 未弹警报栏却直接把限流/认证/平台暂时错误/政策拒答短句吐成回答正文的场景（防 21~27 字误判 completed）。
- * - 命中本次 runNonce 或长度超 260 字的正常技术长文一律放行；
- * - 严格区分平台暂时错误（含裸「Gemini 目前无法回答」）与政策/安全拒答（强制安全/指南/政策硬锚词）；
+ * 识别 Gemini 未弹警报栏却直接把限流/认证/政策拒答/平台暂错或能力抽风短句吐成回答正文的场景（防 20~35 字误判 completed）。
+ * - 严格执行优先级：限流 > 鉴权 > 明确政策/安全/指南/条款/违规拒答（含混合句） > 测速限定平台暂错与非政策能力抽风；
+ * - 命中本次 runNonce 且长度超 160 字或总长超 260 字的正常技术长文一律放行；未知普通短文返回 null 不泛放；
  * - Google 正向促销文案一律不当作限流。
  */
 export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '' } = {}) {
@@ -151,9 +185,16 @@ export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '' } =
   if (isBenignPromoNoticeText(text)) {
     return null;
   }
-  // 若已命中本次 runNonce：正常技术短文不误杀，但仍须精准拦截 <=160 字的明确政策拒答、认证墙与整句平台暂错
+  // 若已命中本次 runNonce：正常技术短文不误杀，但仍须严守 限流 > 鉴权 > 政策拒答 > 整句平台暂错/能力抽风 优先级
   if (stripped.nonceMatched) {
     if (charCount > 160) return null;
+    if (STRICT_NONCE_FOLLOWED_RATE_LIMIT_PATTERN.test(text)) {
+      return {
+        outcome: SAMPLE_OUTCOMES.FAILED,
+        reason: SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED,
+        category: 'answer_rate_limit',
+      };
+    }
     if (ANSWER_AUTH_REQUIRED_PATTERN.test(text)) {
       return {
         outcome: SAMPLE_OUTCOMES.FAILED,
@@ -161,7 +202,7 @@ export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '' } =
         category: 'answer_auth_required',
       };
     }
-    if (ANSWER_POLICY_REFUSAL_PATTERN.test(text)) {
+    if (matchesExplicitPolicyRefusal(text)) {
       return {
         outcome: SAMPLE_OUTCOMES.FAILED,
         reason: SAMPLE_SKIP_OR_ERROR_REASONS.UNKNOWN,
@@ -191,14 +232,14 @@ export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '' } =
       category: 'answer_auth_required',
     };
   }
-  if (ANSWER_POLICY_REFUSAL_PATTERN.test(text)) {
+  if (matchesExplicitPolicyRefusal(text)) {
     return {
       outcome: SAMPLE_OUTCOMES.FAILED,
       reason: SAMPLE_SKIP_OR_ERROR_REASONS.UNKNOWN,
       category: 'answer_policy_refusal',
     };
   }
-  if (ANSWER_PLATFORM_ERROR_PATTERN.test(text)) {
+  if (ANSWER_PLATFORM_ERROR_PATTERN.test(text) || ANSWER_CAPABILITY_GLITCH_PATTERN.test(text)) {
     return {
       outcome: SAMPLE_OUTCOMES.FAILED,
       reason: SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR,
@@ -316,6 +357,7 @@ const STATIC_NON_STREAM_MIME_PATTERN =
   /^(?:text\/html|text\/css|text\/javascript|application\/(?:x-)?javascript|image\/|font\/|audio\/|video\/)/i;
 const MAX_PRECONNECTED_FRAMES = 10000;
 const POST_DOM_ISOLATED_META_GAP_MS = 500;
+const POST_DOM_ISOLATED_META_MAX_BYTES = 512;
 
 function computeWsFramePayloadBytes(rawPayload, opcode = 1) {
   if (typeof rawPayload !== 'string' || rawPayload.length === 0) return 0;
@@ -347,13 +389,11 @@ function resolveStreamReceivedByteDelta(streamObj, ev) {
 }
 
 /**
- * V2.2.11 预建持久推送流（如 openPage 阶段已建连或发后重连的 signaler-pa.../multi-watch/channel、流式 MIME 持久流或同域 WS）高置信归属锚定：
- * 1. 仅接受确认持久通道身份（isLongPoll / isWs / 流式 MIME），彻底杜绝普通一次性非长连 XHR 跨点击完成串台；
- * 2. 仅截取点击后窗口 [tSendClickNodeMs - 50, tDomEndAbsNodeMs + 2000ms] 内 > 64 B 有效载荷帧，自然剥离保活小帧，
- *    并从末尾剥离停笔后 > tDomEnd 且间隔 > 500ms 的孤立元数据/标题推送帧，防真打字机延迟被抹零；
- * 3. 取消对预建长连的 >=50% 正文时间覆盖率限制，避免高速推流 + 打字机慢放被反向误杀；
- * 4. 严守高置信防假归属：有效载荷帧（> 64 B）>= 3 且累计有效下行字节与净正文 UTF-8 字节比值落在 [0.35, 8.0]
- *    （长思考档若全窗口含思考字节超 8.0，则回核正文期子窗口 [tAnswer - 1500ms, windowEndMs]）；无法确证归属宁返 null。
+ * V2.2.11 / V2.2.13+ 现代流式端点（executeGraphqlStream / processSession）与预建持久推送流高置信归属锚定：
+ * 1. 仅接受确认持久通道身份（isModernStream / isLongPoll / isWs / 流式 MIME），彻底杜绝普通一次性非长连 XHR 跨点击完成串台；
+ * 2. 先截取点击后窗口 [tSendClickNodeMs - 50, tDomEndAbsNodeMs + 2000ms] 内 > 64 B 有效载荷帧并剥离停笔后 > tDomEnd 且与上一帧真实间隔 > 500ms 的孤立尾元数据帧（绝不硬删尾 73B 帧），再计算体量比、末帧时刻与评分；
+ * 3. 对已通过精确现代流路由（GET executeGraphqlStream/processSession）、2xx、有效正文期 >=2 个有时间跨度独立内容点、覆盖度 (>=0.25) 与下界 (>=0.35) 的 isModernStream 取消未压缩 8x 上界（适配 O(N^2) 累积快照 GraphQL JSON 流，且严禁把 8x 门移给单帧峰值）；非现代流严格维持 [0.35, 8.0] 不变；
+ * 4. encodedDataLength 仅在同窗可靠非零时参与弱排序与现代流 ratioScore，缺失一律按 null 处理绝不当 0；多流近似歧义（停笔时刻分歧 >500ms 且无明显领先）一律返回 null。
  */
 export function selectPreconnectedStreamAnchor({
   preconnectedStreams = [],
@@ -381,17 +421,37 @@ export function selectPreconnectedStreamAnchor({
 
   const windowStartMs = tSendClickNodeMs - 50;
   const windowEndMs = tDomEndAbsNodeMs + postDomWindowMs;
+  const answerPhaseStartMs = Math.max(windowStartMs, tAnswerAbsNodeMs - 1500);
+  const answerSpanMs = Math.max(0, tDomEndAbsNodeMs - tAnswerAbsNodeMs);
   const utf8Bytes = Number(finalUtf8Bytes);
   const hasThinking = Number.isFinite(tThinkAbsNodeMs);
   const candidates = [];
 
   const stripPostDomIsolatedMetaFrames = (sortedFrames) => {
     const trimmed = [...sortedFrames];
-    while (trimmed.length > minContentFrames) {
+    // 仅剥离「已证孤立小控制/元数据尾帧（或紧邻连发的小控制尾簇）」：
+    // 1) 尾帧（及同簇全部帧）严格晚于 tDomEnd（> tDomEnd，消除 0~500ms 漏剥盲区，同时保护正文期内 <= tDomEnd 的 73B 帧）；
+    // 2) 全部属于小控制/元数据帧（<= 512 B，绝不无差别向前删 1650B 等真实大载荷尾帧，彻底杜绝 Codex 级联误删）；
+    // 3) 尾帧/尾簇首帧与前一枚保留帧的真实间隔严格 > 500ms（500ms 保留、501ms 剥离）
+    while (trimmed.length >= 2) {
       const last = trimmed[trimmed.length - 1];
-      const prev = trimmed[trimmed.length - 2];
-      if (last.tMs > tDomEndAbsNodeMs && last.tMs - prev.tMs > POST_DOM_ISOLATED_META_GAP_MS) {
-        trimmed.pop();
+      if (last.tMs <= tDomEndAbsNodeMs || last.bytes > POST_DOM_ISOLATED_META_MAX_BYTES) {
+        break;
+      }
+      let clusterStart = trimmed.length - 1;
+      while (
+        clusterStart >= 1 &&
+        trimmed[clusterStart - 1].tMs > tDomEndAbsNodeMs &&
+        trimmed[clusterStart - 1].bytes <= POST_DOM_ISOLATED_META_MAX_BYTES &&
+        trimmed[clusterStart].tMs - trimmed[clusterStart - 1].tMs <= POST_DOM_ISOLATED_META_GAP_MS
+      ) {
+        clusterStart -= 1;
+      }
+      if (clusterStart === 0) break;
+      const clusterFirst = trimmed[clusterStart];
+      const beforeCluster = trimmed[clusterStart - 1];
+      if (clusterFirst.tMs - beforeCluster.tMs > POST_DOM_ISOLATED_META_GAP_MS) {
+        trimmed.length = clusterStart;
       } else {
         break;
       }
@@ -399,9 +459,23 @@ export function selectPreconnectedStreamAnchor({
     return trimmed;
   };
 
+  const sumReliableEncodedBytes = (frames) => {
+    let sum = 0;
+    let count = 0;
+    for (const f of frames) {
+      const enc = Number(f?.encodedBytes);
+      if (Number.isFinite(enc) && enc > 0) {
+        sum += enc;
+        count += 1;
+      }
+    }
+    return count > 0 && sum > 0 ? { totalEncodedBytes: sum, encodedFrameCount: count } : { totalEncodedBytes: null, encodedFrameCount: 0 };
+  };
+
   for (const stream of Array.isArray(preconnectedStreams) ? preconnectedStreams : []) {
-    if (!stream || !Array.isArray(stream.frames) || stream.frames.length === 0) continue;
+    if (!stream || stream.failed === true || !Array.isArray(stream.frames) || stream.frames.length === 0) continue;
     const isPersistentChannel = Boolean(
+      stream.isModernStream ||
       stream.isLongPoll ||
       stream.isWs ||
       STREAMING_MIME_PATTERN.test(String(stream.mimeType || '')),
@@ -416,50 +490,159 @@ export function selectPreconnectedStreamAnchor({
     );
     if (!statusOk) continue;
 
-    // 仅取点击后窗口 [tSendClickNodeMs - 50, tDomEnd + 2000ms] 内 > 64 B 的有效载荷帧，自然剥离尾部保活小帧
+    // 仅取点击后窗口 [tSendClickNodeMs - 50, tDomEnd + 2000ms] 内 > 64 B 的有效载荷帧，自然剥离 17B noop 等保活小帧
     const rawContentFrames = [];
     for (const f of stream.frames) {
       const tMs = Number(f?.tMs);
       const bytes = Number(f?.bytes);
+      const rawEnc = f?.encodedBytes !== null && f?.encodedBytes !== undefined ? Number(f.encodedBytes) : null;
+      const encodedBytes = Number.isFinite(rawEnc) && rawEnc > 0 ? rawEnc : null;
       if (!Number.isFinite(tMs) || !Number.isFinite(bytes)) continue;
       if (tMs < windowStartMs || tMs > windowEndMs) continue;
       if (bytes <= keepaliveMaxBytes) continue;
-      rawContentFrames.push({ tMs, bytes });
+      rawContentFrames.push({ tMs, bytes, encodedBytes });
     }
     if (rawContentFrames.length < minContentFrames) continue;
 
     rawContentFrames.sort((a, b) => a.tMs - b.tMs);
     let contentFrames = stripPostDomIsolatedMetaFrames(rawContentFrames);
+    if (contentFrames.length < minContentFrames) continue;
     let totalContentBytes = 0;
     for (const f of contentFrames) totalContentBytes += f.bytes;
     let byteRatio = totalContentBytes / utf8Bytes;
 
-    // 长思考（high/medium）可能推送大量思考文本导致全窗口字节比 > 8.0：回核正文期子窗口 [tAnswer - 1500ms, windowEndMs]
-    if (byteRatio > maxByteRatio && hasThinking && (stream.isLongPoll || stream.isWs)) {
-      const answerPhaseStart = Math.max(windowStartMs, tAnswerAbsNodeMs - 1500);
-      const answerPhaseFrames = stripPostDomIsolatedMetaFrames(
-        rawContentFrames.filter((f) => f.tMs >= answerPhaseStart),
+    // 长思考（high/medium）可能推送大量思考文本导致非现代流全窗口字节比 > 8.0：回核正文期子窗口 [tAnswer - 1500ms, windowEndMs]
+    if (!stream.isModernStream && byteRatio > maxByteRatio && hasThinking && (stream.isLongPoll || stream.isWs)) {
+      const answerPhaseFramesSub = stripPostDomIsolatedMetaFrames(
+        rawContentFrames.filter((f) => f.tMs >= answerPhaseStartMs),
       );
-      if (answerPhaseFrames.length >= minContentFrames) {
-        let answerPhaseBytes = 0;
-        for (const f of answerPhaseFrames) answerPhaseBytes += f.bytes;
-        const answerPhaseRatio = answerPhaseBytes / utf8Bytes;
-        if (answerPhaseBytes >= 256 && answerPhaseRatio >= minByteRatio && answerPhaseRatio <= maxByteRatio) {
-          contentFrames = answerPhaseFrames;
-          totalContentBytes = answerPhaseBytes;
-          byteRatio = answerPhaseRatio;
+      if (answerPhaseFramesSub.length >= minContentFrames) {
+        let answerPhaseSubBytes = 0;
+        for (const f of answerPhaseFramesSub) answerPhaseSubBytes += f.bytes;
+        const answerPhaseSubRatio = answerPhaseSubBytes / utf8Bytes;
+        if (answerPhaseSubBytes >= 256 && answerPhaseSubRatio >= minByteRatio && answerPhaseSubRatio <= maxByteRatio) {
+          contentFrames = answerPhaseFramesSub;
+          totalContentBytes = answerPhaseSubBytes;
+          byteRatio = answerPhaseSubRatio;
         }
       }
     }
 
     if (totalContentBytes < 256) continue;
-    if (byteRatio < minByteRatio || byteRatio > maxByteRatio) continue;
+    if (byteRatio < minByteRatio) continue;
+    const exceedsLegacyMaxRatio = byteRatio > maxByteRatio;
+    // 非现代流严格维持 <= 8.0 上界；isModernStream（累积全量快照 GraphQL JSON 流）暂不因未压缩 > 8.0 直接淘汰，改由下方严格正文期时间跨度与覆盖门禁把关
+    if (exceedsLegacyMaxRatio && !stream.isModernStream) continue;
 
     const firstContentMs = contentFrames[0].tMs;
     const lastContentMs = contentFrames[contentFrames.length - 1].tMs;
-    // 防无关流串台：首有效帧须在首字渲染前/同拍出现，末有效帧不可早于首字渲染前 500ms
+    // 防无关流串台：首有效帧须在首字渲染前/同拍出现，末有效帧不可早于首字渲染前 500ms；
+    // 且当正文吐字期 >= 1000ms 时，网络末载荷帧不得早于首字开始渲染时刻
     if (firstContentMs > tAnswerAbsNodeMs + 500) continue;
     if (lastContentMs < tAnswerAbsNodeMs - 500) continue;
+    if (answerSpanMs >= 1000 && lastContentMs < tAnswerAbsNodeMs) continue;
+
+    // 严格区分首字前缓冲与真正落在正文吐字期 [tAnswer, tDomEnd] 内的实时帧：
+    // answerSpanMs >= 3000 时，必须至少有 2 帧真正落在 [tAnswer, tDomEnd] 内，彻底封死 dt=1921ms 单帧骨架绕过与正文 0 帧夹心流
+    const strictInSpanFrames = contentFrames.filter((f) => f.tMs >= tAnswerAbsNodeMs && f.tMs <= tDomEndAbsNodeMs);
+    const strictInSpanSpanMs = strictInSpanFrames.length >= 2
+      ? (strictInSpanFrames[strictInSpanFrames.length - 1].tMs - strictInSpanFrames[0].tMs)
+      : 0;
+    if (answerSpanMs >= 3000 && strictInSpanFrames.length < 2) {
+      continue;
+    }
+
+    // 强制正文期子窗口 [tAnswer - 1500ms, windowEndMs] 自身必须具备真实持续正文载荷增长（彻底拦截等待期旧长轮询与骨架空流）
+    const answerFrames = contentFrames.filter((f) => f.tMs >= answerPhaseStartMs);
+    let answerPhaseBytes = 0;
+    for (const f of answerFrames) answerPhaseBytes += f.bytes;
+    const answerPhaseRatio = answerPhaseBytes / utf8Bytes;
+    const hasAnswerPhaseGrowth =
+      answerFrames.length >= minContentFrames ||
+      (answerFrames.length >= 2 && answerPhaseRatio >= 0.5 && contentFrames.length >= minContentFrames);
+    if (!hasAnswerPhaseGrowth || answerPhaseBytes < 256 || answerPhaseRatio < minByteRatio) {
+      continue;
+    }
+
+    // 客观计算正文期真实覆盖度（基于 strictInSpanFrames，严禁首字前 + 停笔后夹心帧伪造满分）与帧增长相关性
+    let answerCoverage = 1;
+    if (answerSpanMs >= 1) {
+      if (strictInSpanFrames.length === 0) {
+        answerCoverage = 0;
+      } else {
+        const overlapStart = answerFrames[0].tMs <= tAnswerAbsNodeMs
+          ? tAnswerAbsNodeMs
+          : strictInSpanFrames[0].tMs;
+        const overlapEnd = strictInSpanFrames[strictInSpanFrames.length - 1].tMs;
+        answerCoverage = overlapEnd > overlapStart ? Math.min(1, (overlapEnd - overlapStart) / answerSpanMs) : 0;
+      }
+    }
+
+    const frameDensity = Math.min(1, answerFrames.length / 8);
+    let growthScore = frameDensity;
+    let hitBucketCount = 0;
+    if (answerSpanMs >= 1000) {
+      const bucketCount = Math.min(5, Math.max(2, Math.floor(answerSpanMs / 1000)));
+      const hitBuckets = new Set();
+      for (const f of strictInSpanFrames) {
+        const idx = Math.min(bucketCount - 1, Math.floor(((f.tMs - tAnswerAbsNodeMs) / answerSpanMs) * bucketCount));
+        hitBuckets.add(idx);
+      }
+      hitBucketCount = hitBuckets.size;
+      const bucketFill = hitBucketCount / bucketCount;
+      growthScore = 0.6 * bucketFill + 0.4 * frameDensity;
+    }
+
+    // V2.2.13+（P0-2 根修）：isModernStream 取消 8x 未压缩上界的硬门槛——严禁被首字前锚定打穿，
+    // 必须基于 strictInSpanFrames 自身真实时间跨度（>= 25% answerSpanMs 且 answerSpanMs>=1000 时命中 >=2 个时间桶）与覆盖度双重达标
+    if (exceedsLegacyMaxRatio) {
+      const strictSpanRatio = answerSpanMs >= 1 ? (strictInSpanSpanMs / answerSpanMs) : 0;
+      if (
+        answerSpanMs < 1 ||
+        strictInSpanFrames.length < 2 ||
+        strictInSpanSpanMs <= 0 ||
+        strictSpanRatio < 0.25 ||
+        answerCoverage < 0.25 ||
+        (answerSpanMs >= 1000 && hitBucketCount < 2)
+      ) {
+        continue;
+      }
+    }
+
+    // 对多用途通知总线 signaler-pa（isLongPoll）施加单流巨额假滞后保守门禁：
+    // 长吐字且疑似 >10s 滞后时，必须具备高覆盖（>=55%）或扎实连续分块（>=5 帧且覆盖 >=3 个时间桶），防 3~4 帧噪声造假 13,818ms render_lagged
+    const impliedLagMs = Math.max(0, tDomEndAbsNodeMs - lastContentMs);
+    if (
+      stream.isLongPoll &&
+      !stream.isModernStream &&
+      !stream.isWs &&
+      answerSpanMs >= 10000 &&
+      impliedLagMs > 10000 &&
+      answerCoverage < 0.55 &&
+      !(answerFrames.length >= 5 && hitBucketCount >= 3)
+    ) {
+      continue;
+    }
+
+    const totalEncodedStats = sumReliableEncodedBytes(contentFrames);
+    const answerEncodedStats = sumReliableEncodedBytes(answerFrames);
+    const totalEncodedBytes = totalEncodedStats.totalEncodedBytes;
+    const encodedByteRatio = totalEncodedBytes !== null ? totalEncodedBytes / utf8Bytes : null;
+    const answerPhaseEncodedRatio = answerEncodedStats.totalEncodedBytes !== null
+      ? answerEncodedStats.totalEncodedBytes / utf8Bytes
+      : null;
+
+    // 累积快照现代流的未压缩 byteRatio 呈 O(N^2) 膨胀：仅当同窗压缩量可靠非零时用压缩比评分，缺失时给中性 0.5（绝不因缺压缩量当 0 罚分，也不虚高碾压）
+    let ratioScore;
+    if (stream.isModernStream && exceedsLegacyMaxRatio) {
+      ratioScore = answerPhaseEncodedRatio !== null
+        ? Math.max(0, 1 - Math.abs(Math.log(Math.max(0.01, answerPhaseEncodedRatio / 1.5))) / 2)
+        : 0.5;
+    } else {
+      ratioScore = Math.max(0, 1 - Math.abs(Math.log(Math.max(0.01, answerPhaseRatio / 1.5))) / 2);
+    }
+    const phaseFocusScore = Math.min(1, answerPhaseBytes / Math.max(1, totalContentBytes));
+    const affinityScore = 0.4 * answerCoverage + 0.3 * growthScore + 0.2 * ratioScore + 0.1 * phaseFocusScore;
 
     const effectiveEndMs = Math.max(tSendClickNodeMs, lastContentMs);
     candidates.push({
@@ -470,29 +653,218 @@ export function selectPreconnectedStreamAnchor({
       tNetLastDataNodeMs: effectiveEndMs,
       dataChunks: contentFrames.length + Number(stream.overflowFrames || 0),
       totalBytes: totalContentBytes,
+      totalEncodedBytes,
+      encodedByteRatio,
       httpStatus: stream.isWs ? 101 : stream.httpStatus,
       mimeType: stream.mimeType || (stream.isWs ? 'websocket' : ''),
+      isModernStream: Boolean(stream.isModernStream),
+      exceedsLegacyMaxRatio,
       isLongPoll: Boolean(stream.isLongPoll),
       isWs: Boolean(stream.isWs),
       byteRatio,
+      answerCoverage,
+      growthScore,
+      affinityScore,
+      answerFramesCount: answerFrames.length,
+      strictInSpanCount: strictInSpanFrames.length,
+      strictInSpanSpanMs,
     });
   }
 
   if (candidates.length === 0) return null;
 
   candidates.sort((a, b) => {
-    const aLp = a.isLongPoll ? 1 : 0;
-    const bLp = b.isLongPoll ? 1 : 0;
-    if (aLp !== bLp) return bLp - aLp;
-    // 优先帧数与体量最贴近正文规模的流
-    const aDist = Math.abs(Math.log(Math.max(0.01, a.byteRatio / 1.5)));
-    const bDist = Math.abs(Math.log(Math.max(0.01, b.byteRatio / 1.5)));
-    if (Math.abs(aDist - bDist) > 0.25) return aDist - bDist;
+    if (Math.abs(b.affinityScore - a.affinityScore) > 1e-6) {
+      return b.affinityScore - a.affinityScore;
+    }
+    if (Math.abs(b.answerCoverage - a.answerCoverage) > 1e-6) {
+      return b.answerCoverage - a.answerCoverage;
+    }
+    // 仅当双方均具备同窗可靠非零压缩量时才以 encodedByteRatio 作弱排序（缺失绝不当 0）；否则仅在非虚肿流间按 byteRatio 比较
+    if (a.encodedByteRatio !== null && b.encodedByteRatio !== null) {
+      const aEncDist = Math.abs(Math.log(Math.max(0.01, a.encodedByteRatio / 1.5)));
+      const bEncDist = Math.abs(Math.log(Math.max(0.01, b.encodedByteRatio / 1.5)));
+      if (Math.abs(aEncDist - bEncDist) > 0.25) return aEncDist - bEncDist;
+    } else if (!a.exceedsLegacyMaxRatio && !b.exceedsLegacyMaxRatio) {
+      const aDist = Math.abs(Math.log(Math.max(0.01, a.byteRatio / 1.5)));
+      const bDist = Math.abs(Math.log(Math.max(0.01, b.byteRatio / 1.5)));
+      if (Math.abs(aDist - bDist) > 0.25) return aDist - bDist;
+    }
     if (b.dataChunks !== a.dataChunks) return b.dataChunks - a.dataChunks;
+    // 禁止累积快照未压缩虚肿总量在 tie-break 中压胜非现代流；仅双方都有可靠压缩量或双方均非现代流时比较体积
+    if (a.isModernStream !== b.isModernStream) {
+      if (a.totalEncodedBytes !== null && b.totalEncodedBytes !== null) {
+        return b.totalEncodedBytes - a.totalEncodedBytes;
+      }
+      return 0;
+    }
+    if (a.isModernStream && b.isModernStream) {
+      if (a.totalEncodedBytes !== null && b.totalEncodedBytes !== null) {
+        return b.totalEncodedBytes - a.totalEncodedBytes;
+      }
+      return 0;
+    }
     return b.totalBytes - a.totalBytes;
   });
 
+  if (candidates.length >= 2) {
+    const best = candidates[0];
+    const conflictingOthers = candidates.slice(1).filter((other) => Math.abs(best.tNetEndNodeMs - other.tNetEndNodeMs) > 500);
+    if (conflictingOthers.length > 0) {
+      // 若仅有一条专属正文通道（executeGraphqlStream / processSession）与共享通知总线（signaler-pa）并存，
+      // 且专属正文通道具备扎实正文载荷（>=4 帧、>=0.6 体量比、>=2 帧且具真实时间跨度的正文期实时帧；若排在非首位还须有实质体量/帧数支撑，防 0.65% 噪声现代流踢掉 99% signaler-pa），优先采信专属正文通道防伴随通知抹零真滞后
+      const modernCands = candidates.filter((c) => c.isModernStream);
+      const nonModernNonDedicated = candidates.every((c) => c.isModernStream || (c.isLongPoll && !c.isWs && !STREAMING_MIME_PATTERN.test(c.mimeType)));
+      if (modernCands.length === 1 && nonModernNonDedicated) {
+        const mc = modernCands[0];
+        const mcHasRealSpan = answerSpanMs < 1000 || mc.strictInSpanSpanMs >= 250;
+        const mcJustifiesOverride =
+          mc === best ||
+          (
+            (answerSpanMs < 1000 || mc.strictInSpanSpanMs >= 500) &&
+            (
+              mc.answerFramesCount >= best.answerFramesCount ||
+              (mc.answerCoverage >= 0.1 && mc.totalBytes >= best.totalBytes)
+            )
+          );
+        if (
+          mc.answerFramesCount >= 4 &&
+          mc.byteRatio >= 0.6 &&
+          mc.strictInSpanCount >= 2 &&
+          mcHasRealSpan &&
+          mcJustifiesOverride
+        ) {
+          return mc;
+        }
+      }
+      for (const rival of conflictingOthers) {
+        const clearScoreLead = best.affinityScore - rival.affinityScore >= 0.15;
+        const guardedModernTieBreak =
+          best.isModernStream &&
+          !rival.isModernStream &&
+          best.answerCoverage >= rival.answerCoverage - 0.15 &&
+          best.affinityScore - rival.affinityScore >= 0.08;
+        if (!clearScoreLead && !guardedModernTieBreak) {
+          return null;
+        }
+      }
+    }
+  }
+
   return candidates[0] || null;
+}
+
+/**
+ * V2.2.13+（P1-1 根修）：裁决同时存在的 fallback_stream 与 preconnected_stream 竞争：
+ * - 严禁累积快照现代流（isModernStream）凭未压缩虚肿总量（如 1.29MB >= 1.5x）压胜其它合法候选；
+ * - 对齐 tDomEnd === tAnswer 覆盖口径，缺失时间边界且停笔分歧 > 500ms 时判歧义归 none；
+ * - 保护流式 MIME（SSE/ndjson）不被低覆盖非现代流压胜；双方覆盖势均力敌且停笔时刻分歧 > 500ms 一律返回 mode="none"。
+ */
+export function resolveCompetingStreamAnchors({
+  selectedFallback = null,
+  selectedPreconnected = null,
+  tAnswerAbsNodeMs = null,
+  tDomEndAbsNodeMs = null,
+} = {}) {
+  const noneAnchor = {
+    mode: SPEED_NET_ANCHOR_MODES.NONE,
+    tReqNodeMs: null,
+    tReqCdpSec: null,
+    tNetEndNodeMs: null,
+    tNetEndCdpSec: null,
+    tNetLastDataNodeMs: null,
+  };
+  if (!selectedFallback && !selectedPreconnected) {
+    return noneAnchor;
+  }
+  if (!selectedFallback) {
+    return { mode: SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, ...selectedPreconnected };
+  }
+  if (!selectedPreconnected) {
+    return { mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, ...selectedFallback };
+  }
+
+  const fbIsMajor = (selectedFallback.totalBytes || 0) >= 8192 && (selectedFallback.dataChunks || 0) >= 5;
+  const fbIsStreamingMime = STREAMING_MIME_PATTERN.test(String(selectedFallback.mimeType || ''));
+  const fbEndMs = selectedFallback.tNetEndNodeMs ?? selectedFallback.tNetLastDataNodeMs ?? null;
+  const preEndMs = selectedPreconnected.tNetEndNodeMs ?? selectedPreconnected.tNetLastDataNodeMs ?? null;
+  const endDiffMs = (Number.isFinite(fbEndMs) && Number.isFinite(preEndMs))
+    ? Math.abs(fbEndMs - preEndMs)
+    : Infinity;
+
+  const hasValidTimeBounds =
+    Number.isFinite(tAnswerAbsNodeMs) &&
+    Number.isFinite(tDomEndAbsNodeMs) &&
+    tDomEndAbsNodeMs >= tAnswerAbsNodeMs;
+  if (!hasValidTimeBounds) {
+    return endDiffMs > 500
+      ? noneAnchor
+      : { mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, ...selectedFallback };
+  }
+
+  let fbCoverage = 0;
+  if (tDomEndAbsNodeMs === tAnswerAbsNodeMs) {
+    fbCoverage = Number.isFinite(fbEndMs) && fbEndMs >= tAnswerAbsNodeMs ? 1 : 0;
+  } else if (Number.isFinite(fbEndMs)) {
+    const fbStart = Math.max(tAnswerAbsNodeMs, Number.isFinite(selectedFallback.tReqNodeMs) ? selectedFallback.tReqNodeMs : tAnswerAbsNodeMs);
+    const fbStop = Math.min(tDomEndAbsNodeMs, fbEndMs);
+    fbCoverage = fbStop > fbStart ? Math.min(1, (fbStop - fbStart) / (tDomEndAbsNodeMs - tAnswerAbsNodeMs)) : 0;
+  }
+  const preCoverage = selectedPreconnected.answerCoverage ?? 0;
+  const preIsModern = Boolean(selectedPreconnected.isModernStream);
+
+  if (preIsModern) {
+    // 累积快照现代流严禁凭未压缩总量 1.5x 压胜；仅按正文期真实覆盖度与专用信道属性客观裁决
+    const preClearlyBetterCoverage =
+      !fbIsStreamingMime &&
+      preCoverage >= 0.6 &&
+      preCoverage >= fbCoverage + 0.15 &&
+      (selectedPreconnected.strictInSpanCount ?? 0) >= 2;
+    const fbClearlyBetterCoverage =
+      fbCoverage >= preCoverage + 0.15 ||
+      (fbIsStreamingMime && fbCoverage >= preCoverage) ||
+      (fbIsMajor && fbCoverage >= preCoverage + 0.1);
+    if (preClearlyBetterCoverage && !fbClearlyBetterCoverage) {
+      return { mode: SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, ...selectedPreconnected };
+    }
+    if (fbClearlyBetterCoverage && !preClearlyBetterCoverage) {
+      return { mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, ...selectedFallback };
+    }
+    // 覆盖度接近且停笔时刻分歧 > 500ms：多流歧义一律留 none，绝不造假 render_lag_ms
+    if (endDiffMs > 500) {
+      return noneAnchor;
+    }
+    return { mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, ...selectedFallback };
+  }
+
+  // 非现代 preconnected 与 fallback 竞争：严格保护流式 MIME（SSE）与覆盖度门槛，并在覆盖近似且停笔分歧 > 500ms 时一律归 none
+  const preDominatesNonMajor =
+    !fbIsMajor &&
+    !fbIsStreamingMime &&
+    preCoverage >= 0.6 &&
+    preCoverage >= fbCoverage &&
+    (selectedPreconnected.totalBytes || 0) > (selectedFallback.totalBytes || 0) * 1.5;
+  const preDominatesPersistent =
+    (selectedPreconnected.isWs || selectedPreconnected.isLongPoll) &&
+    !fbIsStreamingMime &&
+    preCoverage >= 0.6 &&
+    preCoverage >= fbCoverage &&
+    (selectedPreconnected.totalBytes || 0) >= (selectedFallback.totalBytes || 0) * 1.5 &&
+    (selectedPreconnected.dataChunks || 0) >= (selectedFallback.dataChunks || 0) * 2;
+  if (preDominatesNonMajor || preDominatesPersistent) {
+    return { mode: SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, ...selectedPreconnected };
+  }
+  const fbClearlyWins =
+    (fbIsStreamingMime && fbCoverage >= preCoverage) ||
+    fbCoverage >= preCoverage + 0.15 ||
+    (fbIsMajor && fbCoverage >= preCoverage + 0.1);
+  if (fbClearlyWins) {
+    return { mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, ...selectedFallback };
+  }
+  if (endDiffMs > 500) {
+    return noneAnchor;
+  }
+  return { mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, ...selectedFallback };
 }
 
 function clampDurationSec(val) {
@@ -736,8 +1108,48 @@ export function installInPageStreamProbeScript({
     return re.test(String(raw || '').replace(/\r\n/g, '\n'));
   };
 
-  const isThoughtContainer = (el, idx, totalChildren, siblingChildren = null) => {
+  const NON_PROSE_UNWRAP_STOP_TAGS = new Set(['script', 'style', 'svg', 'button', 'mat-icon', 'gem-icon', 'remy-confirmation-card-v2', 'noscript']);
+  // 状态/警报/工具栏/提示气泡/确认卡外壳节点（绝不混入正文或假思考，同时不误伤独立的 <button aria-expanded> 思考按钮与 <model-thoughts>）
+  const isStatusOrChromeShellNode = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    const role = String(node.getAttribute?.('role') || '').toLowerCase();
+    if (role === 'status' || role === 'alert' || role === 'toolbar' || role === 'tooltip') return true;
+    const tag = String(node.tagName || '').toLowerCase();
+    if (tag === 'remy-confirmation-card-v2') return true;
+    const dtid = String(node.getAttribute?.('data-test-id') || '').toLowerCase();
+    if (dtid === 'confirmation-action-card') return true;
+    return false;
+  };
+  // 供 unwrap 停止与正文节点跳过使用（与 extractVisibleCleanText 的 SKIP_TAGS/role 同源对齐，补齐 tooltip/button/<button> 等，防单子包装钻穿漏正文）
+  const isNonProseUnwrapStopNode = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (isStatusOrChromeShellNode(node)) return true;
+    const role = String(node.getAttribute?.('role') || '').toLowerCase();
+    if (role === 'button') return true;
+    const tag = String(node.tagName || '').toLowerCase();
+    return NON_PROSE_UNWRAP_STOP_TAGS.has(tag);
+  };
+  // 从 node 向上查到 respRoot 为止（含 node 自身、绝不跨出 respRoot），防止 status/alert/toolbar/tooltip/确认卡子树混入正文或假思考
+  const hasStatusOrChromeAncestorWithinResp = (node, respRoot) => {
+    let cur = node;
+    while (cur && cur.nodeType === 1 && cur !== respRoot) {
+      if (isStatusOrChromeShellNode(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+  const hasNonProseShellAncestorWithinResp = (node, respRoot) => {
+    let cur = node;
+    while (cur && cur.nodeType === 1 && cur !== respRoot) {
+      if (isNonProseUnwrapStopNode(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
+  const isThoughtContainer = (el, idx, totalChildren, siblingChildren = null, respRoot = null) => {
     if (!el || el.nodeType !== 1) return false;
+    if (respRoot && hasStatusOrChromeAncestorWithinResp(el, respRoot)) return false;
     if (knownThoughtEls.has(el)) {
       // 仅对无语义启发式加黑节点允许独立行首 RUN_NONCE 逃生舱；显式思考节点永不因 CoT 复述 RUN_NONCE 被击穿泄露
       if (knownHeuristicThoughtEls.has(el) && !knownSemanticThoughtEls.has(el) && hasLeadingRunNonceLineIn(extractVisibleBlockText(el))) {
@@ -758,10 +1170,10 @@ export function installInPageStreamProbeScript({
       return true;
     }
     const role = (el.getAttribute('role') || '').toLowerCase();
-    if (role === 'toolbar' || role === 'status') return false;
+    if (role === 'toolbar' || role === 'status' || role === 'alert' || role === 'tooltip') return false;
     if (el.matches('[data-test-id="confirmation-action-card"], remy-confirmation-card-v2')) return false;
 
-    // V2.2.11 放宽思考按钮探测深度：优先可见非操作浅层按钮，浅层不命中则扫描深层显式思考按钮（排除代码块头与确认卡）
+    // V2.2.11 / V2.2.13+（P0-1 根修）：思考按钮探测严格排除代码块头、确认卡及 respEl 内 status/alert/toolbar/tooltip 子树，绝不因状态栏内嵌按钮拉黑整个内容容器
     const findPrimaryExpBtn = () => {
       const shallowList = Array.from(
         el.querySelectorAll(':scope > button[aria-expanded], :scope > div > button[aria-expanded], :scope > div > div > button[aria-expanded]'),
@@ -769,6 +1181,7 @@ export function installInPageStreamProbeScript({
       let firstNonActionShallow = null;
       for (const s of shallowList) {
         if (!s || !isVisibleEl(s) || s.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
+        if (respRoot && hasStatusOrChromeAncestorWithinResp(s, respRoot)) continue;
         const lbl = extractCleanElementLabel(s);
         const aria = stripIconWords(s.getAttribute('aria-label') || '');
         if (ACTION_BTN_RE.test(lbl) || ACTION_BTN_RE.test(aria)) continue;
@@ -780,6 +1193,7 @@ export function installInPageStreamProbeScript({
       const deepBtns = Array.from(el.querySelectorAll('button[aria-expanded]'));
       for (const b of deepBtns) {
         if (!b || !isVisibleEl(b) || b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
+        if (respRoot && hasStatusOrChromeAncestorWithinResp(b, respRoot)) continue;
         const lbl = extractCleanElementLabel(b);
         const aria = stripIconWords(b.getAttribute('aria-label') || '');
         if (ACTION_BTN_RE.test(lbl) || ACTION_BTN_RE.test(aria)) continue;
@@ -795,7 +1209,7 @@ export function installInPageStreamProbeScript({
     const btnAria = stripIconWords(expBtn.getAttribute('aria-label') || '');
     const visibleProseNodes = Array.from(
       el.querySelectorAll('p, li, h1, h2, h3, h4, pre, table, [data-test-id="confirmation-action-card"], remy-confirmation-card-v2'),
-    ).filter((n) => isVisibleEl(n));
+    ).filter((n) => isVisibleEl(n) && (!respRoot || !hasStatusOrChromeAncestorWithinResp(n, respRoot)));
     const hasVisibleProse = visibleProseNodes.length > 0;
     // 明确思考语义：支持 aria-controls 面板、独立展开思考块、经典 Accordion（thought-header + thought-body）以及平铺正文防误吞
     if (THOUGHT_HINT_RE.test(btnLabel) || THOUGHT_HINT_RE.test(btnAria) || THINK_START_HINT_RE.test(btnLabel) || THINK_START_HINT_RE.test(btnAria)) {
@@ -1041,7 +1455,7 @@ export function installInPageStreamProbeScript({
       // 显式可见的 model-thoughts / [data-test-id*="thought"] 仅当含可见文本/aria/可见按钮时才判思考启动（防空壳 div 误报）
       const explicitThoughts = respEl.querySelectorAll('model-thoughts, [data-test-id*="thought"]');
       for (const th of explicitThoughts) {
-        if (!isVisibleEl(th)) continue;
+        if (!isVisibleEl(th) || hasStatusOrChromeAncestorWithinResp(th, respEl)) continue;
         const cleaned = extractCleanElementLabel(th);
         const aria = stripIconWords(th.getAttribute?.('aria-label') || '');
         const hasVisibleBtn = Array.from(th.querySelectorAll?.('button[aria-expanded]') || []).some((b) => isVisibleEl(b));
@@ -1051,11 +1465,11 @@ export function installInPageStreamProbeScript({
         }
       }
 
-      // 深层可见思考折叠按钮兜底扫描（排除代码块头 .code-block/.code-header 与确认卡，严防 low 档误报）
+      // 深层可见思考折叠按钮兜底扫描（排除代码块头 .code-block/.code-header、确认卡与 status/alert/toolbar/tooltip 子树，严防 low 档误报）
       if (!hasThink) {
         const allExpBtns = respEl.querySelectorAll('button[aria-expanded]');
         for (const b of allExpBtns) {
-          if (!isVisibleEl(b)) continue;
+          if (!isVisibleEl(b) || hasStatusOrChromeAncestorWithinResp(b, respEl)) continue;
           if (b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
           const lbl = extractCleanElementLabel(b);
           const aria = stripIconWords(b.getAttribute?.('aria-label') || '');
@@ -1067,7 +1481,8 @@ export function installInPageStreamProbeScript({
         }
       }
 
-      // 有界多层单子包装下钻（最多 5 层）：兼容多层 wrapper 包裹 [thought-box, prose]，防外层整块被误判为思考块
+      // 有界多层单子包装下钻（最多 5 层）：兼容多层 wrapper 包裹 [thought-box, prose]，
+      // V2.2.13+（P1-4 对齐）：遇 role="status"|"alert"|"toolbar"|"tooltip"|"button"、<button>/图标/确认卡立即硬停，杜绝钻穿剥出裸 span 漏进正文
       let children = Array.from(respEl.children);
       let unwrapDepth = 0;
       while (children.length === 1 && unwrapDepth < 5) {
@@ -1075,6 +1490,7 @@ export function installInPageStreamProbeScript({
         const onlyTag = String(onlyChild?.tagName || '').toLowerCase();
         const onlyDtid = String(onlyChild?.getAttribute?.('data-test-id') || '').toLowerCase();
         if (
+          isNonProseUnwrapStopNode(onlyChild) ||
           onlyTag === 'model-thoughts' ||
           onlyDtid.includes('thought') ||
           onlyChild.querySelector(':scope > button[aria-expanded]') ||
@@ -1095,11 +1511,14 @@ export function installInPageStreamProbeScript({
       const thoughtChildSet = new Set();
       for (let i = 0; i < children.length; i += 1) {
         const ch = children[i];
+        if (hasNonProseShellAncestorWithinResp(ch, respEl)) continue;
         const beforeKnownCheck = knownThoughtEls.has(ch);
-        if (isThoughtContainer(ch, i, children.length, children)) {
+        if (isThoughtContainer(ch, i, children.length, children, respEl)) {
           thoughtChildSet.add(ch);
           if (!hasThink && isVisibleEl(ch)) {
-            const btn = ch.querySelector('button[aria-expanded]');
+            const btn = Array.from(ch.querySelectorAll('button[aria-expanded]')).find(
+              (b) => isVisibleEl(b) && !hasStatusOrChromeAncestorWithinResp(b, respEl) && !b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR),
+            ) || null;
             const btnCleaned = extractCleanElementLabel(btn || ch);
             const btnAria = stripIconWords((btn || ch).getAttribute?.('aria-label') || '');
             const isExplicitThinkLabel =
@@ -1131,7 +1550,7 @@ export function installInPageStreamProbeScript({
           // 遍历 ch 内部全部 button[aria-expanded]，避免仅查首个按钮漏掉同容器内第二个子思考卡
           const nestedExps = Array.from(ch.querySelectorAll('button[aria-expanded]'));
           for (const nestedExp of nestedExps) {
-            if (!isVisibleEl(nestedExp)) continue;
+            if (!isVisibleEl(nestedExp) || hasStatusOrChromeAncestorWithinResp(nestedExp, respEl)) continue;
             let p = nestedExp;
             while (p && p !== ch) {
               if (knownThoughtEls.has(p)) {
@@ -1148,9 +1567,8 @@ export function installInPageStreamProbeScript({
       for (let i = 0; i < children.length; i += 1) {
         const ch = children[i];
         if (thoughtChildSet.has(ch)) continue;
-        const role = (ch.getAttribute('role') || '').toLowerCase();
-        if (role === 'toolbar' || role === 'status' || role === 'alert') continue;
-        if (ch.matches('[data-test-id="confirmation-action-card"], remy-confirmation-card-v2')) continue;
+        // 双保险：从 ch 向上查到 respEl 为止（含自身、绝不跨 respEl）排除 status/alert/toolbar/tooltip/button/图标/确认卡，绝不影响外层与独立信号
+        if (hasNonProseShellAncestorWithinResp(ch, respEl)) continue;
         const txt = extractVisibleCleanText(ch, thoughtChildSet);
         const hasChildProse = Array.from(ch.querySelectorAll('p, li, h1, h2, h3, h4, pre, table, message-content')).some((n) => isVisibleEl(n));
         const hasVisibleSpinner = Array.from(
@@ -2123,44 +2541,72 @@ export class GeminiSpeedSampler {
       resolvedAnchorMode: SPEED_NET_ANCHOR_MODES.NONE,
     };
 
-    const registerPreconnectedStream = (requestId, { isLongPoll = false } = {}) => {
+    const registerPreconnectedStream = (requestId, { isLongPoll = false, isModernStream = false } = {}) => {
       if (!allowPreconnectedAnchor || !requestId || netState.preconnectedStreams.has(requestId)) return;
       if (netState.preconnectedStreams.size >= 32) {
-        if (!isLongPoll) return;
-        // 为 signaler-pa.../multi-watch/channel 永久保席：表满时优先淘汰最旧的非 isLongPoll 项
+        if (!isLongPoll && !isModernStream) return;
+        // 为现代流式端点与 signaler-pa.../multi-watch/channel 保席：依次优先淘汰已断流残骸 -> 普通非持久 XHR -> 无发后帧旧项
         let evicted = false;
         for (const [oldId, oldStream] of netState.preconnectedStreams.entries()) {
-          if (!oldStream.isLongPoll) {
+          if (oldStream.failed === true) {
             netState.preconnectedStreams.delete(oldId);
             evicted = true;
             break;
+          }
+        }
+        if (!evicted) {
+          for (const [oldId, oldStream] of netState.preconnectedStreams.entries()) {
+            if (!oldStream.isLongPoll && !oldStream.isModernStream && !STREAMING_MIME_PATTERN.test(String(oldStream.mimeType || ''))) {
+              netState.preconnectedStreams.delete(oldId);
+              evicted = true;
+              break;
+            }
+          }
+        }
+        if (!evicted && isModernStream) {
+          for (const [oldId, oldStream] of netState.preconnectedStreams.entries()) {
+            if (!oldStream.isModernStream || oldStream.frames.length === 0) {
+              netState.preconnectedStreams.delete(oldId);
+              evicted = true;
+              break;
+            }
           }
         }
         if (!evicted) return;
       }
       netState.preconnectedStreams.set(requestId, {
         isLongPoll: Boolean(isLongPoll),
+        isModernStream: Boolean(isModernStream),
         isWs: false,
+        failed: false,
         openedAtNodeMs: performance.now(),
         httpStatus: null,
         mimeType: '',
         seenUncompressedData: false,
+        pendingEncodedBytes: 0,
+        pendingEncodedAtMs: 0,
         overflowFrames: 0,
         frames: [],
       });
     };
 
-    const appendContentFrame = (streamObj, tMs, bytes) => {
+    const appendContentFrame = (streamObj, tMs, bytes, encodedBytes = null, { encOnlyFallback = false } = {}) => {
       if (!streamObj || !Number.isFinite(bytes) || bytes <= SPEED_SAMPLE_DEFAULTS.PRECONNECTED_KEEPALIVE_MAX_BYTES) {
         return;
       }
+      const validEnc = Number.isFinite(Number(encodedBytes)) && Number(encodedBytes) > 0 ? Number(encodedBytes) : null;
       // 仅入队 >64 B 有效载荷帧（保活小帧不占槽）；满上限时聚合尾槽持续刷新最新 tMs 与 bytes，永不截断尾沿
       if (streamObj.frames.length < MAX_PRECONNECTED_FRAMES) {
-        streamObj.frames.push({ tMs, bytes });
+        const item = validEnc !== null ? { tMs, bytes, encodedBytes: validEnc } : { tMs, bytes };
+        if (encOnlyFallback) item._encOnlyFallback = true;
+        streamObj.frames.push(item);
       } else {
         const lastSlot = streamObj.frames[streamObj.frames.length - 1];
         lastSlot.tMs = tMs;
         lastSlot.bytes += bytes;
+        if (validEnc !== null) {
+          lastSlot.encodedBytes = (Number(lastSlot.encodedBytes) > 0 ? Number(lastSlot.encodedBytes) : 0) + validEnc;
+        }
         streamObj.overflowFrames = Number(streamObj.overflowFrames || 0) + 1;
       }
     };
@@ -2172,20 +2618,26 @@ export class GeminiSpeedSampler {
         const reqType = String(ev?.type || '');
         const reqUrl = String(ev?.request?.url || '');
         const isLongPollUrl = ISLAND_LONG_POLL_CHANNEL_URL_PATTERN.test(reqUrl);
+        const isModernStreamUrl = isModernGeminiStreamUrl(reqUrl);
+        const isModernStreamGet = method === 'GET' && isModernStreamUrl;
         if (!netState.sendArmed) {
-          // V2.2.11：仅 allowPreconnectedAnchor 且仅 GET/POST 追踪预建长连（拒 OPTIONS/HEAD），并为 signaler-pa 预留席位
+          // V2.2.11 / V2.2.13：仅 allowPreconnectedAnchor 且仅 GET/POST 追踪预建长连（拒 OPTIONS/HEAD），并为现代流式通道与 signaler-pa 预留席位
           if (
             allowPreconnectedAnchor &&
             (method === 'GET' || method === 'POST') &&
             ALLOWED_STREAM_RESOURCE_TYPES.has(reqType) &&
             isPreconnectedStreamCandidateUrl(reqUrl)
           ) {
-            registerPreconnectedStream(ev?.requestId, { isLongPoll: isLongPollUrl });
+            registerPreconnectedStream(ev?.requestId, {
+              isLongPoll: isLongPollUrl,
+              isModernStream: isModernStreamGet,
+            });
           }
           return;
         }
-        const allowGetLongPoll = method === 'GET' && isLongPollUrl;
-        if ((method !== 'POST' && !allowGetLongPoll) || !ALLOWED_STREAM_RESOURCE_TYPES.has(reqType)) return;
+        // 仅在 allowPreconnectedAnchor=true（v2）下放行 GET 持久通道，杜绝 v1 老核心模式将 GET 漏进 fallbackCandidates
+        const allowGetPersistent = allowPreconnectedAnchor && method === 'GET' && (isLongPollUrl || isModernStreamUrl);
+        if ((method !== 'POST' && !allowGetPersistent) || !ALLOWED_STREAM_RESOURCE_TYPES.has(reqType)) return;
         if (!netState.streamRequestId && method === 'POST' && isMatchingStreamUrl(reqUrl)) {
           netState.streamRequestId = ev.requestId;
           netState.tReqNodeMs = performance.now();
@@ -2193,9 +2645,12 @@ export class GeminiSpeedSampler {
           if (Number.isFinite(ev?.timestamp)) netState.tReqCdpSec = ev.timestamp;
           return;
         }
-        // 发后重连/RID 轮换新建的 signaler-pa 长连（仅 v2）直接纳入 preconnectedStreams（享无 6s 窗、无 >=50% 覆盖与剥离保活小帧）
-        if (allowPreconnectedAnchor && isLongPollUrl) {
-          registerPreconnectedStream(ev?.requestId, { isLongPoll: true });
+        // 发后新建/重连的现代流式下行通道（GET executeGraphqlStream / processSession）或 signaler-pa 长连（仅 v2）直接纳入 preconnectedStreams
+        if (allowPreconnectedAnchor && (isModernStreamGet || isLongPollUrl)) {
+          registerPreconnectedStream(ev?.requestId, {
+            isLongPoll: isLongPollUrl,
+            isModernStream: isModernStreamGet,
+          });
           return;
         }
         if (
@@ -2242,7 +2697,10 @@ export class GeminiSpeedSampler {
         const ps = netState.preconnectedStreams.get(ev?.requestId);
         if (ps) {
           const mime = String(ev?.response?.mimeType || '');
-          if (!ps.isLongPoll && STATIC_NON_STREAM_MIME_PATTERN.test(mime)) {
+          if (
+            (!ps.isLongPoll && STATIC_NON_STREAM_MIME_PATTERN.test(mime)) ||
+            (Number.isFinite(status) && status >= 400)
+          ) {
             netState.preconnectedStreams.delete(ev.requestId);
             return;
           }
@@ -2268,13 +2726,68 @@ export class GeminiSpeedSampler {
           }
           return;
         }
-        // 仅在点击发送武装后记录预建长连的发后增量有效载荷帧（剥离 <=64 B 保活不占槽，绝不读/存载荷内容）
-        if (allowPreconnectedAnchor && netState.sendArmed) {
+        // 发前阶段顺手预热 seenUncompressedData（不入队 frames 且不累积发前压缩字节）；
+        // 发后严格防首包拆包双计/拆双帧，且 pendingEncodedBytes 设 50ms TTL 杜绝跨窗/保活污染（P1-3 根修）
+        if (allowPreconnectedAnchor) {
           const ps = netState.preconnectedStreams.get(ev?.requestId);
           if (ps) {
-            const psDelta = resolveStreamReceivedByteDelta(ps, ev);
-            if (psDelta > 0) {
-              appendContentFrame(ps, performance.now(), psDelta);
+            if (!netState.sendArmed) {
+              if (Number(ev?.dataLength || 0) > 0) ps.seenUncompressedData = true;
+            } else {
+              const nowMs = performance.now();
+              if (ps.pendingEncodedBytes > 0 && nowMs - (ps.pendingEncodedAtMs || 0) > 50) {
+                ps.pendingEncodedBytes = 0;
+                ps.pendingEncodedAtMs = 0;
+              }
+              const rawDataLen = Number(ev?.dataLength || 0);
+              const rawEncLen = Number(ev?.encodedDataLength || 0);
+              const validRawEnc = Number.isFinite(rawEncLen) && rawEncLen > 0 ? rawEncLen : 0;
+              const wasSeenUncompressed = Boolean(ps.seenUncompressedData);
+              const psDelta = resolveStreamReceivedByteDelta(ps, ev);
+              if (rawDataLen > 0) {
+                const lastFrame = ps.frames.length > 0 ? ps.frames[ps.frames.length - 1] : null;
+                if (!wasSeenUncompressed && lastFrame && lastFrame._encOnlyFallback && nowMs - lastFrame.tMs <= 50) {
+                  // 首包拆包对 (0, N) + (M, 0)：就地合并替换暂态帧，绝不拆成 2 帧或双计字节
+                  const prevEnc = Number(lastFrame.encodedBytes) > 0 ? Number(lastFrame.encodedBytes) : lastFrame.bytes;
+                  const mergedEnc = prevEnc + validRawEnc + (ps.pendingEncodedBytes || 0);
+                  ps.pendingEncodedBytes = 0;
+                  ps.pendingEncodedAtMs = 0;
+                  if (rawDataLen <= SPEED_SAMPLE_DEFAULTS.PRECONNECTED_KEEPALIVE_MAX_BYTES) {
+                    ps.frames.pop();
+                  } else {
+                    lastFrame.tMs = nowMs;
+                    lastFrame.bytes = rawDataLen;
+                    lastFrame.encodedBytes = mergedEnc > 0 ? mergedEnc : null;
+                    delete lastFrame._encOnlyFallback;
+                  }
+                } else {
+                  const frameEnc = validRawEnc + (ps.pendingEncodedBytes || 0);
+                  ps.pendingEncodedBytes = 0;
+                  ps.pendingEncodedAtMs = 0;
+                  appendContentFrame(ps, nowMs, psDelta, frameEnc > 0 ? frameEnc : null);
+                }
+              } else if (psDelta > 0) {
+                if (psDelta <= SPEED_SAMPLE_DEFAULTS.PRECONNECTED_KEEPALIVE_MAX_BYTES && validRawEnc > 0) {
+                  ps.pendingEncodedBytes = (ps.pendingEncodedBytes || 0) + validRawEnc;
+                  ps.pendingEncodedAtMs = nowMs;
+                } else {
+                  appendContentFrame(ps, nowMs, psDelta, validRawEnc > 0 ? validRawEnc : null, { encOnlyFallback: true });
+                }
+              } else if (validRawEnc > 0) {
+                // 仅非保活小包（>64B）且紧贴上一缺压缩帧（<=50ms）才回填，否则写带 50ms TTL 的 pendingEncodedBytes
+                const lastFrame = ps.frames.length > 0 ? ps.frames[ps.frames.length - 1] : null;
+                if (
+                  validRawEnc > SPEED_SAMPLE_DEFAULTS.PRECONNECTED_KEEPALIVE_MAX_BYTES &&
+                  lastFrame &&
+                  !(Number(lastFrame.encodedBytes) > 0) &&
+                  nowMs - lastFrame.tMs <= 50
+                ) {
+                  lastFrame.encodedBytes = validRawEnc;
+                } else {
+                  ps.pendingEncodedBytes = (ps.pendingEncodedBytes || 0) + validRawEnc;
+                  ps.pendingEncodedAtMs = nowMs;
+                }
+              }
             }
           }
         }
@@ -2333,8 +2846,14 @@ export class GeminiSpeedSampler {
       session.on('Network.loadingFailed', (ev) => {
         if (ev?.requestId !== netState.streamRequestId) {
           netState.fallbackCandidates.delete(ev?.requestId);
-          if (!netState.sendArmed) {
-            netState.preconnectedStreams.delete(ev?.requestId);
+          const ps = netState.preconnectedStreams.get(ev?.requestId);
+          if (ps) {
+            if (!netState.sendArmed || ps.frames.length === 0 || (ps.httpStatus !== null && ps.httpStatus >= 400)) {
+              netState.preconnectedStreams.delete(ev?.requestId);
+            } else if (!ev?.canceled) {
+              // 非主动取消的中途网络断流标为 failed，严禁其残骸参选造假 render_lag_ms
+              ps.failed = true;
+            }
           }
           return;
         }
@@ -3142,37 +3661,13 @@ export class GeminiSpeedSampler {
             tNetEndCdpSec: netState.tNetEndCdpSec,
             tNetLastDataNodeMs: netState.tNetLastDataNodeMs,
           };
-        } else if (selectedFallback && selectedPreconnected) {
-          const fbIsMajor = (selectedFallback.totalBytes || 0) >= 8192 && (selectedFallback.dataChunks || 0) >= 5;
-          const fbIsStreamingMime = STREAMING_MIME_PATTERN.test(String(selectedFallback.mimeType || ''));
-          const preDominatesNonMajor = !fbIsMajor && (selectedPreconnected.totalBytes || 0) > (selectedFallback.totalBytes || 0) * 1.5;
-          const preDominatesPersistent =
-            (selectedPreconnected.isLongPoll || selectedPreconnected.isWs) &&
-            !fbIsStreamingMime &&
-            (selectedPreconnected.totalBytes || 0) >= (selectedFallback.totalBytes || 0) * 1.5 &&
-            (selectedPreconnected.dataChunks || 0) >= (selectedFallback.dataChunks || 0) * 2;
-          activeNetAnchor = (preDominatesNonMajor || preDominatesPersistent)
-            ? { mode: SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, ...selectedPreconnected }
-            : { mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, ...selectedFallback };
-        } else if (selectedFallback) {
-          activeNetAnchor = {
-            mode: SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM,
-            ...selectedFallback,
-          };
-        } else if (selectedPreconnected) {
-          activeNetAnchor = {
-            mode: SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM,
-            ...selectedPreconnected,
-          };
         } else {
-          activeNetAnchor = {
-            mode: SPEED_NET_ANCHOR_MODES.NONE,
-            tReqNodeMs: null,
-            tReqCdpSec: null,
-            tNetEndNodeMs: null,
-            tNetEndCdpSec: null,
-            tNetLastDataNodeMs: null,
-          };
+          activeNetAnchor = resolveCompetingStreamAnchors({
+            selectedFallback,
+            selectedPreconnected,
+            tAnswerAbsNodeMs,
+            tDomEndAbsNodeMs,
+          });
         }
         const tReqNode = activeNetAnchor.tReqNodeMs ?? tSendClickNodeMs;
         const tReqRelToProbe = tReqNode - nodeProbeAnchorMs;

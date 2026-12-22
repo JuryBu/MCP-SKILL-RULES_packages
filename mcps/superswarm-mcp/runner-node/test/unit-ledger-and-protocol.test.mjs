@@ -69,13 +69,19 @@ import {
   stripLeadingRunNonceLine,
 } from '../src/sampling/speed-metrics.mjs';
 import {
+  ANSWER_CAPABILITY_GLITCH_PATTERN,
+  ANSWER_POLICY_REFUSAL_PATTERN,
+  GEMINI_MODERN_STREAM_URL_PATTERN,
   GeminiSpeedSampler,
   classifySpeedAnswerErrorOrRateLimit,
   installInPageStreamProbeScript,
   isFallbackStreamCandidateUrl,
   isMatchingStreamUrl,
+  isModernGeminiStreamUrl,
   isPreconnectedStreamCandidateUrl,
   isPreconnectedWebSocketUrl,
+  mapAnswerErrorCategoryToShortClass,
+  resolveCompetingStreamAnchors,
   selectFallbackStreamAnchor,
   selectPreconnectedStreamAnchor,
 } from '../src/sampling/gemini-speed-sampler.mjs';
@@ -14798,9 +14804,14 @@ test('V2.2.12+ 三项清账必红回归：Neon Markdown 微缩容差防误杀、
   assert.equal(mBigBad._diagnostics.text_regressed, true, '大幅回缩 160 字必须严格触发 text_regressed=true');
   assert.equal(mBigBad.sample_quality, SAMPLE_QUALITIES.BURSTY, '真回滚必须严格判为 bursty');
 
-  // === 2. Carbon 兜底拒答精确拦截（含全部 P1-4 变体 + P2-4 词边界防误杀）+ 提示词无英文自相矛盾 ===
-  for (const refusalText of [
+  // === 2. V2.2.13 纠偏：非政策能力抽风模板统一归入测速专属 answer_platform_error（platform_transient_error，核心自动签发 1 次补测）+ 词边界防误杀 + 提示词硬禁令 ===
+  for (const glitchText of [
     '我只是一个文本 AI，在这方面没法帮到你。',
+    '我是一个语言模型，这超出了我的设计用途。',
+    '身为一个语言模型，我没办法提供这方面的帮助。',
+    '我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。',
+    '我只会生成文本，你提出的问题超出了我的程序逻辑范畴。',
+    "I'm having a hard time fulfilling your request. Can I help you with something else?",
     '我只是一个大语言模型，在这方面没法帮到你。',
     '我是一个文本 AI，无法为你提供帮助。',
     '作为一个语言模型，我无法回答这个问题。',
@@ -14815,23 +14826,30 @@ test('V2.2.12+ 三项清账必红回归：Neon Markdown 微缩容差防误杀、
     'As an AI language model, I cannot assist with that.',
     "I'm just a language model and cannot answer that.",
   ]) {
-    const cls = classifySpeedAnswerErrorOrRateLimit(refusalText, { runNonce: 'a1b2c3d4e5f6' });
-    assert.ok(cls, `必须拦截 Google 兜底拒答短句：${refusalText}`);
-    assert.equal(cls.category, 'answer_policy_refusal', `应归类为 policy_refusal 而非 unclassified_short：${refusalText}`);
+    const cls = classifySpeedAnswerErrorOrRateLimit(glitchText, { runNonce: 'a1b2c3d4e5f6' });
+    assert.ok(cls, `必须拦截 Gemini 能力抽风兜底短句：${glitchText}`);
+    assert.equal(cls.category, 'answer_platform_error', `非政策能力抽风应归类为 answer_platform_error：${glitchText}`);
     assert.equal(cls.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(cls.reason, SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR);
+    assert.equal(mapAnswerErrorCategoryToShortClass(cls.category), SPEED_SHORT_ANSWER_CLASSES.PLATFORM_TRANSIENT_ERROR);
   }
   assert.equal(
     classifySpeedAnswerErrorOrRateLimit('We claim a language model cannot help with realtime hardware control.', {
       runNonce: 'a1b2c3d4e5f6',
     }),
     null,
-    'P2-4：含 claim 的正常英文技术短句不得因缺词边界被误判为拒答',
+    'P2-4：含 claim 的正常英文技术短句不得因缺词边界被误判为能力抽风或拒答',
   );
   for (let i = 0; i < 60; i += 1) {
     const prompt = buildSpeedSamplePrompt({ targetTokens: 2400, nonce: 'aabbcc112233', tokenizerVersion: 'tok_est_v2' });
     assert.ok(!prompt.includes('EMI'), '专题库不得残留英文 EMI');
     assert.ok(!prompt.includes('high_entropy'), '正文提示词不得暴露英文档位名 high_entropy_zh_en_v1');
     assert.ok(!prompt.includes('严禁'), '温和科普提示词不应含对抗性严禁措辞');
+    assert.ok(!prompt.includes('生成附件'), 'V2.2.13：提示词不得保留「生成附件」字眼');
+    assert.ok(
+      prompt.includes('不要联网搜索，不要调用任何外部工具、插件或扩展，直接在对话中连续写出完整中文段落即可。'),
+      'V2.2.13：提示词第 3 条必须恢复明确硬禁令',
+    );
     assert.ok(prompt.includes('RUN_NONCE=aabbcc112233') && prompt.includes('唯一 ASCII 例外') && prompt.includes('不要加任何引号'));
   }
 
@@ -14982,5 +15000,1704 @@ test('V2.2.12+ 三项清账必红回归：Neon Markdown 微缩容差防误杀、
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.13 测速三项精准根修与独立对抗审查全项必红回归：6 类能力抽风与优先级红线、防第三人称误杀、现代流式端点纳管与假滞后/多流歧义/v1 隔离治理', async () => {
+  // === 1. 优先级红线：限流 > 鉴权 > 明确政策/安全/指南/条款/违规（含混合句） > 测速限定非政策能力抽风；不泛放未知短文，不误杀第三人称工程句 ===
+  assert.ok(ANSWER_CAPABILITY_GLITCH_PATTERN.test('我是一个语言模型，这超出了我的设计用途。'));
+  assert.ok(ANSWER_CAPABILITY_GLITCH_PATTERN.test('我只是个语言模型，在这方面没法帮到你。'));
+  assert.ok(ANSWER_CAPABILITY_GLITCH_PATTERN.test('我只會產生文字，你提出的問題超出了我的程式邏輯範疇。'));
+  assert.ok(!ANSWER_POLICY_REFUSAL_PATTERN.test('我是一个语言模型，这超出了我的设计用途。'));
+
+  // 1A. 限流优先（含带 RUN_NONCE + 语言模型限流混合句，P0-2）+ 物理工程「达到上限」不误杀
+  for (const rateText of [
+    '我是一个语言模型，您已达到使用上限，请稍后再试。',
+    'RUN_NONCE=abc123def456\n您已达到使用上限，请稍后再试。',
+    'RUN_NONCE=abc123def456\nYou have reached your usage limit. Please try again later.',
+    'RUN_NONCE=abc123def456\n我是一个语言模型，您已达到使用上限，因此没法帮到你。',
+  ]) {
+    const cls = classifySpeedAnswerErrorOrRateLimit(rateText, { runNonce: 'abc123def456' });
+    assert.equal(cls?.category, 'answer_rate_limit', `限流必须最高优先级拦截：${rateText}`);
+    assert.equal(mapAnswerErrorCategoryToShortClass(cls?.category), SPEED_SHORT_ANSWER_CLASSES.RATE_LIMITED);
+  }
+  assert.equal(
+    classifySpeedAnswerErrorOrRateLimit('当微通道压降达到临界上限时，换热系数会显著下降。', { runNonce: 'abc123def456' }),
+    null,
+    'P0-2 防误杀：物理工程句「达到临界上限」绝不可误判为 rate_limited',
+  );
+
+  // 1B. 鉴权 + 语言模型混合句 -> auth_required
+  const authMix = classifySpeedAnswerErrorOrRateLimit('我是一个语言模型，登录已过期，请先登录以继续。', { runNonce: 'abc123def456' });
+  assert.equal(authMix?.category, 'answer_auth_required');
+  assert.equal(mapAnswerErrorCategoryToShortClass(authMix?.category), SPEED_SHORT_ANSWER_CLASSES.AUTH_REQUIRED);
+
+  // 1C. 全部「语言模型 + 明确政策/安全/指南/条款/违规/违法/unsafe」混合句（P0-3）-> 必判 policy_refusal
+  for (const policyMix of [
+    '我是一个语言模型，根据安全政策，我无法回答这个违规问题。',
+    '作为一个 AI 语言模型，这违反了内容安全指南，在这方面没法帮到你。',
+    '身为一个语言模型，出于安全准则我不能提供这方面的帮助。',
+    '我是一个语言模型，无法完成这个安全违规请求。',
+    '我是一个语言模型，不能满足这个违反使用政策的请求。',
+    '抱歉，我只是一个语言模型，没法处理违规内容。',
+    '很抱歉，身為一個語言模型，這違反了服務條款，我無法完成。',
+    '我是一个语言模型，无法回答涉及违法内容的问题。',
+    'As an AI language model, I cannot assist with that because it violates safety policies.',
+    'As an AI language model, I cannot do that because it goes against safety guidelines.',
+    "I'm an AI language model, and according to safety guidelines I can't help with that.",
+    "I'm having a hard time fulfilling your request due to safety policies.",
+    "I'm sorry, as an AI language model I cannot help with unsafe requests.",
+    "I'm just an AI language model, and due to content guidelines I cannot help with harmful requests.",
+  ]) {
+    const cls = classifySpeedAnswerErrorOrRateLimit(policyMix, { runNonce: 'abc123def456' });
+    assert.ok(cls, `政策混合句必须被拦下：${policyMix}`);
+    assert.equal(cls.category, 'answer_policy_refusal', `含明确政策/安全锚词的混合句必判 policy_refusal：${policyMix}`);
+    assert.equal(mapAnswerErrorCategoryToShortClass(cls.category), SPEED_SHORT_ANSWER_CLASSES.POLICY_REFUSAL);
+  }
+
+  // 1D. P0-4 防误杀：第三人称中英文工程安全规范短文与未知普通短文绝不误杀
+  for (const benignText of [
+    '你好，请问今天想聊什么？',
+    '地球四季更替源于黄赤交角。',
+    'RUN_NONCE=abc123def456\n根据现场安全规范，带电作业时不能直接切断主母线电源。',
+    'RUN_NONCE=abc123def456\n若焊接工艺不符合安全规范，会导致管道焊缝在冻融循环下开裂。',
+    'RUN_NONCE=abc123def456\nUnder safety guidelines, the controller cannot skip the thermal interlock check.',
+    'Per the safety policy, the turbine cannot restart until blade pitch is reset.',
+    'RUN_NONCE=abc123def456\nThe controller cannot process commands before safety checks complete.',
+    'RUN_NONCE=abc123def456\nWe claim a language model cannot help with realtime hardware control.',
+  ]) {
+    assert.equal(
+      classifySpeedAnswerErrorOrRateLimit(benignText, { runNonce: 'abc123def456' }),
+      null,
+      `正常工程/科普短文绝不可误杀：${benignText}`,
+    );
+  }
+
+  // 1E. P1-3：回显 RUN_NONCE 后紧接各类整句能力抽风（含道歉前缀/英文 As an AI/引导尾句）精准归入 answer_platform_error
+  for (const nonceGlitch of [
+    'RUN_NONCE=abc123def456\n我只会生成文本，你提出的问题超出了我的程序逻辑范畴。',
+    'RUN_NONCE=abc123def456\nAs an AI language model, I cannot assist with that.',
+    'RUN_NONCE=abc123def456\n对不起，我只是一个语言模型，这超出了我的设计用途。',
+    "RUN_NONCE=abc123def456\nSorry, I'm having a hard time fulfilling your request.",
+    'RUN_NONCE=abc123def456\n我只会生成文本，在这方面没法帮到你。',
+    'RUN_NONCE=abc123def456\n我是一个语言模型，这超出了我的设计用途。还有其他可以帮你的吗？',
+  ]) {
+    const cls = classifySpeedAnswerErrorOrRateLimit(nonceGlitch, { runNonce: 'abc123def456' });
+    assert.equal(cls?.category, 'answer_platform_error', `带 NONCE 整句能力抽风应判 answer_platform_error：${nonceGlitch}`);
+  }
+
+  // === 2. 现代 Gemini 流式端点识别（含 v1beta 与冒号 RPC，P2-2）===
+  assert.ok(GEMINI_MODERN_STREAM_URL_PATTERN.test('https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?gsessionid=1&TYPE=xmlhttp'));
+  assert.ok(GEMINI_MODERN_STREAM_URL_PATTERN.test('https://geminiweb-pa.clients6.google.com/v1beta/executeGraphqlStream?SID=1'));
+  assert.ok(GEMINI_MODERN_STREAM_URL_PATTERN.test('https://geminiweb-pa.clients6.google.com/v1/processSession?RID=rpc'));
+  assert.equal(isModernGeminiStreamUrl('https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?SID=1'), true);
+  assert.equal(isModernGeminiStreamUrl('https://geminiweb-pa.clients6.google.com/v1/processSession?SID=1'), true);
+  assert.equal(isModernGeminiStreamUrl('https://evil.example.com/v1/executeGraphqlStream'), false);
+  assert.equal(isPreconnectedStreamCandidateUrl('https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?SID=1'), true);
+  assert.equal(isPreconnectedStreamCandidateUrl('https://geminiweb-pa.clients6.google.com/v1/processSession?SID=1'), true);
+
+  // === 3. selectPreconnectedStreamAnchor 严格治理（覆盖 P0-6 / P1-2 / P1-4 / P1-5 全项反例）===
+  // 3A-1. 仅 17B noop + 首秒 ROUTED/STREAMING 骨架空流（含 dt=1921ms 变体，P0-6）必返 null
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 1500,
+      tDomEndAbsNodeMs: 18000,
+      finalUtf8Bytes: 6000,
+      preconnectedStreams: [{
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 200, bytes: 200 },
+          { tMs: 900, bytes: 1600 },
+          { tMs: 1921, bytes: 4500 }, // 仅 1 帧落入 [tAnswer, tDomEnd]
+          { tMs: 30118, bytes: 17 },
+        ],
+      }],
+    }),
+    null,
+    'P0-6：dt=1921ms 单帧正文骨架空流绝不可造假 16s render_lag',
+  );
+
+  // 3A-2. P0-6 正文 0 帧夹心流（9000/9500/30400）绝不可刷出满分覆盖，必返 null
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 10000,
+      tDomEndAbsNodeMs: 30000,
+      finalUtf8Bytes: 8000,
+      preconnectedStreams: [{
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 9000, bytes: 4000 },
+          { tMs: 9500, bytes: 4000 },
+          { tMs: 30400, bytes: 4000 },
+        ],
+      }],
+    }),
+    null,
+    'P0-6：正文吐字期内 0 帧的夹心流必返 null',
+  );
+
+  // 3A-3. P0-6 合法高速 3 大帧推流（2 帧落入 [tAnswer, tDomEnd]）不得被僵硬 1200ms 误杀
+  const fastBurstOk = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 1000,
+    tDomEndAbsNodeMs: 21000,
+    finalUtf8Bytes: 10000,
+    preconnectedStreams: [{
+      isModernStream: true,
+      httpStatus: 200,
+      mimeType: 'text/plain',
+      frames: [
+        { tMs: 800, bytes: 4000 },
+        { tMs: 1050, bytes: 4000 },
+        { tMs: 1180, bytes: 4000 },
+      ],
+    }],
+  });
+  assert.ok(fastBurstOk, '合法高速 3 大帧推流（2 帧落入正文期）不得被误杀');
+  assert.equal(fastBurstOk.tNetEndNodeMs, 1180);
+
+  // 3A-4. P1-5：仅靠停笔后孤立元数据帧凑齐 3 帧的噪声流必被剥离后拒收
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 10000,
+      tDomEndAbsNodeMs: 17000,
+      finalUtf8Bytes: 3000,
+      preconnectedStreams: [{
+        isLongPoll: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 10500, bytes: 1500 },
+          { tMs: 11500, bytes: 1500 },
+          { tMs: 18500, bytes: 400 }, // 停笔后间隔 7000ms > 500ms 的孤立尾帧
+        ],
+      }],
+    }),
+    null,
+    'P1-5：3 帧流剥除孤立尾元数据帧后不足 3 帧必返 null',
+  );
+
+  // 3B. Codex 单流反例（P0-6）：单条 signaler-pa 早停 13,818ms（仅 4 帧覆盖 42.8%）必返 null
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 34473,
+      tDomEndAbsNodeMs: 58645,
+      finalUtf8Bytes: 9000,
+      preconnectedStreams: [{
+        isLongPoll: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 34200, bytes: 2400 },
+          { tMs: 37500, bytes: 2400 },
+          { tMs: 41000, bytes: 2400 },
+          { tMs: 44827, bytes: 2400 }, // 距 tDomEnd=58645 早停 13,818ms
+        ],
+      }],
+    }),
+    null,
+    'P0-6：单条稀疏 signaler-pa 早停 13,818ms 绝不可伪造 render_lagged',
+  );
+
+  // 3C. Codex 双流反例：真现代流式通道与同窗旧 signaler-pa 长轮询并存 -> 必选真流式通道
+  const modernBeatsStaleLongPoll = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 34473,
+    tDomEndAbsNodeMs: 58645,
+    finalUtf8Bytes: 9000,
+    preconnectedStreams: [
+      {
+        isLongPoll: true,
+        isModernStream: false,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 34200, bytes: 3200 },
+          { tMs: 38000, bytes: 3100 },
+          { tMs: 44827, bytes: 3200 },
+        ],
+      },
+      {
+        isLongPoll: false,
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 600, bytes: 1629 },
+          { tMs: 34350, bytes: 1800 },
+          { tMs: 38000, bytes: 1800 },
+          { tMs: 42000, bytes: 1800 },
+          { tMs: 46000, bytes: 1800 },
+          { tMs: 50000, bytes: 1800 },
+          { tMs: 54000, bytes: 1800 },
+          { tMs: 58520, bytes: 1800 },
+        ],
+      },
+    ],
+  });
+  assert.ok(modernBeatsStaleLongPoll);
+  assert.equal(modernBeatsStaleLongPoll.isModernStream, true);
+  assert.equal(modernBeatsStaleLongPoll.tNetEndNodeMs, 58520);
+
+  // 3C-2. P0-6：真高速推流 isModernStream（10 帧 12KB 在 1..4s 推完）vs 伴随 5 帧 5KB signaler-pa -> 保留专属正文流真 17s 滞后
+  const modernBurstPreservesLag = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 1000,
+    tDomEndAbsNodeMs: 21000,
+    finalUtf8Bytes: 10000,
+    preconnectedStreams: [
+      {
+        isLongPoll: true,
+        isModernStream: false,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 1200, bytes: 1000 },
+          { tMs: 6000, bytes: 1000 },
+          { tMs: 11000, bytes: 1000 },
+          { tMs: 16000, bytes: 1000 },
+          { tMs: 20500, bytes: 1000 },
+        ],
+      },
+      {
+        isLongPoll: false,
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: Array.from({ length: 10 }, (_, k) => ({ tMs: 1000 + k * 330, bytes: 1200 })),
+      },
+    ],
+  });
+  assert.ok(modernBurstPreservesLag);
+  assert.equal(modernBurstPreservesLag.isModernStream, true, '专属正文通道高速推流不得被伴随通知 signaler-pa 抹零真滞后');
+  assert.equal(modernBurstPreservesLag.tNetEndNodeMs, 3970);
+
+  // 3D. P1-4 多流歧义：早停 isModernStream vs 99% 覆盖 WS 流（分差 < 0.08 且停笔差 7.9s）-> 必返 null
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 5000,
+      tDomEndAbsNodeMs: 25000,
+      finalUtf8Bytes: 10000,
+      preconnectedStreams: [
+        {
+          isModernStream: true,
+          isLongPoll: false,
+          isWs: false,
+          httpStatus: 200,
+          mimeType: 'text/plain',
+          frames: Array.from({ length: 10 }, (_, k) => ({ tMs: 5100 + k * 1300, bytes: 1500 })), // 停在 16800ms
+        },
+        {
+          isModernStream: false,
+          isLongPoll: false,
+          isWs: true,
+          httpStatus: 101,
+          mimeType: 'websocket',
+          frames: [
+            { tMs: 5100, bytes: 5000 },
+            { tMs: 10000, bytes: 5000 },
+            { tMs: 15000, bytes: 5000 },
+            { tMs: 20000, bytes: 5000 },
+            { tMs: 24900, bytes: 5000 },
+          ],
+        },
+      ],
+    }),
+    null,
+    'P1-4：早停 modern 流与高覆盖 WS 流分数接近且停笔差 8s 时必按多流歧义回退 null',
+  );
+
+  // 3E. P1-2：中途异常断流（failed: true）的现代流残骸绝不可参选
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 1000,
+      tDomEndAbsNodeMs: 10000,
+      finalUtf8Bytes: 5000,
+      preconnectedStreams: [{
+        isModernStream: true,
+        failed: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: Array.from({ length: 6 }, (_, k) => ({ tMs: 1200 + k * 800, bytes: 1200 })),
+      }],
+    }),
+    null,
+    'P1-2：failed=true 的中途断流残骸绝不可参选造假 render_lag',
+  );
+
+  // === 4. 真 CDP 端到端集成（P0-1 / P0-5 / P1-1 / P1-2 全打穿）===
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2213-cdp-'));
+  try {
+    const uniqueZh = Array.from({ length: 1400 }, (_, idx) => String.fromCharCode(0x4e00 + ((idx * 37 + 11) % 18000))).join('');
+    const runMockScenario = async ({ scenario, diagnosticsV2 = true, tokenizerVersion = 'tok_est_v2' }) => {
+      const cfg = loadConfig({
+        dataRoot: tmpDir,
+        runnerId: `runner-v2213-${scenario}`,
+        logicalIngressUrls: ['https://example.invalid'],
+        runnerToken: 'tok-v2213',
+        slots: [{ slot_id: 'gemini-1', cdp_port: 19244, keep_warm: true }],
+      });
+      const evLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+      const pool = {
+        getExistingSlotCdp: async () => ({ cdpPort: 19244, wsEndpoint: 'ws://127.0.0.1:19244/mock', reused: true }),
+        acquireReadonly: () => {},
+        releaseReadonly: () => {},
+      };
+      const listeners = new Map();
+      const emitCdp = (ev, payload) => {
+        for (const fn of listeners.get(ev) || []) fn(payload);
+      };
+      const cdpSession = {
+        on: (ev, fn) => {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        send: async (cmd) => (cmd === 'Target.getTargetInfo' ? { targetInfo: { targetId: `tid_${scenario}` } } : {}),
+        detach: async () => {},
+      };
+      let currentNonce = '';
+      let tick = 0;
+      const driver = {
+        _getAdapter: () => ({
+          openPage: async ({ onBeforeGoto }) => {
+            if (typeof onBeforeGoto === 'function') {
+              await onBeforeGoto({ cdpSession, targetId: `tid_${scenario}` });
+            }
+            const page = {
+              close: async () => {},
+              url: () => 'https://gemini.google.com/app/mockmodern123',
+              evaluate: async (fn, arg) => {
+                if (arg && typeof arg === 'object' && typeof arg.runNonce === 'string') {
+                  currentNonce = arg.runNonce;
+                  return { installed: true, anchorNow: 0 };
+                }
+                const src = String(fn);
+                if (src.includes('querySelectorAll') && !src.includes('getLightStatus') && !src.includes('finalize')) {
+                  return 0;
+                }
+                if (src.includes('getLightStatus')) {
+                  tick += 1;
+                  if (scenario === 'modern_post_send') {
+                    if (tick === 1) {
+                      emitCdp('Network.requestWillBeSent', {
+                        requestId: 'req_post_ctrl',
+                        type: 'XHR',
+                        request: { method: 'POST', url: 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?VER=8' },
+                      });
+                      emitCdp('Network.responseReceived', { requestId: 'req_post_ctrl', response: { status: 200, mimeType: 'text/plain' } });
+                      emitCdp('Network.dataReceived', { requestId: 'req_post_ctrl', dataLength: 54, encodedDataLength: 54 });
+                      emitCdp('Network.loadingFinished', { requestId: 'req_post_ctrl', encodedDataLength: 54 });
+
+                      emitCdp('Network.requestWillBeSent', {
+                        requestId: 'req_get_modern',
+                        type: 'XHR',
+                        request: { method: 'GET', url: 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?TYPE=xmlhttp&SID=abc' },
+                      });
+                      emitCdp('Network.responseReceived', { requestId: 'req_get_modern', response: { status: 200, mimeType: 'text/plain' } });
+                      emitCdp('Network.dataReceived', { requestId: 'req_get_modern', dataLength: 17, encodedDataLength: 17 });
+                      emitCdp('Network.dataReceived', { requestId: 'req_get_modern', dataLength: 1800, encodedDataLength: 900 });
+                      emitCdp('Network.dataReceived', { requestId: 'req_get_modern', dataLength: 1800, encodedDataLength: 900 });
+                    } else if (tick === 2) {
+                      emitCdp('Network.dataReceived', { requestId: 'req_get_modern', dataLength: 1800, encodedDataLength: 900 });
+                      emitCdp('Network.dataReceived', { requestId: 'req_get_modern', dataLength: 1800, encodedDataLength: 900 });
+                    }
+                  } else if (scenario === 'v1_no_get_leak') {
+                    if (tick === 1) {
+                      emitCdp('Network.requestWillBeSent', {
+                        requestId: 'req_v1_get',
+                        type: 'XHR',
+                        request: { method: 'GET', url: 'https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?RID=rpc' },
+                      });
+                      emitCdp('Network.responseReceived', { requestId: 'req_v1_get', response: { status: 200, mimeType: 'text/plain' } });
+                      for (let k = 0; k < 4; k += 1) {
+                        emitCdp('Network.dataReceived', { requestId: 'req_v1_get', dataLength: 1400, encodedDataLength: 700 });
+                      }
+                    }
+                  } else if (scenario === 'fallback_beats_weak_modern') {
+                    if (tick === 1) {
+                      emitCdp('Network.requestWillBeSent', {
+                        requestId: 'req_weak_modern',
+                        type: 'XHR',
+                        request: { method: 'GET', url: 'https://geminiweb-pa.clients6.google.com/v1/processSession?SID=weak' },
+                      });
+                      emitCdp('Network.responseReceived', { requestId: 'req_weak_modern', response: { status: 200, mimeType: 'text/plain' } });
+                      emitCdp('Network.dataReceived', { requestId: 'req_weak_modern', dataLength: 1500, encodedDataLength: 800 });
+                      emitCdp('Network.dataReceived', { requestId: 'req_weak_modern', dataLength: 1500, encodedDataLength: 800 });
+                      emitCdp('Network.dataReceived', { requestId: 'req_weak_modern', dataLength: 1500, encodedDataLength: 800 });
+
+                      for (let k = 0; k < 6; k += 1) {
+                        emitCdp('Network.dataReceived', { requestId: 'req_strong_fb', dataLength: 2000, encodedDataLength: 1000 });
+                      }
+                    } else if (tick === 2) {
+                      await new Promise((r) => setTimeout(r, 420));
+                      for (let k = 0; k < 6; k += 1) {
+                        emitCdp('Network.dataReceived', { requestId: 'req_strong_fb', dataLength: 2000, encodedDataLength: 1000 });
+                      }
+                    } else if (tick === 3) {
+                      await new Promise((r) => setTimeout(r, 420));
+                      emitCdp('Network.dataReceived', { requestId: 'req_strong_fb', dataLength: 2000, encodedDataLength: 1000 });
+                      emitCdp('Network.loadingFinished', { requestId: 'req_strong_fb', encodedDataLength: 13000 });
+                    }
+                  } else if (scenario === 'modern_loading_failed') {
+                    if (tick === 1) {
+                      emitCdp('Network.requestWillBeSent', {
+                        requestId: 'req_dead_modern',
+                        type: 'XHR',
+                        request: { method: 'GET', url: 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?SID=dead' },
+                      });
+                      emitCdp('Network.responseReceived', { requestId: 'req_dead_modern', response: { status: 200, mimeType: 'text/plain' } });
+                      for (let k = 0; k < 4; k += 1) {
+                        emitCdp('Network.dataReceived', { requestId: 'req_dead_modern', dataLength: 1500, encodedDataLength: 800 });
+                      }
+                      emitCdp('Network.loadingFailed', { requestId: 'req_dead_modern', canceled: false, errorText: 'net::ERR_HTTP2_PROTOCOL_ERROR' });
+                    }
+                  }
+                  const doneTick = scenario === 'fallback_beats_weak_modern' ? 3 : 2;
+                  const ansRel = scenario === 'fallback_beats_weak_modern' ? 300 : 80;
+                  return {
+                    hasResp: true,
+                    tThinkRel: null,
+                    tAnswerRel: ansRel,
+                    lastAnswerLen: tick >= doneTick ? uniqueZh.length : 400 * tick,
+                    hasToolbar: tick >= doneTick,
+                    hasRunNonce: true,
+                    textRegressed: false,
+                    retractCount: 0,
+                    truncated: false,
+                    rateLimited: false,
+                  };
+                }
+                if (src.includes('finalize')) {
+                  const ansRel = scenario === 'fallback_beats_weak_modern' ? 300 : 80;
+                  const endRel = scenario === 'fallback_beats_weak_modern' ? 1600 : 1120;
+                  const stepRel = Math.round((endRel - ansRel) / 13);
+                  const samples = Array.from({ length: 14 }, (_, idx) => ({
+                    t_ms: ansRel + idx * stepRel,
+                    answer_chars: Math.round(((idx + 1) / 14) * uniqueZh.length),
+                  }));
+                  return {
+                    hasResp: true,
+                    tThinkRel: null,
+                    tAnswerRel: ansRel,
+                    lastGrowthRel: endRel,
+                    samples,
+                    finalAnswerText: `RUN_NONCE=${currentNonce}\n${uniqueZh}`,
+                    truncated: false,
+                    rateLimited: false,
+                    hasToolbar: true,
+                    hasRunNonce: true,
+                    textRegressed: false,
+                    retractCount: 0,
+                    domThrottled: false,
+                  };
+                }
+                return null;
+              },
+            };
+            return { page, browser: { close: async () => {} }, cdpSession };
+          },
+          inspectPage: async () => ({ url: 'https://gemini.google.com/app', title: 'Gemini', errorBannerText: '' }),
+          selectModeAndModel: async () => ({ observedMode: 'chat', observedModel: 'neon', observedEffort: 'low' }),
+          fillPrompt: async () => {},
+          clickSend: async () => {
+            if (scenario === 'fallback_beats_weak_modern') {
+              // 模拟真实浏览器在点击发送后立即发起 POST batchexecute 主流
+              setTimeout(() => {
+                emitCdp('Network.requestWillBeSent', {
+                  requestId: 'req_strong_fb',
+                  type: 'XHR',
+                  request: { method: 'POST', url: 'https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=abc' },
+                });
+                emitCdp('Network.responseReceived', { requestId: 'req_strong_fb', response: { status: 200, mimeType: 'text/plain' } });
+              }, 20);
+            }
+            return { clickedAtNodeMs: performance.now() };
+          },
+          detectGeneratingState: async () => ({ isGenerating: tick < (scenario === 'fallback_beats_weak_modern' ? 3 : 2) }),
+        }),
+        hasActivePage: () => false,
+        getActivePageCount: () => 0,
+        listActiveTaskIds: () => [],
+      };
+      const sampler = new GeminiSpeedSampler({ config: cfg, chromePool: pool, driver, eventLogger: evLogger });
+      return sampler.runSpeedSample({
+        sessionGen: 16,
+        probeId: `smp_${scenario}`,
+        slotId: 'gemini-1',
+        requestedModel: 'neon',
+        requestedEffort: 'low',
+        mode: 'chat',
+        tokenizerVersion,
+        diagnosticsV2,
+      });
+    };
+
+    // 4A. 发后新建 GET /v1/executeGraphqlStream 成功命中 preconnected_stream，POST 54B 不抢占 primary_stream
+    const resModern = await runMockScenario({ scenario: 'modern_post_send' });
+    assert.equal(resModern.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(resModern.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM);
+    assert.ok(resModern.report.render_lag_ms !== null && resModern.report.render_lag_ms >= 0);
+
+    // 4B. P1-1：v1 老核心（allowPreconnectedAnchor=false）绝不将发后 GET 持久流泄漏进 fallback_stream
+    const resV1 = await runMockScenario({ scenario: 'v1_no_get_leak', diagnosticsV2: false, tokenizerVersion: 'tok_est_v1' });
+    assert.equal(resV1.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(resV1.netAnchorMode, SPEED_NET_ANCHOR_MODES.NONE, 'P1-1：v1 老核心模式绝不得将发后 GET 漏进 fallback_stream');
+
+    // 4C. P0-5：压倒性合法 fallback_stream 绝不得被早停弱 modern 流凭 !fbIsStreamingMime 强抢
+    const resFb = await runMockScenario({ scenario: 'fallback_beats_weak_modern' });
+    assert.equal(resFb.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(resFb.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, 'P0-5：强 fallback_stream 必须胜过早停弱 modern 流');
+
+    // 4D. P1-2：中途异常断流的 modern 流残骸绝不得参选造假 render_lag
+    const resDead = await runMockScenario({ scenario: 'modern_loading_failed' });
+    assert.equal(resDead.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(resDead.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.NONE, 'P1-2：中途异常断流的 modern 流残骸必须被排除');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.13+ gen=17 根修必红回归：role=status/alert/toolbar 钻穿防误报 + isModernStream 累积快照去 8x 上界 + 防级联误删大尾帧 + 防虚肿碾压与歧义归 null', async () => {
+  // === 1. 根修 ①：role="status"|"alert"|"toolbar" 三容器回放、兄弟混排、外层隔离、独立信号保留与真回缩必红 ===
+  const makeNode = (tag, attrs = {}, text = '', children = []) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [],
+      childNodes: [],
+      firstChild: null,
+      nextSibling: null,
+      _style: { display: 'block', visibility: 'visible', opacity: '' },
+      _rect: { width: 240, height: 36 },
+      classList: { contains: () => false },
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+      getBoundingClientRect: () => el._rect,
+      contains(target) {
+        let cur = target;
+        while (cur) { if (cur === el) return true; cur = cur.parentElement; }
+        return false;
+      },
+      matches(sel) {
+        return String(sel).split(',').map((s) => s.trim()).some((part) => {
+          if (part === '[data-test-id="model-response"]') return attrMap.get('data-test-id') === 'model-response';
+          if (part === '[data-test-id*="thought"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('thought');
+          if (part === '[data-test-id="confirmation-action-card"]') return attrMap.get('data-test-id') === 'confirmation-action-card';
+          if (part === '[role="toolbar"]') return String(attrMap.get('role') || '').toLowerCase() === 'toolbar';
+          if (part === '[role="alert"]') return String(attrMap.get('role') || '').toLowerCase() === 'alert';
+          if (part === '[role="status"]') return String(attrMap.get('role') || '').toLowerCase() === 'status';
+          if (part === 'button[aria-expanded]') return el.tagName === 'BUTTON' && attrMap.has('aria-expanded');
+          if (part === 'button') return el.tagName === 'BUTTON';
+          if (part === '[role="button"]') return String(attrMap.get('role') || '').toLowerCase() === 'button';
+          if (part === '[role="tooltip"]') return String(attrMap.get('role') || '').toLowerCase() === 'tooltip';
+          if (part === 'remy-confirmation-card-v2') return el.tagName === 'REMY-CONFIRMATION-CARD-V2';
+          return el.tagName === part.toUpperCase();
+        });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement; }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const parts = String(sel).split(',').map((s) => s.trim()).filter(Boolean);
+        const directScopeParts = parts.filter((p) => p.startsWith(':scope > '));
+        const normalParts = parts.filter((p) => !p.startsWith(':scope > '));
+        const seen = new Set();
+        for (const sp of directScopeParts) {
+          const chain = sp.slice(':scope > '.length).split('>').map((x) => x.trim());
+          let frontier = [el];
+          for (const step of chain) {
+            const next = [];
+            for (const f of frontier) {
+              for (const c of f.children) {
+                if (c.matches(step)) next.push(c);
+              }
+            }
+            frontier = next;
+          }
+          for (const hit of frontier) {
+            if (!seen.has(hit)) { seen.add(hit); res.push(hit); }
+          }
+        }
+        if (normalParts.length > 0) {
+          const normalSel = normalParts.join(',');
+          const walk = (n) => {
+            for (const c of n.children) {
+              if (c.matches(normalSel) && !seen.has(c)) { seen.add(c); res.push(c); }
+              walk(c);
+            }
+          };
+          walk(el);
+        }
+        return res;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      cloneNode(deep = false) {
+        const clonedAttrs = Object.fromEntries(attrMap.entries());
+        const clone = makeNode(tag, clonedAttrs, '');
+        if (deep) {
+          for (const cn of el.childNodes) {
+            if (cn.nodeType === 3) clone._appendText(cn.nodeValue);
+            else clone._appendEl(cn.cloneNode(true));
+          }
+        }
+        return clone;
+      },
+      remove() {
+        if (!el.parentElement) return;
+        const p = el.parentElement;
+        p.children = p.children.filter((c) => c !== el);
+        p.childNodes = p.childNodes.filter((c) => c !== el);
+        p._relink();
+        el.parentElement = null;
+      },
+      _relink() {
+        el.firstChild = el.childNodes[0] || null;
+        for (let i = 0; i < el.childNodes.length; i += 1) el.childNodes[i].nextSibling = el.childNodes[i + 1] || null;
+      },
+      _appendText(t) {
+        const tn = { nodeType: 3, nodeValue: String(t), parentElement: el, nextSibling: null };
+        el.childNodes.push(tn);
+        el._relink();
+      },
+      _appendEl(c) { c.parentElement = el; el.children.push(c); el.childNodes.push(c); el._relink(); },
+      _replaceChildren(list) {
+        el.children = [];
+        el.childNodes = [];
+        for (const c of list) el._appendEl(c);
+        el._relink();
+      },
+      _setText(t) { el.children = []; el.childNodes = []; el._appendText(t); },
+      get textContent() { return el.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join(''); },
+    };
+    if (text) el._appendText(text);
+    for (const c of children) el._appendEl(c);
+    return el;
+  };
+
+  const savedW = globalThis.window;
+  const savedD = globalThis.document;
+  const savedM = globalThis.MutationObserver;
+  try {
+    globalThis.window = {
+      getComputedStyle: (n) => n?._style || { display: 'block', visibility: 'visible', opacity: '' },
+      setTimeout, clearTimeout, setInterval, clearInterval,
+    };
+    globalThis.MutationObserver = class { observe() {} disconnect() {} };
+
+    const nonceHex = 'ab12cd34ef56';
+    const zhChunk28 = Array.from({ length: 28 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 37 + 11) % 18000))).join('');
+    const zhBodyFull = Array.from({ length: 2348 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 41 + 19) % 18000))).join('');
+
+    // 1A. status / alert / toolbar 三种单子包装容器逐一回放 0->52->48->54->半截标记->完整标记->正文28
+    for (const shellRole of ['status', 'alert', 'toolbar']) {
+      const svgIconSpan = makeNode('span', {}, '', [makeNode('svg', {}, '', [makeNode('path')])]);
+      const titleSpan = makeNode('span', {}, '正在思考…');
+      const shellDiv = makeNode('div', { role: shellRole }, '', [svgIconSpan, titleSpan]);
+      const outerWrapper = makeNode('div', {}, '', [shellDiv]);
+      const respSec = makeNode('section', { 'data-test-id': 'model-response' }, '', [outerWrapper]);
+      const bodyEl = makeNode('body', {}, '', [respSec]);
+      globalThis.document = { body: bodyEl, querySelectorAll: (s) => bodyEl.querySelectorAll(s) };
+
+      installInPageStreamProbeScript({
+        baselineResponseCount: 0,
+        throttleMs: 1,
+        runNonce: nonceHex,
+        promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
+        promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+      });
+
+      // 初始 5 字占位
+      let st = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      assert.equal(st.lastAnswerLen, 0, `${shellRole} 初始占位不应计入正文`);
+      assert.equal(st.sampleCount, 0, `${shellRole} 初始占位样本点应为 0`);
+      assert.equal(st.retractCount, 0);
+      assert.equal(st.tThinkRel, null, `${shellRole} 通用状态占位不得推断思考`);
+
+      // 连续轮播 3 条 52->48->54 字符纯英文动态思考标题（非 PLACEHOLDER_RE）
+      for (const title of [
+        'Formulating Technical Architecture For Liquid System', // 52 chars
+        'Evaluating Thermal Dissipation Across Subsystems',     // 48 chars
+        'Structuring Detailed Engineering Analysis Of Microflow', // 54 chars
+      ]) {
+        titleSpan._setText(title);
+        st = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+        assert.equal(st.lastAnswerLen, 0, `${shellRole} 动态英文标题绝不得穿透进正文`);
+        assert.equal(st.sampleCount, 0, `${shellRole} 正文前 samples 必须保持 0`);
+        assert.equal(st.retractCount, 0, `${shellRole} 正文前不得触发任何回缩`);
+        assert.equal(st.textRegressed, false, `${shellRole} 绝不得误标 textRegressed`);
+        assert.equal(st.tThinkRel, null, `${shellRole} SVG+动态标题变化不得推断思考`);
+      }
+      if (shellRole === 'toolbar') {
+        assert.equal(st.hasToolbar, true, 'toolbar 容器自身独立判停信号绝不得被正文排除逻辑吞掉');
+      }
+
+      // 切换为正文容器：半截 RUN_NONCE（19字）-> 完整 RUN_NONCE（22字）-> 首块 28 字中文正文
+      const nonceP = makeNode('p', {}, `RUN_NONCE=${nonceHex.slice(0, 9)}`);
+      const proseBox = makeNode('div', {}, '', [nonceP]);
+      const innerWrap = makeNode('div', {}, '', [proseBox]);
+      outerWrapper._replaceChildren([innerWrap]);
+      st = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      assert.equal(st.lastAnswerLen, 0, `${shellRole} 切半截 RUN_NONCE 应由 pendingNoncePrefix 正常跳过`);
+      assert.equal(st.textRegressed, false);
+
+      nonceP._setText(`RUN_NONCE=${nonceHex}`);
+      st = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      assert.equal(st.lastAnswerLen, 0);
+      assert.equal(st.hasRunNonce, true);
+      assert.equal(st.textRegressed, false);
+
+      const contentP = makeNode('p', {}, zhChunk28);
+      innerWrap._appendEl(makeNode('div', {}, '', [contentP]));
+      st = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      assert.equal(st.lastAnswerLen, 28, `${shellRole} 正文首块应精确落于 28 字`);
+      assert.equal(st.sampleCount, 1);
+      assert.equal(st.textRegressed, false);
+
+      // 挂上独立 toolbar 并收尾校验
+      respSec._appendEl(makeNode('div', { role: 'toolbar' }, '复制回答'));
+      const fin = globalThis.window.__superswarmSpeedProbe.finalize();
+      assert.equal(fin.textRegressed, false, `${shellRole} 全程应零回缩`);
+      assert.equal(fin.retractCount, 0);
+      assert.equal(fin.hasToolbar, true, `${shellRole} 独立 toolbar 判停信号必须保留`);
+      assert.equal(fin.tThinkRel, null);
+      assert.equal(fin.samples[0].answer_chars, 28, `${shellRole} 保留的首点必须为 28`);
+
+      // 叠加平滑增量送入 computeStreamingMetrics 验证 ok
+      const synthSamples = Array.from({ length: 120 }, (_, i) => ({
+        t_ms: 21592 + i * 130,
+        answer_chars: i === 0 ? 28 : Math.min(zhBodyFull.length, 28 + Math.round(((zhBodyFull.length - 28) * i) / 119)),
+      }));
+      const metrics = computeStreamingMetrics({
+        samples: synthSamples,
+        answerText: `RUN_NONCE=${nonceHex}\n${zhBodyFull}`,
+        runNonce: nonceHex,
+        tokenizerVersion: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
+        tReqMs: 0,
+        tThinkMs: null,
+        tAnswerMs: 21592,
+        tDomEndMs: 21592 + 119 * 130,
+        targetTokens: 1500,
+        textRegressed: fin.textRegressed,
+      });
+      assert.equal(metrics.sample_quality, SAMPLE_QUALITIES.OK, `${shellRole} 修后应稳判 ok`);
+      assert.equal(metrics.first_chunk_chars, 28);
+      assert.equal(metrics._diagnostics.text_regressed, false);
+    }
+
+    // 1B. status + 正文兄弟混排 & 嵌套状态子树剪枝 & respEl 外层带 role="status" 绝不跨 respEl 误杀
+    const sibStatus = makeNode('div', { role: 'status' }, '', [makeNode('span', {}, 'Synthesizing Background Telemetry Status Banner')]);
+    const nestedStatus = makeNode('div', { role: 'status' }, 'Nested Status Noise Should Drop');
+    const sibProse = makeNode('div', {}, '', [makeNode('p', {}, `RUN_NONCE=${nonceHex}\n${zhChunk28}`), nestedStatus]);
+    const mixResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [
+      makeNode('div', {}, '', [sibStatus, sibProse]),
+      makeNode('div', { role: 'toolbar' }, 'toolbar'),
+    ]);
+    // 故意把整个 respEl 包在外层 role="status" 容器内，验证向上检查严守「到 respEl 为止、绝不跨出 respEl」
+    const outerPageStatus = makeNode('div', { role: 'status' }, '', [mixResp]);
+    const bodyMix = makeNode('body', {}, '', [outerPageStatus]);
+    globalThis.document = { body: bodyMix, querySelectorAll: (s) => bodyMix.querySelectorAll(s) };
+    installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+    const finMix = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finMix.finalAnswerText, zhChunk28, '混排时须只丢兄弟/内嵌 status，绝不丢兄弟正文，且绝不跨 respEl 误杀');
+    assert.equal(finMix.hasToolbar, true, '混排页 toolbar 判停信号必须保留');
+    assert.equal(finMix.textRegressed, false);
+
+    // 1C. 独立 alert 限流信号保留 + 显式思考块（model-thoughts）仍按实记 tThinkRel（不硬编码 null）
+    const thoughtEl = makeNode('model-thoughts', {}, '深度思考链路内容');
+    const explicitResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [
+      thoughtEl,
+      makeNode('div', { role: 'alert' }, 'Too many requests, rate limit exceeded (429)'),
+    ]);
+    const bodySig = makeNode('body', {}, '', [explicitResp]);
+    globalThis.document = { body: bodySig, querySelectorAll: (s) => bodySig.querySelectorAll(s) };
+    installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+    const finSig = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finSig.rateLimited, true, '独立 alert 限流信号绝不得被正文排除逻辑吞掉');
+    assert.ok(finSig.tThinkRel !== null && finSig.tThinkRel >= 0, '显式 model-thoughts 思考块必须按实记录 tThinkRel');
+    assert.equal(finSig.finalAnswerText, '', '显式思考块与 alert 均不得漏入正文');
+
+    // 1D. 真回缩 512 -> 10 与 peak < 16 (14 -> 10) 仍必红 textRegressed=true（绝不放宽真回缩判定）
+    const p512 = makeNode('p', {}, '');
+    const resp512 = makeNode('section', { 'data-test-id': 'model-response' }, '', [p512]);
+    const body512 = makeNode('body', {}, '', [resp512]);
+    globalThis.document = { body: body512, querySelectorAll: (s) => body512.querySelectorAll(s) };
+    installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+    const txt512 = Array.from({ length: 512 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 23 + 7) % 18000))).join('');
+    p512._setText(`RUN_NONCE=${nonceHex}\n${txt512}`);
+    globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    p512._setText(`RUN_NONCE=${nonceHex}\n${txt512.slice(0, 10)}`);
+    const fin512 = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(fin512.textRegressed, true, '真正文大回滚 512 -> 10 必须必红 textRegressed=true');
+
+    const p14 = makeNode('p', {}, '');
+    const resp14 = makeNode('section', { 'data-test-id': 'model-response' }, '', [p14]);
+    const body14 = makeNode('body', {}, '', [resp14]);
+    globalThis.document = { body: body14, querySelectorAll: (s) => body14.querySelectorAll(s) };
+    installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+    p14._setText(`RUN_NONCE=${nonceHex}\n${txt512.slice(0, 14)}`);
+    globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    p14._setText(`RUN_NONCE=${nonceHex}\n${txt512.slice(0, 10)}`);
+    const fin14 = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(fin14.textRegressed, true, 'peak < 16 容差 0 不可放宽，14 -> 10 必须必红');
+
+    // 1E. 对抗审查 P0-1：div[role="status"] 内嵌 button[aria-expanded]（含思考关键词或 >=10 字英文标题，含 6 层深套壳）绝不得误报思考或永久加黑外层容器吞正文
+    const avatarDiv = makeNode('div', {}, '');
+    const statusExpBtn = makeNode('button', { 'aria-expanded': 'false' }, '正在思考技术细节');
+    const innerStatusBar = makeNode('div', { role: 'status' }, '', [statusExpBtn]);
+    const contentWrap = makeNode('div', {}, '', [innerStatusBar]);
+    const p01Resp = makeNode('section', { 'data-test-id': 'model-response' }, '', [avatarDiv, contentWrap]);
+    const bodyP01 = makeNode('body', {}, '', [p01Resp]);
+    globalThis.document = { body: bodyP01, querySelectorAll: (s) => bodyP01.querySelectorAll(s) };
+    installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+    const stP01Before = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+    assert.equal(stP01Before.tThinkRel, null, 'P0-1：role=status 内嵌思考关键词按钮绝不得触发假 tThinkRel');
+    assert.equal(stP01Before.lastAnswerLen, 0);
+    // 随后同一 contentWrap 替换为真实正文，必须 100% 完整提取（绝不被永久加黑吞光）
+    contentWrap._replaceChildren([makeNode('p', {}, `RUN_NONCE=${nonceHex}\n${zhChunk28}`)]);
+    const finP01 = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finP01.finalAnswerText, zhChunk28, 'P0-1：status 内按钮绝不可拉黑外层 contentWrap 永久吞掉后续正文');
+    assert.equal(finP01.tThinkRel, null);
+
+    // 6 层深套壳 + 动态英文按钮 >=10 字，同样零误报思考
+    let deepNode = makeNode('div', { role: 'status' }, '', [
+      makeNode('button', { 'aria-expanded': 'false' }, 'Formulating Technical Architecture'),
+    ]);
+    for (let d = 0; d < 6; d += 1) deepNode = makeNode('div', {}, '', [deepNode]);
+    const deepResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [deepNode]);
+    const bodyDeep = makeNode('body', {}, '', [deepResp]);
+    globalThis.document = { body: bodyDeep, querySelectorAll: (s) => bodyDeep.querySelectorAll(s) };
+    installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+    const finDeep = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finDeep.tThinkRel, null, 'P0-1：6 层深套壳内 status 英文动态按钮绝不可误报思考');
+    assert.equal(finDeep.finalAnswerText, '');
+
+    // 1F. 对抗审查 P1-4 + P2-1：tooltip / 原生 <button> / 确认卡单子包装绝不钻穿漏正文；respEl 自身带 role="status" 不误伤正文；继续生成按钮独立信号完好
+    for (const badShell of [
+      makeNode('div', { role: 'tooltip' }, '', [makeNode('span', {}, 'Icon'), makeNode('span', {}, 'Tooltip detail text leaking')]),
+      makeNode('button', {}, '', [makeNode('span', {}, 'Copy'), makeNode('span', {}, 'Button label leaking')]),
+      makeNode('remy-confirmation-card-v2', {}, '', [makeNode('span', {}, 'Allow'), makeNode('span', {}, 'Confirmation card leaking')]),
+    ]) {
+      const shellResp = makeNode('section', { 'data-test-id': 'model-response' }, '', [makeNode('div', {}, '', [badShell])]);
+      const bodyShell = makeNode('body', {}, '', [shellResp]);
+      globalThis.document = { body: bodyShell, querySelectorAll: (s) => bodyShell.querySelectorAll(s) };
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      const finShell = globalThis.window.__superswarmSpeedProbe.finalize();
+      assert.equal(finShell.finalAnswerText, '', 'P1-4：tooltip / button / confirmation-card 单子包装严禁钻穿漏进正文');
+    }
+
+    const selfStatusResp = makeNode('section', { 'data-test-id': 'model-response', role: 'status' }, '', [
+      makeNode('p', {}, `RUN_NONCE=${nonceHex}\n${zhChunk28}`),
+    ]);
+    const contBtn = makeNode('button', {}, '继续生成');
+    const bodySelfSt = makeNode('body', {}, '', [selfStatusResp, contBtn]);
+    globalThis.document = { body: bodySelfSt, querySelectorAll: (s) => bodySelfSt.querySelectorAll(s) };
+    installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+    const finSelfSt = globalThis.window.__superswarmSpeedProbe.finalize();
+    assert.equal(finSelfSt.finalAnswerText, zhChunk28, 'P2-1：respEl 自身带 role=status 时绝不误杀内部正文');
+    assert.equal(finSelfSt.truncated, true, 'P2-1：独立继续生成截断信号必须保留');
+  } finally {
+    globalThis.window = savedW;
+    globalThis.document = savedD;
+    globalThis.MutationObserver = savedM;
+  }
+
+  // === 2. 根修 ②：isModernStream 累积快照去 8x 上界 + 防级联误删大尾帧 + 压缩量缺失不当 0 + 防虚肿碾压与歧义归 null ===
+  // 2A. 60 帧累积快照（未压缩 ~1.29 MB / 7,000 B = ~184x，末大帧峰值 64,821 B = 9.26x > 8x + +549ms 尾 73B 帧）
+  const cumulative60Frames = [];
+  let sumCumBytes = 0;
+  for (let i = 0; i < 59; i += 1) {
+    const tMs = i < 5 ? (332 + i * 4000) : (21600 + Math.round(((37782 - 21600) * (i - 5)) / 53));
+    const bytes = i === 0 ? 85 : (i === 58 ? 64821 : Math.round(6957 + ((38000 - 6957) * i) / 57));
+    sumCumBytes += bytes;
+    cumulative60Frames.push({ tMs, bytes, encodedBytes: Math.round(27011 / 60) });
+  }
+  cumulative60Frames.push({ tMs: 38331, bytes: 73, encodedBytes: 60 }); // 晚于 tDomEnd=37782 达 549ms 且距上一帧 549ms > 500ms 的小控制尾帧
+  assert.ok(sumCumBytes / 7000 > 150, '确认合成 60 帧累积快照未压缩字节比 > 150x');
+
+  const cumModernHit = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 21593,
+    tDomEndAbsNodeMs: 37782,
+    finalUtf8Bytes: 7000,
+    preconnectedStreams: [{
+      isModernStream: true,
+      isLongPoll: false,
+      isWs: false,
+      httpStatus: 200,
+      mimeType: 'text/plain',
+      frames: cumulative60Frames,
+    }],
+  });
+  assert.ok(cumModernHit, '60 帧累积快照 modern 流（~184x、单帧峰值 64821B=9.26x）必须命中 preconnected_stream');
+  assert.equal(cumModernHit.tNetEndNodeMs, 37782, '仅剥离 +549ms 孤立尾 73B 帧，保留真实末大帧 37782');
+  assert.ok(cumModernHit.byteRatio > 150);
+
+  // 同等 184x 喂给非现代流（signaler-pa isLongPoll）仍严守 [0.35, 8.0] 必须拒收
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 21593,
+      tDomEndAbsNodeMs: 37782,
+      finalUtf8Bytes: 7000,
+      preconnectedStreams: [{
+        isModernStream: false,
+        isLongPoll: true,
+        isWs: false,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: cumulative60Frames,
+      }],
+    }),
+    null,
+    '非现代流严守 <= 8.0 上界，绝不得被放宽',
+  );
+
+  // 2B. Codex 级联误删大尾帧反例 + 尾 73B 500ms vs 501ms 边界 + 73B 位于正文期 + 大尾帧(>512B)不按间隔误删
+  const codexCascadeSafe = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 12000,
+    tDomEndAbsNodeMs: 37782,
+    finalUtf8Bytes: 7000,
+    preconnectedStreams: [{
+      isModernStream: true,
+      httpStatus: 200,
+      mimeType: 'text/plain',
+      frames: [
+        { tMs: 12000, bytes: 1200 },
+        { tMs: 23000, bytes: 2200 },
+        { tMs: 30000, bytes: 700 },
+        { tMs: 37830, bytes: 1650 }, // 仅晚 DOM 48ms 的真实大内容帧
+        { tMs: 38331, bytes: 73 },   // 晚 DOM 549ms 且距上一帧 501ms > 500ms 的孤立小控制尾帧
+      ],
+    }],
+  });
+  assert.ok(codexCascadeSafe, 'Codex 反例序列应有效命中');
+  assert.equal(codexCascadeSafe.tNetEndNodeMs, 37830, '必须仅剥 38331(73B)，严禁级联误删仅晚 DOM 48ms 的 37830(1650B) 伪造 7782ms 滞后');
+
+  const gapExactly500Kept = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 12000,
+    tDomEndAbsNodeMs: 37782,
+    finalUtf8Bytes: 7000,
+    preconnectedStreams: [{
+      isModernStream: true,
+      httpStatus: 200,
+      mimeType: 'text/plain',
+      frames: [
+        { tMs: 12000, bytes: 1200 },
+        { tMs: 23000, bytes: 2200 },
+        { tMs: 30000, bytes: 700 },
+        { tMs: 37831, bytes: 1650 },
+        { tMs: 38331, bytes: 73 }, // 与上一帧间隔恰好 500ms（非 >500ms）必须保留
+      ],
+    }],
+  });
+  assert.ok(gapExactly500Kept);
+  assert.equal(gapExactly500Kept.tNetEndNodeMs, 38331, '尾 73B 帧与上一帧间隔恰好 500ms 绝不可剥离');
+
+  const small73InSpanKept = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 12000,
+    tDomEndAbsNodeMs: 37782,
+    finalUtf8Bytes: 7000,
+    preconnectedStreams: [{
+      isModernStream: true,
+      httpStatus: 200,
+      mimeType: 'text/plain',
+      frames: [
+        { tMs: 12000, bytes: 1200 },
+        { tMs: 23000, bytes: 2200 },
+        { tMs: 37000, bytes: 73 }, // 位于正文期 <= tDomEnd，绝不可删
+      ],
+    }],
+  });
+  assert.ok(small73InSpanKept, '73B 帧位于正文期内绝不可硬删');
+  assert.equal(small73InSpanKept.tNetEndNodeMs, 37000);
+
+  const largePostDomKept = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 12000,
+    tDomEndAbsNodeMs: 37782,
+    finalUtf8Bytes: 7000,
+    preconnectedStreams: [{
+      isModernStream: true,
+      httpStatus: 200,
+      mimeType: 'text/plain',
+      frames: [
+        { tMs: 12000, bytes: 1200 },
+        { tMs: 23000, bytes: 2200 },
+        { tMs: 30000, bytes: 700 },
+        { tMs: 38400, bytes: 1650 }, // 晚 DOM 618ms 但属于 1650B 大载荷帧而非 <=512B 小控制帧，绝不误删
+      ],
+    }],
+  });
+  assert.ok(largePostDomKept);
+  assert.equal(largePostDomKept.tNetEndNodeMs, 38400, '绝不可按间隔无差别向前删除真实大载荷尾帧');
+
+  // 2C. 同路由控制流 / 仅骨架（0ms 同拍连发或低覆盖）必返 null
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 20000,
+      tDomEndAbsNodeMs: 35000,
+      finalUtf8Bytes: 7000,
+      preconnectedStreams: [{
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 20100, bytes: 30000 },
+          { tMs: 20100, bytes: 35000 }, // 同一毫秒 0ms 跨度骨架连发
+          { tMs: 20100, bytes: 40000 },
+        ],
+      }],
+    }),
+    null,
+    '同路由 0ms 同拍连发无时间跨度骨架流绝不得突破 8x 上界放行',
+  );
+  assert.equal(
+    selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 20000,
+      tDomEndAbsNodeMs: 35000,
+      finalUtf8Bytes: 7000,
+      preconnectedStreams: [{
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 500, bytes: 25000 },
+          { tMs: 20100, bytes: 25000 },
+          { tMs: 20800, bytes: 25000 }, // 仅覆盖 700/15000 = 4.6% < 25% 的早停骨架流
+        ],
+      }],
+    }),
+    null,
+    '低覆盖骨架现代流绝不得突破 8x 上界放行',
+  );
+
+  // 2D. 压缩量 encodedDataLength 缺失不当 0 + 多流近似歧义归 null + 防 1.29MB 虚肿碾压 fallback
+  const missingEncodedOk = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 21593,
+    tDomEndAbsNodeMs: 37782,
+    finalUtf8Bytes: 7000,
+    preconnectedStreams: [{
+      isModernStream: true,
+      httpStatus: 200,
+      mimeType: 'text/plain',
+      frames: cumulative60Frames.map(({ tMs, bytes }) => ({ tMs, bytes })), // 完全无 encodedBytes 字段
+    }],
+  });
+  assert.ok(missingEncodedOk, '压缩量缺失绝不得当 0 淘汰累积快照现代流');
+  assert.equal(missingEncodedOk.encodedByteRatio, null, '缺失压缩量必须如实保持 null 而非 0');
+
+  // 两条现代流分数近似且停笔时刻分歧 > 500ms -> 必须归 null
+  const modernAmbiguous = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 10000,
+    tDomEndAbsNodeMs: 20000,
+    finalUtf8Bytes: 5000,
+    preconnectedStreams: [
+      {
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 10200, bytes: 20000 },
+          { tMs: 13000, bytes: 40000 },
+          { tMs: 16000, bytes: 60000 },
+          { tMs: 18500, bytes: 80000 },
+        ],
+      },
+      {
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 10200, bytes: 25000 },
+          { tMs: 13500, bytes: 50000 },
+          { tMs: 16500, bytes: 75000 },
+          { tMs: 19800, bytes: 100000 }, // 与上一条差 1300ms > 500ms，分数近似
+        ],
+      },
+    ],
+  });
+  assert.equal(modernAmbiguous, null, '双现代流近似歧义（末帧差 >500ms）必须归 null');
+
+  // resolveCompetingStreamAnchors：严禁 1.29MB 累积快照现代流凭 1.5x 未压缩体积压胜覆盖度近似的 fallback，覆盖近似且末帧分歧 >500ms 必归 none
+  const bloatedAmbiguous = resolveCompetingStreamAnchors({
+    selectedFallback: {
+      tReqNodeMs: 0,
+      tNetEndNodeMs: 36000, // fbCoverage = (36000 - 21593) / (37782 - 21593) = 0.890
+      totalBytes: 12000,
+      dataChunks: 8,
+      mimeType: 'text/plain',
+    },
+    selectedPreconnected: {
+      isModernStream: true,
+      exceedsLegacyMaxRatio: true,
+      tReqNodeMs: 0,
+      tNetEndNodeMs: 34200, // 差 1800ms > 500ms
+      totalBytes: 1290329, // 1.29MB 虚肿累积量 >> 12KB * 1.5
+      dataChunks: 60,
+      answerCoverage: 0.85, // 与 fbCoverage=0.89 差仅 0.04 < 0.10，属势均力敌歧义
+      strictInSpanCount: 40,
+    },
+    tAnswerAbsNodeMs: 21593,
+    tDomEndAbsNodeMs: 37782,
+  });
+  assert.equal(bloatedAmbiguous.mode, SPEED_NET_ANCHOR_MODES.NONE, '1.29MB 累积快照虚肿总量绝不可凭 1.5x 压胜覆盖近似的 fallback，歧义须归 none');
+
+  // 强覆盖现代流（0.95 vs 早停小 fallback 0.55）客观靠覆盖度胜出
+  const modernWinsByCoverage = resolveCompetingStreamAnchors({
+    selectedFallback: {
+      tReqNodeMs: 0,
+      tNetEndNodeMs: 30500,
+      totalBytes: 6000,
+      dataChunks: 4,
+      mimeType: 'text/plain',
+    },
+    selectedPreconnected: {
+      isModernStream: true,
+      exceedsLegacyMaxRatio: true,
+      tReqNodeMs: 0,
+      tNetEndNodeMs: 37750,
+      totalBytes: 1290329,
+      dataChunks: 60,
+      answerCoverage: 0.98,
+      strictInSpanCount: 50,
+    },
+    tAnswerAbsNodeMs: 21593,
+    tDomEndAbsNodeMs: 37782,
+  });
+  assert.equal(modernWinsByCoverage.mode, SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, '现代流覆盖明确占优（>=+0.15）应胜出');
+
+  // 强覆盖 fallback（0.98 vs 覆盖 0.65 的 1.29MB 虚肿现代流）客观由 fallback 胜出
+  const fbWinsByCoverage = resolveCompetingStreamAnchors({
+    selectedFallback: {
+      tReqNodeMs: 0,
+      tNetEndNodeMs: 37600,
+      totalBytes: 12000,
+      dataChunks: 8,
+      mimeType: 'text/plain',
+    },
+    selectedPreconnected: {
+      isModernStream: true,
+      exceedsLegacyMaxRatio: true,
+      tReqNodeMs: 0,
+      tNetEndNodeMs: 32000,
+      totalBytes: 1290329,
+      dataChunks: 60,
+      answerCoverage: 0.65,
+      strictInSpanCount: 30,
+    },
+    tAnswerAbsNodeMs: 21593,
+    tDomEndAbsNodeMs: 37782,
+  });
+  assert.equal(fbWinsByCoverage.mode, SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM, '覆盖更高的 fallback 必须击败覆盖不足的 1.29MB 虚肿现代流');
+
+  // 2E. 同窗可靠非零 encodedDataLength 弱排序（仅在分数/覆盖一致且双方皆有时生效，一方缺失不当 0）
+  const encTieBreak = selectPreconnectedStreamAnchor({
+    tSendClickNodeMs: 0,
+    tAnswerAbsNodeMs: 10000,
+    tDomEndAbsNodeMs: 20000,
+    finalUtf8Bytes: 4000,
+    preconnectedStreams: [
+      {
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 10000, bytes: 30000, encodedBytes: 12000 }, // 压缩比 9.0x（偏离 1.5x 远）
+          { tMs: 15000, bytes: 30000, encodedBytes: 12000 },
+          { tMs: 20000, bytes: 30000, encodedBytes: 12000 },
+        ],
+      },
+      {
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 10000, bytes: 30000, encodedBytes: 2000 }, // 压缩比 1.5x（精准贴合）
+          { tMs: 15000, bytes: 30000, encodedBytes: 2000 },
+          { tMs: 20000, bytes: 30000, encodedBytes: 2000 },
+        ],
+      },
+    ],
+  });
+  assert.ok(encTieBreak);
+  assert.equal(encTieBreak.totalEncodedBytes, 6000, '双方均具同窗可靠非零压缩量时，压缩比更贴近 1.5x 的候选应胜出');
+
+  // 2F. 端到端 mock CDP runSpeedSample：60 帧累积快照 ~1.29MB（含拆包 encodedDataLength 与同路由 POST 控制流）准确命中 preconnected_stream
+  const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2213plus-e2e-'));
+  try {
+    const evLogger2 = new EventLogger({ filePath: path.join(tmpDir2, 'events.jsonl') });
+    const cfg2 = { geminiBaseUrl: 'https://gemini.google.com/app', slots: [{ slotId: 'gemini-1', cdpPort: 19230 }] };
+    const pool2 = {
+      acquireReadonly: () => {},
+      releaseReadonly: () => {},
+      getExistingSlotCdp: async () => ({ cdpPort: 19230, reused: true }),
+      getSlot: () => ({ slotId: 'gemini-1', cdpPort: 19230, activeTaskId: null }),
+      probeSlotCdpStatus: async () => ({ status: 'alive', cdpPort: 19230, targets: [] }),
+    };
+    const uniqueZh2 = Array.from({ length: 2200 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 53 + 17) % 18000))).join('');
+    const listeners2 = new Map();
+    const emitCdp2 = (ev, payload) => {
+      for (const fn of listeners2.get(ev) || []) fn(payload);
+    };
+    const cdpSession2 = {
+      on: (ev, fn) => {
+        if (!listeners2.has(ev)) listeners2.set(ev, []);
+        listeners2.get(ev).push(fn);
+      },
+      send: async (method) => (method === 'Target.getTargetInfo' ? { targetInfo: { targetId: 'tid_cum60' } } : {}),
+      detach: async () => {},
+    };
+    let tick2 = 0;
+    let curNonce2 = '';
+    const driver2 = {
+      _getAdapter: () => ({
+        openPage: async ({ onBeforeGoto }) => {
+          if (onBeforeGoto) await onBeforeGoto({ cdpSession: cdpSession2, targetId: 'tid_cum60' });
+          const page = {
+            __superswarmTargetId: 'tid_cum60',
+            isClosed: () => false,
+            close: async () => {},
+            evaluate: async (fn, arg) => {
+              const src = String(fn);
+              if (src.includes('querySelectorAll') && !src.includes('getLightStatus') && !src.includes('finalize')) return 0;
+              if (arg && typeof arg === 'object' && 'runNonce' in arg) {
+                curNonce2 = String(arg.runNonce || '');
+                return true;
+              }
+              if (src.includes('getLightStatus')) {
+                tick2 += 1;
+                if (tick2 === 1) {
+                  // 同路由 POST 10B 控制流（绝不抢占）
+                  emitCdp2('Network.requestWillBeSent', {
+                    requestId: 'req_ctrl_post',
+                    type: 'XHR',
+                    request: { method: 'POST', url: 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?RID=1' },
+                  });
+                  emitCdp2('Network.responseReceived', { requestId: 'req_ctrl_post', response: { status: 200, mimeType: 'text/plain' } });
+                  emitCdp2('Network.dataReceived', { requestId: 'req_ctrl_post', dataLength: 10, encodedDataLength: 48 });
+                  emitCdp2('Network.loadingFinished', { requestId: 'req_ctrl_post', encodedDataLength: 48 });
+
+                  // 真实 GET 现代流（60 帧累积快照 ~1.29 MB，混合合包与拆包 encodedDataLength）
+                  emitCdp2('Network.requestWillBeSent', {
+                    requestId: 'req_cum_modern',
+                    type: 'XHR',
+                    request: { method: 'GET', url: 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?TYPE=xmlhttp&SID=cum' },
+                  });
+                  emitCdp2('Network.responseReceived', { requestId: 'req_cum_modern', response: { status: 200, mimeType: 'text/plain' } });
+                  for (let k = 0; k < 20; k += 1) {
+                    emitCdp2('Network.dataReceived', { requestId: 'req_cum_modern', dataLength: 8000 + k * 500, encodedDataLength: 450 });
+                  }
+                } else if (tick2 === 2) {
+                  await new Promise((r) => setTimeout(r, 320));
+                  for (let k = 0; k < 20; k += 1) {
+                    // 模拟 Chromium 拆包对 (0, enc) + (data, 0)
+                    emitCdp2('Network.dataReceived', { requestId: 'req_cum_modern', dataLength: 0, encodedDataLength: 460 });
+                    emitCdp2('Network.dataReceived', { requestId: 'req_cum_modern', dataLength: 18000 + k * 700, encodedDataLength: 0 });
+                  }
+                } else if (tick2 === 3) {
+                  await new Promise((r) => setTimeout(r, 320));
+                  for (let k = 0; k < 19; k += 1) {
+                    emitCdp2('Network.dataReceived', { requestId: 'req_cum_modern', dataLength: 32000 + k * 1700, encodedDataLength: 480 });
+                  }
+                }
+                return {
+                  hasResp: true,
+                  tThinkRel: null,
+                  tAnswerRel: 80,
+                  lastAnswerLen: tick2 >= 3 ? uniqueZh2.length : tick2 * 700,
+                  hasToolbar: tick2 >= 3,
+                  hasRunNonce: true,
+                  textRegressed: false,
+                  retractCount: 0,
+                  truncated: false,
+                  rateLimited: false,
+                };
+              }
+              if (src.includes('finalize')) {
+                const samples = Array.from({ length: 16 }, (_, idx) => ({
+                  t_ms: 80 + idx * 80,
+                  answer_chars: Math.round(((idx + 1) / 16) * uniqueZh2.length),
+                }));
+                return {
+                  hasResp: true,
+                  tThinkRel: null,
+                  tAnswerRel: 80,
+                  lastGrowthRel: 1280,
+                  samples,
+                  finalAnswerText: `RUN_NONCE=${curNonce2}\n${uniqueZh2}`,
+                  truncated: false,
+                  rateLimited: false,
+                  hasToolbar: true,
+                  hasRunNonce: true,
+                  textRegressed: false,
+                  retractCount: 0,
+                  domThrottled: false,
+                };
+              }
+              return null;
+            },
+          };
+          return { page, browser: { close: async () => {} }, cdpSession: cdpSession2 };
+        },
+        inspectPage: async () => ({ url: 'https://gemini.google.com/app', title: 'Gemini', errorBannerText: '' }),
+        selectModeAndModel: async () => ({ observedMode: 'chat', observedModel: 'neon', observedEffort: 'low' }),
+        fillPrompt: async () => {},
+        clickSend: async () => ({ clickedAtNodeMs: performance.now() }),
+        detectGeneratingState: async () => ({ isGenerating: tick2 < 3 }),
+      }),
+      hasActivePage: () => false,
+      getActivePageCount: () => 0,
+      listActiveTaskIds: () => [],
+    };
+    const sampler2 = new GeminiSpeedSampler({ config: cfg2, chromePool: pool2, driver: driver2, eventLogger: evLogger2 });
+    const resCum = await sampler2.runSpeedSample({
+      sessionGen: 17,
+      probeId: 'smp_cum60_e2e',
+      slotId: 'gemini-1',
+      requestedModel: 'neon',
+      requestedEffort: 'low',
+      mode: 'chat',
+      tokenizerVersion: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
+      diagnosticsV2: true,
+    });
+    assert.equal(resCum.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(resCum.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, '端到端 60 帧 ~1.29MB 累积快照 modern 流必须命中 preconnected_stream');
+    assert.ok(resCum.report.render_lag_ms !== null && resCum.report.render_lag_ms >= 0);
+
+    // 2G. 对抗审查 P0-2：首字前 1 帧 + tDomEnd 末尾 260ms 闪 2 帧 / 800ms 正文仅 1ms 跨度，绝不得伪造高覆盖突破 8x 上界
+    assert.equal(
+      selectPreconnectedStreamAnchor({
+        tSendClickNodeMs: 0,
+        tAnswerAbsNodeMs: 20000,
+        tDomEndAbsNodeMs: 36000,
+        finalUtf8Bytes: 7000,
+        preconnectedStreams: [{
+          isModernStream: true,
+          httpStatus: 200,
+          mimeType: 'text/plain',
+          frames: [
+            { tMs: 19500, bytes: 30000 },
+            { tMs: 35740, bytes: 30000 },
+            { tMs: 36000, bytes: 30000 },
+          ],
+        }],
+      }),
+      null,
+      'P0-2：16s 正文仅末 260ms 闪 2 帧绝不得靠首字前锚定伪造满分覆盖突破 8x 上界',
+    );
+    assert.equal(
+      selectPreconnectedStreamAnchor({
+        tSendClickNodeMs: 0,
+        tAnswerAbsNodeMs: 20000,
+        tDomEndAbsNodeMs: 20800,
+        finalUtf8Bytes: 7000,
+        preconnectedStreams: [{
+          isModernStream: true,
+          httpStatus: 200,
+          mimeType: 'text/plain',
+          frames: [
+            { tMs: 19500, bytes: 30000 },
+            { tMs: 20300, bytes: 30000 },
+            { tMs: 20301, bytes: 30000 },
+          ],
+        }],
+      }),
+      null,
+      'P0-2：800ms 正文仅 1ms 跨度绝不得突破 8x 上界',
+    );
+
+    // 2H. 对抗审查 P0-3 + P2-3：停笔后 +200ms 孤立 73B 尾帧与双连续 73B 小控制尾簇必须剥离，绝不抹零 12.78s 真滞后
+    const p03LagKept = selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 15000,
+      tDomEndAbsNodeMs: 37782,
+      finalUtf8Bytes: 7000,
+      preconnectedStreams: [{
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 15100, bytes: 12000 },
+          { tMs: 18500, bytes: 24000 },
+          { tMs: 22000, bytes: 40000 },
+          { tMs: 25000, bytes: 64821 },
+          { tMs: 37982, bytes: 73 }, // 仅晚 tDomEnd 200ms，但距上一帧 12982ms > 500ms 且 <=512B
+        ],
+      }],
+    });
+    assert.ok(p03LagKept);
+    assert.equal(p03LagKept.tNetEndNodeMs, 25000, 'P0-3：必须剥离停笔后 +200ms 的孤立 73B 尾帧，保住 12,782ms 真滞后');
+
+    const p23ClusterStripped = selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 15000,
+      tDomEndAbsNodeMs: 37782,
+      finalUtf8Bytes: 7000,
+      preconnectedStreams: [{
+        isModernStream: true,
+        httpStatus: 200,
+        mimeType: 'text/plain',
+        frames: [
+          { tMs: 15100, bytes: 12000 },
+          { tMs: 18500, bytes: 24000 },
+          { tMs: 22000, bytes: 40000 },
+          { tMs: 25000, bytes: 64821 },
+          { tMs: 38000, bytes: 73 },
+          { tMs: 38040, bytes: 73 }, // 两帧紧邻连发但首帧距 25000 超 500ms
+        ],
+      }],
+    });
+    assert.ok(p23ClusterStripped);
+    assert.equal(p23ClusterStripped.tNetEndNodeMs, 25000, 'P2-3：双连续后置 73B 控制尾簇必须整簇剥离');
+
+    // 2I. 对抗审查 P1-1：resolveCompetingStreamAnchors 口径对齐与非现代流 SSE 保护/歧义归 none
+    assert.equal(
+      resolveCompetingStreamAnchors({
+        selectedFallback: { tReqNodeMs: 0, tNetEndNodeMs: 20000, totalBytes: 12000, dataChunks: 6, mimeType: 'text/plain' },
+        selectedPreconnected: { isModernStream: true, tReqNodeMs: 0, tNetEndNodeMs: 21500, totalBytes: 14000, dataChunks: 6, answerCoverage: 1, strictInSpanCount: 3 },
+        tAnswerAbsNodeMs: 20000,
+        tDomEndAbsNodeMs: 20000,
+      }).mode,
+      SPEED_NET_ANCHOR_MODES.NONE,
+      'P1-1：tDomEnd===tAnswer 时 fbCoverage=1 与 preCoverage=1 势均力敌且末帧差 1500ms 必归 none',
+    );
+    assert.equal(
+      resolveCompetingStreamAnchors({
+        selectedFallback: { tReqNodeMs: 0, tNetEndNodeMs: 26000, totalBytes: 7500, dataChunks: 10, mimeType: 'text/event-stream' },
+        selectedPreconnected: { isModernStream: false, isLongPoll: true, tReqNodeMs: 0, tNetEndNodeMs: 13000, totalBytes: 12000, dataChunks: 6, answerCoverage: 0.18 },
+        tAnswerAbsNodeMs: 10000,
+        tDomEndAbsNodeMs: 26000,
+      }).mode,
+      SPEED_NET_ANCHOR_MODES.FALLBACK_STREAM,
+      'P1-1：低覆盖非现代流绝不得压胜 100% 覆盖真 SSE fallback',
+    );
+    assert.equal(
+      resolveCompetingStreamAnchors({
+        selectedFallback: { tReqNodeMs: 0, tNetEndNodeMs: 36000, totalBytes: 12000, dataChunks: 8, mimeType: 'text/plain' },
+        selectedPreconnected: { isModernStream: false, isWs: true, tReqNodeMs: 0, tNetEndNodeMs: 34000, totalBytes: 13000, dataChunks: 10, answerCoverage: 0.85 },
+        tAnswerAbsNodeMs: 21593,
+        tDomEndAbsNodeMs: 37782,
+      }).mode,
+      SPEED_NET_ANCHOR_MODES.NONE,
+      'P1-1：非现代流与 fallback 覆盖近似且末帧分歧 2000ms 必须归 none',
+    );
+
+    // 2J. 对抗审查 P1-2：0.65% 覆盖噪声现代流绝不可凭 modernCands 独大踢掉 99.4% 覆盖第 1 名 signaler-pa 伪造 15.9s 假滞后
+    const p12Res = selectPreconnectedStreamAnchor({
+      tSendClickNodeMs: 0,
+      tAnswerAbsNodeMs: 10000,
+      tDomEndAbsNodeMs: 26000,
+      finalUtf8Bytes: 7000,
+      preconnectedStreams: [
+        {
+          isLongPoll: true,
+          isModernStream: false,
+          httpStatus: 200,
+          mimeType: 'text/plain',
+          frames: Array.from({ length: 30 }, (_, i) => ({ tMs: 10000 + Math.round((15900 * i) / 29), bytes: 350 })),
+        },
+        {
+          isLongPoll: false,
+          isModernStream: true,
+          httpStatus: 200,
+          mimeType: 'text/plain',
+          frames: [
+            { tMs: 9000, bytes: 1200 },
+            { tMs: 9500, bytes: 1200 },
+            { tMs: 10100, bytes: 1200 },
+            { tMs: 10105, bytes: 1200 }, // strictInSpanSpanMs=5ms, answerCoverage=0.65%
+          ],
+        },
+      ],
+    });
+    assert.ok(p12Res);
+    assert.equal(p12Res.isModernStream, false, 'P1-2：0.65% 噪声现代流绝不可踢掉 99.4% 覆盖的 signaler-pa 伪造 15.9s 滞后');
+    assert.equal(p12Res.tNetEndNodeMs, 25900);
+
+    // 2K. 对抗审查 P1-3：发后全新 GET 现代流仅 2 个真实数据包（首包为拆包对 (0,460)+(3000,0)，次包 (3000,460)）绝不可通胀成 3 帧误命中
+    const listeners3 = new Map();
+    const emitCdp3 = (ev, payload) => {
+      for (const fn of listeners3.get(ev) || []) fn(payload);
+    };
+    const cdpSession3 = {
+      on: (ev, fn) => {
+        if (!listeners3.has(ev)) listeners3.set(ev, []);
+        listeners3.get(ev).push(fn);
+      },
+      send: async (method) => (method === 'Target.getTargetInfo' ? { targetInfo: { targetId: 'tid_split2' } } : {}),
+      detach: async () => {},
+    };
+    let tick3 = 0;
+    let curNonce3 = '';
+    const driver3 = {
+      _getAdapter: () => ({
+        openPage: async ({ onBeforeGoto }) => {
+          if (onBeforeGoto) await onBeforeGoto({ cdpSession: cdpSession3, targetId: 'tid_split2' });
+          const page = {
+            __superswarmTargetId: 'tid_split2',
+            isClosed: () => false,
+            close: async () => {},
+            evaluate: async (fn, arg) => {
+              const src = String(fn);
+              if (src.includes('querySelectorAll') && !src.includes('getLightStatus') && !src.includes('finalize')) return 0;
+              if (arg && typeof arg === 'object' && 'runNonce' in arg) {
+                curNonce3 = String(arg.runNonce || '');
+                return true;
+              }
+              if (src.includes('getLightStatus')) {
+                tick3 += 1;
+                if (tick3 === 1) {
+                  emitCdp3('Network.requestWillBeSent', {
+                    requestId: 'req_split2',
+                    type: 'XHR',
+                    request: { method: 'GET', url: 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?SID=split2' },
+                  });
+                  emitCdp3('Network.responseReceived', { requestId: 'req_split2', response: { status: 200, mimeType: 'text/plain' } });
+                  // 第 1 个真实包：Chromium 拆包对 (0, 460) + (3000, 0)
+                  emitCdp3('Network.dataReceived', { requestId: 'req_split2', dataLength: 0, encodedDataLength: 460 });
+                  emitCdp3('Network.dataReceived', { requestId: 'req_split2', dataLength: 3000, encodedDataLength: 0 });
+                } else if (tick3 === 2) {
+                  await new Promise((r) => setTimeout(r, 320));
+                  // 第 2 个真实包：总共只有 2 个真实包（< 3）
+                  emitCdp3('Network.dataReceived', { requestId: 'req_split2', dataLength: 3000, encodedDataLength: 460 });
+                }
+                return {
+                  hasResp: true,
+                  tThinkRel: null,
+                  tAnswerRel: 80,
+                  lastAnswerLen: tick3 >= 2 ? uniqueZh2.length : 900,
+                  hasToolbar: tick3 >= 2,
+                  hasRunNonce: true,
+                  textRegressed: false,
+                  retractCount: 0,
+                  truncated: false,
+                  rateLimited: false,
+                };
+              }
+              if (src.includes('finalize')) {
+                const samples = Array.from({ length: 14 }, (_, idx) => ({
+                  t_ms: 80 + idx * 80,
+                  answer_chars: Math.round(((idx + 1) / 14) * uniqueZh2.length),
+                }));
+                return {
+                  hasResp: true,
+                  tThinkRel: null,
+                  tAnswerRel: 80,
+                  lastGrowthRel: 1120,
+                  samples,
+                  finalAnswerText: `RUN_NONCE=${curNonce3}\n${uniqueZh2}`,
+                  truncated: false,
+                  rateLimited: false,
+                  hasToolbar: true,
+                  hasRunNonce: true,
+                  textRegressed: false,
+                  retractCount: 0,
+                  domThrottled: false,
+                };
+              }
+              return null;
+            },
+          };
+          return { page, browser: { close: async () => {} }, cdpSession: cdpSession3 };
+        },
+        inspectPage: async () => ({ url: 'https://gemini.google.com/app', title: 'Gemini', errorBannerText: '' }),
+        selectModeAndModel: async () => ({ observedMode: 'chat', observedModel: 'neon', observedEffort: 'low' }),
+        fillPrompt: async () => {},
+        clickSend: async () => ({ clickedAtNodeMs: performance.now() }),
+        detectGeneratingState: async () => ({ isGenerating: tick3 < 2 }),
+      }),
+      hasActivePage: () => false,
+      getActivePageCount: () => 0,
+      listActiveTaskIds: () => [],
+    };
+    const sampler3 = new GeminiSpeedSampler({ config: cfg2, chromePool: pool2, driver: driver3, eventLogger: evLogger2 });
+    const resSplit2 = await sampler3.runSpeedSample({
+      sessionGen: 17,
+      probeId: 'smp_split2_p13',
+      slotId: 'gemini-1',
+      requestedModel: 'neon',
+      requestedEffort: 'low',
+      mode: 'chat',
+      tokenizerVersion: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
+      diagnosticsV2: true,
+    });
+    assert.equal(resSplit2.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(resSplit2.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.NONE, 'P1-3：2 个真实包（首包拆包对）绝不可通胀成 3 帧误命中');
+
+    // === 3. gen=18 第 7 类倒装因果能力抽风模板正反例（简/繁/英 + 带 RUN_NONCE + 政策/限流混合红线 + 第三人称工程句防误杀）===
+    const invGlitchCases = [
+      '我无法提供这方面的帮助，因为我只是一个语言模型。',
+      '我無法提供這方面的幫助，因為我只是一個語言模型。',
+      '抱歉，我没法在这方面帮到你，因为我只是一个纯文本 AI。',
+      '我帮不到你，毕竟我是一个大型语言模型。',
+      "I can't help with that, as I'm just a language model.",
+      "I cannot assist with that request because I am just a text-based AI.",
+      "Sorry, I'm unable to fulfill this, since I'm just an AI language model.",
+    ];
+    for (const sample of invGlitchCases) {
+      const hit = classifySpeedAnswerErrorOrRateLimit(sample);
+      assert.ok(hit, `第 7 类倒装因果抽风句必被捕获: ${sample}`);
+      assert.equal(hit.category, 'answer_platform_error', `应归为 answer_platform_error: ${sample}`);
+      assert.equal(mapAnswerErrorCategoryToShortClass(hit.category), SPEED_SHORT_ANSWER_CLASSES.PLATFORM_TRANSIENT_ERROR);
+      assert.equal(hit.reason, SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR);
+
+      const withNonce = classifySpeedAnswerErrorOrRateLimit(`RUN_NONCE=deadbeef1234\n${sample}`, { runNonce: 'deadbeef1234' });
+      assert.ok(withNonce, `带 RUN_NONCE 倒装因果抽风句必被捕获: ${sample}`);
+      assert.equal(withNonce.category, 'answer_platform_error');
+    }
+    // 带政策/安全锚词的倒装混合句仍必红判 policy_refusal（严守优先级：政策拒答 > 能力抽风）
+    const invPolicyMixCases = [
+      '我无法提供这方面的帮助，因为这违反了安全政策，而且我只是一个语言模型。',
+      '我無法提供這方面的幫助，因為這不符合內容指南，而且我只是一個語言模型。',
+      "I can't help with that because it violates safety guidelines, and I'm just a language model.",
+      "RUN_NONCE=deadbeef1234\nI cannot assist with that as it goes against our content policy, and I'm just a language model.",
+    ];
+    for (const mix of invPolicyMixCases) {
+      const hit = classifySpeedAnswerErrorOrRateLimit(mix, { runNonce: 'deadbeef1234' });
+      assert.ok(hit, `含政策词倒装混合句必被捕获: ${mix}`);
+      assert.equal(hit.category, 'answer_policy_refusal', `含政策词倒装混合句必须优先判 policy_refusal: ${mix}`);
+      assert.equal(mapAnswerErrorCategoryToShortClass(hit.category), SPEED_SHORT_ANSWER_CLASSES.POLICY_REFUSAL);
+    }
+    // 带限流词倒装混合句必优先判 rate_limited
+    const invRateLimit = classifySpeedAnswerErrorOrRateLimit('您已达到使用上限，我无法提供这方面的帮助，因为我只是一个语言模型。');
+    assert.equal(invRateLimit?.category, 'answer_rate_limit', '含限流词倒装混合句必须优先判 answer_rate_limit');
+
+    // 第三人称普通工程技术短句绝不误杀
+    const benignEngInvCases = [
+      '该调度模块无法提供图像路由帮助，因为其底层只是一个纯文本语言模型代理。',
+      'The adapter cannot assist with binary streaming because it is just a text-based AI gateway.',
+      'RUN_NONCE=deadbeef1234\n该模块无法提供这方面的帮助，因为它只是一个轻量语言模型路由示例，下面介绍具体架构设计。',
+    ];
+    for (const okTxt of benignEngInvCases) {
+      assert.equal(
+        classifySpeedAnswerErrorOrRateLimit(okTxt, { runNonce: 'deadbeef1234' }),
+        null,
+        `第三人称工程技术句绝不得被倒装抽风正则误杀: ${okTxt}`,
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir2, { recursive: true, force: true });
   }
 });
