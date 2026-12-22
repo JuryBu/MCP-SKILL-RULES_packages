@@ -306,6 +306,7 @@ export class RunnerEngine {
       gemini_v2_models: true,
       gemini_chat_effort: true,
       gemini_speed_v2: true,
+      gemini_short_turn_verify: true,
     };
   }
 
@@ -2111,6 +2112,8 @@ export class RunnerEngine {
     const maxDurationSec = probe?.max_duration_sec ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC;
     // V2.2.10 向后兼容能力开关：仅核心在 speed_probes[] 显式下发 diagnostics_v2 === true 时开启 10 个可选诊断键
     const diagnosticsV2 = probe?.diagnostics_v2 === true;
+    // V2.2.14 本轮短答五重采集自证协商开关：仅核心同时显式下发 short_turn_verify_supported === true && diagnostics_v2 才上报 short_turn_verified；老核心严格省略防 400
+    const shortTurnVerifySupported = Boolean(diagnosticsV2 && probe?.short_turn_verify_supported === true);
     // V2.2.11 线协议精确门控：仅核心显式下发 tokenizer_version="tok_est_v2" 才切 v2 公式与 preconnected_stream；缺失默认旧 "tok_est_v1"
     const rawTokVersion = probe?.tokenizer_version !== undefined && probe?.tokenizer_version !== null && String(probe.tokenizer_version).trim() !== ''
       ? String(probe.tokenizer_version).trim()
@@ -2150,6 +2153,7 @@ export class RunnerEngine {
             text_regressed: false,
             finish_basis: SPEED_FINISH_BASES.ERROR,
             prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+            ...(shortTurnVerifySupported ? { short_turn_verified: false } : {}),
           }
         : null;
       const skipReport = buildNonCompletedSampleReport({
@@ -2278,6 +2282,7 @@ export class RunnerEngine {
         closeAfterIfLaunched: !slotObj.keepWarm,
         tokenizerVersion,
         diagnosticsV2,
+        shortTurnVerifySupported,
         signal: this.abortController?.signal || null,
       });
       pageCloseConfirmed = sampleRes?.pageClosed === true;
@@ -2289,6 +2294,9 @@ export class RunnerEngine {
       };
       if (diagnosticsV2) {
         report.page_closed_confirmed = pageCloseConfirmed;
+      }
+      if (!pageCloseConfirmed && 'short_turn_verified' in report) {
+        report.short_turn_verified = false;
       }
       lastReportSnapshot = { ...report };
 
@@ -2350,6 +2358,7 @@ export class RunnerEngine {
         steady_points: diag?.steady_points ?? null,
         text_regressed: diag?.text_regressed ?? null,
         finish_basis: diag?.finish_basis ?? null,
+        short_turn_verified: shortTurnVerifySupported ? Boolean(report.short_turn_verified) : null,
         diagnostics_v2: diagnosticsV2,
         reported: Boolean(reportRes.reported),
         applied: Boolean(reportRes.applied),
@@ -2406,6 +2415,7 @@ export class RunnerEngine {
     maxDurationSec = SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC,
     tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
     diagnosticsV2 = false,
+    shortTurnVerifySupported = false,
     allowLaunch = true,
     reportToGateway = false,
   } = {}) {
@@ -2455,6 +2465,7 @@ export class RunnerEngine {
           max_duration_sec: maxDurationSec,
           tokenizer_version: tokenizerVersion,
           diagnostics_v2: Boolean(diagnosticsV2),
+          ...(shortTurnVerifySupported ? { short_turn_verify_supported: true } : {}),
           expires_at: Date.now() + 60000,
         },
         {

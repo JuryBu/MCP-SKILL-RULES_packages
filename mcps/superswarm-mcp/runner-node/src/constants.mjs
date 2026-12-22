@@ -242,7 +242,8 @@ export const SAMPLE_SKIP_OR_ERROR_REASONS = Object.freeze({
 });
 
 /**
- * V2.2.10 测速可选诊断字段（仅 speed_probes[].diagnostics_v2 === true 时随 sample_report 扁平上报，严守白名单零原文/URL）。
+ * V2.2.10 / V2.2.14 测速可选诊断字段（仅 speed_probes[].diagnostics_v2 === true 时随 sample_report 扁平上报，严守白名单零原文/URL；
+ * 其中 short_turn_verified 仅在核心额外显式下发 short_turn_verify_supported === true 时附带，面对老核心严格省略防 400）。
  */
 export const SPEED_DISPATCH_STAGES = Object.freeze({
   BEFORE_SEND: 'before_send',
@@ -325,6 +326,10 @@ export const SPEED_SAMPLE_DEFAULTS = Object.freeze({
   PRECONNECTED_MIN_CONTENT_FRAMES: 3, // 预建长连高置信归属要求有效载荷帧（>64 B）>= 3
   PRECONNECTED_MIN_BYTE_RATIO: 0.35, // 累计有效下行字节 / 净正文 UTF-8 字节下限
   PRECONNECTED_MAX_BYTE_RATIO: 8.0, // 累计有效下行字节 / 净正文 UTF-8 字节上限
+  SHORT_TURN_MAX_CHARS: 160, // V2.2.14 五重本轮采集自证短答最大码点数（1..=160）
+  SHORT_TURN_REVERIFY_DELAY_MS: 400, // 停稳后二次独立读取默认间隔（严格落入 300~500ms）
+  SHORT_TURN_REVERIFY_MIN_DELAY_MS: 300,
+  SHORT_TURN_REVERIFY_MAX_DELAY_MS: 500,
 });
 
 /**

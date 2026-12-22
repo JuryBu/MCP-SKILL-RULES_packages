@@ -254,6 +254,7 @@ export class LocalBridgeServer {
           maxDurationSec: searchParams.get('maxDurationSec') ? Number(searchParams.get('maxDurationSec')) : undefined,
           tokenizerVersion: searchParams.get('tokenizerVersion') || undefined,
           diagnosticsV2: searchParams.get('diagnosticsV2') === 'true',
+          shortTurnVerifySupported: searchParams.get('shortTurnVerifySupported') === 'true',
           allowLaunch: searchParams.get('allowLaunch') !== 'false',
           reportToGateway: searchParams.get('reportToGateway') === 'true',
         };

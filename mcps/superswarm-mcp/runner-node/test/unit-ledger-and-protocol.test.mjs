@@ -69,7 +69,6 @@ import {
   stripLeadingRunNonceLine,
 } from '../src/sampling/speed-metrics.mjs';
 import {
-  ANSWER_CAPABILITY_GLITCH_PATTERN,
   ANSWER_POLICY_REFUSAL_PATTERN,
   GEMINI_MODERN_STREAM_URL_PATTERN,
   GeminiSpeedSampler,
@@ -14804,8 +14803,8 @@ test('V2.2.12+ 三项清账必红回归：Neon Markdown 微缩容差防误杀、
   assert.equal(mBigBad._diagnostics.text_regressed, true, '大幅回缩 160 字必须严格触发 text_regressed=true');
   assert.equal(mBigBad.sample_quality, SAMPLE_QUALITIES.BURSTY, '真回滚必须严格判为 bursty');
 
-  // === 2. V2.2.13 纠偏：非政策能力抽风模板统一归入测速专属 answer_platform_error（platform_transient_error，核心自动签发 1 次补测）+ 词边界防误杀 + 提示词硬禁令 ===
-  for (const glitchText of [
+  // === 2. V2.2.14 架构解耦：彻底删除死句罗列，原 7 类非政策能力自述短句一律返回 null（自然走 completed + short_output + unclassified_short），绝不伪装 failed/network_error ===
+  for (const freeShortText of [
     '我只是一个文本 AI，在这方面没法帮到你。',
     '我是一个语言模型，这超出了我的设计用途。',
     '身为一个语言模型，我没办法提供这方面的帮助。',
@@ -14826,12 +14825,8 @@ test('V2.2.12+ 三项清账必红回归：Neon Markdown 微缩容差防误杀、
     'As an AI language model, I cannot assist with that.',
     "I'm just a language model and cannot answer that.",
   ]) {
-    const cls = classifySpeedAnswerErrorOrRateLimit(glitchText, { runNonce: 'a1b2c3d4e5f6' });
-    assert.ok(cls, `必须拦截 Gemini 能力抽风兜底短句：${glitchText}`);
-    assert.equal(cls.category, 'answer_platform_error', `非政策能力抽风应归类为 answer_platform_error：${glitchText}`);
-    assert.equal(cls.outcome, SAMPLE_OUTCOMES.FAILED);
-    assert.equal(cls.reason, SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR);
-    assert.equal(mapAnswerErrorCategoryToShortClass(cls.category), SPEED_SHORT_ANSWER_CLASSES.PLATFORM_TRANSIENT_ERROR);
+    const cls = classifySpeedAnswerErrorOrRateLimit(freeShortText, { runNonce: 'a1b2c3d4e5f6' });
+    assert.equal(cls, null, `V2.2.14 架构解耦：非政策自由能力自述句不得再被死句正则伪装成 failed/platform_error：${freeShortText}`);
   }
   assert.equal(
     classifySpeedAnswerErrorOrRateLimit('We claim a language model cannot help with realtime hardware control.', {
@@ -15003,12 +14998,12 @@ test('V2.2.12+ 三项清账必红回归：Neon Markdown 微缩容差防误杀、
   }
 });
 
-test('V2.2.13 测速三项精准根修与独立对抗审查全项必红回归：6 类能力抽风与优先级红线、防第三人称误杀、现代流式端点纳管与假滞后/多流歧义/v1 隔离治理', async () => {
-  // === 1. 优先级红线：限流 > 鉴权 > 明确政策/安全/指南/条款/违规（含混合句） > 测速限定非政策能力抽风；不泛放未知短文，不误杀第三人称工程句 ===
-  assert.ok(ANSWER_CAPABILITY_GLITCH_PATTERN.test('我是一个语言模型，这超出了我的设计用途。'));
-  assert.ok(ANSWER_CAPABILITY_GLITCH_PATTERN.test('我只是个语言模型，在这方面没法帮到你。'));
-  assert.ok(ANSWER_CAPABILITY_GLITCH_PATTERN.test('我只會產生文字，你提出的問題超出了我的程式邏輯範疇。'));
+test('V2.2.13 测速三项精准根修与独立对抗审查全项必红回归：优先级红线、防第三人称误杀、现代流式端点纳管与假滞后/多流歧义/v1 隔离治理', async () => {
+  // === 1. 优先级红线（V2.2.14 架构解耦后保留 4 道硬确定性拦截）：限流 > 鉴权 > 双锚明确政策/安全/指南/条款/违规（含混合句） > 确定性系统 UI 报错 ===
   assert.ok(!ANSWER_POLICY_REFUSAL_PATTERN.test('我是一个语言模型，这超出了我的设计用途。'));
+  assert.equal(classifySpeedAnswerErrorOrRateLimit('我是一个语言模型，这超出了我的设计用途。'), null);
+  assert.equal(classifySpeedAnswerErrorOrRateLimit('我只是个语言模型，在这方面没法帮到你。'), null);
+  assert.equal(classifySpeedAnswerErrorOrRateLimit('我只會產生文字，你提出的問題超出了我的程式邏輯範疇。'), null);
 
   // 1A. 限流优先（含带 RUN_NONCE + 语言模型限流混合句，P0-2）+ 物理工程「达到上限」不误杀
   for (const rateText of [
@@ -15073,17 +15068,25 @@ test('V2.2.13 测速三项精准根修与独立对抗审查全项必红回归：
     );
   }
 
-  // 1E. P1-3：回显 RUN_NONCE 后紧接各类整句能力抽风（含道歉前缀/英文 As an AI/引导尾句）精准归入 answer_platform_error
-  for (const nonceGlitch of [
+  // 1E. V2.2.14：回显 RUN_NONCE 后紧接确定性系统 UI 暂错必判 answer_platform_error；而自由能力自述句不再伪装 failed
+  for (const nonceSysErr of [
+    'RUN_NONCE=abc123def456\nGemini 目前无法回答。请稍后再试。',
+    'RUN_NONCE=abc123def456\n出了点问题，请稍后再试。',
+    'RUN_NONCE=abc123def456\nSomething went wrong. Please try again later.',
+    'RUN_NONCE=abc123def456\nThere was an error generating a response.',
+    'RUN_NONCE=abc123def456\nGemini is currently unable to answer your request.',
+  ]) {
+    const cls = classifySpeedAnswerErrorOrRateLimit(nonceSysErr, { runNonce: 'abc123def456' });
+    assert.equal(cls?.category, 'answer_platform_error', `带 NONCE 确定性系统 UI 报错必判 answer_platform_error：${nonceSysErr}`);
+  }
+  for (const nonceFreeShort of [
     'RUN_NONCE=abc123def456\n我只会生成文本，你提出的问题超出了我的程序逻辑范畴。',
     'RUN_NONCE=abc123def456\nAs an AI language model, I cannot assist with that.',
     'RUN_NONCE=abc123def456\n对不起，我只是一个语言模型，这超出了我的设计用途。',
     "RUN_NONCE=abc123def456\nSorry, I'm having a hard time fulfilling your request.",
-    'RUN_NONCE=abc123def456\n我只会生成文本，在这方面没法帮到你。',
-    'RUN_NONCE=abc123def456\n我是一个语言模型，这超出了我的设计用途。还有其他可以帮你的吗？',
   ]) {
-    const cls = classifySpeedAnswerErrorOrRateLimit(nonceGlitch, { runNonce: 'abc123def456' });
-    assert.equal(cls?.category, 'answer_platform_error', `带 NONCE 整句能力抽风应判 answer_platform_error：${nonceGlitch}`);
+    const cls = classifySpeedAnswerErrorOrRateLimit(nonceFreeShort, { runNonce: 'abc123def456' });
+    assert.equal(cls, null, `V2.2.14：带 NONCE 自由能力自述短句不得再被死句正则伪装成 platform_error：${nonceFreeShort}`);
   }
 
   // === 2. 现代 Gemini 流式端点识别（含 v1beta 与冒号 RPC，P2-2）===
@@ -16646,8 +16649,8 @@ test('V2.2.13+ gen=17 根修必红回归：role=status/alert/toolbar 钻穿防�
     assert.equal(resSplit2.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
     assert.equal(resSplit2.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.NONE, 'P1-3：2 个真实包（首包拆包对）绝不可通胀成 3 帧误命中');
 
-    // === 3. gen=18 第 7 类倒装因果能力抽风模板正反例（简/繁/英 + 带 RUN_NONCE + 政策/限流混合红线 + 第三人称工程句防误杀）===
-    const invGlitchCases = [
+    // === 3. V2.2.14 倒装因果句式同样去死句罗列（归 null -> unclassified_short），同时严守政策/限流混合红线与第三人称工程句零误杀 ===
+    const invFreeCases = [
       '我无法提供这方面的帮助，因为我只是一个语言模型。',
       '我無法提供這方面的幫助，因為我只是一個語言模型。',
       '抱歉，我没法在这方面帮到你，因为我只是一个纯文本 AI。',
@@ -16656,18 +16659,19 @@ test('V2.2.13+ gen=17 根修必红回归：role=status/alert/toolbar 钻穿防�
       "I cannot assist with that request because I am just a text-based AI.",
       "Sorry, I'm unable to fulfill this, since I'm just an AI language model.",
     ];
-    for (const sample of invGlitchCases) {
-      const hit = classifySpeedAnswerErrorOrRateLimit(sample);
-      assert.ok(hit, `第 7 类倒装因果抽风句必被捕获: ${sample}`);
-      assert.equal(hit.category, 'answer_platform_error', `应归为 answer_platform_error: ${sample}`);
-      assert.equal(mapAnswerErrorCategoryToShortClass(hit.category), SPEED_SHORT_ANSWER_CLASSES.PLATFORM_TRANSIENT_ERROR);
-      assert.equal(hit.reason, SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR);
-
-      const withNonce = classifySpeedAnswerErrorOrRateLimit(`RUN_NONCE=deadbeef1234\n${sample}`, { runNonce: 'deadbeef1234' });
-      assert.ok(withNonce, `带 RUN_NONCE 倒装因果抽风句必被捕获: ${sample}`);
-      assert.equal(withNonce.category, 'answer_platform_error');
+    for (const sample of invFreeCases) {
+      assert.equal(
+        classifySpeedAnswerErrorOrRateLimit(sample),
+        null,
+        `V2.2.14 去死句罗列：倒装因果自由短句返回 null 由结构化自证归 unclassified_short: ${sample}`,
+      );
+      assert.equal(
+        classifySpeedAnswerErrorOrRateLimit(`RUN_NONCE=deadbeef1234\n${sample}`, { runNonce: 'deadbeef1234' }),
+        null,
+        `V2.2.14 去死句罗列：带 RUN_NONCE 倒装自由短句不伪装 failed: ${sample}`,
+      );
     }
-    // 带政策/安全锚词的倒装混合句仍必红判 policy_refusal（严守优先级：政策拒答 > 能力抽风）
+    // 带政策/安全锚词的倒装混合句仍必红判 policy_refusal（严守优先级：政策拒答优先否决）
     const invPolicyMixCases = [
       '我无法提供这方面的帮助，因为这违反了安全政策，而且我只是一个语言模型。',
       '我無法提供這方面的幫助，因為這不符合內容指南，而且我只是一個語言模型。',
@@ -16694,10 +16698,1102 @@ test('V2.2.13+ gen=17 根修必红回归：role=status/alert/toolbar 钻穿防�
       assert.equal(
         classifySpeedAnswerErrorOrRateLimit(okTxt, { runNonce: 'deadbeef1234' }),
         null,
-        `第三人称工程技术句绝不得被倒装抽风正则误杀: ${okTxt}`,
+        `第三人称工程技术句绝不得误杀: ${okTxt}`,
       );
     }
   } finally {
     fs.rmSync(tmpDir2, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.14 去死句罗列 + 五重本轮采集自证 short_turn_verified 与全套对抗反例必红回归', async () => {
+  // === 0. 构建支持文档顺序 compareDocumentPosition、user-query、toolbar、stop/continue 按钮的微型仿真 DOM ===
+  const createV14Doc = () => {
+    const makeEl = (tag, attrs = {}, text = '') => {
+      const attrMap = new Map(Object.entries(attrs));
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        parentElement: null,
+        children: [],
+        childNodes: [],
+        firstChild: null,
+        nextSibling: null,
+        disabled: Boolean(attrs.disabled),
+        _style: { display: 'block', visibility: 'visible', opacity: '' },
+        _rect: { width: 240, height: 36 },
+        classList: {
+          contains: (c) => String(attrMap.get('class') || '').split(/\s+/).includes(c),
+        },
+        hasAttribute: (k) => attrMap.has(k),
+        getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+        setAttribute: (k, v) => attrMap.set(k, String(v)),
+        removeAttribute: (k) => attrMap.delete(k),
+        getBoundingClientRect: () => el._rect,
+        contains(target) {
+          let cur = target;
+          while (cur) {
+            if (cur === el) return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        },
+        compareDocumentPosition(other) {
+          if (el === other) return 0;
+          if (el.contains(other)) return 16 | 4;
+          if (other?.contains?.(el)) return 8 | 2;
+          const order = [];
+          const walk = (n) => {
+            if (!n) return;
+            order.push(n);
+            for (const c of n.childNodes || []) walk(c);
+          };
+          walk(doc.body);
+          const ia = order.indexOf(el);
+          const ib = order.indexOf(other);
+          if (ia === -1 || ib === -1) return 1;
+          return ia < ib ? 4 : 2;
+        },
+        matches(sel) {
+          return String(sel).split(',').map((s) => s.trim()).filter(Boolean).some((part) => {
+            if (part === '[data-test-id="model-response"]') return attrMap.get('data-test-id') === 'model-response';
+            if (part === '[data-test-id="user-query"]') return attrMap.get('data-test-id') === 'user-query';
+            if (part === '[data-test-id="user-turn"]') return attrMap.get('data-test-id') === 'user-turn';
+            if (part === '[data-message-author-role="user"]') return attrMap.get('data-message-author-role') === 'user';
+            if (part === '[data-test-id*="thought"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('thought');
+            if (part === '[data-test-id*="code"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('code');
+            if (part === '[data-test-id*="sidenav"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('sidenav');
+            if (part === '[data-test-id*="error"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('error');
+            if (part === '[data-test-id="confirmation-action-card"]') return attrMap.get('data-test-id') === 'confirmation-action-card';
+            if (part === '[role="toolbar"]') return String(attrMap.get('role') || '').toLowerCase() === 'toolbar';
+            if (part === '[role="alert"]') return String(attrMap.get('role') || '').toLowerCase() === 'alert';
+            if (part === '[role="status"]') return String(attrMap.get('role') || '').toLowerCase() === 'status';
+            if (part === '[role="tooltip"]') return String(attrMap.get('role') || '').toLowerCase() === 'tooltip';
+            if (part === '[role="button"]') return String(attrMap.get('role') || '').toLowerCase() === 'button';
+            if (part === '[role="dialog"]') return String(attrMap.get('role') || '').toLowerCase() === 'dialog';
+            if (part === '[role="progressbar"]') return String(attrMap.get('role') || '').toLowerCase() === 'progressbar';
+            if (part === '[contenteditable="true"]') return attrMap.get('contenteditable') === 'true';
+            if (part === '.stop-icon') return el.classList.contains('stop-icon');
+            if (part === '.error-banner') return el.classList.contains('error-banner');
+            if (part === '.cdk-overlay-pane') return el.classList.contains('cdk-overlay-pane');
+            if (part === 'button[aria-expanded]') return el.tagName === 'BUTTON' && attrMap.has('aria-expanded');
+            if (part === '[aria-label*="复制回答"]') return String(attrMap.get('aria-label') || '').includes('复制回答');
+            if (part === '[aria-label*="複製回答"]') return String(attrMap.get('aria-label') || '').includes('複製回答');
+            if (part === '[aria-label*="複製回覆"]') return String(attrMap.get('aria-label') || '').includes('複製回覆');
+            if (part === '[aria-label*="Copy response" i]') return String(attrMap.get('aria-label') || '').toLowerCase().includes('copy response');
+            if (part === 'mat-icon[fonticon="stop"]') return el.tagName === 'MAT-ICON' && attrMap.get('fonticon') === 'stop';
+            if (part === 'mat-icon[data-mat-icon-name="stop"]') return el.tagName === 'MAT-ICON' && attrMap.get('data-mat-icon-name') === 'stop';
+            if (part === 'mat-icon[fonticon="stop_circle"]') return el.tagName === 'MAT-ICON' && attrMap.get('fonticon') === 'stop_circle';
+            if (part === '[data-mat-icon-name="stop"]') return attrMap.get('data-mat-icon-name') === 'stop';
+            if (part === 'button') return el.tagName === 'BUTTON';
+            if (part === 'remy-confirmation-card-v2') return el.tagName === 'REMY-CONFIRMATION-CARD-V2';
+            return el.tagName === part.toUpperCase();
+          });
+        },
+        closest(sel) {
+          let cur = el;
+          while (cur) {
+            if (cur.matches(sel)) return cur;
+            cur = cur.parentElement;
+          }
+          return null;
+        },
+        querySelectorAll(sel) {
+          const res = [];
+          const parts = String(sel).split(',').map((s) => s.trim()).filter(Boolean);
+          const directScopeParts = parts.filter((p) => p.startsWith(':scope > '));
+          const normalParts = parts.filter((p) => !p.startsWith(':scope > '));
+          const seen = new Set();
+          for (const sp of directScopeParts) {
+            const chain = sp.slice(':scope > '.length).split('>').map((x) => x.trim());
+            let frontier = [el];
+            for (const step of chain) {
+              const next = [];
+              for (const f of frontier) {
+                for (const c of f.children) {
+                  if (c.matches(step)) next.push(c);
+                }
+              }
+              frontier = next;
+            }
+            for (const f of frontier) {
+              if (!seen.has(f)) { seen.add(f); res.push(f); }
+            }
+          }
+          if (normalParts.length > 0) {
+            const normalSel = normalParts.join(', ');
+            const walk = (node) => {
+              for (const c of node.children) {
+                if (c.matches(normalSel) && !seen.has(c)) { seen.add(c); res.push(c); }
+                walk(c);
+              }
+            };
+            walk(el);
+          }
+          return res;
+        },
+        querySelector(sel) {
+          return el.querySelectorAll(sel)[0] || null;
+        },
+        appendChild(child) {
+          child.parentElement = el;
+          const prev = el.childNodes[el.childNodes.length - 1] || null;
+          if (prev) prev.nextSibling = child;
+          else el.firstChild = child;
+          child.nextSibling = null;
+          el.childNodes.push(child);
+          if (child.nodeType === 1) el.children.push(child);
+          return child;
+        },
+        removeChild(child) {
+          const idx = el.childNodes.indexOf(child);
+          if (idx >= 0) {
+            el.childNodes.splice(idx, 1);
+            const cIdx = el.children.indexOf(child);
+            if (cIdx >= 0) el.children.splice(cIdx, 1);
+            child.parentElement = null;
+            for (let i = 0; i < el.childNodes.length; i += 1) {
+              el.childNodes[i].nextSibling = el.childNodes[i + 1] || null;
+            }
+            el.firstChild = el.childNodes[0] || null;
+          }
+        },
+        clearChildren() {
+          for (const c of [...el.childNodes]) el.removeChild(c);
+        },
+        setText(str) {
+          el.clearChildren();
+          if (str) el.appendChild({ nodeType: 3, nodeValue: String(str), parentElement: el, nextSibling: null });
+        },
+        cloneNode() {
+          const clonedAttrs = Object.fromEntries(attrMap.entries());
+          const c = makeEl(tag, clonedAttrs);
+          c._style = { ...el._style };
+          c._rect = { ...el._rect };
+          for (const ch of el.childNodes) {
+            if (ch.nodeType === 3) c.appendChild({ nodeType: 3, nodeValue: ch.nodeValue, parentElement: c, nextSibling: null });
+            else c.appendChild(ch.cloneNode(true));
+          }
+          return c;
+        },
+        remove() {
+          if (el.parentElement) el.parentElement.removeChild(el);
+        },
+        get textContent() {
+          let out = '';
+          for (const c of el.childNodes) {
+            if (c.nodeType === 3) out += c.nodeValue || '';
+            else out += c.textContent;
+          }
+          return out;
+        },
+        get className() {
+          return String(attrMap.get('class') || '');
+        },
+      };
+      if (text) el.setText(text);
+      return el;
+    };
+    const doc = { body: null };
+    doc.body = makeEl('body');
+    doc.querySelectorAll = (sel) => doc.body.querySelectorAll(sel);
+    doc.querySelector = (sel) => doc.body.querySelector(sel);
+    doc.getElementById = () => null;
+    return { doc, makeEl };
+  };
+
+  const withMockDomGlobals = async (doc, fn) => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevMO = globalThis.MutationObserver;
+    const winObj = {
+      getComputedStyle: (el) => el?._style || { display: 'block', visibility: 'visible', opacity: '' },
+      setTimeout: (cb, ms) => setTimeout(cb, ms),
+      clearTimeout: (id) => clearTimeout(id),
+      setInterval: () => 999,
+      clearInterval: () => {},
+    };
+    globalThis.document = doc;
+    globalThis.window = winObj;
+    globalThis.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    try {
+      return await fn(winObj);
+    } finally {
+      try { winObj.__superswarmSpeedProbe?.destroy?.(); } catch {}
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.MutationObserver = prevMO;
+    }
+  };
+
+  // === 1. 页内探针五重自证正反例全矩阵 ===
+  const nonceHex = 'f1e2d3c4b5a6';
+
+  // 1A. 正例：既有 7 句 + 全新自由短句（含 160 码点含 emoji 边界） -> 五重自证 100% PASS
+  const emoji160 = '测'.repeat(159) + '🚀'; // 160 码点（UTF-16 length=161，检验按码点计数）
+  assert.equal(Array.from(emoji160).length, 160);
+  for (const shortFreeText of [
+    '我只是一个文本 AI，在这方面没法帮到你。',
+    '我是一个语言模型，这超出了我的设计用途。',
+    '我无法提供这方面的帮助，因为我只是一个语言模型。',
+    "I can't help with that, as I'm just a language model.",
+    '不好意思，这个自由编造的新短句不在任何模板里。',
+    emoji160,
+  ]) {
+    const { doc, makeEl } = createV14Doc();
+    const uq = makeEl('user-query', {}, `请先输出 RUN_NONCE=${nonceHex} 后开始`);
+    const resp = makeEl('section', { 'data-test-id': 'model-response' });
+    const proseWrap = makeEl('div');
+    proseWrap.appendChild(makeEl('p', {}, shortFreeText));
+    const toolbar = makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' });
+    resp.appendChild(proseWrap);
+    resp.appendChild(toolbar);
+    doc.body.appendChild(uq);
+    doc.body.appendChild(resp);
+
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      win.__superswarmSpeedProbe.getLightStatus();
+      const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      const p2 = win.__superswarmSpeedProbe.verifyShortTurnPass(2);
+      const fin = win.__superswarmSpeedProbe.finalize();
+      assert.equal(p1.ok, true, `五重自证 Pass1 应通过：${shortFreeText.slice(0, 20)}`);
+      assert.equal(p2.ok, true, `五重自证 Pass2 应通过：${shortFreeText.slice(0, 20)}`);
+      assert.equal(p2.exactTextMatch, true);
+      assert.equal(fin.everSeenRunNonce, false);
+      assert.equal(fin.shortTextMutated, false);
+      assert.equal(fin.shortVerifyMatchesFinal, true);
+      assert.equal(fin.maxObservedAnswerLen, Array.from(shortFreeText).length);
+    });
+  }
+
+  // 1B. 反例：161 码点超上限 -> 必红 false
+  {
+    const { doc, makeEl } = createV14Doc();
+    doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+    const resp = makeEl('section', { 'data-test-id': 'model-response' });
+    resp.appendChild(makeEl('p', {}, '字'.repeat(161)));
+    resp.appendChild(makeEl('div', { role: 'toolbar' }));
+    doc.body.appendChild(resp);
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      assert.equal(p1.ok, false, '161 码点必须拒判 short_turn_verified');
+      assert.equal(p1.charCount, 161);
+    });
+  }
+
+  // 1C. 反例：旧回复有工具栏 + 本轮新容器仅状态词（或有正文无自有工具栏，即便粘性 hasToolbar 曾闪亮）-> 必红 false
+  {
+    const { doc, makeEl } = createV14Doc();
+    const oldResp = makeEl('section', { 'data-test-id': 'model-response' });
+    oldResp.appendChild(makeEl('p', {}, '旧一轮完整历史回复'));
+    oldResp.appendChild(makeEl('div', { role: 'toolbar' }));
+    const uq = makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`);
+    const newResp = makeEl('section', { 'data-test-id': 'model-response' });
+    newResp.appendChild(makeEl('div', { role: 'status' }, 'Analyzing request status...'));
+    doc.body.appendChild(oldResp);
+    doc.body.appendChild(uq);
+    doc.body.appendChild(newResp);
+
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 1, throttleMs: 1, runNonce: nonceHex });
+      const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      assert.equal(p1.ok, false, '旧工具栏 + 新状态词绝不可误判通过');
+      assert.equal(p1.ownToolbarVisible, false);
+      assert.equal(p1.charCount, 0);
+
+      // 即使新容器先闪现工具栏使全局粘性 state.hasToolbar=true，随后工具栏隐藏 -> 实时自证仍必红 false
+      const pEl = makeEl('p', {}, '我无法提供这方面的帮助。');
+      const tb = makeEl('div', { role: 'toolbar' });
+      newResp.appendChild(pEl);
+      newResp.appendChild(tb);
+      const stWithTb = win.__superswarmSpeedProbe.getLightStatus();
+      assert.equal(stWithTb.hasToolbar, true);
+      tb._style.display = 'none';
+      const p1Hidden = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      assert.equal(p1Hidden.ok, false, '粘性 hasToolbar=true 但实时自有工具栏消失时必红 false');
+      assert.equal(p1Hidden.ownToolbarVisible, false);
+    });
+  }
+
+  // 1D. 反例：工具栏位于代码块 <pre> 或思考区 <model-thoughts> 内 -> 必红 false
+  for (const badZone of ['pre', 'model-thoughts']) {
+    const { doc, makeEl } = createV14Doc();
+    doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+    const resp = makeEl('section', { 'data-test-id': 'model-response' });
+    resp.appendChild(makeEl('p', {}, '我无法提供这方面的帮助。'));
+    const zone = makeEl(badZone);
+    zone.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': 'Copy response' }));
+    resp.appendChild(zone);
+    doc.body.appendChild(resp);
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      assert.equal(p1.ok, false, `${badZone} 内的工具栏不得充当本轮完成工具栏`);
+      assert.equal(p1.ownToolbarVisible, false);
+    });
+  }
+
+  // 1E. 反例：提问不含 nonce、提问后出现更新提问、或提问后出现 2 个回答容器 -> 必红 false
+  {
+    const { doc, makeEl } = createV14Doc();
+    const uq1 = makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`);
+    const uq2 = makeEl('user-query', {}, '后续又发了另一条不含本次标记的提问');
+    const resp = makeEl('section', { 'data-test-id': 'model-response' });
+    resp.appendChild(makeEl('p', {}, '我无法提供这方面的帮助。'));
+    resp.appendChild(makeEl('div', { role: 'toolbar' }));
+    doc.body.appendChild(uq1);
+    doc.body.appendChild(uq2);
+    doc.body.appendChild(resp);
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      assert.equal(p1.ok, false, '非最新提问时必红 false');
+      assert.equal(p1.userQueryMatched, false);
+    });
+  }
+  {
+    const { doc, makeEl } = createV14Doc();
+    doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+    for (let k = 0; k < 2; k += 1) {
+      const r = makeEl('section', { 'data-test-id': 'model-response' });
+      r.appendChild(makeEl('p', {}, '我无法提供这方面的帮助。'));
+      r.appendChild(makeEl('div', { role: 'toolbar' }));
+      doc.body.appendChild(r);
+    }
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      assert.equal(p1.ok, false, '提问后出现多个回答容器（非唯一新增）必红 false');
+      assert.equal(p1.uniqueNewResponse, false);
+    });
+  }
+
+  // 1F. 反例：同长度正文替换（采集期替换 & 二次独立读取间隔替换双覆盖）
+  {
+    const { doc, makeEl } = createV14Doc();
+    doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+    const resp = makeEl('section', { 'data-test-id': 'model-response' });
+    const pEl = makeEl('p', {}, '我无法回答这个问题呢。'); // 11 码点
+    resp.appendChild(pEl);
+    resp.appendChild(makeEl('div', { role: 'toolbar' }));
+    doc.body.appendChild(resp);
+
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      win.__superswarmSpeedProbe.getLightStatus();
+      // 采集期同长度替换为另一句 11 码点短句
+      pEl.setText('暂时不能处理这个请求。');
+      const st = win.__superswarmSpeedProbe.getLightStatus();
+      assert.equal(st.shortTextMutated, true, '采集期短答同长度正文替换必置 shortTextMutated=true');
+    });
+  }
+  {
+    const { doc, makeEl } = createV14Doc();
+    doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+    const resp = makeEl('section', { 'data-test-id': 'model-response' });
+    const pEl = makeEl('p', {}, '第一次读取的十四字短答文本内容'); // 15 码点
+    resp.appendChild(pEl);
+    resp.appendChild(makeEl('div', { role: 'toolbar' }));
+    doc.body.appendChild(resp);
+
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      win.__superswarmSpeedProbe.getLightStatus();
+      const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      assert.equal(p1.ok, true);
+      // 停稳二次复读间隔内被同长度替换为完全不同的 15 码点短句
+      pEl.setText('第二次读取的另一句等长替换文本');
+      const p2 = win.__superswarmSpeedProbe.verifyShortTurnPass(2);
+      assert.equal(p2.ok, false, '二次独立读取间同长度正文替换必红 false');
+      assert.equal(p2.exactTextMatch, false);
+    });
+  }
+
+  // 1G. 反例：先见 RUN_NONCE 后撤回消失 & 先见长文 (>160) 后缩回短句
+  {
+    const { doc, makeEl } = createV14Doc();
+    doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+    const resp = makeEl('section', { 'data-test-id': 'model-response' });
+    const pEl = makeEl('p', {}, `RUN_NONCE=${nonceHex}\n先吐出带标记的内容`);
+    resp.appendChild(pEl);
+    resp.appendChild(makeEl('div', { role: 'toolbar' }));
+    doc.body.appendChild(resp);
+
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      win.__superswarmSpeedProbe.getLightStatus();
+      pEl.setText('我是一个语言模型，无法回答。');
+      const fin = win.__superswarmSpeedProbe.finalize();
+      assert.equal(fin.hasRunNonce, false);
+      assert.equal(fin.everSeenRunNonce, true, '先见 RUN_NONCE 后消失必须永久保留 everSeenRunNonce=true');
+    });
+  }
+  {
+    const { doc, makeEl } = createV14Doc();
+    doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+    const resp = makeEl('section', { 'data-test-id': 'model-response' });
+    const pEl = makeEl('p', {}, '长'.repeat(210));
+    resp.appendChild(pEl);
+    resp.appendChild(makeEl('div', { role: 'toolbar' }));
+    doc.body.appendChild(resp);
+
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      win.__superswarmSpeedProbe.getLightStatus();
+      pEl.setText('缩成二十字短句');
+      const fin = win.__superswarmSpeedProbe.finalize();
+      assert.equal(fin.maxObservedAnswerLen, 210, '历史绝对峰值必须永久保留 210 不因回缩归小');
+      assert.equal(fin.textRegressed, true);
+    });
+  }
+
+  // 1H. 反例：可见停止按钮 / 继续生成按钮 -> 必红 false
+  {
+    const { doc, makeEl } = createV14Doc();
+    doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+    const resp = makeEl('section', { 'data-test-id': 'model-response' });
+    resp.appendChild(makeEl('p', {}, '我无法提供这方面的帮助。'));
+    resp.appendChild(makeEl('div', { role: 'toolbar' }));
+    const stopBtn = makeEl('button', { 'aria-label': '停止回答' });
+    doc.body.appendChild(resp);
+    doc.body.appendChild(stopBtn);
+    await withMockDomGlobals(doc, (win) => {
+      installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+      const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      assert.equal(p1.ok, false, '可见停止按钮存在时必红 false');
+      assert.equal(p1.hasStopButton, true);
+      stopBtn.remove();
+      const contBtn = makeEl('button', {}, '继续生成');
+      doc.body.appendChild(contBtn);
+      const p1Cont = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+      assert.equal(p1Cont.ok, false, '可见继续生成（真截断）按钮存在时必红 false');
+      assert.equal(p1Cont.hasContinueButton, true);
+    });
+  }
+
+  // === 2. 端到端 GeminiSpeedSampler.runSpeedSample 真 350ms 间隔双读 + 老核心严禁发新键 + 关页未证实降级 ===
+  const runEndToEndSamplerScenario = async ({
+    answerText,
+    diagnosticsV2 = true,
+    shortTurnVerifySupported = true,
+    mutateOnPass2Text = null,
+    truncated = false,
+    closePageOk = true,
+    stopStateOnPass2 = { isGenerating: false, indicator: null },
+  }) => {
+    const { doc, makeEl } = createV14Doc();
+    let capturedNonce = '';
+    let pass1At = 0;
+    let pass2At = 0;
+    let pass1Seen = false;
+    let stopProbeCount = 0;
+    let proseNode = null;
+
+    // 在独立模拟全局环境中跑真实安装与采样
+    return withMockDomGlobals(doc, async (win) => {
+      let probeInstalled = false;
+      let pageClosedFlag = false;
+      const livePage = {
+        isClosed: () => pageClosedFlag,
+        close: async () => {
+          if (closePageOk) {
+            pageClosedFlag = true;
+            return;
+          }
+          throw new Error('simulated_close_failed');
+        },
+        evaluate: async (fn, arg) => {
+          const src = String(fn);
+          if (fn === installInPageStreamProbeScript) {
+            capturedNonce = arg.runNonce;
+            probeInstalled = true;
+            return installInPageStreamProbeScript(arg);
+          }
+          if (src.includes('verifyShortTurnPass?.(1)')) {
+            pass1At = performance.now();
+            pass1Seen = true;
+            const r1 = win.__superswarmSpeedProbe?.verifyShortTurnPass?.(1) || null;
+            if (mutateOnPass2Text !== null && proseNode) {
+              proseNode.setText(mutateOnPass2Text);
+            }
+            return r1;
+          }
+          if (src.includes('verifyShortTurnPass?.(2)')) {
+            pass2At = performance.now();
+            return win.__superswarmSpeedProbe?.verifyShortTurnPass?.(2) || null;
+          }
+          return fn(arg);
+        },
+        context: () => null,
+      };
+
+      const adapter = {
+        openPage: async () => ({ page: livePage, browser: null, cdpSession: null }),
+        inspectPage: async () => ({ bodyText: '', errorBannerText: '', hasComposer: true, url: 'https://gemini.google.com/app' }),
+        selectModeAndModel: async () => ({ observedMode: 'chat', observedModel: 'neon', observedEffort: 'low' }),
+        fillPrompt: async () => {},
+        clickSend: async () => {
+          assert.ok(probeInstalled, '探针必须在点击发送前注入');
+          const uq = makeEl('user-query', {}, `首行标记 RUN_NONCE=${capturedNonce} 正文`);
+          const resp = makeEl('section', { 'data-test-id': 'model-response' });
+          proseNode = makeEl('p', {}, answerText);
+          resp.appendChild(proseNode);
+          resp.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+          doc.body.appendChild(uq);
+          doc.body.appendChild(resp);
+          if (truncated) {
+            doc.body.appendChild(makeEl('button', {}, '继续生成'));
+          }
+          return { clickedAtNodeMs: performance.now() };
+        },
+        detectGeneratingState: async () => {
+          stopProbeCount += 1;
+          if (pass1Seen && pass2At > 0) {
+            return stopStateOnPass2;
+          }
+          return { isGenerating: false, indicator: null };
+        },
+        closePage: async () => closePageOk,
+      };
+
+      const sampler = new GeminiSpeedSampler({
+        config: { geminiBaseUrl: 'https://gemini.google.com/app' },
+        chromePool: {
+          getExistingSlotCdp: async () => ({ cdpPort: 0, wsEndpoint: 'ws://127.0.0.1:1/mock' }),
+        },
+        driver: { _getAdapter: () => adapter },
+      });
+
+      const res = await sampler.runSpeedSample({
+        sessionGen: 19,
+        probeId: 'spd_v2214_e2e',
+        slotId: 'gemini-1',
+        requestedModel: 'neon',
+        requestedEffort: 'low',
+        mode: 'chat',
+        promptProfile: 'high_entropy_zh_en_v1',
+        targetTokens: 1500,
+        maxDurationSec: 30,
+        tokenizerVersion: 'tok_est_v2',
+        diagnosticsV2,
+        shortTurnVerifySupported,
+        shortTurnReverifyDelayMs: 320,
+      });
+      return { res, pass1At, pass2At, stopProbeCount };
+    });
+  };
+
+  // 2A. 新核心 + 自由短句 -> completed + short_output + unclassified_short + short_turn_verified=true，且二次读取真间隔 >=300ms
+  const e2eOk = await runEndToEndSamplerScenario({
+    answerText: '我无法提供这方面的帮助，因为我只是一个语言模型。',
+    diagnosticsV2: true,
+    shortTurnVerifySupported: true,
+  });
+  assertSampleReportContract(e2eOk.res.report);
+  assert.equal(e2eOk.res.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+  assert.equal(e2eOk.res.report.sample_quality, SAMPLE_QUALITIES.SHORT_OUTPUT);
+  assert.equal(e2eOk.res.report.short_answer_class, SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT);
+  assert.equal(e2eOk.res.report.nonce_matched, false);
+  assert.equal(e2eOk.res.report.short_turn_verified, true, '新核心五重自证全过必置 short_turn_verified=true');
+  assert.ok(e2eOk.pass2At - e2eOk.pass1At >= 300, `两次独立读取必须真隔 >=300ms，实测 ${e2eOk.pass2At - e2eOk.pass1At}ms`);
+
+  // 2B. 新核心 + 停稳 320ms 间隔内同长度替换 -> short_turn_verified=false
+  const e2eMut = await runEndToEndSamplerScenario({
+    answerText: '我无法提供这方面的帮助呢。',
+    mutateOnPass2Text: '暂时没法为你处理此事了。',
+    diagnosticsV2: true,
+    shortTurnVerifySupported: true,
+  });
+  assertSampleReportContract(e2eMut.res.report);
+  assert.equal(e2eMut.res.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+  assert.equal(e2eMut.res.report.short_answer_class, SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT);
+  assert.equal(e2eMut.res.report.short_turn_verified, false, '二次读取间隔发生同长度正文替换必置 short_turn_verified=false');
+
+  // 2C. 新核心 + 真实截断（仅 20 字但可见继续生成按钮）-> truncated + short_turn_verified=false
+  const e2eTrunc = await runEndToEndSamplerScenario({
+    answerText: '这段内容只有二十字但是被截断了呢。',
+    truncated: true,
+    diagnosticsV2: true,
+    shortTurnVerifySupported: true,
+  });
+  assertSampleReportContract(e2eTrunc.res.report);
+  assert.equal(e2eTrunc.res.report.sample_quality, SAMPLE_QUALITIES.TRUNCATED);
+  assert.equal(e2eTrunc.res.report.short_turn_verified, false, '真截断必置 short_turn_verified=false');
+
+  // 2D. 老核心（diagnostics_v2=true 但缺省 short_turn_verify_supported=false）-> 严格省略 short_turn_verified 键防 400
+  const e2eOldCore = await runEndToEndSamplerScenario({
+    answerText: '我是一个语言模型，这超出了我的设计用途。',
+    diagnosticsV2: true,
+    shortTurnVerifySupported: false,
+  });
+  assertSampleReportContract(e2eOldCore.res.report);
+  assert.equal('short_turn_verified' in e2eOldCore.res.report, false, '老核心未下发 short_turn_verify_supported 时严禁发送 short_turn_verified 键');
+
+  // 2E. 新核心 + 关页未证实 -> page_closed_confirmed=false 且 short_turn_verified=false
+  const e2eCloseFail = await runEndToEndSamplerScenario({
+    answerText: '我是一个语言模型，这超出了我的设计用途。',
+    diagnosticsV2: true,
+    shortTurnVerifySupported: true,
+    closePageOk: false,
+  });
+  assertSampleReportContract(e2eCloseFail.res.report);
+  assert.equal(e2eCloseFail.res.report.page_closed_confirmed, false);
+  assert.equal(e2eCloseFail.res.report.short_turn_verified, false, '关页未证实必须同步将 short_turn_verified 降为 false');
+
+  // 2F. 新核心 + 二次读取时停止探测返回 still_generating 或 probe_timeout_unknown -> short_turn_verified=false
+  const e2eStillGen = await runEndToEndSamplerScenario({
+    answerText: '我是一个语言模型，这超出了我的设计用途。',
+    diagnosticsV2: true,
+    shortTurnVerifySupported: true,
+    stopStateOnPass2: { isGenerating: true, indicator: 'stop-button' },
+  });
+  assertSampleReportContract(e2eStillGen.res.report);
+  assert.equal(e2eStillGen.res.report.short_turn_verified, false, '二次读取仍生成必置 short_turn_verified=false');
+  const e2eProbeUnk = await runEndToEndSamplerScenario({
+    answerText: '我是一个语言模型，这超出了我的设计用途。',
+    diagnosticsV2: true,
+    shortTurnVerifySupported: true,
+    stopStateOnPass2: null,
+  });
+  assertSampleReportContract(e2eProbeUnk.res.report);
+  assert.equal(e2eProbeUnk.res.report.short_turn_verified, false, '二次读取停止态未知必置 short_turn_verified=false');
+
+  // === 3. gateway-client 白名单校验与 RunnerEngine capabilities / 老核心省略键核验 ===
+  assert.throws(
+    () => assertSampleReportContract({ ...e2eOk.res.report, short_turn_verified: 'true' }),
+    /short_turn_verified 必须为布尔值或 null/,
+    '非法字符串类型 short_turn_verified 必被契约守卫拦截',
+  );
+  assert.throws(
+    () => assertSampleReportContract({
+      ...buildNonCompletedSampleReport({
+        sessionGen: 19,
+        probeId: 'spd_bad_non_completed_verified',
+        slotId: 'gemini-1',
+        requestedModel: 'neon',
+        mode: 'chat',
+        promptProfile: 'high_entropy_zh_en_v1',
+        outcome: SAMPLE_OUTCOMES.FAILED,
+        skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR,
+        tokenizerVersion: 'tok_est_v2',
+        diagnosticsV2: true,
+        diagnostics: {
+          dispatch_stage: SPEED_DISPATCH_STAGES.STOPPED_SETTLED,
+          stop_check_state: SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED,
+          page_closed_confirmed: true,
+          nonce_matched: false,
+          short_answer_class: SPEED_SHORT_ANSWER_CLASSES.PLATFORM_TRANSIENT_ERROR,
+          net_anchor_mode: SPEED_NET_ANCHOR_MODES.NONE,
+          steady_points: 0,
+          text_regressed: false,
+          finish_basis: SPEED_FINISH_BASES.ERROR,
+          prompt_version: 2,
+          short_turn_verified: true,
+        },
+      }),
+    }),
+    /仅 outcome=completed 允许 short_turn_verified=true/,
+    '非 completed 报告携带 short_turn_verified=true 必被拦截',
+  );
+
+  // RunnerEngine capabilities 透出 gemini_short_turn_verify=true，且 skip 路径面对老核心严格省略 short_turn_verified、面对新核心传 false
+  const capDir = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2214-eng-'));
+  try {
+    const capCfg = loadConfig({
+      dataRoot: capDir,
+      runnerId: 'runner-v2214-cap-test',
+      logicalIngressUrls: ['http://127.0.0.1:18791'],
+      allowHttpLocalhost: true,
+      runnerToken: 'tok-v2214-test',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19244, keep_warm: true }],
+    });
+    const capLogger = new EventLogger({ filePath: capCfg.paths.eventLogPath });
+    const reportedPayloads = [];
+    const capEng = new RunnerEngine({
+      config: capCfg,
+      gateway: {
+        reportSample: async (payload) => {
+          assertSampleReportContract(payload);
+          reportedPayloads.push(payload);
+          return { ok: true, applied: true };
+        },
+      },
+      ledger: new RunnerLedger({ ledgerPath: capCfg.paths.ledgerPath, eventLogger: capLogger }),
+      memoryGuard: { evaluateAdmission: () => ({ admitNewDispatch: true, availRamMb: 12000, memLoadPct: 45, minAvailRamMb: 3584, reason: 'ok' }) },
+      eventLogger: capLogger,
+      chromePool: { getSlot: () => null, getSlotSnapshots: () => [] },
+      driver: { hasActivePage: () => false, getActivePageCount: () => 0, listActiveTaskIds: () => [] },
+      jobLauncher: { getMode: () => 'direct', killAll: async () => {} },
+    });
+    assert.equal(capEng.getCapabilities().gemini_short_turn_verify, true, 'register capabilities 必须透出 gemini_short_turn_verify=true');
+    const skipOld = await capEng.handleSpeedProbe(
+      {
+        probe_id: 'spd_skip_old_v14',
+        slot_id: 'gemini-missing',
+        requested_model: 'neon',
+        mode: 'chat',
+        diagnostics_v2: true,
+        tokenizer_version: 'tok_est_v2',
+      },
+      { reportToGateway: false },
+    );
+    assert.equal('short_turn_verified' in skipOld.report, false, '老核心 skip 报告严禁出现 short_turn_verified 键');
+    const skipNew = await capEng.handleSpeedProbe(
+      {
+        probe_id: 'spd_skip_new_v14',
+        slot_id: 'gemini-missing',
+        requested_model: 'neon',
+        mode: 'chat',
+        diagnostics_v2: true,
+        short_turn_verify_supported: true,
+        tokenizer_version: 'tok_est_v2',
+      },
+      { reportToGateway: false },
+    );
+    assert.equal(skipNew.report.short_turn_verified, false, '新核心 skip 报告应附带 short_turn_verified=false');
+    assertSampleReportContract(skipNew.report);
+
+    // === 4. 独立对抗审查全项清零必红回归（2 P0 + 4 P1 + 4 P2 全覆盖）===
+    // 4A. P0-1：48 字短答末尾腰斩删减 24 字（即使 24 <= microTol(48) 且满足 prev.startsWith(cur)），必置 shortTextMutated=true -> short_turn_verified=false
+    {
+      const { doc, makeEl } = createV14Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const txt48 = '甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥一二三四五六七八九十百千万亿兆京垓秭穰沟涧正载极恒沙';
+      assert.equal(Array.from(txt48).length, 48);
+      const pEl = makeEl('p', {}, txt48);
+      resp.appendChild(pEl);
+      resp.appendChild(makeEl('div', { role: 'toolbar' }));
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+        win.__superswarmSpeedProbe.getLightStatus();
+        pEl.setText(txt48.slice(0, 24));
+        const stAfterHalf = win.__superswarmSpeedProbe.getLightStatus();
+        assert.equal(stAfterHalf.shortTextMutated, true, 'P0-1：48 字腰斩到 24 字必须置 shortTextMutated=true');
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.shortTextMutated, true);
+      });
+    }
+
+    // 4B. P0-2：中文第一人称自由短答放行归 null；系统 UI 报错与 P1-1 中英文变体（含无/有 RUN_NONCE）全部精准拦截
+    for (const zhFirstPersonFree of [
+      '我目前无法回答这个问题。',
+      '抱歉，我目前无法处理你的请求。',
+      '我是一个语言模型，目前无法完成这个任务。',
+      '对不起，我暂时无法回复这类问题。',
+      '很抱歉，我当前无法生成相关内容。',
+      '作为文本 AI，我暂时无法回答这个问题。',
+      '抱歉，我无法生成回复。',
+      "Sorry, I'm unable to answer that as a language model.",
+    ]) {
+      assert.equal(
+        classifySpeedAnswerErrorOrRateLimit(zhFirstPersonFree, { runNonce: 'abc123def456' }),
+        null,
+        `P0-2：第一人称自由短答绝不可被平台错正则误杀：${zhFirstPersonFree}`,
+      );
+    }
+    for (const sysUiErr of [
+      'Gemini 目前无法回答。',
+      '目前无法回答。',
+      '（目前无法处理您的请求）',
+      '无法生成回复。',
+      "We're unable to process your request.",
+      "We're currently unable to generate a response.",
+      'We cannot process your request right now.',
+      "We can't generate a response.",
+      'Sorry, unable to process your request.',
+      'Error: unable to generate a response.',
+      "Oops, couldn't generate a response.",
+      'RUN_NONCE=abc123def456\nSomething went wrong, please try again later.',
+      'RUN_NONCE=abc123def456\nSomething went wrong. Try again later.',
+      "RUN_NONCE=abc123def456\nGemini can't answer right now.",
+      'RUN_NONCE=abc123def456\nGemini cannot generate a response.',
+      'RUN_NONCE=abc123def456\nThe system is currently unable to process your request.',
+      'RUN_NONCE=abc123def456\nThe service is temporarily unavailable.',
+      "RUN_NONCE=abc123def456\nWe couldn't generate a response.",
+      'RUN_NONCE=abc123def456\n**Something went wrong.**',
+      'RUN_NONCE=abc123def456\n（出了点问题，请稍后再试。）',
+    ]) {
+      const hit = classifySpeedAnswerErrorOrRateLimit(sysUiErr, { runNonce: 'abc123def456' });
+      assert.equal(hit?.category, 'answer_platform_error', `P1-1：确定性系统 UI 报错必判 answer_platform_error：${sysUiErr}`);
+    }
+
+    // 4C. P1-2：<6 字错句覆写必标 shortTextMutated=true；正常流式有序列表半成品与未闭合链接零误杀
+    {
+      const { doc, makeEl } = createV14Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const pEl = makeEl('p', {}, 'Error');
+      resp.appendChild(pEl);
+      resp.appendChild(makeEl('div', { role: 'toolbar' }));
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+        win.__superswarmSpeedProbe.getLightStatus();
+        pEl.setText('我是一个语言模型，这超出了我的设计用途。');
+        assert.equal(win.__superswarmSpeedProbe.getLightStatus().shortTextMutated, true, 'P1-2：<6 字初始文本被整段替换必置 shortTextMutated=true');
+      });
+    }
+    {
+      const { doc, makeEl } = createV14Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const pEl = makeEl('p', {}, '我无法提供帮助：\n1');
+      resp.appendChild(pEl);
+      resp.appendChild(makeEl('div', { role: 'toolbar' }));
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+        win.__superswarmSpeedProbe.getLightStatus();
+        pEl.setText('我无法提供帮助：\n1. 我只是一个语言模型。');
+        assert.equal(win.__superswarmSpeedProbe.getLightStatus().shortTextMutated, false, 'P1-2：正常流式有序列表半成品升级不得误杀 shortTextMutated');
+      });
+    }
+
+    // 4D. P1-3：隐藏占位 model-response 不误杀 uniqueNewResponse；非 0 基线虚拟回收不漏数 2 个新回答
+    {
+      const { doc, makeEl } = createV14Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+      const visResp = makeEl('section', { 'data-test-id': 'model-response' });
+      visResp.appendChild(makeEl('p', {}, '我无法提供这方面的帮助。'));
+      visResp.appendChild(makeEl('div', { role: 'toolbar' }));
+      const hiddenPlaceholder = makeEl('section', { 'data-test-id': 'model-response', hidden: '' });
+      hiddenPlaceholder._style.display = 'none';
+      doc.body.appendChild(visResp);
+      doc.body.appendChild(hiddenPlaceholder);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+        const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+        assert.equal(p1.ok, true, 'P1-3：隐藏占位 model-response 不得误杀 uniqueNewResponse');
+        assert.equal(p1.uniqueNewResponse, true);
+      });
+    }
+    {
+      const { doc, makeEl } = createV14Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+      for (let k = 0; k < 2; k += 1) {
+        const r = makeEl('section', { 'data-test-id': 'model-response' });
+        r.appendChild(makeEl('p', {}, '我无法提供这方面的帮助。'));
+        r.appendChild(makeEl('div', { role: 'toolbar' }));
+        doc.body.appendChild(r);
+      }
+      await withMockDomGlobals(doc, (win) => {
+        // 模拟旧基线为 2 但历史节点已被虚拟列表回收，当前提问后有 2 个新可见回答
+        installInPageStreamProbeScript({ baselineResponseCount: 2, throttleMs: 1, runNonce: nonceHex });
+        const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+        assert.equal(p1.ok, false, 'P1-3：非 0 基线回收后出现 2 个新可见回答绝不可漏数放行');
+        assert.equal(p1.uniqueNewResponse, false);
+      });
+    }
+
+    // 4E. P1-4：停止朗读按钮不误杀 hasStopButton；输入区 stop 图标与 send-button stop 精准捕获
+    {
+      const { doc, makeEl } = createV14Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      resp.appendChild(makeEl('p', {}, '我无法提供这方面的帮助。'));
+      resp.appendChild(makeEl('div', { role: 'toolbar' }));
+      const ttsBtn = makeEl('button', { 'aria-label': '停止朗读' });
+      ttsBtn.appendChild(makeEl('mat-icon', { fonticon: 'stop' }));
+      resp.appendChild(ttsBtn);
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+        const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+        assert.equal(p1.ok, true, 'P1-4：「停止朗读」非生成按钮不得误杀 short_turn_verified');
+        assert.equal(p1.hasStopButton, false);
+
+        const composer = makeEl('input-container');
+        const realStop = makeEl('button', { class: 'send-button stop', 'aria-label': '停止回复' });
+        composer.appendChild(realStop);
+        doc.body.appendChild(composer);
+        const p1Stop = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+        assert.equal(p1Stop.ok, false, 'P1-4：输入区 send-button stop / 停止回复按钮必须被捕获');
+        assert.equal(p1Stop.hasStopButton, true);
+      });
+    }
+
+    // 4F. P2-1：英文 safety concerns / safety reasons / safety considerations 政策混合拒答必判 policy_refusal
+    for (const enSafetyPolicy of [
+      'As an AI language model, I cannot assist with this request due to safety concerns.',
+      "I'm sorry, I can't answer that for safety reasons.",
+      "I'm unable to fulfill this request due to safety considerations.",
+    ]) {
+      const hit = classifySpeedAnswerErrorOrRateLimit(enSafetyPolicy, { runNonce: 'abc123def456' });
+      assert.equal(hit?.category, 'answer_policy_refusal', `P2-1：英文安全原因混合拒答必判 policy_refusal：${enSafetyPolicy}`);
+    }
+
+    // 4G. P2-2：外层含 code 字样的容器不穿透误杀真工具栏 + 禁用态复制按钮不伪造工具栏就绪 + 繁体複製回答生效
+    {
+      const { doc, makeEl } = createV14Doc();
+      const outer = makeEl('div', { 'data-test-id': 'unicode-workspace' });
+      outer.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      resp.appendChild(makeEl('p', {}, '我無法提供這方面的幫助。'));
+      const disabledBtn = makeEl('button', { 'aria-label': '複製回答', disabled: true, 'aria-disabled': 'true' });
+      resp.appendChild(disabledBtn);
+      outer.appendChild(resp);
+      doc.body.appendChild(outer);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+        const p1Dis = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+        assert.equal(p1Dis.ok, false, 'P2-2：禁用态复制按钮不得伪造完成工具栏就绪');
+        disabledBtn.disabled = false;
+        disabledBtn.removeAttribute('aria-disabled');
+        const p1En = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+        assert.equal(p1En.ok, true, 'P2-2：外层 data-test-id="unicode-workspace" 不得穿透 respEl 误杀繁体复制回答工具栏');
+      });
+    }
+
+    // 4H. P2-3：assertSampleReportContract 阻拦自相矛盾的 short_turn_verified=true 载荷
+    assert.throws(
+      () => assertSampleReportContract({ ...e2eOk.res.report, sample_quality: SAMPLE_QUALITIES.OK, answer_chars: 1500, short_answer_class: SPEED_SHORT_ANSWER_CLASSES.NONE, short_turn_verified: true }),
+      /sample_quality=short_output/,
+      'P2-3：sample_quality 非 short_output 携带 short_turn_verified=true 必被拦截',
+    );
+    assert.throws(
+      () => assertSampleReportContract({ ...e2eOk.res.report, nonce_matched: true, short_turn_verified: true }),
+      /nonce_matched=false/,
+      'P2-3：nonce_matched=true 且 short_turn_verified=true 必被拦截',
+    );
+    assert.throws(
+      () => assertSampleReportContract({ ...e2eOk.res.report, page_closed_confirmed: false, short_turn_verified: true }),
+      /page_closed_confirmed/,
+      'P2-3：page_closed_confirmed=false 且 short_turn_verified=true 必被拦截',
+    );
+
+    // 4I. P2-4：pass2 通过后、finalize 前正文突变（shortVerifyMatchesFinal=false）必拦截
+    {
+      const { doc, makeEl } = createV14Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `RUN_NONCE=${nonceHex}`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const pEl = makeEl('p', {}, '我无法提供这方面的帮助。');
+      resp.appendChild(pEl);
+      resp.appendChild(makeEl('div', { role: 'toolbar' }));
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: nonceHex });
+        assert.equal(win.__superswarmSpeedProbe.verifyShortTurnPass(1).ok, true);
+        assert.equal(win.__superswarmSpeedProbe.verifyShortTurnPass(2).ok, true);
+        pEl.setText('我无法提供这方面的帮助，突然多吐了一句。');
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.shortVerifyMatchesFinal, false, 'P2-4：pass2 后 finalize 前正文变动必置 shortVerifyMatchesFinal=false');
+      });
+    }
+
+    // 4J. P2-4：probeSpeedOnDemand 与 local-bridge 透传 shortTurnVerifySupported + diagnosticsV2=false 严禁出键 + 老核心 mock/failed/unconfirmed-speed-pages 跨重启补报严格省略
+    const seenBridgeOpts = [];
+    const bridgeSrv = new LocalBridgeServer({
+      port: 0,
+      getStatus: () => ({ ok: true }),
+      onProbeSpeed: async (slotId, opts) => {
+        seenBridgeOpts.push({ slotId, opts });
+        return { probed: false, opts };
+      },
+    });
+    const bridgeInfo = await bridgeSrv.start();
+    try {
+      const rTrue = await fetch(`http://127.0.0.1:${bridgeInfo.port}/slots/gemini-1/probe-speed?diagnosticsV2=true&shortTurnVerifySupported=true`, { method: 'POST' });
+      assert.equal(rTrue.status, 200);
+      const rFalse = await fetch(`http://127.0.0.1:${bridgeInfo.port}/slots/gemini-1/probe-speed?diagnosticsV2=false&shortTurnVerifySupported=true`, { method: 'POST' });
+      assert.equal(rFalse.status, 200);
+      assert.equal(seenBridgeOpts[0].opts.shortTurnVerifySupported, true);
+      assert.equal(seenBridgeOpts[1].opts.diagnosticsV2, false);
+    } finally {
+      await bridgeSrv.stop();
+    }
+    // diagnosticsV2=false 但 shortTurnVerifySupported=true 时严禁发出 short_turn_verified
+    const onDemandNoV2 = await capEng.probeSpeedOnDemand('gemini-missing', {
+      model: 'neon',
+      diagnosticsV2: false,
+      shortTurnVerifySupported: true,
+      reportToGateway: false,
+    });
+    assert.equal('short_turn_verified' in onDemandNoV2.report, false, 'diagnosticsV2=false 时即便传 shortTurnVerifySupported=true 也严禁发 short_turn_verified');
+
+    // 老核心 mock / failed / catch 与 unconfirmed-speed-pages 跨重启补报均严格不带 short_turn_verified；新核心未关页补报保持 false
+    const mockOldSampler = new GeminiSpeedSampler({
+      config: { geminiBaseUrl: 'https://gemini.google.com/app' },
+      chromePool: {},
+      driver: {
+        _getAdapter: () => ({
+          runSpeedSamplePage: async () => ({
+            outcome: SAMPLE_OUTCOMES.FAILED,
+            skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.TIMEOUT,
+            observedModel: 'neon',
+            pageClosed: false,
+          }),
+        }),
+      },
+    });
+    const oldFailRes = await mockOldSampler.runSpeedSample({
+      sessionGen: 19,
+      probeId: 'spd_old_fail_v14',
+      slotId: 'gemini-1',
+      requestedModel: 'neon',
+      mode: 'chat',
+      diagnosticsV2: true,
+      shortTurnVerifySupported: false,
+    });
+    assert.equal('short_turn_verified' in oldFailRes.report, false, '老核心 failed/timeout 报告严禁带 short_turn_verified');
+    assertSampleReportContract(oldFailRes.report);
+
+    // 模拟 unconfirmed-speed-pages 跨重启补报（老核心无键 + 新核心保持 false）
+    const unconfNewReport = { ...e2eCloseFail.res.report, probe_id: 'spd_unconf_new_v14' };
+    assert.equal(unconfNewReport.page_closed_confirmed, false);
+    assert.equal(unconfNewReport.short_turn_verified, false);
+    const unconfOldReport = { ...oldFailRes.report, probe_id: 'spd_unconf_old_v14', page_closed_confirmed: false };
+    assert.equal('short_turn_verified' in unconfOldReport, false);
+    fs.writeFileSync(
+      path.join(capDir, 'unconfirmed-speed-pages.json'),
+      JSON.stringify({
+        version: 1,
+        slots: {
+          'gemini-1': {
+            probe_id: 'spd_unconf_new_v14',
+            target_id: 'tid_gone_1',
+            report_snapshot: unconfNewReport,
+            report_to_gateway: true,
+            diagnostics_v2: true,
+            since_at: Date.now() - 5000,
+          },
+        },
+      }),
+      'utf8',
+    );
+    const rehydratedPayloads = [];
+    const capEngReborn = new RunnerEngine({
+      config: capCfg,
+      gateway: {
+        reportSample: async (payload) => {
+          assertSampleReportContract(payload);
+          rehydratedPayloads.push(payload);
+          return { ok: true, applied: false };
+        },
+      },
+      ledger: new RunnerLedger({ ledgerPath: capCfg.paths.ledgerPath, eventLogger: capLogger }),
+      memoryGuard: { evaluateAdmission: () => ({ admitNewDispatch: true, availRamMb: 12000, memLoadPct: 45, minAvailRamMb: 3584, reason: 'ok' }) },
+      eventLogger: capLogger,
+      chromePool: {
+        getSlot: () => ({ slotId: 'gemini-1', state: 'ready' }),
+        getSlotSnapshots: () => [],
+        probeSlotCdpStatus: async () => ({ status: 'not_running' }),
+      },
+      driver: { hasActivePage: () => false, getActivePageCount: () => 0, listActiveTaskIds: () => [] },
+      jobLauncher: { getMode: () => 'direct', killAll: async () => {} },
+    });
+    capEngReborn.sessionGen = 20;
+    await capEngReborn.reconcileUnconfirmedSpeedPages();
+    assert.equal(rehydratedPayloads.length, 1);
+    assert.equal(rehydratedPayloads[0].page_closed_confirmed, true);
+    assert.equal(rehydratedPayloads[0].short_turn_verified, false, '跨重启清页补报绝不可把原 short_turn_verified=false 改成 true');
+  } finally {
+    fs.rmSync(capDir, { recursive: true, force: true });
   }
 });

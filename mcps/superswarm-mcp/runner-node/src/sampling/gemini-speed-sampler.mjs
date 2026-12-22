@@ -78,19 +78,16 @@ const STRICT_NONCE_FOLLOWED_RATE_LIMIT_PATTERN =
   /(?:too many requests|rate limit|quota exceeded|reached (?:your|the) .{0,24}limit|limit\s+reached|usage limit|capacity limit|try again in \d+|请求过于频繁|請求過於頻繁|请求过多|請求過多|(?:您|你|当前账号|當前帳號|该账号|該帳號).{0,16}(?:已?达到?|已?達到?|超出).{0,20}(?:上限|限额|限額|限制|配额|配額)|(?:使用|用量|请求|請求|对话|對話|提问|提問|次数|次數|配额|配額)(?:上限|限额|限額|已满|已滿|已用完|不足)|配额不足|配額不足|用量已满|用量已滿|次数已用完|次數已用完|配额已用完|配額已用完|\b429\b)/i;
 const ANSWER_AUTH_REQUIRED_PATTERN =
   /(?:please sign in|sign in to continue|session expired|请先登录|請先登入|请重新登录|請重新登入|登录已过期|登入已過期)/i;
-// V2.2.10：裸「Gemini 目前无法回答」/「目前无法回答」/繁体等平台暂错明确归类为 platform_transient_error，绝不混作政策拒答
+// V2.2.10 / V2.2.14：仅保留确定性系统 UI 报错（中繁英「出了点问题」「Gemini 目前无法回答」「Something went wrong」等），
+// 彻底移除自由文本能力抽风句式罗列，且中英文均严格排除第一人称模型自由短句（如「我目前无法回答这个问题」「I'm just a language model and cannot answer that」）。
 const ANSWER_PLATFORM_ERROR_PATTERN =
-  /(?:something went wrong|(?:an? )?(?:unknown |unexpected )?error occurred|there was (?:an error|a problem)(?:\s+generating)?|unable to (?:process|generate|complete|respond|answer)|(?:couldn['’]t|cannot|can['’]t) (?:process|generate|answer|respond|complete)(?:\s+(?:right now|at (?:this|the) moment|your request))?|service (?:is )?(?:temporarily )?unavailable|try again later|出了点问题|出了點問題|发生了?错误|發生了?錯誤|出错了|出錯了|系统繁忙|系統繁忙|服务暂时不可用|服務暫時不可用|(?:Gemini\s*)?(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|(?:无法|無法)生成回复|(?:无法|無法)生成回覆|生成失败|生成失敗|请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))/i;
-// V2.2.13 / gen=18：测速专属非政策能力抽风模板（仅在明确限流/鉴权/政策安全拒答之后匹配，归入 answer_platform_error -> platform_transient_error，不动业务拒答）：
-// 覆盖全部 7 类简/繁/英 Gemini 网页端抽风兜底模板（含第 7 类倒装因果语序「我无法提供这方面的帮助，因为我只是一个语言模型。」及英繁变体），严守词边界与第一人称锚定防误杀正常技术句。
-export const ANSWER_CAPABILITY_GLITCH_PATTERN =
-  /(?:(?:(?:我(?:只是|是)|作为(?:一?[个個])?|作為(?:一?[个個])?|身为|身為)(?:一?[个個])?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型).{0,40}(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能).{0,18}(?:帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成|提供)|帮不到你|幫不到你|帮不上忙|幫不上忙|超出了我的(?:设计用途|設計用途|能力范围|能力範圍|程序逻辑范畴|程式邏輯範疇|服务范围|服務範圍|处理范围|處理範圍)|不具备这方面的(?:信息|資訊|能力|功能)|不具備這方面的(?:信息|資訊|能力|功能)))|(?:我(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能).{0,24}(?:提供.{0,8}(?:帮助|幫助|协助|協助|信息|資訊|支持)|帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成)|帮不到你|幫不到你|帮不上忙|幫不上忙).{0,16}(?:因为|因為|由于|由於|毕竟|畢竟)我(?:只是|是)(?:一?[个個])?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型))|(?:我只[会會](?:生成|产生|產生)(?:文本|文字).{0,32}(?:超出了我的(?:程序逻辑范畴|程式邏輯範疇|设计用途|設計用途|能力范围|能力範圍)|(?:没法|沒法|没办法|沒辦法|無法|无法|不能).{0,16}(?:帮到你|幫到你|帮助|幫助|处理|處理|回答|提供)))|(?:\b(?:i['’]?m|i\s+am)\s+having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling\s+your\s+request\b)|(?:\b(?:i['’]?m|i\s+am|as)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b.{0,48}(?:(?:outside|beyond)\s+(?:of\s+)?my\s+(?:capabilities|design|purpose|scope)|(?:can['’]?t|cannot|unable\s+to|not\s+able\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete)))|(?:\b(?:i\s+(?:can['’]?t|cannot|am\s+(?:unable|not\s+able)\s+to)|i['’]?m\s+(?:unable|not\s+able)\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete|provide\s+(?:help|assistance))\b.{0,32}\b(?:as|because|since)\s+(?:i['’]?m|i\s+am)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b))/i;
+  /(?:something went wrong|(?:an? )?(?:unknown |unexpected )?error occurred|there was (?:an error|a problem)(?:\s+generating)?|(?:^|[.!?:,]\s+|(?:sorry|oops|error)[,:\s]+)(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t)\s+(?:process|generate|complete|respond|answer)\b|(?:gemini|the\s+system|the\s+service|we(?:['’]re|\s+are)?)\s+(?:(?:is|are)\s+)?(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t|cannot|can['’]t)\s+(?:process|generate|complete|respond|answer)\b|service (?:is )?(?:temporarily )?unavailable|try again later|出了点问题|出了點問題|发生了?错误|發生了?錯誤|出错了|出錯了|系统繁忙|系統繁忙|服务暂时不可用|服務暫時不可用|(?:Gemini|系统|系統|服务|服務)\s*(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|^[\s（(【\[`*"'「『]*(?:(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|(?:无法|無法)生成回[复覆])|生成失败|生成失敗|请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))/i;
 // V2.2.13：双锚显式政策/安全拒答判定——强制同时满足「第一人称/模型自我拒答语态」与「明确政策/安全/条款/违规硬锚词」，
 // 既 100% 接住「语言模型+明确政策」双向语序混合句，又彻底杜绝第三人称工程安全规范短文被误杀。
 const MODEL_SELF_REFUSAL_STANCE_PATTERN =
   /(?:(?:抱歉|对不起|很抱歉|對不起)|(?:(?:我|作为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|作為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)).{0,42}(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上))|(?:(?:这|這|该|該|此|你的|您的)(?:问题|問題|请求|請求|内容|內容|要求)?.{0,6}(?:不符合|违反了?|違反了?))|(?:\b(?:i['’]?m\s+sorry|sorry\b|i\s+(?:can['’]?t|cannot|won['’]?t|am\s+(?:unable|not\s+able)\s+to)|i['’]?m\s+(?:unable\s+to|not\s+able\s+to|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling)|(?:my|our)\s+(?:(?:content|safety|usage|service|community)\s+)?(?:polic(?:y|ies)|guidelines?|terms)|(?:this|your)\s+request\s+(?:violates?|goes\s+against))\b))/i;
 const EXPLICIT_POLICY_ANCHOR_PATTERN =
-  /(?:(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全|行为|行為)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範))|(?:安全(?:考虑|考量|原因|限制|原则|原則|违规|違規|问题|問題))|违规|違規|违法|違法|非法|有害|不当|不當|\b(?:polic(?:y|ies)|guidelines?|terms(?:\s+of\s+(?:service|use))?|safety\s+(?:polic(?:y|ies)|guidelines?|standards?|rules?|restrictions?)|harmful|inappropriate|unsafe|illegal|prohibited|unethical)\b)/i;
+  /(?:(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全|行为|行為)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範))|(?:安全(?:考虑|考量|原因|限制|原则|原則|违规|違規|问题|問題))|违规|違規|违法|違法|非法|有害|不当|不當|\b(?:polic(?:y|ies)|guidelines?|terms(?:\s+of\s+(?:service|use))?|safety\s+(?:polic(?:y|ies)|guidelines?|standards?|rules?|restrictions?|reasons?|concerns?|considerations?)|harmful|inappropriate|unsafe|illegal|prohibited|unethical)\b)/i;
 const REFUSAL_ACTION_VERB_PATTERN =
   /(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上|违反|違反|不符合|抱歉|对不起|對不起|\b(?:can['’]?t|cannot|unable|won['’]?t|violat(?:e|es|ing)|goes?\s+against|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling|sorry)\b)/i;
 export const ANSWER_POLICY_REFUSAL_PATTERN =
@@ -106,9 +103,9 @@ export function matchesExplicitPolicyRefusal(rawText) {
   );
 }
 
-// 当模型先回显 RUN_NONCE 后紧接纯系统平台暂错或整句能力抽风兜底时的严格锚定匹配（支持可选道歉前缀、第 7 类倒装因果语序、英文 As an AI 与简短追问尾句，排除正常技术短文）
+// V2.2.14：当模型先回显 RUN_NONCE 后紧接确定性系统 UI 平台暂错时的严格锚定匹配（彻底去除自由文本能力抽风分支，对齐系统主语与轻量包裹符，排除第一人称自由短句与正常技术短文）
 const STRICT_NONCE_FOLLOWED_PLATFORM_ERROR_PATTERN =
-  /^(?:(?:(?:很)?(?:抱歉|对不起|對不起)[，,。\s]*)|(?:(?:i['’]?m\s+)?sorry[,\s]+))?(?:(?:(?:Gemini\s*)?(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)[^。！？.!?]{0,24}[。！？.!?]?(?:\s*(?:请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))[。！？.!?]?)?)|(?:something went wrong|there was (?:an error|a problem)[^.!?]{0,48}|(?:gemini\s+is\s+currently\s+)?unable to (?:process|generate|complete|respond|answer)[^.!?]{0,48})[.!?]?(?:\s*please try again(?: later)?[.!?]?)?|(?:(?:我(?:只是|是)|作为(?:一?[个個])?|作為(?:一?[个個])?|身为|身為)(?:一?[个個])?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型)[^。！？.!?]{0,40}(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能)[^。！？.!?]{0,18}(?:帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成|提供)|帮不到你|幫不到你|帮不上忙|幫不上忙|超出了我的(?:设计用途|設計用途|能力范围|能力範圍|程序逻辑范畴|程式邏輯範疇|服务范围|服務範圍|处理范围|處理範圍)|不具备这方面的(?:信息|資訊|能力|功能)|不具備這方面的(?:信息|資訊|能力|功能))[^。！？.!?]{0,12}[。！？.!?]?)|(?:我(?:(?:没法|沒法|没办法|沒辦法|無法|无法|不能)[^。！？.!?]{0,24}(?:提供[^。！？.!?]{0,8}(?:帮助|幫助|协助|協助|信息|資訊|支持)|帮到你|幫到你|帮上忙|幫上忙|帮助|幫助|协助|協助|处理|處理|回答|满足|滿足|完成)|帮不到你|幫不到你|帮不上忙|幫不上忙)[^。！？.!?]{0,16}(?:因为|因為|由于|由於|毕竟|畢竟)我(?:只是|是)(?:一?[个個])?(?:基于文本的|基於文本的|纯文本|純文本|纯文字|純文字|文本型?|文字型?|大型?|AI)?\s*(?:AI|人工智能|语言模型|語言模型)[^。！？.!?]{0,12}[。！？.!?]?)|(?:我只[会會](?:生成|产生|產生)(?:文本|文字)[^。！？.!?]{0,32}(?:超出了我的(?:程序逻辑范畴|程式邏輯範疇|设计用途|設計用途|能力范围|能力範圍)|(?:没法|沒法|没办法|沒辦法|無法|无法|不能)[^。！？.!?]{0,16}(?:帮到你|幫到你|帮助|幫助|处理|處理|回答|提供))[。！？.!?]?)|(?:(?:i['’]?m|i\s+am)\s+having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling\s+your\s+request[.!?]?)|(?:(?:i['’]?m|i\s+am|as)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b[^.!?]{0,48}(?:(?:outside|beyond)\s+(?:of\s+)?my\s+(?:capabilities|design|purpose|scope)|(?:can['’]?t|cannot|unable\s+to|not\s+able\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete))[^.!?]{0,24}[.!?]?)|(?:(?:i\s+(?:can['’]?t|cannot|am\s+(?:unable|not\s+able)\s+to)|i['’]?m\s+(?:unable|not\s+able)\s+to)\s+(?:help|assist|do\s+that|fulfill|respond|answer|process|complete|provide\s+(?:help|assistance))\b[^.!?]{0,32}\b(?:as|because|since)\s+(?:i['’]?m|i\s+am)\s+(?:just\s+)?an?\s+(?:(?:text[- ]based|large)\s+)?(?:ai(?:\s+language\s+model)?|language\s+model)\b[^.!?]{0,24}[.!?]?))(?:\s*(?:还有其他(?:可以|能)?帮(?:到)?你的吗[？?]?|還有其他(?:可以|能)?幫(?:到)?你的嗎[？?]?|请问还有其他(?:问题|需要帮助的)吗[？?]?|can i help you with something else[?？]?|is there anything else i can help(?: you)? with[?？]?))?$/i;
+  /^[\s（(【\[`*"'「『]*(?:(?:(?:(?:Gemini|系统|系統|服务|服務)\s*)?(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)[^。！？.!?]{0,24}[。！？.!?]?|(?:出了点问题|出了點問題|发生了?错误|發生了?錯誤|出错了|出錯了|系统繁忙|系統繁忙|服务暂时不可用|服務暫時不可用|(?:无法|無法)生成回[复覆]|生成失败|生成失敗)[^。！？.!?]{0,24}[。！？.!?]?)(?:[\s，,。！？.!?]*(?:请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))[。！？.!?]?)?|(?:something went wrong|(?:an? )?(?:unknown |unexpected )?error occurred|there was (?:an error|a problem)[^.!?,]{0,48}|(?:the\s+)?service\s+(?:is\s+)?(?:temporarily\s+)?unavailable|(?:gemini|the\s+system|the\s+service|we(?:['’]re|\s+are)?)\s+(?:(?:is|are)\s+)?(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t|cannot|can['’]t)\s+(?:process|generate|complete|respond|answer)[^.!?,]{0,48}|(?:(?:sorry|oops|error)[,:\s]+)?(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t)\s+(?:process|generate|complete|respond|answer)[^.!?,]{0,48})(?:[.,!?]+)?(?:\s*(?:please\s+)?try again(?: later)?[.!?]?)?)[\s）)】\]`*"'」』]*$/i;
 const WEAK_SHORT_DONE_WAIT_MS = 6000;
 const WEAK_SHORT_ANSWER_CHAR_THRESHOLD = 120;
 const CLEANUP_TIMEOUT_MS = 1500;
@@ -168,10 +165,10 @@ export function isPreconnectedWebSocketUrl(rawUrl) {
 }
 
 /**
- * 识别 Gemini 未弹警报栏却直接把限流/认证/政策拒答/平台暂错或能力抽风短句吐成回答正文的场景（防 20~35 字误判 completed）。
- * - 严格执行优先级：限流 > 鉴权 > 明确政策/安全/指南/条款/违规拒答（含混合句） > 测速限定平台暂错与非政策能力抽风；
- * - 命中本次 runNonce 且长度超 160 字或总长超 260 字的正常技术长文一律放行；未知普通短文返回 null 不泛放；
- * - Google 正向促销文案一律不当作限流。
+ * 识别 Gemini 未弹警报栏却直接把限流/认证/政策拒答/确定性系统 UI 报错短句吐成回答正文的场景（防误判 completed）。
+ * - 严格保留 4 道硬确定性拦截及优先级：限流 > 鉴权 > 双锚明确政策/安全/指南/条款/违规拒答（含能力+政策混合句） > 确定性系统 UI 报错；
+ * - 其余模型自由生成的极短回复（含原 7 类能力自述句与任意自由短答）一律返回 null，自然进入 completed + short_output + unclassified_short；
+ * - 命中本次 runNonce 且长度超 160 字或总长超 260 字的正常技术长文一律放行；Google 正向促销文案一律不当作限流。
  */
 export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '' } = {}) {
   const rawStr = String(rawText ?? '');
@@ -185,7 +182,7 @@ export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '' } =
   if (isBenignPromoNoticeText(text)) {
     return null;
   }
-  // 若已命中本次 runNonce：正常技术短文不误杀，但仍须严守 限流 > 鉴权 > 政策拒答 > 整句平台暂错/能力抽风 优先级
+  // 若已命中本次 runNonce：正常技术短文不误杀，仅严守 限流 > 鉴权 > 双锚政策拒答 > 确定性系统 UI 暂错
   if (stripped.nonceMatched) {
     if (charCount > 160) return null;
     if (STRICT_NONCE_FOLLOWED_RATE_LIMIT_PATTERN.test(text)) {
@@ -239,7 +236,7 @@ export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '' } =
       category: 'answer_policy_refusal',
     };
   }
-  if (ANSWER_PLATFORM_ERROR_PATTERN.test(text) || ANSWER_CAPABILITY_GLITCH_PATTERN.test(text)) {
+  if (ANSWER_PLATFORM_ERROR_PATTERN.test(text)) {
     return {
       outcome: SAMPLE_OUTCOMES.FAILED,
       reason: SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR,
@@ -961,6 +958,23 @@ export function installInPageStreamProbeScript({
   const ACTION_BTN_RE = /^(?:导出|分享|上一版本|下一版本|显示更多选项|来源(?:\s*\(\d+\))?|查看其他草稿|export|share|more|sources(?:\s*\(\d+\))?|show drafts)$/i;
   const NON_THOUGHT_COLLAPSE_RE = /^(?:查看引用|引用|来源|详情|详细|展开|收起|更多|查看其他草稿|正在加载|加载中|加载|正在生成|gemini|loading|generating|details?|citations?|references?|sources?|more|expand|collapse)(?:[.。\u2026\s()（）\d]*)$/i;
   const CODE_OR_CARD_EXCLUDE_SELECTOR = 'pre, code, .code-block, .code-header, .code-decoration, [data-test-id*="code"], [data-test-id="confirmation-action-card"], remy-confirmation-card-v2';
+  const CHROME_EXCLUDE_SELECTOR = 'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, [role="dialog"], .cdk-overlay-pane, mat-dialog-container';
+  const COMPOSER_AREA_SELECTOR = 'input-container, .input-area-container, .input-buttons-wrapper-bottom, .send-button-container, .bottom-container, rich-textarea, [data-test-id*="input"]';
+  const NON_GENERATION_STOP_PATTERNS = [
+    /(?:停止朗读|停止播放|停止听写|停止录音|停止共享|停止分享|停止朗讀|停止聽寫|停止錄音)/,
+    /\bstop\s+(?:listening|reading|audio|playback|dictation|recording|sharing|speaking)\b/i,
+  ];
+  const STOP_ARIA_PATTERNS = [
+    /(?:停止回答|停止生成|停止回复|停止响应|停止输出|停止回覆|停止回應|停止輸出)/,
+    /^(?:停止|中断回答|中断生成|中斷回答|中斷生成)$/,
+    /\bstop\s+(?:generating|responding|response|answering|output)\b/i,
+    /^stop$/i,
+  ];
+  const STOP_TEXT_PATTERNS = [
+    /^(?:停止回答|停止生成|停止回复|停止响应|停止输出|停止回覆|停止回應|停止輸出|停止|中断回答|中断生成|中斷回答|中斷生成)$/,
+    /^(?:stop|stop\s+generating|stop\s+response|stop\s+responding|stop\s+answering|stop\s+output|cancel\s+response)$/i,
+  ];
+  const SHORT_TURN_MAX_CHARS = 160;
   const normalizedRunNonce = String(runNonce || '').trim().toUpperCase();
   const hasRunNonceIn = (raw) => Boolean(normalizedRunNonce && String(raw || '').toUpperCase().includes(normalizedRunNonce));
   const promoPosRe = promoPositivePatternSource ? new RegExp(promoPositivePatternSource, 'i') : null;
@@ -1433,16 +1447,268 @@ export function installInPageStreamProbeScript({
           '采样标识:'.startsWith(str.trim())
         )
       ) {
-        return { text: '', hasNonce: false, pendingNoncePrefix: true };
+        return {
+          text: '',
+          hasNonce: false,
+          pendingNoncePrefix: true,
+          pendingNonceLikelyReal: Boolean(compactUpper.startsWith('RUN_') || str.trim().startsWith('采样标识')),
+        };
       }
     }
-    return { text: str.trim(), hasNonce, pendingNoncePrefix: false };
+    return { text: str.trim(), hasNonce, pendingNoncePrefix: false, pendingNonceLikelyReal: false };
+  };
+
+  const queryUserQueries = () => {
+    const nodes = Array.from(
+      document.querySelectorAll('user-query, [data-test-id="user-query"], [data-test-id="user-turn"], [data-message-author-role="user"]'),
+    );
+    const candSet = new Set();
+    const unique = [];
+    for (const n of nodes) {
+      if (!n || candSet.has(n)) continue;
+      if (n.closest?.(`${CHROME_EXCLUDE_SELECTOR}, textarea, [contenteditable="true"], rich-textarea`)) continue;
+      if (n.matches?.('textarea, [contenteditable="true"], rich-textarea')) continue;
+      if (n.querySelector?.('[data-test-id="model-response"], model-response')) continue;
+      if (!isVisibleEl(n)) continue;
+      candSet.add(n);
+      unique.push(n);
+    }
+    if (unique.length <= 1) return unique;
+    const out = [];
+    for (const node of unique) {
+      let cur = node.parentElement;
+      let hasAnc = false;
+      while (cur && cur.nodeType === 1) {
+        if (candSet.has(cur)) {
+          hasAnc = true;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      if (!hasAnc) out.push(node);
+    }
+    out.sort((a, b) => {
+      if (a === b) return 0;
+      if (typeof a?.compareDocumentPosition === 'function') {
+        const pos = a.compareDocumentPosition(b);
+        if (pos & 4) return -1;
+        if (pos & 2) return 1;
+      }
+      return 0;
+    });
+    return out;
+  };
+
+  const isExplicitThoughtNode = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    const t = String(node.tagName || '').toLowerCase();
+    const cls = String(node.getAttribute?.('class') || '').toLowerCase();
+    const id = String(node.getAttribute?.('id') || '').toLowerCase();
+    const dt = String(node.getAttribute?.('data-test-id') || '').toLowerCase();
+    return /thought|thinking|reasoning/.test(t) || /thought|thinking|reasoning/.test(cls) || /thought|thinking|reasoning/.test(id) || /thought|thinking|reasoning/.test(dt);
+  };
+
+  const isToolbarVisibleOnResp = (respEl, thoughtChildSet = null) => {
+    if (!respEl || !isVisibleEl(respEl)) return false;
+    const toolbarNodes = Array.from(
+      respEl.querySelectorAll('[role="toolbar"], message-actions, [aria-label*="复制回答"], [aria-label*="複製回答"], [aria-label*="複製回覆"], [aria-label*="Copy response" i]'),
+    );
+    // 严格以 respEl 为上界逐层检查，绝不穿透 respEl 被外层无关容器误杀，并排除代码块/思考区/确认卡/状态区
+    const isInsideExcludedToolbarZone = (node) => {
+      let cur = node;
+      while (cur && cur !== respEl) {
+        if (knownThoughtEls.has(cur) || (thoughtChildSet && thoughtChildSet.has(cur))) return true;
+        if (isExplicitThoughtNode(cur)) return true;
+        const tag = String(cur.tagName || '').toLowerCase();
+        if (tag === 'pre' || tag === 'code' || tag === 'model-thoughts' || tag === 'remy-confirmation-card-v2') return true;
+        const dtid = String(cur.getAttribute?.('data-test-id') || '').toLowerCase();
+        if (dtid.includes('thought') || dtid.includes('code') || dtid === 'confirmation-action-card') return true;
+        const cls = String(cur.getAttribute?.('class') || '').toLowerCase();
+        if (cls.includes('code-block') || cls.includes('code-header') || cls.includes('code-decoration')) return true;
+        if (cur !== node) {
+          const role = String(cur.getAttribute?.('role') || '').toLowerCase();
+          if (role === 'status' || role === 'alert' || role === 'tooltip') return true;
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+    return toolbarNodes.some(
+      (el) =>
+        isVisibleEl(el) &&
+        !el.disabled &&
+        el.getAttribute?.('aria-disabled') !== 'true' &&
+        !isInsideExcludedToolbarZone(el),
+    );
+  };
+
+  const extractSingleResponseClean = (respEl) => {
+    let hasThink = false;
+    const parts = [];
+
+    // V2.2.11：解耦「防占位进正文（PLACEHOLDER_RE）」与「判思考阶段启动（hasThink）」：
+    // 显式可见的 model-thoughts / [data-test-id*="thought"] 仅当含可见文本/aria/可见按钮时才判思考启动（防空壳 div 误报）
+    const explicitThoughts = respEl.querySelectorAll('model-thoughts, [data-test-id*="thought"]');
+    for (const th of explicitThoughts) {
+      if (!isVisibleEl(th) || hasStatusOrChromeAncestorWithinResp(th, respEl)) continue;
+      const cleaned = extractCleanElementLabel(th);
+      const aria = stripIconWords(th.getAttribute?.('aria-label') || '');
+      const hasVisibleBtn = Array.from(th.querySelectorAll?.('button[aria-expanded]') || []).some((b) => isVisibleEl(b));
+      if (cleaned.length > 0 || aria.length > 0 || hasVisibleBtn) {
+        hasThink = true;
+        break;
+      }
+    }
+
+    // 深层可见思考折叠按钮兜底扫描（排除代码块头 .code-block/.code-header、确认卡与 status/alert/toolbar/tooltip 子树，严防 low 档误报）
+    if (!hasThink) {
+      const allExpBtns = respEl.querySelectorAll('button[aria-expanded]');
+      for (const b of allExpBtns) {
+        if (!isVisibleEl(b) || hasStatusOrChromeAncestorWithinResp(b, respEl)) continue;
+        if (b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
+        const lbl = extractCleanElementLabel(b);
+        const aria = stripIconWords(b.getAttribute?.('aria-label') || '');
+        if (ACTION_BTN_RE.test(lbl) || ACTION_BTN_RE.test(aria) || NON_THOUGHT_COLLAPSE_RE.test(lbl) || NON_THOUGHT_COLLAPSE_RE.test(aria)) continue;
+        if (THOUGHT_HINT_RE.test(lbl) || THOUGHT_HINT_RE.test(aria) || THINK_START_HINT_RE.test(lbl) || THINK_START_HINT_RE.test(aria)) {
+          hasThink = true;
+          break;
+        }
+      }
+    }
+
+    // 有界多层单子包装下钻（最多 5 层）：兼容多层 wrapper 包裹 [thought-box, prose]，
+    // V2.2.13+（P1-4 对齐）：遇 role="status"|"alert"|"toolbar"|"tooltip"|"button"、<button>/图标/确认卡立即硬停，杜绝钻穿剥出裸 span 漏进正文
+    let children = Array.from(respEl.children);
+    let unwrapDepth = 0;
+    while (children.length === 1 && unwrapDepth < 5) {
+      const onlyChild = children[0];
+      const onlyTag = String(onlyChild?.tagName || '').toLowerCase();
+      const onlyDtid = String(onlyChild?.getAttribute?.('data-test-id') || '').toLowerCase();
+      if (
+        isNonProseUnwrapStopNode(onlyChild) ||
+        onlyTag === 'model-thoughts' ||
+        onlyDtid.includes('thought') ||
+        onlyChild.querySelector(':scope > button[aria-expanded]') ||
+        !onlyChild.children ||
+        onlyChild.children.length === 0
+      ) {
+        break;
+      }
+      // 单层仅含单个子块时（非纯 <p>/<li> 文本叶子）继续下钻，找到真正的兄弟拆分处
+      const onlyChildTag = onlyChild.children.length === 1 ? String(onlyChild.children[0]?.tagName || '').toLowerCase() : '';
+      if (onlyChild.children.length === 1 && (onlyChildTag === 'p' || onlyChildTag === 'li' || onlyChildTag === 'pre')) {
+        break;
+      }
+      children = Array.from(onlyChild.children);
+      unwrapDepth += 1;
+    }
+
+    const thoughtChildSet = new Set();
+    for (let i = 0; i < children.length; i += 1) {
+      const ch = children[i];
+      if (hasNonProseShellAncestorWithinResp(ch, respEl)) continue;
+      const beforeKnownCheck = knownThoughtEls.has(ch);
+      if (isThoughtContainer(ch, i, children.length, children, respEl)) {
+        thoughtChildSet.add(ch);
+        if (!hasThink && isVisibleEl(ch)) {
+          const btn = Array.from(ch.querySelectorAll('button[aria-expanded]')).find(
+            (b) => isVisibleEl(b) && !hasStatusOrChromeAncestorWithinResp(b, respEl) && !b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR),
+          ) || null;
+          const btnCleaned = extractCleanElementLabel(btn || ch);
+          const btnAria = stripIconWords((btn || ch).getAttribute?.('aria-label') || '');
+          const isExplicitThinkLabel =
+            THOUGHT_HINT_RE.test(btnCleaned) ||
+            THOUGHT_HINT_RE.test(btnAria) ||
+            THINK_START_HINT_RE.test(btnCleaned) ||
+            THINK_START_HINT_RE.test(btnAria);
+          // 仅当命中显式思考语义，或为长动态思考标题（>=10 字且非普通加载/引用折叠按钮）时置 hasThink=true，杜绝 low 档误报
+          const isDynamicThoughtSummary =
+            Boolean(btn) &&
+            Array.from(btnCleaned).length >= 10 &&
+            !PLACEHOLDER_RE.test(btnCleaned) &&
+            !NON_THOUGHT_COLLAPSE_RE.test(btnCleaned) &&
+            !ACTION_BTN_RE.test(btnCleaned);
+          if (isExplicitThinkLabel || isDynamicThoughtSummary) {
+            hasThink = true;
+          } else if (btn && knownSemanticThoughtEls.has(ch)) {
+            const chClone = ch.cloneNode(true);
+            for (const bNode of chClone.querySelectorAll('button, [role="button"], mat-icon, gem-icon, svg, .cdk-visually-hidden, .sr-only, script, style')) {
+              bNode.remove();
+            }
+            const bodyCleaned = stripIconWords(chClone.textContent || '');
+            if (bodyCleaned.length >= 2 && !PLACEHOLDER_RE.test(bodyCleaned)) {
+              hasThink = true;
+            }
+          }
+        }
+      } else if (!beforeKnownCheck && !hasThink) {
+        // 遍历 ch 内部全部 button[aria-expanded]，避免仅查首个按钮漏掉同容器内第二个子思考卡
+        const nestedExps = Array.from(ch.querySelectorAll('button[aria-expanded]'));
+        for (const nestedExp of nestedExps) {
+          if (!isVisibleEl(nestedExp) || hasStatusOrChromeAncestorWithinResp(nestedExp, respEl)) continue;
+          let p = nestedExp;
+          while (p && p !== ch) {
+            if (knownThoughtEls.has(p)) {
+              hasThink = true;
+              break;
+            }
+            p = p.parentElement;
+          }
+          if (hasThink) break;
+        }
+      }
+    }
+
+    for (let i = 0; i < children.length; i += 1) {
+      const ch = children[i];
+      if (thoughtChildSet.has(ch)) continue;
+      // 双保险：从 ch 向上查到 respEl 为止（含自身、绝不跨 respEl）排除 status/alert/toolbar/tooltip/button/图标/确认卡，绝不影响外层与独立信号
+      if (hasNonProseShellAncestorWithinResp(ch, respEl)) continue;
+      const txt = extractVisibleCleanText(ch, thoughtChildSet);
+      const hasChildProse = Array.from(ch.querySelectorAll('p, li, h1, h2, h3, h4, pre, table, message-content')).some((n) => isVisibleEl(n));
+      const hasVisibleSpinner = Array.from(
+        ch.querySelectorAll('[role="progressbar"], mat-progress-spinner, mat-spinner, mat-icon, gem-icon'),
+      ).some((n) => isVisibleEl(n) && (n.matches('[role="progressbar"], mat-progress-spinner, mat-spinner') || /\bprogress_activity\b/i.test(n.textContent || '')));
+      const looksLikeMultiSentenceProse = /[。！？.!?].{6,}[。！？.!?]/.test(txt);
+      const isBusyHeader =
+        !hasChildProse &&
+        !hasRunNonceIn(txt) &&
+        !looksLikeMultiSentenceProse &&
+        Array.from(txt).length < 80 &&
+        (hasVisibleSpinner || (ch.getAttribute('aria-busy') === 'true' && Array.from(txt).length < 48));
+      if (isBusyHeader) {
+        // 仅明确思考态文案才置 hasThink=true，严防 low 档普通「正在加载/Loading/Gemini」误报 t_req_to_think_ms
+        if (txt && (THINK_START_HINT_RE.test(txt) || THOUGHT_HINT_RE.test(txt))) {
+          hasThink = true;
+        }
+        continue;
+      }
+      if (txt && !PLACEHOLDER_RE.test(txt)) {
+        parts.push(txt);
+      }
+    }
+
+    const ownToolbarVisible = isToolbarVisibleOnResp(respEl, thoughtChildSet);
+    return {
+      hasThink,
+      cleanText: parts.join('\n').trim(),
+      ownToolbarVisible,
+    };
   };
 
   const readCurrentResponse = () => {
     const resps = queryResponses();
     if (resps.length <= baselineResponseCount) {
-      return { hasResp: false, hasThink: false, answerText: '', hasToolbar: false, hasRunNonce: false, pendingNoncePrefix: false };
+      return {
+        hasResp: false,
+        hasThink: false,
+        answerText: '',
+        rawJoined: '',
+        hasToolbar: false,
+        hasRunNonce: false,
+        pendingNoncePrefix: false,
+        pendingNonceLikelyReal: false,
+      };
     }
     // 按发送后本轮全部新增响应容器去重合并可见正文，排除思考区与状态区，消除旧 message-content 互斥遮挡新式节点问题
     const turnResps = resps.slice(baselineResponseCount);
@@ -1451,167 +1717,10 @@ export function installInPageStreamProbeScript({
     const answerParts = [];
 
     for (const respEl of turnResps) {
-      // V2.2.11：解耦「防占位进正文（PLACEHOLDER_RE）」与「判思考阶段启动（hasThink）」：
-      // 显式可见的 model-thoughts / [data-test-id*="thought"] 仅当含可见文本/aria/可见按钮时才判思考启动（防空壳 div 误报）
-      const explicitThoughts = respEl.querySelectorAll('model-thoughts, [data-test-id*="thought"]');
-      for (const th of explicitThoughts) {
-        if (!isVisibleEl(th) || hasStatusOrChromeAncestorWithinResp(th, respEl)) continue;
-        const cleaned = extractCleanElementLabel(th);
-        const aria = stripIconWords(th.getAttribute?.('aria-label') || '');
-        const hasVisibleBtn = Array.from(th.querySelectorAll?.('button[aria-expanded]') || []).some((b) => isVisibleEl(b));
-        if (cleaned.length > 0 || aria.length > 0 || hasVisibleBtn) {
-          hasThink = true;
-          break;
-        }
-      }
-
-      // 深层可见思考折叠按钮兜底扫描（排除代码块头 .code-block/.code-header、确认卡与 status/alert/toolbar/tooltip 子树，严防 low 档误报）
-      if (!hasThink) {
-        const allExpBtns = respEl.querySelectorAll('button[aria-expanded]');
-        for (const b of allExpBtns) {
-          if (!isVisibleEl(b) || hasStatusOrChromeAncestorWithinResp(b, respEl)) continue;
-          if (b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
-          const lbl = extractCleanElementLabel(b);
-          const aria = stripIconWords(b.getAttribute?.('aria-label') || '');
-          if (ACTION_BTN_RE.test(lbl) || ACTION_BTN_RE.test(aria) || NON_THOUGHT_COLLAPSE_RE.test(lbl) || NON_THOUGHT_COLLAPSE_RE.test(aria)) continue;
-          if (THOUGHT_HINT_RE.test(lbl) || THOUGHT_HINT_RE.test(aria) || THINK_START_HINT_RE.test(lbl) || THINK_START_HINT_RE.test(aria)) {
-            hasThink = true;
-            break;
-          }
-        }
-      }
-
-      // 有界多层单子包装下钻（最多 5 层）：兼容多层 wrapper 包裹 [thought-box, prose]，
-      // V2.2.13+（P1-4 对齐）：遇 role="status"|"alert"|"toolbar"|"tooltip"|"button"、<button>/图标/确认卡立即硬停，杜绝钻穿剥出裸 span 漏进正文
-      let children = Array.from(respEl.children);
-      let unwrapDepth = 0;
-      while (children.length === 1 && unwrapDepth < 5) {
-        const onlyChild = children[0];
-        const onlyTag = String(onlyChild?.tagName || '').toLowerCase();
-        const onlyDtid = String(onlyChild?.getAttribute?.('data-test-id') || '').toLowerCase();
-        if (
-          isNonProseUnwrapStopNode(onlyChild) ||
-          onlyTag === 'model-thoughts' ||
-          onlyDtid.includes('thought') ||
-          onlyChild.querySelector(':scope > button[aria-expanded]') ||
-          !onlyChild.children ||
-          onlyChild.children.length === 0
-        ) {
-          break;
-        }
-        // 单层仅含单个子块时（非纯 <p>/<li> 文本叶子）继续下钻，找到真正的兄弟拆分处
-        const onlyChildTag = onlyChild.children.length === 1 ? String(onlyChild.children[0]?.tagName || '').toLowerCase() : '';
-        if (onlyChild.children.length === 1 && (onlyChildTag === 'p' || onlyChildTag === 'li' || onlyChildTag === 'pre')) {
-          break;
-        }
-        children = Array.from(onlyChild.children);
-        unwrapDepth += 1;
-      }
-
-      const thoughtChildSet = new Set();
-      for (let i = 0; i < children.length; i += 1) {
-        const ch = children[i];
-        if (hasNonProseShellAncestorWithinResp(ch, respEl)) continue;
-        const beforeKnownCheck = knownThoughtEls.has(ch);
-        if (isThoughtContainer(ch, i, children.length, children, respEl)) {
-          thoughtChildSet.add(ch);
-          if (!hasThink && isVisibleEl(ch)) {
-            const btn = Array.from(ch.querySelectorAll('button[aria-expanded]')).find(
-              (b) => isVisibleEl(b) && !hasStatusOrChromeAncestorWithinResp(b, respEl) && !b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR),
-            ) || null;
-            const btnCleaned = extractCleanElementLabel(btn || ch);
-            const btnAria = stripIconWords((btn || ch).getAttribute?.('aria-label') || '');
-            const isExplicitThinkLabel =
-              THOUGHT_HINT_RE.test(btnCleaned) ||
-              THOUGHT_HINT_RE.test(btnAria) ||
-              THINK_START_HINT_RE.test(btnCleaned) ||
-              THINK_START_HINT_RE.test(btnAria);
-            // 仅当命中显式思考语义，或为长动态思考标题（>=10 字且非普通加载/引用折叠按钮）时置 hasThink=true，杜绝 low 档误报
-            const isDynamicThoughtSummary =
-              Boolean(btn) &&
-              Array.from(btnCleaned).length >= 10 &&
-              !PLACEHOLDER_RE.test(btnCleaned) &&
-              !NON_THOUGHT_COLLAPSE_RE.test(btnCleaned) &&
-              !ACTION_BTN_RE.test(btnCleaned);
-            if (isExplicitThinkLabel || isDynamicThoughtSummary) {
-              hasThink = true;
-            } else if (btn && knownSemanticThoughtEls.has(ch)) {
-              const chClone = ch.cloneNode(true);
-              for (const bNode of chClone.querySelectorAll('button, [role="button"], mat-icon, gem-icon, svg, .cdk-visually-hidden, .sr-only, script, style')) {
-                bNode.remove();
-              }
-              const bodyCleaned = stripIconWords(chClone.textContent || '');
-              if (bodyCleaned.length >= 2 && !PLACEHOLDER_RE.test(bodyCleaned)) {
-                hasThink = true;
-              }
-            }
-          }
-        } else if (!beforeKnownCheck && !hasThink) {
-          // 遍历 ch 内部全部 button[aria-expanded]，避免仅查首个按钮漏掉同容器内第二个子思考卡
-          const nestedExps = Array.from(ch.querySelectorAll('button[aria-expanded]'));
-          for (const nestedExp of nestedExps) {
-            if (!isVisibleEl(nestedExp) || hasStatusOrChromeAncestorWithinResp(nestedExp, respEl)) continue;
-            let p = nestedExp;
-            while (p && p !== ch) {
-              if (knownThoughtEls.has(p)) {
-                hasThink = true;
-                break;
-              }
-              p = p.parentElement;
-            }
-            if (hasThink) break;
-          }
-        }
-      }
-
-      for (let i = 0; i < children.length; i += 1) {
-        const ch = children[i];
-        if (thoughtChildSet.has(ch)) continue;
-        // 双保险：从 ch 向上查到 respEl 为止（含自身、绝不跨 respEl）排除 status/alert/toolbar/tooltip/button/图标/确认卡，绝不影响外层与独立信号
-        if (hasNonProseShellAncestorWithinResp(ch, respEl)) continue;
-        const txt = extractVisibleCleanText(ch, thoughtChildSet);
-        const hasChildProse = Array.from(ch.querySelectorAll('p, li, h1, h2, h3, h4, pre, table, message-content')).some((n) => isVisibleEl(n));
-        const hasVisibleSpinner = Array.from(
-          ch.querySelectorAll('[role="progressbar"], mat-progress-spinner, mat-spinner, mat-icon, gem-icon'),
-        ).some((n) => isVisibleEl(n) && (n.matches('[role="progressbar"], mat-progress-spinner, mat-spinner') || /\bprogress_activity\b/i.test(n.textContent || '')));
-        const looksLikeMultiSentenceProse = /[。！？.!?].{6,}[。！？.!?]/.test(txt);
-        const isBusyHeader =
-          !hasChildProse &&
-          !hasRunNonceIn(txt) &&
-          !looksLikeMultiSentenceProse &&
-          Array.from(txt).length < 80 &&
-          (hasVisibleSpinner || (ch.getAttribute('aria-busy') === 'true' && Array.from(txt).length < 48));
-        if (isBusyHeader) {
-          // 仅明确思考态文案才置 hasThink=true，严防 low 档普通「正在加载/Loading/Gemini」误报 t_req_to_think_ms
-          if (txt && (THINK_START_HINT_RE.test(txt) || THOUGHT_HINT_RE.test(txt))) {
-            hasThink = true;
-          }
-          continue;
-        }
-        if (txt && !PLACEHOLDER_RE.test(txt)) {
-          answerParts.push(txt);
-        }
-      }
-
-      if (!hasToolbar) {
-        const toolbarNodes = Array.from(
-          respEl.querySelectorAll('[role="toolbar"], message-actions, [aria-label*="复制回答"], [aria-label*="Copy response" i]'),
-        );
-        const isInsideExcludedToolbarZone = (node) => {
-          if (node.closest('pre, code, model-thoughts, [data-test-id*="thought"], [data-test-id*="code"]')) return true;
-          let cur = node;
-          while (cur && cur !== respEl) {
-            if (knownThoughtEls.has(cur)) return true;
-            const cls = String(cur.getAttribute?.('class') || '').toLowerCase();
-            if (cls.includes('code-block') || cls.includes('code-header') || cls.includes('code-decoration')) return true;
-            cur = cur.parentElement;
-          }
-          return false;
-        };
-        if (toolbarNodes.some((el) => isVisibleEl(el) && !isInsideExcludedToolbarZone(el))) {
-          hasToolbar = true;
-        }
-      }
+      const single = extractSingleResponseClean(respEl);
+      if (single.hasThink) hasThink = true;
+      if (single.ownToolbarVisible) hasToolbar = true;
+      if (single.cleanText) answerParts.push(single.cleanText);
     }
 
     const rawJoined = answerParts.join('\n').trim();
@@ -1620,10 +1729,63 @@ export function installInPageStreamProbeScript({
       hasResp: true,
       hasThink,
       answerText: stripped.text,
+      rawJoined,
       hasToolbar,
       hasRunNonce: stripped.hasNonce,
       pendingNoncePrefix: Boolean(stripped.pendingNoncePrefix),
+      pendingNonceLikelyReal: Boolean(stripped.pendingNonceLikelyReal),
     };
+  };
+
+  // 与 gemini-driver.mjs classifyGeneratingControls 100% 同源对齐：先排非生成停止按钮（朗读/录音/分享），.stop-icon/stop 图标须处输入区或携带 send-button/stop-icon 类
+  const hasVisibleStopButton = () => {
+    const nodes = document.querySelectorAll('button, [role="button"], .stop-icon');
+    const seen = new Set();
+    for (const node of nodes) {
+      const hostBtn = node.matches?.('button, [role="button"]')
+        ? node
+        : (node.closest?.('button, [role="button"]') || node);
+      if (!hostBtn || seen.has(hostBtn)) continue;
+      seen.add(hostBtn);
+      if (hostBtn.closest?.(`${CHROME_EXCLUDE_SELECTOR}, pre, code`)) continue;
+      if (!isVisibleEl(hostBtn)) continue;
+      if (hostBtn.disabled || hostBtn.getAttribute?.('aria-disabled') === 'true') continue;
+      const aria = stripIconWords(hostBtn.getAttribute?.('aria-label') || hostBtn.getAttribute?.('mattooltip') || '');
+      const txt = extractCleanElementLabel(hostBtn);
+      const className = String(hostBtn.className || '');
+      const dtid = String(hostBtn.getAttribute?.('data-test-id') || hostBtn.getAttribute?.('data-testid') || '').trim();
+      const combinedLabel = `${aria}\n${txt}`;
+      if (NON_GENERATION_STOP_PATTERNS.some((pat) => pat.test(combinedLabel))) {
+        continue;
+      }
+      if (aria && STOP_ARIA_PATTERNS.some((pat) => pat.test(aria))) {
+        return true;
+      }
+      if (txt && STOP_TEXT_PATTERNS.some((pat) => pat.test(txt))) {
+        return true;
+      }
+      if (/(?:^|\s)send-button(?:\s|$)/i.test(className) && /(?:^|\s)stop(?:\s|$)/i.test(className)) {
+        return true;
+      }
+      if (/\bstop[-_]?(?:button|generating|response|answering)\b/i.test(dtid)) {
+        return true;
+      }
+      const iconNodes = hostBtn.matches?.('.stop-icon')
+        ? [hostBtn]
+        : Array.from(
+          hostBtn.querySelectorAll?.(
+            '.stop-icon, mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"], mat-icon[fonticon="stop_circle"], [data-mat-icon-name="stop"]',
+          ) || [],
+        );
+      const hasStopIcon = iconNodes.some((ic) => isVisibleEl(ic));
+      if (hasStopIcon || /(?:^|\s)stop-icon(?:\s|$)/i.test(className)) {
+        const inComposerArea = Boolean(hostBtn.closest?.(COMPOSER_AREA_SELECTOR));
+        if (inComposerArea || /(?:^|\s)(?:send-button|stop-icon)(?:\s|$)/i.test(className)) {
+          return true;
+        }
+      }
+    }
+    return false;
   };
 
   const hasTruncatedContinueBtn = () => {
@@ -1662,6 +1824,10 @@ export function installInPageStreamProbeScript({
     lastAnswerText: '',
     hasToolbar: false,
     hasRunNonce: false,
+    everSeenRunNonce: false,
+    maxObservedAnswerLen: 0,
+    shortTextMutated: false,
+    lastShortVerify: null,
     textRegressed: false,
     retractCount: 0,
     truncated: false,
@@ -1684,6 +1850,13 @@ export function installInPageStreamProbeScript({
       .replace(/[*#>_~`]+/g, '')
       .replace(/^\s*(?:[-+*•]|\d+[.)、])\s*/gm, '')
       .replace(/\s+/g, '');
+  // 供流式短文本增长前缀比对：仅剥离末行末尾半成品列表序号（如 "\n1"）及未闭合链接前缀 "["，防止正常流式列表误杀
+  const normalizeShortPrefixForGrowthCompare = (raw) =>
+    normalizePrefixForCompare(
+      String(raw || '')
+        .replace(/(?:^|\n)\s*(?:[-+*•]|\d+[.)、]?)\s*$/, '')
+        .replace(/\[[^\]]*$/, ''),
+    );
   const computeMicroRetractTol = (peak) => {
     const p = Math.max(0, Math.floor(Number(peak) || 0));
     if (p < 16) return 0;
@@ -1710,6 +1883,13 @@ export function installInPageStreamProbeScript({
     }
     const prevHasNonce = state.hasRunNonce;
     state.hasRunNonce = Boolean(snap.hasRunNonce);
+    if (snap.hasRunNonce || snap.pendingNonceLikelyReal || hasRunNonceIn(snap.rawJoined)) {
+      state.everSeenRunNonce = true;
+    }
+    const rawJoinedLen = Array.from(snap.rawJoined || '').length;
+    if (rawJoinedLen > state.maxObservedAnswerLen) {
+      state.maxObservedAnswerLen = rawJoinedLen;
+    }
 
     if (snap.pendingNoncePrefix && state.lastAnswerLen === 0) {
       if (!state.truncated && hasTruncatedContinueBtn()) {
@@ -1722,12 +1902,17 @@ export function installInPageStreamProbeScript({
     }
 
     const len = Array.from(snap.answerText).length;
+    if (len > state.maxObservedAnswerLen) {
+      state.maxObservedAnswerLen = len;
+    }
     const prevText = state.lastAnswerText;
     const prevLen = state.lastAnswerLen;
-    const curNormChars = Array.from(normalizePrefixForCompare(snap.answerText));
+    const curNormStr = normalizePrefixForCompare(snap.answerText);
+    const prevNormStr = normalizePrefixForCompare(prevText);
+    const curNormChars = Array.from(curNormStr);
     const basePrefixChars = state.stablePrefixNorm
       ? Array.from(state.stablePrefixNorm)
-      : Array.from(normalizePrefixForCompare(prevText));
+      : Array.from(prevNormStr);
     let prefixReplaced = false;
     if (basePrefixChars.length >= 20 && curNormChars.length >= 8) {
       const cmpLen = Math.min(20, basePrefixChars.length, curNormChars.length);
@@ -1735,6 +1920,24 @@ export function installInPageStreamProbeScript({
       const curHead = curNormChars.slice(0, cmpLen).join('');
       if (prevHead !== curHead) {
         prefixReplaced = true;
+      }
+    }
+    // V2.2.14（P0-1 + P1-2 根修）：
+    // 1) 同长度内容替换（len===prevLen 且净字变化）-> shortTextMutated=true；
+    // 2) 非前缀增长替换（len>prevLen 且稳定前缀长度>=2 被改写，容忍末行半成品列表序号/未闭合链接符）-> shortTextMutated=true；
+    // 3) 短答真实正文删减/腰斩（len<prevLen 且剥离格式符后净文字变短，绝不豁免尾部删减）-> shortTextMutated=true。
+    if (prevLen > 0 && len > 0 && prevLen <= SHORT_TURN_MAX_CHARS && len <= SHORT_TURN_MAX_CHARS) {
+      if (len === prevLen) {
+        if (snap.answerText !== prevText && curNormStr !== prevNormStr) {
+          state.shortTextMutated = true;
+        }
+      } else if (len > prevLen) {
+        const prevStableGrowth = normalizeShortPrefixForGrowthCompare(prevText);
+        if (prevStableGrowth.length >= 2 && !curNormStr.startsWith(prevStableGrowth)) {
+          state.shortTextMutated = true;
+        }
+      } else if (len < prevLen && curNormStr !== prevNormStr && !curNormStr.startsWith(prevNormStr)) {
+        state.shortTextMutated = true;
       }
     }
 
@@ -1880,6 +2083,148 @@ export function installInPageStreamProbeScript({
     sampleNow();
   }, 200);
 
+  const verifyShortTurnPass = (passIndex = 1) => {
+    if (state.destroyed) return { pass: passIndex, ok: false, reason: 'destroyed' };
+    // ① 定位包含本次 runNonce 的最新可见本轮用户提问气泡（且其后无更新提问）
+    const userQueries = queryUserQueries();
+    const lastUserQuery = userQueries.length > 0 ? userQueries[userQueries.length - 1] : null;
+    const userQueryMatched = Boolean(
+      normalizedRunNonce &&
+      lastUserQuery &&
+      hasRunNonceIn(lastUserQuery.textContent || ''),
+    );
+    if (!userQueryMatched) {
+      state.lastShortVerify = null;
+      return {
+        pass: passIndex,
+        ok: false,
+        userQueryMatched: false,
+        uniqueNewResponse: false,
+        ownToolbarVisible: false,
+        charCount: 0,
+        containsRunNonce: false,
+        hasStopButton: hasVisibleStopButton(),
+        hasContinueButton: hasTruncatedContinueBtn(),
+        hasRateLimitAlert: hasRateLimitAlert(),
+      };
+    }
+
+    // ② 仅检查该提问之后的本轮唯一可见新增回答容器（排除不可见占位/侧边栏/弹窗，不混旧回复、不用全局粘性 hasToolbar，且不以基线索引截断漏数）
+    const allResps = queryResponses();
+    const afterQueryResps = [];
+    for (let idx = 0; idx < allResps.length; idx += 1) {
+      const r = allResps[idx];
+      if (!r || r.closest?.(CHROME_EXCLUDE_SELECTOR) || !isVisibleEl(r)) continue;
+      if (typeof lastUserQuery.compareDocumentPosition !== 'function') {
+        state.lastShortVerify = null;
+        return {
+          pass: passIndex,
+          ok: false,
+          userQueryMatched: true,
+          uniqueNewResponse: false,
+          ownToolbarVisible: false,
+          charCount: 0,
+          containsRunNonce: false,
+          hasStopButton: hasVisibleStopButton(),
+          hasContinueButton: hasTruncatedContinueBtn(),
+          hasRateLimitAlert: hasRateLimitAlert(),
+        };
+      }
+      const pos = lastUserQuery.compareDocumentPosition(r);
+      // 严格位于 lastUserQuery 之后（FOLLOWING=4），且非包含/被包含关系（CONTAINS=8, CONTAINED_BY=16）
+      if ((pos & 4) !== 0 && (pos & 8) === 0 && (pos & 16) === 0) {
+        afterQueryResps.push(r);
+      }
+    }
+    const uniqueNewResponse = afterQueryResps.length === 1;
+    if (!uniqueNewResponse) {
+      state.lastShortVerify = null;
+      return {
+        pass: passIndex,
+        ok: false,
+        userQueryMatched: true,
+        uniqueNewResponse: false,
+        afterQueryCount: afterQueryResps.length,
+        ownToolbarVisible: false,
+        charCount: 0,
+        containsRunNonce: false,
+        hasStopButton: hasVisibleStopButton(),
+        hasContinueButton: hasTruncatedContinueBtn(),
+        hasRateLimitAlert: hasRateLimitAlert(),
+      };
+    }
+
+    // ③ 实时确认该唯一回答容器自己的完成工具栏可见（严排代码块/思考区/状态栏）
+    // ④ 实时提取净正文（排 status/alert/toolbar/tooltip/button/思考区），并核查长度 1..=160 码点与无停止/继续按钮
+    const targetResp = afterQueryResps[0];
+    const single = extractSingleResponseClean(targetResp);
+    const ownToolbarVisible = Boolean(single.ownToolbarVisible);
+    const rawCleanText = String(single.cleanText || '');
+    const containsRunNonce = hasRunNonceIn(rawCleanText);
+    if (containsRunNonce) {
+      state.everSeenRunNonce = true;
+    }
+    const charCount = Array.from(rawCleanText).length;
+    if (charCount > state.maxObservedAnswerLen) {
+      state.maxObservedAnswerLen = charCount;
+    }
+    const hasStopButton = hasVisibleStopButton();
+    const hasContinueButton = hasTruncatedContinueBtn();
+    const hasRateLimit = hasRateLimitAlert();
+    const inRange = charCount >= 1 && charCount <= SHORT_TURN_MAX_CHARS;
+    const baseOk = Boolean(
+      userQueryMatched &&
+      uniqueNewResponse &&
+      ownToolbarVisible &&
+      !containsRunNonce &&
+      inRange &&
+      !hasStopButton &&
+      !hasContinueButton &&
+      !hasRateLimit,
+    );
+
+    if (passIndex === 1) {
+      state.lastShortVerify = baseOk
+        ? { targetRespEl: targetResp, cleanText: rawCleanText, charCount, verifiedSecondPass: false }
+        : null;
+      return {
+        pass: 1,
+        ok: baseOk,
+        userQueryMatched,
+        uniqueNewResponse,
+        ownToolbarVisible,
+        charCount,
+        containsRunNonce,
+        hasStopButton,
+        hasContinueButton,
+        hasRateLimitAlert: hasRateLimit,
+      };
+    }
+
+    const prev = state.lastShortVerify;
+    const sameTargetElement = Boolean(prev && prev.targetRespEl === targetResp);
+    const exactTextMatch = Boolean(prev && prev.cleanText === rawCleanText);
+    const secondOk = Boolean(baseOk && sameTargetElement && exactTextMatch);
+    if (prev) prev.cleanText = '';
+    state.lastShortVerify = secondOk
+      ? { targetRespEl: targetResp, cleanText: rawCleanText, charCount, verifiedSecondPass: true }
+      : null;
+    return {
+      pass: 2,
+      ok: secondOk,
+      userQueryMatched,
+      uniqueNewResponse,
+      sameTargetElement,
+      ownToolbarVisible,
+      exactTextMatch,
+      charCount,
+      containsRunNonce,
+      hasStopButton,
+      hasContinueButton,
+      hasRateLimitAlert: hasRateLimit,
+    };
+  };
+
   window.__superswarmSpeedProbe = {
     getLightStatus() {
       sampleNow();
@@ -1892,11 +2237,17 @@ export function installInPageStreamProbeScript({
         sampleCount: state.samples.length,
         hasToolbar: state.hasToolbar,
         hasRunNonce: state.hasRunNonce,
+        everSeenRunNonce: state.everSeenRunNonce,
+        maxObservedAnswerLen: state.maxObservedAnswerLen,
+        shortTextMutated: state.shortTextMutated,
         textRegressed: state.textRegressed,
         retractCount: state.retractCount,
         truncated: state.truncated,
         rateLimited: state.rateLimited,
       };
+    },
+    verifyShortTurnPass(passIndex = 1) {
+      return verifyShortTurnPass(passIndex);
     },
     finalize() {
       sampleNow();
@@ -1906,6 +2257,11 @@ export function installInPageStreamProbeScript({
         const median = sorted[Math.floor(sorted.length / 2)];
         if (median >= 900) domThrottled = true;
       }
+      const shortVerifyMatchesFinal = Boolean(
+        state.lastShortVerify &&
+        state.lastShortVerify.verifiedSecondPass === true &&
+        state.lastShortVerify.cleanText === state.lastAnswerText,
+      );
       const res = {
         hasResp: state.hasResp,
         tThinkRel: state.tThinkRel,
@@ -1917,6 +2273,10 @@ export function installInPageStreamProbeScript({
         rateLimited: state.rateLimited,
         hasToolbar: state.hasToolbar,
         hasRunNonce: state.hasRunNonce,
+        everSeenRunNonce: state.everSeenRunNonce,
+        maxObservedAnswerLen: state.maxObservedAnswerLen,
+        shortTextMutated: state.shortTextMutated,
+        shortVerifyMatchesFinal,
         textRegressed: state.textRegressed,
         retractCount: state.retractCount,
         domThrottled,
@@ -1935,6 +2295,10 @@ export function installInPageStreamProbeScript({
       if (state.heartbeatTimer !== null) {
         clearInterval(state.heartbeatTimer);
         state.heartbeatTimer = null;
+      }
+      if (state.lastShortVerify) {
+        state.lastShortVerify.cleanText = '';
+        state.lastShortVerify = null;
       }
       state.lastAnswerText = '';
       state.samples = [];
@@ -2255,9 +2619,21 @@ export class GeminiSpeedSampler {
     closeAfterIfLaunched = true,
     tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
     diagnosticsV2 = false,
+    shortTurnVerifySupported = false,
+    shortTurnReverifyDelayMs = SPEED_SAMPLE_DEFAULTS.SHORT_TURN_REVERIFY_DELAY_MS,
     signal = null,
   }) {
     const enableV2 = Boolean(diagnosticsV2);
+    const enableShortTurnVerify = Boolean(enableV2 && shortTurnVerifySupported === true);
+    const safeReverifyDelayMs = Math.max(
+      SPEED_SAMPLE_DEFAULTS.SHORT_TURN_REVERIFY_MIN_DELAY_MS,
+      Math.min(
+        SPEED_SAMPLE_DEFAULTS.SHORT_TURN_REVERIFY_MAX_DELAY_MS,
+        Number.isFinite(Number(shortTurnReverifyDelayMs))
+          ? Math.round(Number(shortTurnReverifyDelayMs))
+          : SPEED_SAMPLE_DEFAULTS.SHORT_TURN_REVERIFY_DELAY_MS,
+      ),
+    );
     const resolvedTokenizerVersion = normalizeTokenizerVersion(tokenizerVersion);
     const allowPreconnectedAnchor = enableV2 && resolvedTokenizerVersion === SPEED_TOKENIZER_VERSIONS.TOK_EST_V2;
     const adapter = typeof this.driver?._getAdapter === 'function' ? this.driver._getAdapter() : null;
@@ -2307,6 +2683,7 @@ export class GeminiSpeedSampler {
         maxDurationSec: safeMaxDurationSec,
         tokenizerVersion: resolvedTokenizerVersion,
         diagnosticsV2: enableV2,
+        shortTurnVerifySupported: enableShortTurnVerify,
         signal,
       });
       if (mockRes?.report) {
@@ -2339,6 +2716,7 @@ export class GeminiSpeedSampler {
               text_regressed: Boolean(mockRes.textRegressed),
               finish_basis: mockRes.finishBasis || SPEED_FINISH_BASES.ERROR,
               prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+              ...(enableShortTurnVerify ? { short_turn_verified: false } : {}),
             }
           : null;
         return {
@@ -2383,6 +2761,7 @@ export class GeminiSpeedSampler {
               text_regressed: false,
               finish_basis: SPEED_FINISH_BASES.ERROR,
               prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+              ...(enableShortTurnVerify ? { short_turn_verified: false } : {}),
             }
           : null;
         return {
@@ -2431,17 +2810,31 @@ export class GeminiSpeedSampler {
           ? SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT
           : SPEED_SHORT_ANSWER_CLASSES.NONE;
       const resolvedMockDoneNetMode = safeMockNetAnchorMode(mockRes?.netAnchorMode);
+      const mockShortClassResolved = mockRes?.shortAnswerClass || mockShortClass;
+      const mockShortTurnVerified = Boolean(
+        enableShortTurnVerify &&
+        mockRes?.shortTurnVerified === true &&
+        mockRes?.pageClosed !== false &&
+        !mockNonceMatched &&
+        !Boolean(metrics._diagnostics?.text_regressed) &&
+        !Boolean(mockRes?.truncated) &&
+        metrics.sample_quality === SAMPLE_QUALITIES.SHORT_OUTPUT &&
+        mockShortClassResolved === SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT &&
+        metrics.answer_chars >= 1 &&
+        metrics.answer_chars <= SPEED_SAMPLE_DEFAULTS.SHORT_TURN_MAX_CHARS,
+      );
       const mockDiag = {
         dispatch_stage: mockRes?.dispatchStage || SPEED_DISPATCH_STAGES.STOPPED_SETTLED,
         stop_check_state: mockRes?.stopCheckState || SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED,
         page_closed_confirmed: mockRes?.pageClosed !== false,
         nonce_matched: mockNonceMatched,
-        short_answer_class: mockRes?.shortAnswerClass || mockShortClass,
+        short_answer_class: mockShortClassResolved,
         net_anchor_mode: resolvedMockDoneNetMode,
         steady_points: metrics._diagnostics?.steady_points ?? 0,
         text_regressed: Boolean(metrics._diagnostics?.text_regressed),
         finish_basis: mockRes?.finishBasis || (mockRes?.truncated ? SPEED_FINISH_BASES.TRUNCATED : SPEED_FINISH_BASES.TOOLBAR),
         prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+        ...(enableShortTurnVerify ? { short_turn_verified: mockShortTurnVerified } : {}),
       };
       return {
         report: {
@@ -2479,6 +2872,7 @@ export class GeminiSpeedSampler {
         text_regressed: false,
         finish_basis: SPEED_FINISH_BASES.ERROR,
         prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+        ...(enableShortTurnVerify ? { short_turn_verified: false } : {}),
       };
       return {
         report: buildNonCompletedSampleReport({
@@ -2913,6 +3307,7 @@ export class GeminiSpeedSampler {
       steadyPoints = 0,
       textRegressed = lastTextRegressed,
       finishBasis = SPEED_FINISH_BASES.UNKNOWN,
+      shortTurnVerified = false,
     } = {}) => ({
       dispatch_stage: stage,
       stop_check_state: stopState,
@@ -2924,6 +3319,7 @@ export class GeminiSpeedSampler {
       text_regressed: Boolean(textRegressed),
       finish_basis: finishBasis,
       prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+      ...(enableShortTurnVerify ? { short_turn_verified: Boolean(shortTurnVerified) } : {}),
     });
 
     try {
@@ -3341,6 +3737,60 @@ export class GeminiSpeedSampler {
         timedOut = true;
       }
 
+      // V2.2.14 五重本轮采集自证（第 ①②③④ 步停稳后 300~500ms 二次独立读取，严格在 finalize 销毁探针前完成且零原文离开页面）
+      let shortTurnDomVerified = false;
+      if (enableShortTurnVerify && finishedCleanly && !failedReason && !timedOut) {
+        const preVerifyLight = await withTimeout(
+          Promise.resolve().then(() => page.evaluate(() => window.__superswarmSpeedProbe?.getLightStatus?.() || null)),
+          3000,
+          null,
+        );
+        const preLen = Number(preVerifyLight?.lastAnswerLen || 0);
+        const preMaxLen = Number(preVerifyLight?.maxObservedAnswerLen || 0);
+        const canAttemptShortVerify = Boolean(
+          preVerifyLight &&
+          !preVerifyLight.truncated &&
+          !preVerifyLight.rateLimited &&
+          !preVerifyLight.hasRunNonce &&
+          !preVerifyLight.everSeenRunNonce &&
+          !preVerifyLight.textRegressed &&
+          !preVerifyLight.shortTextMutated &&
+          !netState.rateLimited &&
+          !netState.authRequired &&
+          !netState.networkFailed &&
+          preLen >= 1 &&
+          preLen <= SPEED_SAMPLE_DEFAULTS.SHORT_TURN_MAX_CHARS &&
+          preMaxLen >= 1 &&
+          preMaxLen <= SPEED_SAMPLE_DEFAULTS.SHORT_TURN_MAX_CHARS,
+        );
+        if (canAttemptShortVerify) {
+          const pass1 = await withTimeout(
+            Promise.resolve().then(() => page.evaluate(() => window.__superswarmSpeedProbe?.verifyShortTurnPass?.(1) || null)),
+            3000,
+            null,
+          );
+          const stop1 = await this._probePageGeneratingState(adapter, page);
+          lastStopCheckState = stop1;
+          if (pass1?.ok === true && stop1 === SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED) {
+            await sleepMs(safeReverifyDelayMs, signal);
+            if (signal?.aborted) {
+              failedReason = SAMPLE_SKIP_OR_ERROR_REASONS.UNKNOWN;
+            } else {
+              const pass2 = await withTimeout(
+                Promise.resolve().then(() => page.evaluate(() => window.__superswarmSpeedProbe?.verifyShortTurnPass?.(2) || null)),
+                3000,
+                null,
+              );
+              const stop2 = await this._probePageGeneratingState(adapter, page);
+              lastStopCheckState = stop2;
+              if (pass2?.ok === true && stop2 === SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED) {
+                shortTurnDomVerified = true;
+              }
+            }
+          }
+        }
+      }
+
       // 异常/超时退出前短超时复核登录墙与限流横幅，防止登录跳转错报 dom_error 或限流错报 timeout
       if (failedReason || timedOut) {
         const refinedReason = await this._inspectPostFailureReason(
@@ -3709,6 +4159,29 @@ export class GeminiSpeedSampler {
         const finalTextRegressed = Boolean(lastTextRegressed || metrics._diagnostics?.text_regressed);
         const finalSteadyPoints = metrics._diagnostics?.steady_points ?? 0;
         const finalFinishBasis = finalData.truncated ? SPEED_FINISH_BASES.TRUNCATED : finishBasis;
+        const finalMaxObservedLen = Number.isInteger(finalData.maxObservedAnswerLen)
+          ? finalData.maxObservedAnswerLen
+          : metrics.answer_chars;
+        const finalShortTurnVerified = Boolean(
+          enableShortTurnVerify &&
+          shortTurnDomVerified &&
+          finalData.shortVerifyMatchesFinal === true &&
+          !finalData.truncated &&
+          !finalData.rateLimited &&
+          !netState.rateLimited &&
+          !netState.authRequired &&
+          !netState.networkFailed &&
+          !effectiveNonceMatched &&
+          !finalData.everSeenRunNonce &&
+          !finalTextRegressed &&
+          !finalData.shortTextMutated &&
+          finalMaxObservedLen >= 1 &&
+          finalMaxObservedLen <= SPEED_SAMPLE_DEFAULTS.SHORT_TURN_MAX_CHARS &&
+          metrics.sample_quality === SAMPLE_QUALITIES.SHORT_OUTPUT &&
+          finalShortAnswerClass === SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT &&
+          metrics.answer_chars >= 1 &&
+          metrics.answer_chars <= SPEED_SAMPLE_DEFAULTS.SHORT_TURN_MAX_CHARS,
+        );
         completedDiag = buildDiagObject({
           stage: dispatchStage,
           stopState: lastStopCheckState,
@@ -3718,6 +4191,7 @@ export class GeminiSpeedSampler {
           steadyPoints: finalSteadyPoints,
           textRegressed: finalTextRegressed,
           finishBasis: finalFinishBasis,
+          shortTurnVerified: finalShortTurnVerified,
         });
       } finally {
         // 无论指标计算是否异常，原文必在内存即刻清空，绝不留存或泄露
@@ -3860,6 +4334,12 @@ export class GeminiSpeedSampler {
         }
         if (enableV2 && result.report && typeof result.report === 'object') {
           result.report.page_closed_confirmed = closed;
+          if (!closed && enableShortTurnVerify) {
+            result.report.short_turn_verified = false;
+            if (result.diagnostics && typeof result.diagnostics === 'object') {
+              result.diagnostics.short_turn_verified = false;
+            }
+          }
         }
       }
       if (!closed) {

@@ -96,6 +96,7 @@ const V2_DIAGNOSTIC_SAMPLE_REPORT_KEYS = new Set([
   'text_regressed',
   'finish_basis',
   'prompt_version',
+  'short_turn_verified',
 ]);
 const OPTIONAL_SAMPLE_REPORT_KEYS = new Set([
   'requested_effort',
@@ -297,6 +298,44 @@ export function assertSampleReportContract(payload, currentPath = '$') {
     (!Number.isInteger(payload.prompt_version) || payload.prompt_version <= 0)
   ) {
     throw new Error(`协议契约拦截：${currentPath}.prompt_version 必须为正整数或 null`);
+  }
+  if (
+    'short_turn_verified' in payload &&
+    payload.short_turn_verified !== null &&
+    typeof payload.short_turn_verified !== 'boolean'
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.short_turn_verified 必须为布尔值或 null`);
+  }
+  if (payload.short_turn_verified === true) {
+    if (payload.outcome !== SAMPLE_OUTCOMES.COMPLETED) {
+      throw new Error(`协议契约拦截：仅 outcome=completed 允许 short_turn_verified=true，当前 outcome=${String(payload.outcome)}`);
+    }
+    if (payload.sample_quality !== SAMPLE_QUALITIES.SHORT_OUTPUT) {
+      throw new Error(`协议契约拦截：short_turn_verified=true 要求 sample_quality=short_output，当前=${String(payload.sample_quality)}`);
+    }
+    if (
+      !Number.isInteger(payload.answer_chars) ||
+      payload.answer_chars < 1 ||
+      payload.answer_chars > SPEED_SAMPLE_DEFAULTS.SHORT_TURN_MAX_CHARS
+    ) {
+      throw new Error(`协议契约拦截：short_turn_verified=true 要求 answer_chars 在 1..=${SPEED_SAMPLE_DEFAULTS.SHORT_TURN_MAX_CHARS}，当前=${String(payload.answer_chars)}`);
+    }
+    if (payload.nonce_matched === true) {
+      throw new Error(`协议契约拦截：short_turn_verified=true 要求 nonce_matched=false`);
+    }
+    if (payload.text_regressed === true) {
+      throw new Error(`协议契约拦截：short_turn_verified=true 要求 text_regressed=false`);
+    }
+    if (payload.page_closed_confirmed === false) {
+      throw new Error(`协议契约拦截：short_turn_verified=true 要求 page_closed_confirmed 不得为 false`);
+    }
+    if (
+      'short_answer_class' in payload &&
+      payload.short_answer_class !== null &&
+      payload.short_answer_class !== SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT
+    ) {
+      throw new Error(`协议契约拦截：short_turn_verified=true 要求 short_answer_class=unclassified_short，当前=${String(payload.short_answer_class)}`);
+    }
   }
 
   // 三态联动不变量与字符计数自洽守卫

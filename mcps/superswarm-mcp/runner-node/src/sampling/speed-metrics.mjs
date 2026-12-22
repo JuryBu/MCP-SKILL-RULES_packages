@@ -1036,6 +1036,7 @@ export function buildNonCompletedSampleReport({
       'text_regressed',
       'finish_basis',
       'prompt_version',
+      'short_turn_verified',
     ];
     for (const k of allowedV2Keys) {
       if (k in diagnostics && diagnostics[k] !== undefined) {
