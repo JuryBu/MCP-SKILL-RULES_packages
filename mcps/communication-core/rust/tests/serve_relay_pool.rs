@@ -682,6 +682,107 @@ async fn promotion_keeps_in_flight_fallback_and_only_signed_topology_replaces_ro
     assert!(!fallback.latest().is_authenticated());
 }
 
+#[tokio::test]
+async fn idle_node_in_signed_topology_is_skipped_and_disconnected() {
+    let pin_a = "1".repeat(64);
+    let pin_b = "2".repeat(64);
+    let pin_idle = "3".repeat(64);
+    let port_a = FixturePort::new(&pin_a, true, None);
+    let port_b = FixturePort::new(&pin_b, true, None);
+    let port_idle = FixturePort::new(&pin_idle, true, None);
+
+    let mut idle_initial = node("node-idle-init", 445, &pin_idle, 50);
+    idle_initial["state"] = json!("IDLE");
+    let first = manifest(
+        1,
+        &[
+            node("node-a", 443, &pin_a, 100),
+            node("node-b", 444, &pin_b, 90),
+            idle_initial,
+        ],
+    );
+    let connector = Arc::new(FixtureConnector(BTreeMap::from([
+        (443, port_a.clone()),
+        (444, port_b.clone()),
+        (445, port_idle.clone()),
+    ])));
+    let ring = ring();
+    let pool = CloudRelayPool::start_with_connector(options(first), ring, connector)
+        .await
+        .unwrap();
+    let mut events = pool.subscribe();
+    wait_until(|| {
+        pool.status()["nodes"]
+            .as_array()
+            .is_some_and(|nodes| nodes.len() == 2)
+            && port_a.attempts.load(Ordering::SeqCst) >= 1
+            && port_b.attempts.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert_eq!(
+        port_idle.attempts.load(Ordering::SeqCst),
+        0,
+        "IDLE node in bootstrap manifest must never be dialed"
+    );
+    let b_link = port_b.latest();
+    assert!(b_link.is_authenticated());
+
+    // Transition node-b to DRAINING first: must remain in topology.
+    let mut b_draining = node("node-b", 444, &pin_b, 90);
+    b_draining["state"] = json!("DRAINING");
+    let draining_manifest = manifest(2, &[node("node-a", 443, &pin_a, 100), b_draining]);
+    pool.apply_manifest(&draining_manifest).unwrap();
+    next_event(&mut events, |event| {
+        matches!(event, CloudRelayPoolEvent::Topology { epoch: 2 })
+    })
+    .await;
+    assert_eq!(pool.status()["nodes"].as_array().unwrap().len(), 2);
+    assert!(b_link.is_authenticated());
+
+    // Transition node-b to IDLE (cat-relay-server drain_node final state): must disconnect in one step!
+    let mut b_idle = node("node-b", 444, &pin_b, 90);
+    b_idle["state"] = json!("IDLE");
+    let idle_manifest = manifest(3, &[node("node-a", 443, &pin_a, 100), b_idle]);
+    pool.apply_manifest(&idle_manifest).unwrap();
+    next_event(&mut events, |event| {
+        matches!(event, CloudRelayPoolEvent::Topology { epoch: 3 })
+    })
+    .await;
+    wait_until(|| !b_link.is_authenticated()).await;
+    let status = pool.status();
+    let remaining: Vec<&str> = status["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["node_id"].as_str())
+        .collect();
+    assert_eq!(remaining, vec!["node-a"]);
+    assert_eq!(port_idle.attempts.load(Ordering::SeqCst), 0);
+
+    // Re-activating node-b from IDLE -> ACTIVE must reconnect cleanly.
+    let reactivated_manifest = manifest(
+        4,
+        &[
+            node("node-a", 443, &pin_a, 100),
+            node("node-b", 444, &pin_b, 90),
+        ],
+    );
+    pool.apply_manifest(&reactivated_manifest).unwrap();
+    next_event(&mut events, |event| {
+        matches!(event, CloudRelayPoolEvent::Topology { epoch: 4 })
+    })
+    .await;
+    wait_until(|| {
+        pool.status()["nodes"]
+            .as_array()
+            .is_some_and(|nodes| nodes.len() == 2)
+            && port_b.latest().is_authenticated()
+    })
+    .await;
+
+    pool.close().await.unwrap();
+}
+
 struct RangeScript {
     summary: Value,
     inbound: BTreeMap<String, Value>,

@@ -894,3 +894,215 @@ srv.listen(0, "127.0.0.1", () => {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn launch_recovers_from_interrupted_startup_dual_pid_split_end_to_end() {
+    let sid_out = Command::new("whoami").arg("/user").output().expect("whoami");
+    let sid_text = String::from_utf8_lossy(&sid_out.stdout);
+    let sid = sid_text
+        .split_whitespace()
+        .find(|t| t.starts_with("S-1-5-"))
+        .expect("current SID")
+        .to_string();
+
+    let tmp = TempDirGuard::new("comm-core-launch-dual-pid-split-e2e");
+    let state_dir = tmp.path().join("actor-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let cfg_path = tmp.path().join("service.config.json");
+    let ep_path = tmp.path().join("active-service.endpoint.json");
+    let spec_path = tmp.path().join("spec.json");
+    let diag_log = tmp.path().join("startup-diagnostic.log");
+
+    let service_cfg = json!({
+        "version": 1,
+        "host": "127.0.0.1",
+        "port": 0,
+        "local_machine_id": "development",
+        "delivery_timeout_ms": 5000,
+        "principals": [{
+            "id": "authorized-test-host",
+            "token": "split-recovery-test-token-0123456789",
+            "identity": {
+                "machine_id": "development",
+                "host": "antigravity",
+                "surface": "desktop",
+                "conversation_id": "split-recovery-principal"
+            },
+            "allowed_target_scopes": []
+        }],
+        "adapters": [],
+        "targets": []
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&service_cfg).unwrap()).unwrap();
+
+    // Seed a valid SQLite core database so the recovery path exercises the real existing-DB invariant.
+    let db_path = state_dir.join("core.sqlite");
+    drop(CoreStore::open(&db_path).expect("seed core.sqlite"));
+
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let cfg_c = clean_canon(&cfg_path);
+    let st_c = clean_canon(&state_dir);
+    let ep_c = format!("{}\\active-service.endpoint.json", clean_canon(tmp.path()));
+
+    // Recreate exact 2026-12-23 rapid-reboot disk state:
+    // old dead `listening` endpoint.json + paired dead `starting` runtime locks from interrupted boot.
+    let old_listening = LeaseRecord {
+        version: 1,
+        state: "listening".to_string(),
+        owner_id: "fbf55e1b-old-dead-owner".to_string(),
+        pid: 999_991,
+        config_path: cfg_c.clone(),
+        state_dir: st_c.clone(),
+        endpoint_file: ep_c.clone(),
+        started_at: "2026-01-01T00:00:00.000Z".to_string(),
+        url: Some(format!("http://127.0.0.1:{closed_port}/mcp")),
+        closed_at: None,
+    };
+    let interrupted_starting = LeaseRecord {
+        version: 1,
+        state: "starting".to_string(),
+        owner_id: "a5b0896b-interrupted-boot-owner".to_string(),
+        pid: 999_992,
+        config_path: cfg_c.clone(),
+        state_dir: st_c.clone(),
+        endpoint_file: ep_c.clone(),
+        started_at: "2026-01-02T00:00:00.000Z".to_string(),
+        url: None,
+        closed_at: None,
+    };
+    fs::write(&ep_path, serde_json::to_string(&old_listening).unwrap()).unwrap();
+    fs::write(
+        format!("{ep_c}.runtime-lock"),
+        serde_json::to_string(&interrupted_starting).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        format!("{st_c}.runtime-lock"),
+        serde_json::to_string(&interrupted_starting).unwrap(),
+    )
+    .unwrap();
+
+    let bin = comm_core_bin();
+    let bin_canon = clean_canon(&bin);
+    let spec = json!({
+        "node": bin_canon,
+        "moduleRoot": clean_canon(bin.parent().unwrap()),
+        "entry": bin_canon,
+        "configPath": cfg_c,
+        "stateDir": st_c,
+        "endpointFile": ep_c,
+        "userSid": sid,
+        "mode": "rust_serve",
+        "readinessTimeoutMs": 8000
+    });
+    fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+
+    // Step 1: `launch --check` must classify as recoverable `terminated` instead of `scope-or-record-unreadable`.
+    let check_out = Command::new(&bin)
+        .args(["launch", "--spec", &clean_canon(&spec_path), "--check"])
+        .output()
+        .expect("run launch --check");
+    assert_eq!(check_out.status.code(), Some(3));
+    let check_json: Value = serde_json::from_slice(&check_out.stdout).expect("parse check json");
+    assert_eq!(check_json["status"], "terminated", "check={check_json}");
+    assert_eq!(
+        check_json["reason"],
+        "interrupted-startup-records-all-pids-absent-and-ports-closed"
+    );
+
+    // Step 2: `launch --start` must self-heal, spawn real `comm-core serve`, and reach `running`.
+    let mut sup = ChildGuard::new(
+        Command::new(&bin)
+            .args([
+                "launch",
+                "--spec",
+                &clean_canon(&spec_path),
+                "--start",
+                "--diagnostic-log",
+                &diag_log.to_string_lossy(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn launch --start"),
+    );
+    let mut sup_out = BufReader::new(sup.as_mut().stdout.take().unwrap());
+    let mut line = String::new();
+    sup_out.read_line(&mut line).expect("read launch receipt");
+    let receipt: Value = serde_json::from_str(line.trim())
+        .unwrap_or_else(|e| panic!("invalid launch receipt ({e}): {line:?}"));
+    assert_eq!(receipt["status"], "running", "receipt={receipt}");
+    assert_eq!(receipt["started"], true, "receipt={receipt}");
+    assert_eq!(receipt["readiness_timed_out"], false, "receipt={receipt}");
+    let new_pid = receipt["pid"].as_u64().expect("running pid");
+    assert_ne!(new_pid, 999_991);
+    assert_ne!(new_pid, 999_992);
+
+    // Verify all three runtime records now belong cleanly to the new live serve instance.
+    for path in [
+        ep_path.clone(),
+        PathBuf::from(format!("{ep_c}.runtime-lock")),
+        PathBuf::from(format!("{st_c}.runtime-lock")),
+    ] {
+        let rec: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read runtime record")).unwrap();
+        assert_eq!(rec["state"], "listening", "path={path:?} rec={rec}");
+        assert_eq!(rec["pid"].as_u64(), Some(new_pid), "path={path:?} rec={rec}");
+    }
+
+    drop(sup);
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Step 3 (Fail-Closed E2E): Same dual-PID split shape, but old port is STILL actively bound ->
+    // `launch --check` MUST return `uncertain` (`old-port-not-confirmed-closed`) and `--start` MUST refuse.
+    let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_port = live_listener.local_addr().unwrap().port();
+    let old_live_port = LeaseRecord {
+        url: Some(format!("http://127.0.0.1:{live_port}/mcp")),
+        ..old_listening
+    };
+    fs::write(&ep_path, serde_json::to_string(&old_live_port).unwrap()).unwrap();
+    fs::write(
+        format!("{ep_c}.runtime-lock"),
+        serde_json::to_string(&interrupted_starting).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        format!("{st_c}.runtime-lock"),
+        serde_json::to_string(&interrupted_starting).unwrap(),
+    )
+    .unwrap();
+
+    let blocked_check = Command::new(&bin)
+        .args(["launch", "--spec", &clean_canon(&spec_path), "--check"])
+        .output()
+        .expect("run fail-closed launch --check");
+    assert_eq!(blocked_check.status.code(), Some(3));
+    let blocked_json: Value =
+        serde_json::from_slice(&blocked_check.stdout).expect("parse blocked check");
+    assert_eq!(blocked_json["status"], "uncertain", "blocked={blocked_json}");
+    assert_eq!(blocked_json["reason"], "old-port-not-confirmed-closed");
+
+    let blocked_start = Command::new(&bin)
+        .args([
+            "launch",
+            "--spec",
+            &clean_canon(&spec_path),
+            "--start",
+            "--diagnostic-log",
+            &diag_log.to_string_lossy(),
+        ])
+        .output()
+        .expect("run fail-closed launch --start");
+    assert_eq!(blocked_start.status.code(), Some(3));
+    let blocked_start_json: Value =
+        serde_json::from_slice(&blocked_start.stdout).expect("parse blocked start");
+    assert_eq!(blocked_start_json["status"], "uncertain");
+    assert_eq!(blocked_start_json["started"], false);
+    drop(live_listener);
+}

@@ -1003,7 +1003,7 @@ fn manifest_specs(
         if node_id.is_empty() || !seen.insert(node_id) {
             return Err(invalid());
         }
-        if state == "RETIRED" {
+        if matches!(state, "IDLE" | "RETIRED") {
             continue;
         }
         let pin = text_field(item, "cert_sha256").to_ascii_lowercase();

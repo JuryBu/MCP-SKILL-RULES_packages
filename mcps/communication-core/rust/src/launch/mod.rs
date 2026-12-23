@@ -470,6 +470,11 @@ pub fn native_tcp_state(port: u16, host: &str) -> TcpPortState {
 
 #[cfg(windows)]
 pub fn native_os_snapshot(pids: &[u32], ports: &[u16]) -> Result<OsSnapshot, String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
+    const WIN32_ERROR_INVALID_PARAMETER: u32 = 87;
+
     let user_sid = win32::current_user_sid();
     let boot_time_ms = win32::boot_time_unix_ms();
 
@@ -483,6 +488,28 @@ pub fn native_os_snapshot(pids: &[u32], ports: &[u16]) -> Result<OsSnapshot, Str
                 created_ms: info.created_ms,
                 owner_sid: info.owner_sid,
             });
+            continue;
+        }
+        // Fail-closed PID presence probe: distinguish confirmed Absent (87) from AccessDenied (5)
+        // or ambiguous live handles so elevated/other-user PIDs are never misread as terminated.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if let Some(handle) = win32::OwnedHandle::from_raw(raw) {
+            drop(handle);
+            return Err(format!("pid {pid} presence ambiguous"));
+        }
+        let err = unsafe { GetLastError() };
+        if err == WIN32_ERROR_INVALID_PARAMETER {
+            continue;
+        } else if err == WIN32_ERROR_ACCESS_DENIED {
+            processes.push(OsProcessInfo {
+                pid,
+                executable: None,
+                command: None,
+                created_ms: None,
+                owner_sid: None,
+            });
+        } else {
+            return Err(format!("pid {pid} probe failed with win32 error {err}"));
         }
     }
 
@@ -528,6 +555,85 @@ fn uncertain(
         reused_executable: None,
         record_sha256,
     }
+}
+
+fn classify_record_ownership(
+    endpoint: Option<&RuntimeRecord>,
+    endpoint_lease: Option<&RuntimeRecord>,
+    state_lease: Option<&RuntimeRecord>,
+    pid_set: &[u32],
+    url_set: &[String],
+) -> Result<bool, &'static str> {
+    if let Some(ep) = endpoint {
+        if !matches!(ep.state.as_str(), "listening" | "closed") {
+            return Err("scope-or-record-unreadable");
+        }
+    }
+
+    let mut owner_set: Vec<&str> = Vec::new();
+    for rec in [endpoint, endpoint_lease, state_lease].into_iter().flatten() {
+        if !owner_set.contains(&rec.owner_id.as_str()) {
+            owner_set.push(rec.owner_id.as_str());
+        }
+    }
+
+    let ep_matches_lease = match (endpoint, endpoint_lease) {
+        (Some(ep), Some(ep_lease)) => {
+            ep.owner_id == ep_lease.owner_id && ep.state == ep_lease.state
+        }
+        _ => true,
+    };
+
+    if ep_matches_lease && owner_set.len() <= 1 && pid_set.len() <= 1 && url_set.len() <= 1 {
+        return Ok(false);
+    }
+
+    // Controlled interrupted-startup split recovery (fail-closed):
+    // Occurs when a previous `serve --recover-terminated` claimed `state_lock` (and optionally
+    // `endpoint_lock`) with `state == "starting"`, and was abruptly terminated (e.g. rapid reboot)
+    // before removing/publishing the older `endpoint.json`.
+    // Never relax conflicting `listening` owners or >2 PIDs / >1 URL.
+    let Some(st) = state_lease else {
+        return Err("scope-or-record-unreadable");
+    };
+    if st.state != "starting" || !matches!(st.url, UrlField::Absent) || st.closed_at.is_some() {
+        return Err("scope-or-record-unreadable");
+    }
+    if pid_set.len() > 2 || owner_set.len() > 2 || url_set.len() > 1 {
+        return Err("scope-or-record-unreadable");
+    }
+
+    let mut old_ep_lease: Option<&RuntimeRecord> = None;
+    if let Some(ep_l) = endpoint_lease {
+        let is_same_starting = ep_l.state == "starting"
+            && ep_l.owner_id == st.owner_id
+            && ep_l.pid == st.pid
+            && matches!(ep_l.url, UrlField::Absent)
+            && ep_l.closed_at.is_none();
+        let is_prior_record =
+            matches!(ep_l.state.as_str(), "listening" | "closed") && ep_l.owner_id != st.owner_id;
+        if is_prior_record {
+            old_ep_lease = Some(ep_l);
+        } else if !is_same_starting {
+            return Err("scope-or-record-unreadable");
+        }
+    }
+
+    if let Some(ep) = endpoint {
+        if ep.owner_id == st.owner_id {
+            return Err("scope-or-record-unreadable");
+        }
+        if let Some(prev_l) = old_ep_lease {
+            if ep.owner_id != prev_l.owner_id
+                || ep.state != prev_l.state
+                || ep.pid != prev_l.pid
+            {
+                return Err("scope-or-record-unreadable");
+            }
+        }
+    }
+
+    Ok(true)
 }
 
 pub fn inspect_core_with<F, P>(
@@ -658,17 +764,6 @@ where
     let endpoint_lease = snapshots[1].as_ref().map(|s| &s.record);
     let state_lease = snapshots[2].as_ref().map(|s| &s.record);
 
-    if let Some(ep) = endpoint {
-        if !matches!(ep.state.as_str(), "listening" | "closed") {
-            return uncertain("scope-or-record-unreadable", None);
-        }
-        if let Some(ep_lease) = endpoint_lease {
-            if ep.owner_id != ep_lease.owner_id || ep.state != ep_lease.state {
-                return uncertain("scope-or-record-unreadable", None);
-            }
-        }
-    }
-
     let mut pid_set = Vec::new();
     for rec in &records {
         if !pid_set.contains(&rec.pid) {
@@ -683,9 +778,16 @@ where
             }
         }
     }
-    if pid_set.len() > 1 || url_set.len() > 1 {
-        return uncertain("scope-or-record-unreadable", None);
-    }
+    let interrupted_startup_split = match classify_record_ownership(
+        endpoint,
+        endpoint_lease,
+        state_lease,
+        &pid_set,
+        &url_set,
+    ) {
+        Ok(split) => split,
+        Err(reason) => return uncertain(reason, None),
+    };
 
     let database_path = Path::new(&spec.state_dir).join("core.sqlite");
     let database_exists = match path_exists_no_follow(&database_path) {
@@ -741,11 +843,11 @@ where
     };
 
     let is_stale_pid_reused = |snap: &OsSnapshot, proc_info: &OsProcessInfo| -> bool {
-        if records.is_empty()
-            || pid_set.len() != 1
-            || proc_info.pid != pid_set[0]
-            || !snap.listeners.is_empty()
-        {
+        let matching_records: Vec<&&RuntimeRecord> = records
+            .iter()
+            .filter(|rec| rec.pid == proc_info.pid)
+            .collect();
+        if matching_records.is_empty() || !snap.listeners.is_empty() {
             return false;
         }
         let matched_cmd = proc_info
@@ -757,7 +859,7 @@ where
             return false;
         }
         let mut latest_started = i64::MIN;
-        for rec in &records {
+        for rec in &matching_records {
             let Some(ms) = parse_iso_ms(&rec.started_at) else {
                 return false;
             };
@@ -776,7 +878,11 @@ where
         if created_ms <= latest_started + 5_000 {
             return false;
         }
-        let diff_owner = proc_info.owner_sid.as_deref() != Some(spec.user_sid.as_str());
+        let diff_owner = proc_info
+            .owner_sid
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .is_some_and(|owner| owner != spec.user_sid.as_str());
         let diff_exe = proc_info
             .executable
             .as_deref()
@@ -790,12 +896,17 @@ where
         diff_owner || diff_exe || diff_cmd
     };
 
-    let mut stale_reused_proc: Option<OsProcessInfo> = None;
+    let mut stale_reused_procs: Vec<OsProcessInfo> = Vec::new();
     if !os_snap.processes.is_empty() {
-        if os_snap.processes.len() == 1 && is_stale_pid_reused(&os_snap, &os_snap.processes[0]) {
-            stale_reused_proc = Some(os_snap.processes[0].clone());
+        if os_snap
+            .processes
+            .iter()
+            .all(|proc_info| is_stale_pid_reused(&os_snap, proc_info))
+        {
+            stale_reused_procs = os_snap.processes.clone();
         } else {
-            if os_snap.processes.len() != 1
+            if interrupted_startup_split
+                || os_snap.processes.len() != 1
                 || endpoint.is_none()
                 || endpoint_lease.is_none()
                 || state_lease.is_none()
@@ -866,7 +977,7 @@ where
     if !os_snap.listeners.is_empty() {
         return uncertain("old-port-not-confirmed-closed", evidence);
     }
-    if stale_reused_proc.is_some() {
+    if !stale_reused_procs.is_empty() || interrupted_startup_split {
         for &port in &ports {
             if port_state(port, "127.0.0.1") != TcpPortState::Closed {
                 return uncertain("old-port-not-confirmed-closed", evidence);
@@ -886,10 +997,14 @@ where
         return uncertain("old-port-not-confirmed-closed", evidence);
     }
     if !rechecked.processes.is_empty() {
-        if stale_reused_proc.is_none()
-            || rechecked.processes.len() != 1
-            || !is_stale_pid_reused(&rechecked, &rechecked.processes[0])
-        {
+        let all_confirmed = !stale_reused_procs.is_empty()
+            && rechecked.processes.iter().all(|proc_info| {
+                stale_reused_procs
+                    .iter()
+                    .any(|prev| prev.pid == proc_info.pid)
+                    && is_stale_pid_reused(&rechecked, proc_info)
+            });
+        if !all_confirmed {
             return uncertain("identity-changed-during-inspection", evidence);
         }
     }
@@ -910,10 +1025,14 @@ where
         return uncertain("scope-changed-during-termination-check", evidence);
     }
 
-    if let Some(reused) = stale_reused_proc {
+    if let Some(reused) = stale_reused_procs.into_iter().next() {
         return InspectionResult {
             status: "terminated".to_string(),
-            reason: "stale-pid-reused-by-unrelated-process-and-old-port-closed".to_string(),
+            reason: if interrupted_startup_split {
+                "interrupted-startup-records-stale-pid-reused-and-old-port-closed".to_string()
+            } else {
+                "stale-pid-reused-by-unrelated-process-and-old-port-closed".to_string()
+            },
             pid: None,
             url: None,
             created: None,
@@ -925,7 +1044,9 @@ where
 
     InspectionResult {
         status: "terminated".to_string(),
-        reason: if !records.is_empty() {
+        reason: if interrupted_startup_split {
+            "interrupted-startup-records-all-pids-absent-and-ports-closed".to_string()
+        } else if !records.is_empty() {
             "exact-scope-pids-absent-and-both-loopbacks-closed".to_string()
         } else {
             "no-runtime-records-or-database".to_string()
@@ -1658,6 +1779,357 @@ mod tests {
         );
         assert_eq!(bad_rust_inspect.status, "uncertain");
         assert_eq!(bad_rust_inspect.reason, "rust-serve-executable-mismatch");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_core_handles_interrupted_startup_split_fail_closed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "comm-core-launch-split-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("state")).unwrap();
+        let exe = tmp.join("comm-core.exe");
+        let cfg = tmp.join("cfg.json");
+        let ep = tmp.join("endpoint.json");
+        fs::write(&exe, b"fake").unwrap();
+        fs::write(&cfg, b"{}").unwrap();
+
+        let canon_tmp = fs::canonicalize(&tmp).unwrap();
+        let clean = |p: PathBuf| {
+            let s = p.to_string_lossy().to_string();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
+        let spec = LauncherSpec {
+            node: clean(canon_tmp.join("comm-core.exe")),
+            module_root: clean(canon_tmp.clone()),
+            entry: clean(canon_tmp.join("comm-core.exe")),
+            config_path: clean(canon_tmp.join("cfg.json")),
+            state_dir: clean(canon_tmp.join("state")),
+            endpoint_file: clean(canon_tmp.join("endpoint.json")),
+            user_sid: "S-1-5-21-1000".to_string(),
+            mode: Some("rust_serve".to_string()),
+            deployment_file: None,
+            node_options: None,
+            readiness_timeout_ms: Some(5_000),
+        };
+        let ep_lock_path = format!("{}.runtime-lock", spec.endpoint_file);
+        let state_lock_path = format!("{}.runtime-lock", spec.state_dir);
+
+        let old_ms = 1_700_000_100_000i64;
+        let new_ms = 1_700_200_100_000i64;
+        let old_iso = DateTime::from_timestamp_millis(old_ms)
+            .unwrap()
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let new_iso = DateTime::from_timestamp_millis(new_ms)
+            .unwrap()
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        let old_listening = serde_json::json!({
+            "version": 1,
+            "state": "listening",
+            "pid": 12756,
+            "owner_id": "owner-old-12756",
+            "started_at": old_iso,
+            "url": "http://127.0.0.1:61507/mcp",
+            "config_path": spec.config_path,
+            "state_dir": spec.state_dir,
+            "endpoint_file": spec.endpoint_file,
+        })
+        .to_string();
+        let new_starting = serde_json::json!({
+            "version": 1,
+            "state": "starting",
+            "pid": 13052,
+            "owner_id": "owner-new-13052",
+            "started_at": new_iso,
+            "config_path": spec.config_path,
+            "state_dir": spec.state_dir,
+            "endpoint_file": spec.endpoint_file,
+        })
+        .to_string();
+
+        // Case 1 (exact 2026-12-23 rapid-reboot incident shape):
+        // old listening endpoint.json + paired new starting locks, both PIDs absent & port closed -> terminated
+        fs::write(&ep, &old_listening).unwrap();
+        fs::write(&ep_lock_path, &new_starting).unwrap();
+        fs::write(&state_lock_path, &new_starting).unwrap();
+        let mut queried_pids: Vec<Vec<u32>> = Vec::new();
+        let res_dead = inspect_core_with(
+            &spec,
+            |pids, _ports| {
+                queried_pids.push(pids.to_vec());
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: new_ms + 60_000,
+                    processes: vec![],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_dead.status, "terminated", "res={res_dead:?}");
+        assert_eq!(
+            res_dead.reason,
+            "interrupted-startup-records-all-pids-absent-and-ports-closed"
+        );
+        assert!(queried_pids[0].contains(&12756) && queried_pids[0].contains(&13052));
+
+        // Case 2: Both PIDs reused by unrelated processes after reboot -> terminated
+        let res_reused = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: new_ms + 60_000,
+                    processes: vec![
+                        OsProcessInfo {
+                            pid: 12756,
+                            executable: Some(r"C:\Windows\System32\svchost.exe".to_string()),
+                            command: Some("svchost.exe -k netsvcs".to_string()),
+                            created_ms: Some(new_ms + 65_000),
+                            owner_sid: Some("S-1-5-18".to_string()),
+                        },
+                        OsProcessInfo {
+                            pid: 13052,
+                            executable: Some(r"C:\Windows\System32\RuntimeBroker.exe".to_string()),
+                            command: Some("RuntimeBroker.exe -Embedding".to_string()),
+                            created_ms: Some(new_ms + 66_000),
+                            owner_sid: Some("S-1-5-21-1000".to_string()),
+                        },
+                    ],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_reused.status, "terminated", "res={res_reused:?}");
+        assert_eq!(
+            res_reused.reason,
+            "interrupted-startup-records-stale-pid-reused-and-old-port-closed"
+        );
+        assert_eq!(res_reused.reused_pid, Some(12756));
+
+        // Case 3 (Fail-Closed): new starting PID 13052 is still alive -> MUST remain uncertain!
+        let res_new_alive = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: old_ms - 10_000,
+                    processes: vec![OsProcessInfo {
+                        pid: 13052,
+                        executable: Some(spec.node.clone()),
+                        command: Some(format!(
+                            "\"{}\" serve --config \"{}\" --state-dir \"{}\" --endpoint-file \"{}\" --recover-terminated",
+                            spec.node, spec.config_path, spec.state_dir, spec.endpoint_file
+                        )),
+                        created_ms: Some(new_ms - 100),
+                        owner_sid: Some("S-1-5-21-1000".to_string()),
+                    }],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_new_alive.status, "uncertain");
+        assert_eq!(res_new_alive.reason, "incomplete-active-identity");
+
+        // Case 4 (Fail-Closed): old listening PID 12756 is still alive -> MUST remain uncertain!
+        let res_old_alive = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: old_ms - 10_000,
+                    processes: vec![OsProcessInfo {
+                        pid: 12756,
+                        executable: Some(spec.node.clone()),
+                        command: Some(format!(
+                            "\"{}\" serve --config \"{}\" --state-dir \"{}\" --endpoint-file \"{}\"",
+                            spec.node, spec.config_path, spec.state_dir, spec.endpoint_file
+                        )),
+                        created_ms: Some(old_ms - 100),
+                        owner_sid: Some("S-1-5-21-1000".to_string()),
+                    }],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_old_alive.status, "uncertain");
+        assert_eq!(res_old_alive.reason, "incomplete-active-identity");
+
+        // Case 5 (Fail-Closed): both PIDs absent, but active TCP probe shows old port not Closed -> uncertain
+        let res_port_open = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: new_ms + 60_000,
+                    processes: vec![],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Listening,
+        );
+        assert_eq!(res_port_open.status, "uncertain");
+        assert_eq!(res_port_open.reason, "old-port-not-confirmed-closed");
+
+        // Case 6 (Fail-Closed): process appears between first snapshot and recheck -> uncertain
+        let mut snap_calls = 0usize;
+        let res_race = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                snap_calls += 1;
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: new_ms + 60_000,
+                    processes: if snap_calls == 1 {
+                        vec![]
+                    } else {
+                        vec![OsProcessInfo {
+                            pid: 13052,
+                            executable: Some(r"C:\Windows\System32\svchost.exe".to_string()),
+                            command: Some("svchost.exe".to_string()),
+                            created_ms: Some(new_ms + 65_000),
+                            owner_sid: Some("S-1-5-18".to_string()),
+                        }]
+                    },
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_race.status, "uncertain");
+        assert_eq!(res_race.reason, "identity-changed-during-inspection");
+
+        // Case 7: Crash between step 1 (state_lock=starting) and step 2 (ep_lock still old listening) -> terminated
+        fs::write(&ep, &old_listening).unwrap();
+        fs::write(&ep_lock_path, &old_listening).unwrap();
+        fs::write(&state_lock_path, &new_starting).unwrap();
+        let res_half = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: new_ms + 60_000,
+                    processes: vec![],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_half.status, "terminated", "res={res_half:?}");
+        assert_eq!(
+            res_half.reason,
+            "interrupted-startup-records-all-pids-absent-and-ports-closed"
+        );
+
+        // Case 8 (Fail-Closed): conflicting dual-listening owners must NEVER be relaxed
+        let second_listening = serde_json::json!({
+            "version": 1,
+            "state": "listening",
+            "pid": 13052,
+            "owner_id": "owner-new-13052",
+            "started_at": new_iso,
+            "url": "http://127.0.0.1:61507/mcp",
+            "config_path": spec.config_path,
+            "state_dir": spec.state_dir,
+            "endpoint_file": spec.endpoint_file,
+        })
+        .to_string();
+        fs::write(&ep, &old_listening).unwrap();
+        fs::write(&ep_lock_path, &second_listening).unwrap();
+        fs::write(&state_lock_path, &second_listening).unwrap();
+        let res_dual_listen = inspect_core_with(
+            &spec,
+            |_pids, _ports| panic!("conflicting listening owners must reject before os_snapshot"),
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_dual_listen.status, "uncertain");
+        assert_eq!(res_dual_listen.reason, "scope-or-record-unreadable");
+
+        // Case 9 (Fail-Closed): reversed states (state_lock=listening, ep_lock=starting) must reject
+        fs::write(&ep, &old_listening).unwrap();
+        fs::write(&ep_lock_path, &new_starting).unwrap();
+        fs::write(&state_lock_path, &old_listening).unwrap();
+        let res_reversed = inspect_core_with(
+            &spec,
+            |_pids, _ports| panic!("reversed lock states must reject before os_snapshot"),
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_reversed.status, "uncertain");
+        assert_eq!(res_reversed.reason, "scope-or-record-unreadable");
+
+        // Case 10 (Fail-Closed): AccessDenied placeholder (None metadata) MUST stay uncertain on
+        // same boot, and only recover after physical reboot proof.
+        fs::write(&ep, &old_listening).unwrap();
+        fs::write(&ep_lock_path, &new_starting).unwrap();
+        fs::write(&state_lock_path, &new_starting).unwrap();
+        let access_denied_proc = OsProcessInfo {
+            pid: 13052,
+            executable: None,
+            command: None,
+            created_ms: None,
+            owner_sid: None,
+        };
+        let res_denied_same_boot = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: old_ms - 10_000,
+                    processes: vec![access_denied_proc.clone()],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_denied_same_boot.status, "uncertain");
+        assert_eq!(res_denied_same_boot.reason, "incomplete-active-identity");
+
+        let res_denied_after_reboot = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: new_ms + 60_000,
+                    processes: vec![access_denied_proc.clone()],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_denied_after_reboot.status, "terminated");
+        assert_eq!(res_denied_after_reboot.reused_pid, Some(13052));
+
+        // Case 11 (Fail-Closed): owner_sid == None with created_ms on same boot and no exe/cmd
+        // must NOT misclassify as diff_owner == true.
+        let unknown_owner_same_boot = OsProcessInfo {
+            pid: 13052,
+            executable: None,
+            command: None,
+            created_ms: Some(new_ms + 30_000),
+            owner_sid: None,
+        };
+        let res_unknown_owner = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: old_ms - 10_000,
+                    processes: vec![unknown_owner_same_boot.clone()],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res_unknown_owner.status, "uncertain");
+        assert_eq!(res_unknown_owner.reason, "incomplete-active-identity");
 
         let _ = fs::remove_dir_all(&tmp);
     }

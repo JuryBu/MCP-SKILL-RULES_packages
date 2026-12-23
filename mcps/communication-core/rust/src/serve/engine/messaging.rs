@@ -1912,10 +1912,18 @@ async fn dispatch_target_bucket(
                 ("accepted", Some("accepted"), Value::Null, ev, true)
             }
             DeliveryExecOutcome::Busy(code, msg) => {
-                let mut delay = engine.record_delivery_busy_backoff(&delivery_id);
+                const MISSING_TARGET_MAX_BACKOFF_SECS: u64 = 600;
+                let max_backoff_secs = if code == "target_conversation_not_found" {
+                    MISSING_TARGET_MAX_BACKOFF_SECS
+                } else {
+                    30
+                };
+                let mut delay =
+                    engine.record_delivery_busy_backoff_capped(&delivery_id, max_backoff_secs);
                 let is_target_level_failure = matches!(
                     code.as_str(),
                     "unavailable"
+                        | "target_conversation_not_found"
                         | "catlink_bridge_unavailable"
                         | "codex_proxy_unavailable"
                         | "qq_gateway_unavailable"
@@ -1929,9 +1937,12 @@ async fn dispatch_target_bucket(
                         | "windsurf_bridge_spawn_failed"
                 );
                 if is_target_level_failure {
-                    // Target-level failure (`unavailable`, `catlink_bridge_unavailable`, etc.):
-                    // apply shared target backoff so 32 queued offline rows NEVER storm RPCs!
-                    delay = delay.max(engine.record_target_unavailable_backoff(target_key));
+                    // Target-level failure (`unavailable`, `target_conversation_not_found`, etc.):
+                    // apply shared target backoff so queued offline/misspelled rows NEVER storm RPCs!
+                    delay = delay.max(
+                        engine
+                            .record_target_unavailable_backoff_capped(target_key, max_backoff_secs),
+                    );
                     hit_target_backoff = true;
                 } else if delivery_policy == "when_idle" {
                     // Normal `when_idle` busy shares target-level `when_idle` throttle (2s->30s)
@@ -2772,13 +2783,19 @@ async fn execute_single_delivery(
         };
 
         let mut first_live_ep: Option<crate::serve::hosts::antigravity::ResolvedLsEndpoint> = None;
+        let mut did_force_refresh = false;
+        let mut checked_ep_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
         // Try cached discovery first; if no LS responds, force-refresh once (`dev-v18` parity)
         for force_refresh in [false, true] {
+            if force_refresh {
+                did_force_refresh = true;
+            }
             let endpoints = match ag.discover_async(force_refresh).await {
                 Ok(eps) if !eps.is_empty() => eps,
                 _ => continue,
             };
             for ep in &endpoints {
+                checked_ep_pids.insert(ep.pid);
                 let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await else {
                     continue;
                 };
@@ -2819,6 +2836,7 @@ async fn execute_single_delivery(
 
         // Cold/unloaded persisted conversation warm-load path (`NOT_LOADED` recovery after reboot):
         // Triggered ONLY on actual delivery (never during read-only `get_status` / `list`).
+        let mut target_confirmed_missing = false;
         if let Some(ref live_ep) = first_live_ep {
             let ag_bg = Arc::clone(ag);
             let cid_bg = conversation_id.to_string();
@@ -2836,6 +2854,51 @@ async fn execute_single_delivery(
                 false,
             ));
 
+            target_confirmed_missing =
+                is_antigravity_target_authoritatively_missing(&lookup, has_disk_file);
+            // Multi-window safety: before committing to `target_conversation_not_found` (600s cap),
+            // force-refresh discovery once if we only checked cached LS windows, so a freshly opened
+            // second Antigravity window with an in-memory conversation is never misclassified.
+            if target_confirmed_missing && !did_force_refresh {
+                if let Ok(fresh_eps) = ag.discover_async(true).await {
+                    for ep in &fresh_eps {
+                        if checked_ep_pids.contains(&ep.pid) {
+                            continue;
+                        }
+                        let Ok(all) =
+                            ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await
+                        else {
+                            continue;
+                        };
+                        if let Some(summary) = all
+                            .get("trajectorySummaries")
+                            .and_then(|v| v.get(conversation_id))
+                        {
+                            if summary
+                                .pointer("/trajectoryMetadata/rootConversationId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .is_some_and(|root_id| root_id != conversation_id)
+                            {
+                                continue;
+                            }
+                            return deliver_to_antigravity_summary(
+                                engine,
+                                ag,
+                                ep,
+                                conversation_id,
+                                delivery_id,
+                                delivery_policy,
+                                delivery_strategy,
+                                &formatted,
+                                summary,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
             let (can_try_warm_load, known_steps, fallback_summary) = match lookup {
                 crate::serve::hosts::antigravity_catalog::CatalogLookupResult::Found(cat) => {
                     let mut synth = json!({
@@ -2886,6 +2949,13 @@ async fn execute_single_delivery(
                     }
                 }
             }
+        }
+
+        if target_confirmed_missing {
+            return DeliveryExecOutcome::Busy(
+                "target_conversation_not_found".to_string(),
+                "本机 Antigravity 目录与本地存档均未发现目标对话，请核对 conversation_id 是否拼写正确".to_string(),
+            );
         }
 
         return DeliveryExecOutcome::Busy(
@@ -3625,5 +3695,64 @@ async fn deliver_to_antigravity_summary(
             }))
         }
         Err(err) => DeliveryExecOutcome::Unknown("adapter_error".to_string(), err.to_string()),
+    }
+}
+
+fn is_antigravity_target_authoritatively_missing(
+    lookup: &crate::serve::hosts::antigravity_catalog::CatalogLookupResult,
+    has_disk_file: bool,
+) -> bool {
+    match lookup {
+        crate::serve::hosts::antigravity_catalog::CatalogLookupResult::ExcludedOrDeleted => true,
+        crate::serve::hosts::antigravity_catalog::CatalogLookupResult::NotFoundInCatalog => {
+            !has_disk_file
+        }
+        crate::serve::hosts::antigravity_catalog::CatalogLookupResult::Found(_)
+        | crate::serve::hosts::antigravity_catalog::CatalogLookupResult::CatalogUnavailable => {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod missing_target_tests {
+    use super::is_antigravity_target_authoritatively_missing;
+    use crate::serve::hosts::antigravity_catalog::{CatalogConversation, CatalogLookupResult};
+
+    #[test]
+    fn classifies_authoritatively_missing_antigravity_targets_strictly() {
+        assert!(is_antigravity_target_authoritatively_missing(
+            &CatalogLookupResult::ExcludedOrDeleted,
+            false
+        ));
+        assert!(is_antigravity_target_authoritatively_missing(
+            &CatalogLookupResult::ExcludedOrDeleted,
+            true
+        ));
+        assert!(is_antigravity_target_authoritatively_missing(
+            &CatalogLookupResult::NotFoundInCatalog,
+            false
+        ));
+        // Persisted .pb file on disk (not yet indexed in catalog) MUST NOT trigger missing backoff.
+        assert!(!is_antigravity_target_authoritatively_missing(
+            &CatalogLookupResult::NotFoundInCatalog,
+            true
+        ));
+        assert!(!is_antigravity_target_authoritatively_missing(
+            &CatalogLookupResult::CatalogUnavailable,
+            false
+        ));
+        assert!(!is_antigravity_target_authoritatively_missing(
+            &CatalogLookupResult::Found(CatalogConversation {
+                conversation_id: "conv-1".to_string(),
+                title: "demo".to_string(),
+                workspace: None,
+                step_count: 10,
+                updated_at: None,
+                raw_status: "IDLE".to_string(),
+                last_user_input_step_index: Some(8),
+            }),
+            false
+        ));
     }
 }

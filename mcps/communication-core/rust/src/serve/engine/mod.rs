@@ -150,8 +150,8 @@ pub struct CoreEngine {
     relay_bootstrap_waiting_deliveries: Mutex<HashSet<String>>,
     relay_peer_policies: RwLock<HashMap<String, RelayPeerInboundPolicy>>,
     channel_attachment_ledger: Mutex<HashMap<(String, String, String), ChannelAttachmentLedgerEntry>>,
-    delivery_retry_after: Mutex<HashMap<String, (u32, Instant)>>,
-    target_unavailable_backoff: Mutex<HashMap<String, (u32, Instant)>>,
+    delivery_retry_after: Mutex<HashMap<String, (u32, u64, Instant)>>,
+    target_unavailable_backoff: Mutex<HashMap<String, (u32, u64, Instant)>>,
     target_when_idle_backoff: Mutex<HashMap<String, (u32, Instant)>>,
     dispatch_scan_cursor: Mutex<Option<String>>,
     active_dispatch_targets: Mutex<HashSet<String>>,
@@ -758,7 +758,7 @@ impl CoreEngine {
 
     pub fn is_delivery_in_backoff(&self, delivery_id: &str) -> bool {
         if let Ok(map) = self.delivery_retry_after.lock() {
-            if let Some((_, until)) = map.get(delivery_id) {
+            if let Some((_, _, until)) = map.get(delivery_id) {
                 return Instant::now() < *until;
             }
         }
@@ -766,15 +766,30 @@ impl CoreEngine {
     }
 
     pub fn record_delivery_busy_backoff(&self, delivery_id: &str) -> Duration {
+        self.record_delivery_busy_backoff_capped(delivery_id, 30)
+    }
+
+    pub fn record_delivery_busy_backoff_capped(
+        &self,
+        delivery_id: &str,
+        max_secs: u64,
+    ) -> Duration {
+        let cap = max_secs.max(1);
         if let Ok(mut map) = self.delivery_retry_after.lock() {
             if map.len() > 2048 {
                 let now = Instant::now();
-                map.retain(|_, (_, until)| *until > now);
+                map.retain(|_, (_, _, until)| *until > now);
             }
-            let count = map.get(delivery_id).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
-            let secs = (1u64 << count.min(5)).min(30);
+            // Reset step count whenever the backoff regime changes (e.g. 30s unavailable <-> 600s
+            // missing-target) so transient errors never jump straight into a 10-minute freeze.
+            let count = map
+                .get(delivery_id)
+                .filter(|(_, prev_cap, _)| *prev_cap == cap)
+                .map(|(c, _, _)| c.saturating_add(1))
+                .unwrap_or(1);
+            let secs = compute_exponential_backoff_secs(count, cap);
             let delay = Duration::from_secs(secs);
-            map.insert(delivery_id.to_string(), (count, Instant::now() + delay));
+            map.insert(delivery_id.to_string(), (count, cap, Instant::now() + delay));
             return delay;
         }
         Duration::from_secs(2)
@@ -788,7 +803,7 @@ impl CoreEngine {
 
     pub fn is_target_in_unavailable_backoff(&self, target_key: &str) -> bool {
         if let Ok(map) = self.target_unavailable_backoff.lock() {
-            if let Some((_, until)) = map.get(target_key) {
+            if let Some((_, _, until)) = map.get(target_key) {
                 return Instant::now() < *until;
             }
         }
@@ -796,15 +811,28 @@ impl CoreEngine {
     }
 
     pub fn record_target_unavailable_backoff(&self, target_key: &str) -> Duration {
+        self.record_target_unavailable_backoff_capped(target_key, 30)
+    }
+
+    pub fn record_target_unavailable_backoff_capped(
+        &self,
+        target_key: &str,
+        max_secs: u64,
+    ) -> Duration {
+        let cap = max_secs.max(1);
         if let Ok(mut map) = self.target_unavailable_backoff.lock() {
             if map.len() > 2048 {
                 let now = Instant::now();
-                map.retain(|_, (_, until)| *until > now);
+                map.retain(|_, (_, _, until)| *until > now);
             }
-            let count = map.get(target_key).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
-            let secs = (1u64 << count.min(5)).min(30);
+            let count = map
+                .get(target_key)
+                .filter(|(_, prev_cap, _)| *prev_cap == cap)
+                .map(|(c, _, _)| c.saturating_add(1))
+                .unwrap_or(1);
+            let secs = compute_exponential_backoff_secs(count, cap);
             let delay = Duration::from_secs(secs);
-            map.insert(target_key.to_string(), (count, Instant::now() + delay));
+            map.insert(target_key.to_string(), (count, cap, Instant::now() + delay));
             return delay;
         }
         Duration::from_secs(2)
@@ -1639,6 +1667,11 @@ fn load_codex_client_from_file(path: &Path, timeout_ms: u64) -> Result<CodexProx
         .map_err(|e| e.to_string())
 }
 
+fn compute_exponential_backoff_secs(count: u32, max_secs: u64) -> u64 {
+    let cap = max_secs.max(1);
+    1u64.checked_shl(count.min(16)).unwrap_or(u64::MAX).min(cap)
+}
+
 fn normalize_attachment_root_dedupe_key(raw: &str) -> String {
     let base = fs::canonicalize(raw)
         .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string())
@@ -1655,5 +1688,96 @@ fn normalize_attachment_root_dedupe_key(raw: &str) -> String {
             s.pop();
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::{compute_exponential_backoff_secs, CoreEngine};
+    use crate::serve::config::ServiceConfig;
+    use crate::serve::store::CoreStore;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn exponential_backoff_supports_standard_30s_and_missing_target_600s_caps() {
+        let std_curve: Vec<u64> = (1..=6)
+            .map(|c| compute_exponential_backoff_secs(c, 30))
+            .collect();
+        assert_eq!(std_curve, vec![2, 4, 8, 16, 30, 30]);
+
+        let missing_curve: Vec<u64> = (1..=11)
+            .map(|c| compute_exponential_backoff_secs(c, 600))
+            .collect();
+        assert_eq!(
+            missing_curve,
+            vec![2, 4, 8, 16, 32, 64, 128, 256, 512, 600, 600]
+        );
+    }
+
+    #[test]
+    fn switching_backoff_cap_resets_step_count_to_prevent_instant_600s_freeze() {
+        let store = CoreStore::open_in_memory().unwrap();
+        let cfg: ServiceConfig = serde_json::from_value(json!({
+            "version": 1,
+            "host": "127.0.0.1",
+            "port": 0,
+            "local_machine_id": "development",
+            "delivery_timeout_ms": 5000,
+            "principals": [{
+                "id": "p1",
+                "token": "tok-backoff-test-0123456789",
+                "identity": {
+                    "machine_id": "development",
+                    "host": "antigravity",
+                    "surface": "desktop",
+                    "conversation_id": "p1-conv"
+                },
+                "allowed_target_scopes": []
+            }],
+            "adapters": [],
+            "targets": []
+        }))
+        .unwrap();
+        let engine = CoreEngine::build(store, cfg, std::env::temp_dir(), None).unwrap();
+
+        // Accumulate 10 standard 30s unavailable backoffs (e.g. during LS restart).
+        for _ in 0..10 {
+            let _ = engine.record_delivery_busy_backoff_capped("del-1", 30);
+            let _ = engine.record_target_unavailable_backoff_capped("tgt-1", 30);
+        }
+        assert_eq!(
+            engine.record_delivery_busy_backoff_capped("del-1", 30),
+            Duration::from_secs(30)
+        );
+        // First switch to 600s regime MUST restart at 2s (never jump straight to 600s).
+        assert_eq!(
+            engine.record_delivery_busy_backoff_capped("del-1", 600),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            engine.record_target_unavailable_backoff_capped("tgt-1", 600),
+            Duration::from_secs(2)
+        );
+        assert!(engine.is_delivery_in_backoff("del-1"));
+        assert!(engine.is_target_in_unavailable_backoff("tgt-1"));
+        // Subsequent missing-target retries escalate normally (4s -> 8s -> ... -> 600s).
+        assert_eq!(
+            engine.record_delivery_busy_backoff_capped("del-1", 600),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            engine.record_target_unavailable_backoff_capped("tgt-1", 600),
+            Duration::from_secs(4)
+        );
+        // Switching back to 30s regime also resets cleanly to 2s.
+        assert_eq!(
+            engine.record_target_unavailable_backoff_capped("tgt-1", 30),
+            Duration::from_secs(2)
+        );
+        engine.clear_delivery_backoff("del-1");
+        engine.clear_target_unavailable_backoff("tgt-1");
+        assert!(!engine.is_delivery_in_backoff("del-1"));
+        assert!(!engine.is_target_in_unavailable_backoff("tgt-1"));
     }
 }

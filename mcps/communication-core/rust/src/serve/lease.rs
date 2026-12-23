@@ -167,6 +167,29 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), LeaseError> {
     )))
 }
 
+fn remove_file_with_retry(path: &Path) -> Result<(), LeaseError> {
+    let mut last_err = None;
+    for attempt in 0..=ATOMIC_RENAME_RETRIES {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < ATOMIC_RENAME_RETRIES {
+                    std::thread::sleep(ATOMIC_RENAME_RETRY_DELAY);
+                }
+            }
+        }
+    }
+    Err(LeaseError::Locked(format!(
+        "remove file failed after {} retries: {}",
+        ATOMIC_RENAME_RETRIES,
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    )))
+}
+
 struct RecoveringDirGuard {
     dir: PathBuf,
     marker: PathBuf,
@@ -417,6 +440,7 @@ fn verify_previous_terminated(
     }
     if normalize_win_path(&rec.config_path) != config_norm
         || normalize_win_path(&rec.state_dir) != state_norm
+        || normalize_win_path(&rec.endpoint_file) != endpoint_norm
     {
         return Err(LeaseError::Locked("record identity mismatch".to_string()));
     }
@@ -517,7 +541,9 @@ pub struct ActiveRuntimeLease {
     state_dir_path: PathBuf,
     owner: LeaseRecord,
     prior_state_lock_text: Option<String>,
+    prior_state_was_closed: bool,
     prior_endpoint_file_text: Option<String>,
+    rollback_closed_endpoint_text: Option<String>,
     published: bool,
     released: bool,
 }
@@ -599,7 +625,7 @@ impl ActiveRuntimeLease {
             }
         }
 
-        let mut verified_keys: std::collections::HashSet<(u32, String, Option<String>)> =
+        let mut verified_keys: std::collections::HashSet<(u32, String, String, Option<String>)> =
             std::collections::HashSet::new();
         for rec_opt in [&prev_state, &prev_ep_lock, &prev_ep_file] {
             if let Some((_, prev)) = rec_opt {
@@ -608,9 +634,19 @@ impl ActiveRuntimeLease {
                         "runtime lock or endpoint still active".to_string(),
                     ));
                 }
-                let key = (prev.pid, prev.owner_id.clone(), prev.url.clone());
+                let key = (
+                    prev.pid,
+                    prev.owner_id.clone(),
+                    prev.state.clone(),
+                    prev.url.clone(),
+                );
                 if verified_keys.insert(key) {
                     verify_previous_terminated(prev, &cfg_norm, &st_norm, &ep_norm)?;
+                } else if normalize_win_path(&prev.config_path) != cfg_norm
+                    || normalize_win_path(&prev.state_dir) != st_norm
+                    || normalize_win_path(&prev.endpoint_file) != ep_norm
+                {
+                    return Err(LeaseError::Locked("record identity mismatch".to_string()));
                 }
             }
         }
@@ -630,7 +666,12 @@ impl ActiveRuntimeLease {
         }
 
         let prior_state_lock_text = prev_state.as_ref().map(|(t, _)| t.clone());
-        let prior_endpoint_file_text = prev_ep_file.as_ref().map(|(t, _)| t.clone());
+        let prior_state_was_closed = prev_state.as_ref().is_some_and(|(_, r)| r.state == "closed");
+        let prior_endpoint_lock_text = prev_ep_lock.as_ref().map(|(t, _)| t.clone());
+        let rollback_closed_endpoint_text = prev_ep_file
+            .as_ref()
+            .filter(|(_, r)| r.state == "closed")
+            .map(|(t, _)| t.clone());
 
         // Archive terminated locks & claim atomically
         if let Some((prev_text, prev)) = &prev_state {
@@ -679,6 +720,22 @@ impl ActiveRuntimeLease {
                 ));
                 let _ = write_exclusive(&archive, prev_text);
             }
+            // Remove the stale previous endpoint file immediately once both `starting` locks are
+            // claimed, so a hard shutdown/power-loss before `publish()` never leaves a dual-PID
+            // split (`starting` new locks + stale `listening`/`closed` old endpoint.json).
+            if let Err(err) = remove_file_with_retry(&endpoint_file_path) {
+                if let Some(ref prior) = prior_endpoint_lock_text {
+                    let _ = write_atomic(&endpoint_lock_path, prior);
+                } else {
+                    let _ = fs::remove_file(&endpoint_lock_path);
+                }
+                if let Some(ref prior) = prior_state_lock_text {
+                    let _ = write_atomic(&state_lock_path, prior);
+                } else {
+                    let _ = fs::remove_file(&state_lock_path);
+                }
+                return Err(err);
+            }
         }
 
         Ok(Self {
@@ -688,7 +745,9 @@ impl ActiveRuntimeLease {
             state_dir_path: PathBuf::from(st),
             owner,
             prior_state_lock_text,
-            prior_endpoint_file_text,
+            prior_state_was_closed,
+            prior_endpoint_file_text: None,
+            rollback_closed_endpoint_text,
             published: false,
             released: false,
         })
@@ -759,24 +818,34 @@ impl ActiveRuntimeLease {
             if owns_ep_lock {
                 let _ = fs::remove_file(&self.endpoint_lock_path);
             }
-            if owns_state {
-                if let Some(ref prior_text) = self.prior_state_lock_text {
-                    let _ = write_atomic(&self.state_lock_path, prior_text);
-                } else {
-                    let db_created_during_startup = self.prior_endpoint_file_text.is_none()
-                        && path_exists_no_follow(&self.state_dir_path.join("core.sqlite"))
-                            .unwrap_or(false);
-                    if db_created_during_startup {
-                        let mut closed = self.owner.clone();
-                        closed.state = "closed".to_string();
-                        closed.closed_at =
-                            Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
-                        if let Ok(serialized) = serde_json::to_string(&closed) {
-                            let _ = write_atomic(&self.state_lock_path, &serialized);
-                        }
-                    } else {
-                        let _ = fs::remove_file(&self.state_lock_path);
+            if self.prior_state_was_closed {
+                if owns_state {
+                    if let Some(ref prior_text) = self.prior_state_lock_text {
+                        let _ = write_atomic(&self.state_lock_path, prior_text);
                     }
+                }
+                if owns_state && owns_ep_lock {
+                    if let Some(ref ep_text) = self.rollback_closed_endpoint_text {
+                        if !path_exists_no_follow(&self.endpoint_file_path).unwrap_or(true) {
+                            let _ = write_atomic(&self.endpoint_file_path, ep_text);
+                        }
+                    }
+                }
+            } else if owns_state {
+                // Fail-safe: on transient metadata probe error, assume core.sqlite exists and
+                // persist a `closed` state lock rather than deleting it (which would brick restarts).
+                let db_exists = path_exists_no_follow(&self.state_dir_path.join("core.sqlite"))
+                    .unwrap_or(true);
+                if db_exists {
+                    let mut closed = self.owner.clone();
+                    closed.state = "closed".to_string();
+                    closed.closed_at =
+                        Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
+                    if let Ok(serialized) = serde_json::to_string(&closed) {
+                        let _ = write_atomic(&self.state_lock_path, &serialized);
+                    }
+                } else {
+                    let _ = fs::remove_file(&self.state_lock_path);
                 }
             }
             return Ok(());
@@ -928,6 +997,240 @@ mod tests {
         let (_, ep_rec) = read_record(&ep).unwrap().unwrap();
         assert_eq!(ep_rec.pid, 999_999);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn acquire_removes_stale_listening_endpoint_so_hard_kill_never_leaves_dual_pid_split() {
+        let tmp = mk_tmp("hard-kill-no-split");
+        let state_dir = tmp.join("actor-state");
+        let cfg = tmp.join("config.json");
+        let ep = tmp.join("endpoint.json");
+        fs::write(&cfg, b"{}").unwrap();
+        fs::write(state_dir.join("core.sqlite"), b"sqlite-placeholder").unwrap();
+
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cfg_c = clean_canon(&cfg).unwrap();
+        let st_c = clean_canon(&state_dir).unwrap();
+        let ep_c = clean_canon(&ep).unwrap();
+        let stale_listening = LeaseRecord {
+            version: 1,
+            state: "listening".to_string(),
+            owner_id: "dead-owner-1".to_string(),
+            pid: 999_991,
+            config_path: cfg_c,
+            state_dir: st_c.clone(),
+            endpoint_file: ep_c.clone(),
+            started_at: "2026-01-01T00:00:00.000Z".to_string(),
+            url: Some(format!("http://127.0.0.1:{closed_port}/mcp")),
+            closed_at: None,
+        };
+        let stale_text = serde_json::to_string(&stale_listening).unwrap();
+        let state_lock = PathBuf::from(format!("{st_c}.runtime-lock"));
+        let ep_lock = PathBuf::from(format!("{ep_c}.runtime-lock"));
+        fs::write(&ep, &stale_text).unwrap();
+        fs::write(&ep_lock, &stale_text).unwrap();
+        fs::write(&state_lock, &stale_text).unwrap();
+
+        let lease = ActiveRuntimeLease::acquire(&cfg, &state_dir, &ep, true).unwrap();
+        // Stale endpoint file MUST already be archived and removed before publish().
+        assert!(
+            read_record(&ep).unwrap().is_none(),
+            "stale listening endpoint.json must be removed during acquire()"
+        );
+        let archive = PathBuf::from(format!("{ep_c}.terminated-{}.json", lease.owner.owner_id));
+        assert!(archive.is_file(), "archived stale endpoint record must exist");
+        let (_, st_rec) = read_record(&state_lock).unwrap().unwrap();
+        let (_, ep_lock_rec) = read_record(&ep_lock).unwrap().unwrap();
+        assert_eq!(st_rec.state, "starting");
+        assert_eq!(ep_lock_rec.state, "starting");
+        assert_eq!(st_rec.owner_id, ep_lock_rec.owner_id);
+
+        // Simulate abrupt OS shutdown/kill before publish() (no Drop/close()).
+        std::mem::forget(lease);
+
+        // On next boot, disk only has single-PID `starting` locks (no stale old `endpoint.json`).
+        assert!(read_record(&ep).unwrap().is_none());
+        // Replace PID with a definitely-dead PID to simulate post-reboot check.
+        let mut crashed_rec = st_rec.clone();
+        crashed_rec.pid = 999_992;
+        let crashed_text = serde_json::to_string(&crashed_rec).unwrap();
+        fs::write(&state_lock, &crashed_text).unwrap();
+        fs::write(&ep_lock, &crashed_text).unwrap();
+
+        let mut lease2 = ActiveRuntimeLease::acquire(&cfg, &state_dir, &ep, true).unwrap();
+        lease2.publish("http://127.0.0.1:54322/mcp").unwrap();
+        let (_, live_ep) = read_record(&ep).unwrap().unwrap();
+        assert_eq!(live_ep.state, "listening");
+        assert_eq!(live_ep.url.as_deref(), Some("http://127.0.0.1:54322/mcp"));
+        lease2.close().unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn acquire_recovers_legacy_dual_pid_split_and_unpublished_close_writes_clean_closed_lock() {
+        let tmp = mk_tmp("legacy-split-close");
+        let state_dir = tmp.join("actor-state");
+        let cfg = tmp.join("config.json");
+        let ep = tmp.join("endpoint.json");
+        fs::write(&cfg, b"{}").unwrap();
+        fs::write(state_dir.join("core.sqlite"), b"sqlite-placeholder").unwrap();
+
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cfg_c = clean_canon(&cfg).unwrap();
+        let st_c = clean_canon(&state_dir).unwrap();
+        let ep_c = clean_canon(&ep).unwrap();
+
+        let old_listening = LeaseRecord {
+            version: 1,
+            state: "listening".to_string(),
+            owner_id: "old-owner-12756".to_string(),
+            pid: 999_991,
+            config_path: cfg_c.clone(),
+            state_dir: st_c.clone(),
+            endpoint_file: ep_c.clone(),
+            started_at: "2026-01-01T00:00:00.000Z".to_string(),
+            url: Some(format!("http://127.0.0.1:{closed_port}/mcp")),
+            closed_at: None,
+        };
+        let interrupted_starting = LeaseRecord {
+            version: 1,
+            state: "starting".to_string(),
+            owner_id: "interrupted-owner-13052".to_string(),
+            pid: 999_992,
+            config_path: cfg_c,
+            state_dir: st_c.clone(),
+            endpoint_file: ep_c.clone(),
+            started_at: "2026-01-02T00:00:00.000Z".to_string(),
+            url: None,
+            closed_at: None,
+        };
+        let state_lock = PathBuf::from(format!("{st_c}.runtime-lock"));
+        let ep_lock = PathBuf::from(format!("{ep_c}.runtime-lock"));
+        fs::write(&ep, serde_json::to_string(&old_listening).unwrap()).unwrap();
+        fs::write(&ep_lock, serde_json::to_string(&interrupted_starting).unwrap()).unwrap();
+        fs::write(&state_lock, serde_json::to_string(&interrupted_starting).unwrap()).unwrap();
+
+        let mut lease = ActiveRuntimeLease::acquire(&cfg, &state_dir, &ep, true).unwrap();
+        assert!(read_record(&ep).unwrap().is_none());
+        // Simulate clean startup abort before publish: must NOT resurrect old dead listening lock.
+        lease.close().unwrap();
+        assert!(read_record(&ep).unwrap().is_none());
+        assert!(read_record(&ep_lock).unwrap().is_none());
+        let (_, st_after) = read_record(&state_lock).unwrap().unwrap();
+        assert_eq!(st_after.state, "closed");
+        assert!(st_after.closed_at.is_some());
+        assert_eq!(st_after.pid, std::process::id());
+
+        // Subsequent normal startup succeeds even without recover_terminated.
+        let lease_next = ActiveRuntimeLease::acquire(&cfg, &state_dir, &ep, false).unwrap();
+        drop(lease_next);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unpublished_close_after_ownership_loss_never_writes_back_closed_endpoint() {
+        let tmp = mk_tmp("lost-owner-no-ep-clobber");
+        let state_dir = tmp.join("actor-state");
+        let cfg = tmp.join("config.json");
+        let ep = tmp.join("endpoint.json");
+        fs::write(&cfg, b"{}").unwrap();
+
+        let cfg_c = clean_canon(&cfg).unwrap();
+        let st_c = clean_canon(&state_dir).unwrap();
+        let ep_c = clean_canon(&ep).unwrap();
+        let old_closed = LeaseRecord {
+            version: 1,
+            state: "closed".to_string(),
+            owner_id: "prior-closed-owner".to_string(),
+            pid: 999_991,
+            config_path: cfg_c,
+            state_dir: st_c.clone(),
+            endpoint_file: ep_c.clone(),
+            started_at: "2026-01-01T00:00:00.000Z".to_string(),
+            url: Some("http://127.0.0.1:54321/mcp".to_string()),
+            closed_at: Some("2026-01-01T00:05:00.000Z".to_string()),
+        };
+        let old_text = serde_json::to_string(&old_closed).unwrap();
+        let state_lock = PathBuf::from(format!("{st_c}.runtime-lock"));
+        let ep_lock = PathBuf::from(format!("{ep_c}.runtime-lock"));
+        fs::write(&state_lock, &old_text).unwrap();
+        fs::write(&ep, &old_text).unwrap();
+
+        let mut lease_a = ActiveRuntimeLease::acquire(&cfg, &state_dir, &ep, false).unwrap();
+        assert!(read_record(&ep).unwrap().is_none());
+
+        // Simulate lease A losing ownership to a newer starting instance B while endpoint.json is absent.
+        let mut lease_b_rec = lease_a.owner.clone();
+        lease_b_rec.owner_id = "newer-starting-owner-b".to_string();
+        let b_text = serde_json::to_string(&lease_b_rec).unwrap();
+        fs::write(&state_lock, &b_text).unwrap();
+        fs::write(&ep_lock, &b_text).unwrap();
+
+        // When lease A closes without ownership, it MUST NOT restore old closed endpoint.json.
+        lease_a.close().unwrap();
+        assert!(
+            read_record(&ep).unwrap().is_none(),
+            "lost-ownership lease MUST NOT write rollback endpoint.json over newer starting owner"
+        );
+        let (_, st_cur) = read_record(&state_lock).unwrap().unwrap();
+        assert_eq!(st_cur.owner_id, "newer-starting-owner-b");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn acquire_rejects_partial_close_when_state_lock_closed_but_endpoint_listening_on_live_port() {
+        let tmp = mk_tmp("partial-close-live-port");
+        let state_dir = tmp.join("actor-state");
+        let cfg = tmp.join("config.json");
+        let ep = tmp.join("endpoint.json");
+        fs::write(&cfg, b"{}").unwrap();
+
+        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live_listener.local_addr().unwrap().port();
+        let cfg_c = clean_canon(&cfg).unwrap();
+        let st_c = clean_canon(&state_dir).unwrap();
+        let ep_c = clean_canon(&ep).unwrap();
+        let url = format!("http://127.0.0.1:{live_port}/mcp");
+
+        let closed_state = LeaseRecord {
+            version: 1,
+            state: "closed".to_string(),
+            owner_id: "same-owner-closing".to_string(),
+            pid: 999_995,
+            config_path: cfg_c.clone(),
+            state_dir: st_c.clone(),
+            endpoint_file: ep_c.clone(),
+            started_at: "2026-01-01T00:00:00.000Z".to_string(),
+            url: Some(url.clone()),
+            closed_at: Some("2026-01-01T00:05:00.000Z".to_string()),
+        };
+        let still_listening = LeaseRecord {
+            state: "listening".to_string(),
+            closed_at: None,
+            ..closed_state.clone()
+        };
+        let state_lock = PathBuf::from(format!("{st_c}.runtime-lock"));
+        let ep_lock = PathBuf::from(format!("{ep_c}.runtime-lock"));
+        fs::write(&state_lock, serde_json::to_string(&closed_state).unwrap()).unwrap();
+        fs::write(&ep_lock, serde_json::to_string(&still_listening).unwrap()).unwrap();
+        fs::write(&ep, serde_json::to_string(&still_listening).unwrap()).unwrap();
+
+        // Even though state_lock is `closed` with the same (pid, owner_id, url),
+        // the `listening` records MUST NOT skip port/process verification!
+        let res = ActiveRuntimeLease::acquire(&cfg, &state_dir, &ep, true);
+        assert!(
+            res.is_err(),
+            "closed state_lock must never allow same-owner listening records to bypass live-port check"
+        );
+        drop(live_listener);
         let _ = fs::remove_dir_all(&tmp);
     }
 
