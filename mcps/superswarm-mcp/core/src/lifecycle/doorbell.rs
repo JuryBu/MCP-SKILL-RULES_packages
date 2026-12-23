@@ -38,14 +38,31 @@ pub(crate) fn annotate(view: &mut Value, account: &Value, at: u64) {
     }
 }
 
+pub(crate) fn is_suspect_sub_id(account: &Value, sub_id: &str) -> bool {
+    account["dot_suspect_sub_ids"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|item| item.as_str() == Some(sub_id)))
+}
+
 pub(crate) fn mark_alive(account: &mut Value, at: u64) {
     if let Some(fields) = account.as_object_mut() {
         fields.remove("dot_suspect_at");
+        fields.remove("dot_suspect_sub_ids");
         fields.insert("dot_last_live_at".into(), json!(at));
     }
 }
 
+#[cfg(test)]
 pub(crate) fn mark_suspect(account: &mut Value, task: &Value, at: u64) {
+    mark_suspect_with_subs(account, task, at, Vec::new());
+}
+
+pub(crate) fn mark_suspect_with_subs(
+    account: &mut Value,
+    task: &Value,
+    at: u64,
+    sub_ids: Vec<String>,
+) {
     if avoid_until(account) > at
         || account["dot_last_live_at"].as_u64().is_some_and(|alive| {
             alive >= task["last_claim_reminder_at"].as_u64().unwrap_or_default()
@@ -54,6 +71,25 @@ pub(crate) fn mark_suspect(account: &mut Value, task: &Value, at: u64) {
         return;
     }
     account["dot_suspect_at"] = json!(at);
+    let mut merged = account["dot_suspect_sub_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for id in sub_ids {
+        if !merged.iter().any(|existing| existing == &id) {
+            merged.push(id);
+        }
+    }
+    if merged.len() > 8 {
+        let drop_count = merged.len() - 8;
+        merged.drain(0..drop_count);
+    }
+    if !merged.is_empty() {
+        account["dot_suspect_sub_ids"] = json!(merged);
+    }
 }
 
 pub(crate) fn slot_start(task: &Value) -> Option<u64> {

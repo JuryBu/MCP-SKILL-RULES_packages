@@ -4,6 +4,7 @@ mod decision;
 mod dot;
 mod records;
 mod retry;
+pub(crate) mod rotation;
 pub(crate) mod timing;
 
 use crate::{Tx, active, gemini, now, phase, text};
@@ -145,7 +146,8 @@ pub(crate) fn finish_gemini(
     if record["sample_quality"] == "ok" {
         if record["page_closed_confirmed"] == false {
             record["sample_quality"] = json!("page_close_unconfirmed");
-        } else if (record["prompt_version"] == 2 || record["dispatch_stage"].is_string())
+        } else if (matches!(record["prompt_version"].as_u64(), Some(2 | 3))
+            || record["dispatch_stage"].is_string())
             && !decision::verified_capture(&record)
         {
             record["sample_quality"] = json!("capture_unverified");
@@ -264,7 +266,13 @@ fn can_continue(tx: &Tx<'_>, task: &Value, at: u64) -> Result<bool> {
         .filter(|other| other["slot_id"] == slot && active(other))
         .map(|other| other["subagent_count"].as_u64().unwrap_or(1).max(1))
         .fold(0_u64, u64::saturating_add);
-    Ok(held < account["hard_cap"].as_u64().unwrap_or(1))
+    let hard = account["hard_cap"].as_u64().unwrap_or(1);
+    let effective_hard = if crate::lifecycle::doorbell::recommended(&account, at) {
+        hard.min(1)
+    } else {
+        hard
+    };
+    Ok(held < effective_hard)
 }
 
 fn unavailable_leg(task: &Value) -> Option<&str> {

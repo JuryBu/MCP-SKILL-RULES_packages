@@ -117,6 +117,7 @@ fn regression_matrix_never_promotes_unknown_short_to_valid_or_loosens_other_kind
         for (key, value) in [
             ("outcome", json!("failed")),
             ("prompt_version", json!(1)),
+            ("prompt_version", json!(3)),
             ("observed_model", json!("helium")),
             ("observed_model", Value::Null),
             ("observed_effort", json!("high")),

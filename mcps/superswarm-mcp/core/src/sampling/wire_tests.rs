@@ -436,3 +436,387 @@ async fn variable_load_is_not_a_retry_reason_or_an_idle_baseline() -> Result<()>
     assert!(app.read(|tx| tx.get("speed:retryable"))?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn retry_during_cooldown_returns_http_409_with_retry_after_sec() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    ready_runner(&app, &["neon"], true, true).await?;
+    let at = crate::now();
+    let group_id = "grp_11112222333344445555666677778888";
+    app.write(|tx| {
+        tx.put(
+            "speed:retryable:v2",
+            &json!({
+                group_id: {
+                    "provider":"gemini_web","model":"neon","effort":"high",
+                    "kind":"gemini_cdp_stream","target":2000,"max_duration_sec":180,
+                    "unknown_short":true,"not_before_at":at + 45_000,"expires_at":at + 600_000
+                }
+            }),
+        )
+    })?;
+    let body = json!({
+        "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
+        "requested_model":"neon","requested_effort":"high",
+        "target_tokens":2000,"max_duration_sec":180,"retry_of_group_id":group_id
+    });
+    let (status, reply) = trigger(&app, &body, "cooldown-409-check").await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"]["code"], "SAMPLE_RETRY_COOLDOWN");
+    assert!(reply["retry_after_sec"].as_u64().is_some_and(|s| (1..=45).contains(&s)));
+    assert!(app.read(|tx| tx.get("speed:pending"))?.is_none());
+    assert!(app.read(|tx| tx.get("speed:retryable:v2"))?.unwrap().get(group_id).is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_sampling_rotates_lru_and_avoids_recently_failed_slot() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    let slots = ["gem-1", "gem-2", "gem-3"];
+    app.write(|tx| {
+        for slot in slots {
+            tx.put(
+                &format!("acct:{slot}"),
+                &json!({
+                    "principal_id":slot,"provider":"gemini_web","enabled":true,"queue":"fixture",
+                    "scopes":["read","work"],"models":["neon"],"soft_cap":1,"hard_cap":1
+                }),
+            )?;
+        }
+        tx.put(
+            &format!("device:{RUNNER}"),
+            &json!({"hash":sha(TOKEN),"machine_role":"training","enabled":true,"slots":slots}),
+        )
+    })?;
+    let reg = runner_post(
+        &app,
+        "register",
+        &json!({
+            "runner_id":RUNNER,"machine_role":"training","boot_instance_id":"rot-boot",
+            "protocol_version":"0.2","max_browser_pages":1,
+            "slots":[
+                {"slot_id":"gem-1","provider":"gemini_web","cdp_port":19230,"state":"ready"},
+                {"slot_id":"gem-2","provider":"gemini_web","cdp_port":19231,"state":"ready"},
+                {"slot_id":"gem-3","provider":"gemini_web","cdp_port":19232,"state":"ready"}
+            ],
+            "capabilities":{"gemini_v2_models":true,"gemini_chat_effort":true,"gemini_speed_v2":true,"gemini_short_turn_verify":true}
+        }),
+    )
+    .await?;
+    let session = reg["session_gen"].as_u64().unwrap();
+    runner_post(
+        &app,
+        "heartbeat",
+        &json!({
+            "session_gen":session,"heartbeat_seq":1,"avail_ram_mb":8192,"mem_load_pct":25,
+            "admit_new_dispatch":true,"counters":{"browser_active_pages":0},
+            "slots":[
+                {"slot_id":"gem-1","state":"ready"},
+                {"slot_id":"gem-2","state":"ready"},
+                {"slot_id":"gem-3","state":"ready"}
+            ],
+            "active_leases":[]
+        }),
+    )
+    .await?;
+
+    let req = json!({
+        "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
+        "requested_model":"neon","requested_effort":"high","target_tokens":2000
+    });
+    let mut picked = Vec::new();
+    for (idx, expected_slot) in ["gem-1", "gem-2", "gem-3", "gem-1"].into_iter().enumerate() {
+        let (status, receipt) = trigger(&app, &req, &format!("rot-{idx}")).await?;
+        assert_eq!(status, StatusCode::OK);
+        let pending = app.read(|tx| tx.require("speed:pending"))?;
+        let slot = pending["slot_id"].as_str().unwrap().to_owned();
+        assert_eq!(slot, expected_slot);
+        picked.push(slot.clone());
+        // SAMPLE_BUSY 时不推进轮转游标
+        let (busy_status, _) = trigger(&app, &req, &format!("rot-busy-{idx}")).await?;
+        assert_eq!(busy_status, StatusCode::CONFLICT);
+        // 正常结案释放 pending
+        let at = crate::now();
+        app.write(|tx| {
+            let mut p = tx.require("speed:pending")?;
+            p["dispatched_at"] = json!(at.saturating_sub(15_000));
+            p["concurrent_tasks"] = json!(0);
+            crate::sampling::finish_gemini(
+                tx,
+                &p,
+                &json!({
+                    "observed_model":"neon","observed_effort":"high","outcome":"completed",
+                    "sample_quality":"ok","skip_or_error_reason":null,"tokenizer_version":"tok_est_v2",
+                    "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
+                    "short_answer_class":"none","page_closed_confirmed":true,"nonce_matched":true,
+                    "text_regressed":false,"finish_basis":"toolbar","prompt_version":2,
+                    "steady_est_tps":105.0,"steady_cps":130.0,"dup_ngram_ratio":0.05
+                }),
+                at,
+            )
+        })?;
+        assert!(receipt["ok"] == true);
+    }
+    assert_eq!(picked, vec!["gem-1", "gem-2", "gem-3", "gem-1"]);
+
+    // 下一个本该轮到 gem-2，让它出 unclassified_short 失效
+    let (s, _) = trigger(&app, &req, "rot-fail-g2").await?;
+    assert_eq!(s, StatusCode::OK);
+    let at = crate::now();
+    app.write(|tx| {
+        let mut p = tx.require("speed:pending")?;
+        assert_eq!(p["slot_id"], "gem-2");
+        p["dispatched_at"] = json!(at.saturating_sub(5_000));
+        p["concurrent_tasks"] = json!(0);
+        crate::sampling::finish_gemini(
+            tx,
+            &p,
+            &json!({
+                "observed_model":"neon","observed_effort":"high","outcome":"completed",
+                "sample_quality":"short_output","skip_or_error_reason":null,"tokenizer_version":"tok_est_v2",
+                "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
+                "short_answer_class":"unclassified_short","short_turn_verified":true,
+                "page_closed_confirmed":true,"nonce_matched":false,"answer_chars":20,
+                "text_regressed":false,"finish_basis":"toolbar","prompt_version":2
+            }),
+            at,
+        )
+    })?;
+
+    // 接下来两轮应自动避开 60m 失败冷却中的 gem-2，在 gem-3 与 gem-1 间轮转
+    for (idx, expected) in ["gem-3", "gem-1"].into_iter().enumerate() {
+        let (st, _) = trigger(&app, &req, &format!("rot-avoid-{idx}")).await?;
+        assert_eq!(st, StatusCode::OK);
+        let p = app.read(|tx| tx.require("speed:pending"))?;
+        assert_eq!(p["slot_id"], expected);
+        app.write(|tx| tx.del("speed:pending"))?;
+    }
+
+    // 显式指定 slot_id="gem-2" 仍严格尊重指定权
+    let explicit = json!({
+        "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
+        "requested_model":"neon","requested_effort":"high","slot_id":"gem-2","target_tokens":2000
+    });
+    let (st, _) = trigger(&app, &explicit, "rot-explicit-g2").await?;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(app.read(|tx| tx.require("speed:pending"))?["slot_id"], "gem-2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dot_sampling_skips_resubscribe_recommended_slot_when_healthy_exists() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    let suspect_at = crate::now().saturating_sub(20 * 60_000);
+    app.write(|tx| {
+        tx.put(
+            "acct:dot-suspect",
+            &json!({
+                "principal_id":"dot-suspect","provider":"dot","enabled":true,"queue":"q1",
+                "scopes":["read","work","subscribe"],"models":["gpt-6.2-astra"],
+                "soft_cap":3,"hard_cap":6,"weight":5,"priority":-1,
+                "dot_suspect_at":suspect_at
+            }),
+        )?;
+        tx.put(
+            "acct:dot-healthy",
+            &json!({
+                "principal_id":"dot-healthy","provider":"dot","enabled":true,"queue":"q2",
+                "scopes":["read","work","subscribe"],"models":["gpt-6.2-astra"],
+                "soft_cap":2,"hard_cap":4,"weight":1,"priority":0
+            }),
+        )
+    })?;
+    let body = json!({
+        "provider":"dot","sample_kind":"dot_result_long",
+        "requested_model":"gpt-6.2-astra","requested_effort":"ultra","target_tokens":4000
+    });
+    let (status, reply) = trigger(&app, &body, "dot-skip-suspect").await?;
+    assert_eq!(status, StatusCode::OK);
+    let task_id = reply["task_id"].as_str().unwrap();
+    let task = app.read(|tx| tx.require(&format!("task:{task_id}")))?;
+    assert_eq!(task["slot_id"], "dot-healthy");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dot_sampling_falls_back_when_healthy_is_cooling_and_protects_critical_budget() -> Result<()>
+{
+    let (_directory, app) = test_app()?;
+    let now_ms = crate::now();
+    let suspect_at = now_ms.saturating_sub(20 * 60_000);
+    // 1. 健康槽冷却中，已过 15m 避让期的疑似哑槽应能兜底而不被误饿死
+    app.write(|tx| {
+        tx.put(
+            "acct:dot-cooling",
+            &json!({
+                "principal_id":"dot-cooling","provider":"dot","enabled":true,"queue":"q1",
+                "scopes":["read","work","subscribe"],"models":["gpt-6.2-astra"],
+                "soft_cap":2,"hard_cap":4,"weight":1,"cooldown_until":now_ms + 3_600_000
+            }),
+        )?;
+        tx.put(
+            "acct:dot-suspect-fb",
+            &json!({
+                "principal_id":"dot-suspect-fb","provider":"dot","enabled":true,"queue":"q2",
+                "scopes":["read","work","subscribe"],"models":["gpt-6.2-astra"],
+                "soft_cap":3,"hard_cap":6,"weight":5,"dot_suspect_at":suspect_at
+            }),
+        )
+    })?;
+    let body = json!({
+        "provider":"dot","sample_kind":"dot_result_long",
+        "requested_model":"gpt-6.2-astra","requested_effort":"ultra","target_tokens":4000
+    });
+    let (status, reply) = trigger(&app, &body, "dot-fallback-when-cooling").await?;
+    assert_eq!(status, StatusCode::OK);
+    let task_id = reply["task_id"].as_str().unwrap();
+    assert_eq!(
+        app.read(|tx| tx.require(&format!("task:{task_id}")))?["slot_id"],
+        "dot-suspect-fb"
+    );
+
+    // 2. 极危血条旧槽 (<5%) vs 健康血条刚抽过的新槽：Dot 测速绝不踹极危槽
+    let (_dir2, app2) = test_app()?;
+    let now2 = crate::now();
+    app2.write(|tx| {
+        tx.put(
+            "acct:dot-crit",
+            &json!({
+                "principal_id":"dot-crit","provider":"dot","enabled":true,"queue":"q1",
+                "scopes":["read","work","subscribe"],"models":["gpt-6.2-astra"],
+                "soft_cap":2,"hard_cap":4,"weight":1,"daily_budget_seconds":36_000
+            }),
+        )?;
+        tx.put(
+            "acct:dot-ok",
+            &json!({
+                "principal_id":"dot-ok","provider":"dot","enabled":true,"queue":"q2",
+                "scopes":["read","work","subscribe"],"models":["gpt-6.2-astra"],
+                "soft_cap":2,"hard_cap":4,"weight":1,"daily_budget_seconds":36_000
+            }),
+        )?;
+        // 让 dot-crit 过去 24h 已烧掉 9.8h（剩 2% -> critical band=2）
+        tx.put("notice-meta:usage-salt", &json!("wire-budget-salt"))?;
+        let digest = sha("superswarm-usage-v1:wire-budget-salt:dot:dot-crit");
+        tx.put(
+            "usage:u_crit_1",
+            &json!({
+                "event_id":"ev:u_crit_1","task_id":"task_crit_1","provider":"dot",
+                "slot_id":digest,"status":"completed","completed_at":now2.saturating_sub(60_000),
+                "claimed_duration_ms":35_280_000_u64,"active_agent_seconds":35_280.0
+            }),
+        )?;
+        // 即便 dot-ok 刚刚才被抽过（pick_seq 更大），仍必须选健康血条的 dot-ok 而非极危 dot-crit
+        super::rotation::record_picked(tx, "dot", "gpt-6.2-astra", "dot-ok", now2)
+    })?;
+    let (st2, rep2) = trigger(&app2, &body, "dot-protect-critical").await?;
+    assert_eq!(st2, StatusCode::OK);
+    let tid2 = rep2["task_id"].as_str().unwrap();
+    assert_eq!(
+        app2.read(|tx| tx.require(&format!("task:{tid2}")))?["slot_id"],
+        "dot-ok"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_cross_model_slot_failure_avoids_poisoned_slot_and_rotates_across_models()
+-> Result<()> {
+    let (_directory, app) = test_app()?;
+    let slots = ["gem-1", "gem-2", "gem-3"];
+    app.write(|tx| {
+        for slot in slots {
+            tx.put(
+                &format!("acct:{slot}"),
+                &json!({
+                    "principal_id":slot,"provider":"gemini_web","enabled":true,"queue":"fixture",
+                    "scopes":["read","work"],"models":["neon","carbon"],"soft_cap":1,"hard_cap":1
+                }),
+            )?;
+        }
+        tx.put(
+            &format!("device:{RUNNER}"),
+            &json!({"hash":sha(TOKEN),"machine_role":"training","enabled":true,"slots":slots}),
+        )
+    })?;
+    let reg = runner_post(
+        &app,
+        "register",
+        &json!({
+            "runner_id":RUNNER,"machine_role":"training","boot_instance_id":"xmodel-boot",
+            "protocol_version":"0.2","max_browser_pages":1,
+            "slots":[
+                {"slot_id":"gem-1","provider":"gemini_web","cdp_port":19230,"state":"ready"},
+                {"slot_id":"gem-2","provider":"gemini_web","cdp_port":19231,"state":"ready"},
+                {"slot_id":"gem-3","provider":"gemini_web","cdp_port":19232,"state":"ready"}
+            ],
+            "capabilities":{"gemini_v2_models":true,"gemini_chat_effort":true,"gemini_speed_v2":true,"gemini_short_turn_verify":true}
+        }),
+    )
+    .await?;
+    let session = reg["session_gen"].as_u64().unwrap();
+    runner_post(
+        &app,
+        "heartbeat",
+        &json!({
+            "session_gen":session,"heartbeat_seq":1,"avail_ram_mb":12000,"mem_load_pct":30,
+            "admit_new_dispatch":true,"counters":{"browser_active_pages":0},
+            "slots":[
+                {"slot_id":"gem-1","state":"ready"},
+                {"slot_id":"gem-2","state":"ready"},
+                {"slot_id":"gem-3","state":"ready"}
+            ],
+            "active_leases":[]
+        }),
+    )
+    .await?;
+
+    // 1. neon 在 gem-1 遇 unclassified_short 失败，记录通道级 + 模型级避错
+    let neon_req = json!({
+        "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
+        "requested_model":"neon","requested_effort":"high","target_tokens":2000
+    });
+    let (st, _) = trigger(&app, &neon_req, "xm-neon-1").await?;
+    assert_eq!(st, StatusCode::OK);
+    let first_slot = app.read(|tx| tx.require("speed:pending"))?["slot_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(first_slot, "gem-1");
+    app.write(|tx| {
+        let mut pending = tx.require("speed:pending")?;
+        let at = crate::now();
+        pending["dispatched_at"] = json!(at);
+        pending["concurrent_tasks"] = json!(0);
+        pending["short_turn_verify_supported"] = json!(true);
+        super::finish_gemini(
+            tx,
+            &pending,
+            &json!({
+                "observed_model":"neon","observed_effort":"high","outcome":"completed",
+                "sample_quality":"short_output","skip_or_error_reason":null,"tokenizer_version":"tok_est_v2",
+                "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
+                "short_answer_class":"unclassified_short","short_turn_verified":true,
+                "page_closed_confirmed":true,"nonce_matched":false,"answer_chars":20,
+                "text_regressed":false,"finish_basis":"toolbar","prompt_version":2
+            }),
+            at,
+        )
+    })?;
+
+    // 2. 紧接着换模型测 carbon：即使 carbon 从未在 gem-1 跑过，也必须避开刚毒化的 gem-1，并在 gem-2 / gem-3 间按通道单调序号轮转！
+    let carbon_req = json!({
+        "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
+        "requested_model":"carbon","requested_effort":"low","target_tokens":1500
+    });
+    for (idx, expected) in ["gem-2", "gem-3"].into_iter().enumerate() {
+        let (st, _) = trigger(&app, &carbon_req, &format!("xm-carbon-{idx}")).await?;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            app.read(|tx| tx.require("speed:pending"))?["slot_id"],
+            expected
+        );
+        app.write(|tx| tx.del("speed:pending"))?;
+    }
+    Ok(())
+}

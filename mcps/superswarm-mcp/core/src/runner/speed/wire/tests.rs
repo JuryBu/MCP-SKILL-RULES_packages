@@ -368,3 +368,42 @@ fn rejects_signed_durations_negative_rates_and_non_finite_input() {
         assert!(Report::decode(changed.as_bytes()).is_err(), "{number}");
     }
 }
+
+#[test]
+fn natural_prose_v3_profile_requires_paired_prompt_version_and_v2_tokenizer() -> Result<()> {
+    let mut report = diagnostic_report();
+    report["prompt_profile"] = json!("natural_prose_zh_v1");
+    report["tokenizer_version"] = json!("tok_est_v2");
+    report["prompt_version"] = json!(3);
+    report["net_anchor_mode"] = json!("preconnected_stream");
+    report["chars_cjk"] = json!(601);
+    report["chars_ascii"] = json!(399);
+    report["utf8_bytes"] = json!(3002);
+    report["est_tokens"] = json!(681);
+    report["steady_est_tps"] = json!(544.8);
+    let measured = metrics(&report)?;
+    assert_eq!(measured["sample_quality"], "ok");
+    assert_eq!(measured["prompt_version"], 3);
+
+    // 必红反例：v3 错配 v2/null/v4/legacy tokenizer，以及 v2 错配 prompt_version=3 全部拒收
+    for (profile, tok, version) in [
+        ("natural_prose_zh_v1", "tok_est_v2", json!(2)),
+        ("natural_prose_zh_v1", "tok_est_v2", Value::Null),
+        ("natural_prose_zh_v1", "tok_est_v2", json!(4)),
+        ("natural_prose_zh_v1", "tok_est_v1", json!(3)),
+        ("high_entropy_zh_en_v1", "tok_est_v2", json!(3)),
+    ] {
+        let mut bad = report.clone();
+        bad["prompt_profile"] = json!(profile);
+        bad["tokenizer_version"] = json!(tok);
+        bad["prompt_version"] = version;
+        if tok == "tok_est_v1" {
+            bad["net_anchor_mode"] = json!("none");
+        }
+        assert!(
+            decode(&bad).is_err(),
+            "expected decode err for ({profile}, {tok})"
+        );
+    }
+    Ok(())
+}

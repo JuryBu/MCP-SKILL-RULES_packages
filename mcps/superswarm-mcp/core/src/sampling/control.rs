@@ -76,44 +76,49 @@ async fn run(op: impl FnOnce() -> Result<Value> + Send + 'static) -> Reply {
                 })),
             ))
         }
-        Ok(Err(error)) if error.is::<super::retry::Cooldown>() => {
-            let cooldown = error.downcast::<super::retry::Cooldown>().unwrap();
-            Err((
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "ok": false, "error":{"code":"SAMPLE_RETRY_COOLDOWN"},
-                    "retry_after_sec":cooldown.retry_after_sec
-                })),
-            ))
+        Ok(Err(error)) => {
+            if let Some(cooldown) = error.downcast_ref::<super::retry::Cooldown>() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false, "error":{"code":"SAMPLE_RETRY_COOLDOWN"},
+                        "retry_after_sec":cooldown.retry_after_sec
+                    })),
+                ));
+            }
+            match error.to_string().split_whitespace().next() {
+                Some("INVALID_ARGUMENT") => {
+                    Err(failure("INVALID_ARGUMENT", StatusCode::BAD_REQUEST))
+                }
+                Some("EFFORT_UNSUPPORTED_FOR_MODEL") => Err(failure(
+                    "EFFORT_UNSUPPORTED_FOR_MODEL",
+                    StatusCode::BAD_REQUEST,
+                )),
+                Some("SAMPLE_DURATION_UNSUPPORTED") => Err(failure(
+                    "SAMPLE_DURATION_UNSUPPORTED",
+                    StatusCode::BAD_REQUEST,
+                )),
+                Some("MODEL_UNAVAILABLE") => {
+                    Err(failure("MODEL_UNAVAILABLE", StatusCode::BAD_REQUEST))
+                }
+                Some("ACCOUNT_COOLDOWN") => {
+                    Err(failure("ACCOUNT_COOLDOWN", StatusCode::TOO_MANY_REQUESTS))
+                }
+                Some("INGRESS_UNHEALTHY" | "RUNNER_OFFLINE") => {
+                    Err(failure("UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE))
+                }
+                Some("SAMPLE_BUSY" | "NO_FREE_SLOTS") => {
+                    Err(failure("SAMPLE_BUSY", StatusCode::CONFLICT))
+                }
+                Some("SAMPLE_RETRY_NOT_ALLOWED") => {
+                    Err(failure("SAMPLE_RETRY_NOT_ALLOWED", StatusCode::CONFLICT))
+                }
+                Some("IDEMPOTENCY_CONFLICT") => {
+                    Err(failure("IDEMPOTENCY_CONFLICT", StatusCode::CONFLICT))
+                }
+                _ => Err(failure("SAMPLE_ERROR", StatusCode::INTERNAL_SERVER_ERROR)),
+            }
         }
-        Ok(Err(error)) => match error.to_string().split_whitespace().next() {
-            Some("INVALID_ARGUMENT") => Err(failure("INVALID_ARGUMENT", StatusCode::BAD_REQUEST)),
-            Some("EFFORT_UNSUPPORTED_FOR_MODEL") => Err(failure(
-                "EFFORT_UNSUPPORTED_FOR_MODEL",
-                StatusCode::BAD_REQUEST,
-            )),
-            Some("SAMPLE_DURATION_UNSUPPORTED") => Err(failure(
-                "SAMPLE_DURATION_UNSUPPORTED",
-                StatusCode::BAD_REQUEST,
-            )),
-            Some("MODEL_UNAVAILABLE") => Err(failure("MODEL_UNAVAILABLE", StatusCode::BAD_REQUEST)),
-            Some("ACCOUNT_COOLDOWN") => {
-                Err(failure("ACCOUNT_COOLDOWN", StatusCode::TOO_MANY_REQUESTS))
-            }
-            Some("INGRESS_UNHEALTHY" | "RUNNER_OFFLINE") => {
-                Err(failure("UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE))
-            }
-            Some("SAMPLE_BUSY" | "NO_FREE_SLOTS") => {
-                Err(failure("SAMPLE_BUSY", StatusCode::CONFLICT))
-            }
-            Some("SAMPLE_RETRY_NOT_ALLOWED") => {
-                Err(failure("SAMPLE_RETRY_NOT_ALLOWED", StatusCode::CONFLICT))
-            }
-            Some("IDEMPOTENCY_CONFLICT") => {
-                Err(failure("IDEMPOTENCY_CONFLICT", StatusCode::CONFLICT))
-            }
-            _ => Err(failure("SAMPLE_ERROR", StatusCode::INTERNAL_SERVER_ERROR)),
-        },
         Err(_) => Err(failure("SAMPLE_ERROR", StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }
@@ -273,6 +278,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
             pending["retry_of_group_id"] = json!(parent);
         }
         tx.put("speed:pending", &pending)?;
+        super::rotation::record_picked(tx, provider, model, slot, created)?;
     } else {
         ensure!(parent.is_none(), "SAMPLE_RETRY_NOT_ALLOWED");
         let mut template = tasks::sample_task(app, tx, &account, &model, effort)?;
@@ -324,6 +330,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
         }
         receipt["order"] = json!(order);
         receipt["sample_ids"] = json!(ids);
+        super::rotation::record_picked(tx, provider, &model, slot, created)?;
     }
     Ok(receipt)
 }

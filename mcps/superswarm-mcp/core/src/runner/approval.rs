@@ -25,7 +25,26 @@ const IO_MAX_WINDOW_MS: u64 = 300_000;
 const IO_MAX_CREDIT_MS: u64 = 1_800_000;
 const NUDGE: &str = "原任务尚未收到交卷回执。请沿用当前任务和租约，先检查补充消息；若已完成，请将现有答复或 Canvas 成果按原要求交回并调用 complete_task，不要重做或重复提交。若仍在工作，请汇报进度；若确实受阻，请报告原因并按原规则退回。";
 
-pub(super) fn holds_page(task: &Value, runner: &super::Runner, at: u64) -> bool {
+fn released_key(task: &Value) -> Option<String> {
+    task["id"]
+        .as_str()
+        .map(|id| format!("approval_probe_released:{id}"))
+}
+
+fn probe_released(tx: &Tx<'_>, task: &Value, pending: &Value) -> bool {
+    let Some(key) = released_key(task) else {
+        return false;
+    };
+    let Ok(Some(record)) = tx.get(&key) else {
+        return false;
+    };
+    record["session_gen"] == pending["session_gen"]
+        && record["lease_generation"] == pending["lease_generation"]
+        && record["at"] == pending["at"]
+        && record["heartbeat_seq"] == pending["heartbeat_seq"]
+}
+
+pub(super) fn holds_page(tx: &Tx<'_>, task: &Value, runner: &super::Runner, at: u64) -> bool {
     let pending = &task["approval_probe_pending"];
     task["runner_id"] == runner.runner_id
         && phase(task) == "claimed_by_model"
@@ -39,6 +58,7 @@ pub(super) fn holds_page(task: &Value, runner: &super::Runner, at: u64) -> bool 
         && pending["at"]
             .as_u64()
             .is_some_and(|issued| issued <= at && at - issued < PAGE_RESERVATION_MS)
+        && !probe_released(tx, task, pending)
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -123,7 +143,12 @@ pub(super) async fn http(
     })?))
 }
 
-fn pending_probe(task: &Value, request: &Report, reference: Option<&str>, at: u64) -> bool {
+fn matches_pending_probe_identity(
+    task: &Value,
+    request: &Report,
+    reference: Option<&str>,
+    at: u64,
+) -> Option<u64> {
     let pending = &task["approval_probe_pending"];
     let expected = match reference {
         Some(value) => pending["heartbeat_seq"]
@@ -131,15 +156,40 @@ fn pending_probe(task: &Value, request: &Report, reference: Option<&str>, at: u6
             .is_some_and(|sequence| value == format!("probe:{sequence}")),
         None => pending["first"] == true,
     };
-    expected
+    if !(expected
         && pending["session_gen"] == request.session_gen
-        && pending["lease_generation"] == request.lease_generation
-        && pending["message_seq"] == task["message_seq"].as_u64().unwrap_or_default()
-        && pending["at"].as_u64().is_some_and(|issued| {
-            issued == task["last_approval_probe_at"]
-                && issued <= at
-                && crate::lifecycle::last_activity_at(task).is_some_and(|last| last <= issued)
-        })
+        && pending["lease_generation"] == request.lease_generation)
+    {
+        return None;
+    }
+    pending["at"]
+        .as_u64()
+        .filter(|issued| *issued == task["last_approval_probe_at"] && *issued <= at)
+}
+
+fn release_in_flight_probe_lock(tx: &mut Tx<'_>, task: &mut Value) -> Result<()> {
+    if tx.file_busy(task) {
+        if let Some(key) = released_key(task) {
+            let pending = &task["approval_probe_pending"];
+            tx.put(
+                &key,
+                &json!({
+                    "session_gen": pending["session_gen"],
+                    "lease_generation": pending["lease_generation"],
+                    "at": pending["at"],
+                    "heartbeat_seq": pending["heartbeat_seq"],
+                }),
+            )?;
+        }
+        return Ok(());
+    }
+    task["approval_probe_pending"] = Value::Null;
+    if let Some(key) = released_key(task)
+        && tx.get(&key)?.is_some()
+    {
+        tx.del(&key)?;
+    }
+    tx.save_task(task)
 }
 
 fn sync_io_window(task: &mut Value, at: u64, deadline: u64) {
@@ -369,9 +419,6 @@ pub(super) fn report(
             || task["provider"] != "gemini_web"
             || crate::sampling::is_sample(&task)
             || slot.page_busy()
-            || !crate::lifecycle::last_activity_at(&task)
-                .zip(task["approval_probe_pending"]["at"].as_u64())
-                .is_some_and(|(activity, issued)| activity < issued)
             || !slot.find(&target).is_some_and(|hold| hold.has_chat_url))
     {
         return Ok(ignored());
@@ -391,10 +438,39 @@ pub(super) fn report(
         if request.outcome != Outcome::Clear {
             task["approval_blocked_follow_up"] = json!(sequence);
         }
-    } else if !holds_page(&task, &runner, at) || !pending_probe(&task, &request, reference, at) {
-        return Ok(ignored());
+    } else {
+        if !holds_page(tx, &task, &runner, at) {
+            return Ok(ignored());
+        }
+        let Some(issued) = matches_pending_probe_identity(&task, &request, reference, at) else {
+            return Ok(ignored());
+        };
+        let message_seq_changed = task["approval_probe_pending"]["message_seq"]
+            != task["message_seq"].as_u64().unwrap_or_default();
+        let activity = crate::lifecycle::last_activity_at(&task);
+        let superseded_by_activity = activity.is_some_and(|last| {
+            if stopped {
+                last >= issued
+            } else {
+                last > issued
+            }
+        });
+        if message_seq_changed || superseded_by_activity {
+            // 同源在途探针已由执行器关页后发回报告，仅因期间出现新 steer(message_seq 递增) 或模型新活动而忽略本次结论：
+            // 原子释放页锁（遇 file_busy 时落轻量释放键，绝不抛 409 吞掉唯一关页回执）。
+            release_in_flight_probe_lock(tx, &mut task)?;
+            return Ok(ignored());
+        }
+        if activity.is_none() {
+            return Ok(ignored());
+        }
     }
     ensure!(!tx.file_busy(&task), "TASK_IO_BUSY");
+    if let Some(key) = released_key(&task)
+        && tx.get(&key)?.is_some()
+    {
+        tx.del(&key)?;
+    }
     let probe_seq = task["approval_probe_pending"]["heartbeat_seq"]
         .as_u64()
         .unwrap_or_default();

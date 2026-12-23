@@ -188,7 +188,7 @@ fn sample_reserve_ms(duration_sec: u64) -> u64 {
         .saturating_add(SAMPLE_REPORT_MARGIN_MS)
 }
 
-fn quiet_task(task: &Value, runner: &Runner, at: u64, duration_sec: u64) -> Result<bool> {
+fn quiet_task(tx: &Tx<'_>, task: &Value, runner: &Runner, at: u64, duration_sec: u64) -> Result<bool> {
     let observed = &task["runner_approval"];
     let waiting = observed["lease_generation"] == task["lease_generation"]
         && observed["outcome"] == "waiting_approval"
@@ -219,7 +219,7 @@ fn quiet_task(task: &Value, runner: &Runner, at: u64, duration_sec: u64) -> Resu
             .is_some_and(|end| end > at.saturating_add(sample_reserve_ms(duration_sec)))
         && !waiting
         && !has_pending
-        && !super::approval::holds_page(task, runner, at)
+        && !super::approval::holds_page(tx, task, runner, at)
         && !lease::reopen_in_progress(task, runner, at)?
         && lease::next_steer(task)?.is_none())
 }
@@ -249,7 +249,7 @@ fn compatible_holds(
             slot_id,
             slot.slot_fence_gen,
             &hold.lease,
-        ) || !quiet_task(&task, runner, at, duration_sec)?
+        ) || !quiet_task(tx, &task, runner, at, duration_sec)?
         {
             return Ok(false);
         }
@@ -425,7 +425,7 @@ pub(super) fn dispatch(
     }
     let mut concurrent = 0_u64;
     for task in tx.active_tasks()? {
-        if sampling::is_sample(&task) || super::approval::holds_page(&task, runner, at) {
+        if sampling::is_sample(&task) || super::approval::holds_page(tx, &task, runner, at) {
             return Ok(None);
         }
         if task["provider"] != "gemini_web" {
@@ -457,6 +457,16 @@ pub(super) fn dispatch(
     } else {
         TokenizerVersion::TokEstV1
     };
+    if runner.gemini_speed_v2
+        && runner.gemini_natural_prompt_v3
+        && probe.prompt_profile == PromptProfile::HighEntropyZhEnV1
+    {
+        probe.prompt_profile = PromptProfile::NaturalProseZhV1;
+        pending["prompt_profile"] = json!(probe.prompt_profile);
+        pending["prompt_version"] = json!(3);
+    } else if runner.gemini_speed_v2 {
+        pending["prompt_version"] = json!(2);
+    }
     pending["tokenizer_version"] = json!(probe.tokenizer_version);
     pending["concurrent_tasks"] = json!(concurrent);
     pending["runner_id"] = json!(runner.runner_id);

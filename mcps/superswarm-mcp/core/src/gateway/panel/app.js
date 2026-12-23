@@ -299,6 +299,7 @@ function sampleEvidence(row, mode, provider) {
   if (web && mode === "task") details.push("任务模式不分档");
   details.push(sampleLoad(row.load_unknown ? null : row.concurrent_tasks, row.load_changed));
   if (version) details.push(version);
+  if (row.prompt_version != null) details.push("题库 v" + row.prompt_version);
   return details.join(" · ");
 }
 

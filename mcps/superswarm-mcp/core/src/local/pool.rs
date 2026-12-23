@@ -132,6 +132,7 @@ impl Runner {
                 "gemini_chat_effort": self.state["gemini_chat_effort"] == true,
                 "gemini_speed_v2": self.state["gemini_speed_v2"] == true,
                 "gemini_short_turn_verify": self.state["gemini_short_turn_verify"] == true,
+                "gemini_natural_prompt_v3": self.state["gemini_natural_prompt_v3"] == true,
             },
             "machine_role": self.device["machine_role"],
             "enabled": self.device["enabled"],
@@ -178,6 +179,15 @@ fn caps(account: &Value, config: &Value) -> (u64, u64) {
         hard
     };
     (account["soft_cap"].as_u64().unwrap_or(soft).min(hard), hard)
+}
+
+fn effective_caps(account: &Value, config: &Value, time: u64) -> (u64, u64) {
+    let (soft, hard) = caps(account, config);
+    if doorbell::recommended(account, time) {
+        (soft.min(1), hard.min(1))
+    } else {
+        (soft, hard)
+    }
 }
 
 fn can_work(account: &Value) -> bool {
@@ -573,7 +583,8 @@ impl<'config> Pool<'config> {
         let mut loaded = Vec::new();
         let mut duration_unsupported = false;
         let mut duration_supported = false;
-        for account in std::mem::take(&mut self.accounts) {
+        let all_accounts = std::mem::take(&mut self.accounts);
+        for account in all_accounts {
             let Some(id) = account["principal_id"].as_str() else {
                 continue;
             };
@@ -637,6 +648,89 @@ impl<'config> Pool<'config> {
             }
         }
         let candidates = [(provider, model.clone())];
+        if slot.is_none() {
+            let rotation = crate::sampling::rotation::SlotState::load(tx, provider, &model)?;
+            let mut ranked = Vec::new();
+            for (is_loaded, group) in [(false, &self.accounts), (true, &loaded)] {
+                for account in group {
+                    let Some(id) = account["principal_id"].as_str().filter(|id| ident(id)) else {
+                        continue;
+                    };
+                    if !can_work(account)
+                        || !model_allowed(account, &model)
+                        || self.awaiting_reconciliation(account, id)
+                        || unavailable_until(account) > self.time
+                    {
+                        continue;
+                    }
+                    let used = self.held.get(id).map_or(0, |load| load.units);
+                    let (soft, hard) = effective_caps(account, self.config, self.time);
+                    if used.saturating_add(1) > hard {
+                        continue;
+                    }
+                    let over_soft = used.saturating_add(1) > soft;
+                    let budget_band = if !gemini {
+                        self.budgets.get(id).map_or(0, |b| b.band)
+                    } else {
+                        0
+                    };
+                    if gemini
+                        && !self
+                            .runners
+                            .iter()
+                            .any(|runner| runner.ready(id) && runner.supports(&model, effort))
+                    {
+                        continue;
+                    }
+                    // 排序优先级：
+                    // 1. 排除 24h 疑似哑槽（仅在全池无可用健康槽时兜底）；
+                    // 2. Dot 尊重 24h 血条分级（绝不把 <5% 极危槽踹爆撞限额）；
+                    // 3. 避开 60m 内同模型失败槽，再避开同通道跨模型软降级失败槽（防毒槽黏滞）；
+                    // 4. 空载优先于带载，全带载时未超 soft 优先；
+                    // 5. 通道级单调序号 LRU 跨槽均匀轮转（免疫同毫秒相等与时钟回拨）。
+                    ranked.push((
+                        doorbell::recommended(account, self.time),
+                        budget_band,
+                        rotation.model_failed_recently(id, self.time),
+                        rotation.provider_failed_recently(id, self.time),
+                        is_loaded,
+                        over_soft,
+                        rotation.last_picked_seq(id),
+                        id.to_owned(),
+                        account.clone(),
+                    ));
+                }
+            }
+            if let Some((_, _, _, _, _, _, _, _, chosen)) = ranked.into_iter().min_by_key(
+                |(
+                    suspect,
+                    budget_band,
+                    model_failed,
+                    provider_failed,
+                    is_loaded,
+                    over_soft,
+                    pick_seq,
+                    id,
+                    _,
+                )| {
+                    (
+                        *suspect,
+                        *budget_band,
+                        *model_failed,
+                        *provider_failed,
+                        *is_loaded,
+                        *over_soft,
+                        *pick_seq,
+                        id.clone(),
+                    )
+                },
+            ) {
+                if !self.ingress_usable() {
+                    bail!("INGRESS_UNHEALTHY 没有可用的逻辑入口");
+                }
+                return Ok((chosen, model));
+            }
+        }
         if !self.accounts.is_empty()
             && !loaded.is_empty()
             && let Ok((account, _)) = self.choose(&candidates, 1, effort)
@@ -779,7 +873,7 @@ impl<'config> Pool<'config> {
                 let units = if provider == "dot" { units } else { 1 };
                 can_work(account)
                     && !self.awaiting_reconciliation(account, slot)
-                    && used.saturating_add(units) <= caps(account, self.config).1
+                    && used.saturating_add(units) <= effective_caps(account, self.config, self.time).1
                     && unavailable_until(account) <= self.time
                     && candidates.iter().any(|(choice, model)| {
                         *choice == provider
@@ -867,17 +961,17 @@ impl<'config> Pool<'config> {
                 awaiting_reconciliation = true;
                 continue;
             }
+            let until = unavailable_until(account);
+            if until > self.time {
+                cooldown = Some(cooldown.map_or(until, |current| current.min(until)));
+                continue;
+            }
             let used = self.held.get(slot).map_or(0, |held| held.units);
-            let (soft, hard) = caps(account, self.config);
+            let (soft, hard) = effective_caps(account, self.config, self.time);
             let units = if provider == "dot" { units } else { 1 };
             let projected = used.saturating_add(units);
             if units > hard {
                 hot = true;
-                continue;
-            }
-            let until = unavailable_until(account);
-            if until > self.time {
-                cooldown = Some(cooldown.map_or(until, |current| current.min(until)));
                 continue;
             }
             if provider == "gemini_web" {
@@ -943,7 +1037,9 @@ impl<'config> Pool<'config> {
                         / u128::from(stride::weight(account).max(1));
                     (tier, load, 0)
                 };
+                let suspect_probe = doorbell::recommended(account, self.time);
                 (
+                    suspect_probe,
                     (tier, *preference, *priority, pressure, over_ms),
                     groups.get(group).map(|cohort| cohort.pass(account)),
                     *tie,
@@ -988,6 +1084,7 @@ impl<'config> Pool<'config> {
         let slot = account["principal_id"].as_str().unwrap_or_default();
         let used = self.held.get(slot).map_or(0, |held| held.units);
         let (soft, hard) = caps(account, self.config);
+        let (eff_soft, eff_hard) = effective_caps(account, self.config, self.time);
         let until = account["cooldown_until"].as_u64().unwrap_or_default();
         let available = can_work(account)
             && !self.awaiting_reconciliation(account, slot)
@@ -1000,8 +1097,8 @@ impl<'config> Pool<'config> {
             "held_units": used, "cooldown_until": until,
             "weight": stride::weight(account), "priority": stride::priority(account),
             "consecutive_unclaimed": account["consecutive_unclaimed"].as_u64().unwrap_or_default(),
-            "soft_free": if available { soft.saturating_sub(used) } else { 0 },
-            "hard_free": if available { hard.saturating_sub(used) } else { 0 },
+            "soft_free": if available { eff_soft.saturating_sub(used) } else { 0 },
+            "hard_free": if available { eff_hard.saturating_sub(used) } else { 0 },
         });
         if let Some(budget) = self.budgets.get(slot) {
             view["budget"] = budget.view();

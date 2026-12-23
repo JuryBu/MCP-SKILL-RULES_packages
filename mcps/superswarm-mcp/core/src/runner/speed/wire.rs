@@ -19,6 +19,7 @@ pub(super) enum Mode {
 #[serde(rename_all = "snake_case")]
 pub(super) enum PromptProfile {
     HighEntropyZhEnV1,
+    NaturalProseZhV1,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -234,7 +235,7 @@ impl Report {
                     .as_deref()
                     .is_none_or(gemini::effort)
                 && report.observed_effort.as_deref().is_none_or(gemini::effort)
-                && report.prompt_version.is_none_or(|version| version == 2)
+                && report.prompt_version_valid()
                 && (!report.tokenizer_version.is_legacy()
                     || report.net_anchor_mode != Some(NetAnchorMode::PreconnectedStream))
                 && [report.max_chunk_jump_ratio, report.dup_ngram_ratio]
@@ -253,6 +254,24 @@ impl Report {
             "INVALID_REQUEST"
         );
         Ok(report)
+    }
+
+    fn prompt_version_valid(&self) -> bool {
+        match self.prompt_profile {
+            PromptProfile::HighEntropyZhEnV1 => {
+                self.prompt_version.is_none_or(|version| version == 2)
+            }
+            PromptProfile::NaturalProseZhV1 => {
+                !self.tokenizer_version.is_legacy() && self.prompt_version == Some(3)
+            }
+        }
+    }
+
+    fn expected_prompt_version(&self) -> u64 {
+        match self.prompt_profile {
+            PromptProfile::HighEntropyZhEnV1 => 2,
+            PromptProfile::NaturalProseZhV1 => 3,
+        }
     }
 
     fn has_diagnostics(&self) -> bool {
@@ -406,7 +425,8 @@ impl Report {
         }
         let has_diagnostics = self.has_diagnostics();
         if self.skip_or_error_reason.is_some()
-            || (!self.tokenizer_version.is_legacy() && self.prompt_version != Some(2))
+            || (!self.tokenizer_version.is_legacy()
+                && self.prompt_version != Some(self.expected_prompt_version()))
             || !self.consistent_observation(has_diagnostics)
             || requested_effort.is_some_and(|effort| {
                 self.observed_effort

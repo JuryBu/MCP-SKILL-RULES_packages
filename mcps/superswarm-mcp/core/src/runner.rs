@@ -268,6 +268,8 @@ struct Runner {
     gemini_speed_v2: bool,
     #[serde(default)]
     gemini_short_turn_verify: bool,
+    #[serde(default)]
+    gemini_natural_prompt_v3: bool,
     session_gen: u64,
     #[serde(default)]
     boot_first_session_gen: u64,

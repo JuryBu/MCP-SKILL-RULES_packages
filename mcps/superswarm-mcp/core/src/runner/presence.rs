@@ -412,6 +412,7 @@ pub(super) fn register(
         gemini_chat_effort: request.capabilities["gemini_chat_effort"] == true,
         gemini_speed_v2: request.capabilities["gemini_speed_v2"] == true,
         gemini_short_turn_verify: request.capabilities["gemini_short_turn_verify"] == true,
+        gemini_natural_prompt_v3: request.capabilities["gemini_natural_prompt_v3"] == true,
         session_gen,
         boot_first_session_gen,
         boot_instance_id: request.boot_instance_id,
@@ -598,7 +599,7 @@ pub(super) fn heartbeat(
                 continue;
             };
             known.insert((hold.lease.task_id.clone(), hold.lease.lease_generation));
-            inspecting |= super::approval::holds_page(&current, &runner, at);
+            inspecting |= super::approval::holds_page(tx, &current, &runner, at);
             let sequence = current["runner_last_dispatch_seq"].as_u64().unwrap_or(0);
             let is_terminal = terminal(&current);
             if policy.early_close_verified

@@ -92,7 +92,12 @@ async fn reroute_is_atomic_and_preserves_deadline_and_notification() -> Result<(
     let before = read(&app, "task:job")?;
     assert_eq!(before["slot_id"], "alpha");
     assert_eq!(before["claim_reminders"], 2);
-    assert!(list(&app, "alpha")?.get("subscription_health").is_none());
+    let healthy = list(&app, "alpha")?;
+    assert_eq!(healthy["subscription_health"]["live"], true);
+    assert_eq!(healthy["subscription_health"]["active_count"], 1);
+    assert!(healthy["subscription_health"]["expires_at"].is_u64());
+    assert!(healthy["subscription_health"]["remaining_sec"].is_u64());
+    assert!(healthy["subscription_health"].get("resubscribe_recommended").is_none());
     tick(&app, start + 270_000)?;
     let moved = read(&app, "task:job")?;
     assert_eq!(moved["slot_id"], "beta");
@@ -101,6 +106,8 @@ async fn reroute_is_atomic_and_preserves_deadline_and_notification() -> Result<(
     assert_eq!(claim_deadline(&app, &moved), Some(start + 900_000));
     let alpha = list(&app, "alpha")?;
     assert_eq!(alpha["tasks"], json!([]));
+    assert_eq!(alpha["subscription_health"]["live"], true);
+    assert!(alpha["subscription_health"]["expires_at"].is_u64());
     assert_eq!(
         alpha["subscription_health"]["resubscribe_recommended"],
         true
@@ -287,6 +294,81 @@ fn a_late_alternative_cannot_take_a_nearly_expired_task() -> Result<()> {
     }
     assert_eq!(read(&app, "task:job")?["internal_phase"], "expired");
     assert!(!recommended(&read(&app, "acct:beta")?, start + 900_000));
+    Ok(())
+}
+
+#[tokio::test]
+async fn recommended_slot_after_avoidance_is_single_unit_and_ranked_below_healthy() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let stamp = now();
+    let suspect_at = stamp.saturating_sub(20 * 60_000);
+    app.write(|tx| {
+        tx.put(
+            "acct:alpha",
+            &json!({
+                "principal_id":"alpha","provider":"dot","enabled":true,"queue":"alpha_q",
+                "models":["gpt-6.2-astra"],"scopes":["read","work","subscribe"],
+                "soft_cap":3,"hard_cap":6,"weight":5,"priority":-1,
+                "dot_suspect_at":suspect_at,"dot_suspect_sub_ids":["sub_old"]
+            }),
+        )?;
+        tx.put(
+            "acct:beta",
+            &json!({
+                "principal_id":"beta","provider":"dot","enabled":true,"queue":"beta_q",
+                "models":["gpt-6.2-astra"],"scopes":["read","work","subscribe"],
+                "soft_cap":1,"hard_cap":2,"weight":1,"priority":0
+            }),
+        )
+    })?;
+
+    let status = local::call(&app, "pool_status", &json!({"include_slots":true})).await?;
+    let alpha_view = status["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["principal_id"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_view["soft_cap"], 3);
+    assert_eq!(alpha_view["hard_cap"], 6);
+    assert_eq!(alpha_view["soft_free"], 1);
+    assert_eq!(alpha_view["hard_free"], 1);
+
+    let spawn = || {
+        json!({
+            "provider":"dot","model":"gpt-6.2-astra","prompt":"probe",
+            "name":"probe-tier"
+        })
+    };
+    let t1 = local::call(&app, "swarm_spawn", &spawn()).await?;
+    let t2 = local::call(&app, "swarm_spawn", &spawn()).await?;
+    assert_eq!(
+        read(&app, &format!("task:{}", t1["task_id"].as_str().unwrap()))?["slot_id"],
+        "beta"
+    );
+    assert_eq!(
+        read(&app, &format!("task:{}", t2["task_id"].as_str().unwrap()))?["slot_id"],
+        "beta"
+    );
+    let t3 = local::call(&app, "swarm_spawn", &spawn()).await?;
+    let t3_id = t3["task_id"].as_str().unwrap().to_owned();
+    assert_eq!(read(&app, &format!("task:{t3_id}"))?["slot_id"], "alpha");
+    let t4_err = local::call(&app, "swarm_spawn", &spawn())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(t4_err.contains("NO_FREE_SLOTS"), "unexpected err: {t4_err}");
+
+    claim(&app, "alpha", &t3_id, now())?;
+    let after = local::call(&app, "pool_status", &json!({"include_slots":true})).await?;
+    let alpha_after = after["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["principal_id"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_after["soft_free"], 2);
+    assert_eq!(alpha_after["hard_free"], 5);
     Ok(())
 }
 

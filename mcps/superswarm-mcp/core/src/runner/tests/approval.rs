@@ -528,7 +528,13 @@ fn approval_probe_is_fenced_by_follow_up_and_its_report_does_not_permit_send() -
     let old_reference = format!("probe:{}", claim.runner.sequence);
     steer(&app, 1, "approval_follow_up", first + 1)?;
     let clear = claim.request("clear", Value::Null);
-    claim.assert_unchanged(clear.clone(), first + 2)?;
+    let mut expected_after_release = task(&app)?;
+    expected_after_release["approval_probe_pending"] = Value::Null;
+    assert_eq!(
+        claim.runner.report(clear.clone(), first + 2)?["applied"],
+        false
+    );
+    assert_eq!(task(&app)?, expected_after_release);
 
     let next_due = first + 180_000;
     assert!(probes(&claim.heartbeat(next_due - 1)?).is_empty());

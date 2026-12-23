@@ -177,9 +177,13 @@ fn superseded_finished_probe_does_not_queue_a_nudge() -> Result<()> {
     claim.expect_probe(at, claim.claimed_at)?;
     let request = claim.request(FINISHED, Value::Null);
     steer(&app, 1, "human", at + 1)?;
-    claim.assert_unchanged(request, at + 2)?;
+    let before = task(&app)?;
+    assert_eq!(claim.runner.report(request, at + 2)?["applied"], false);
     let state = task(&app)?;
+    assert!(state["approval_probe_pending"].is_null());
+    assert_eq!(state["runner_approval"], before["runner_approval"]);
     assert!(state["auto_nudge_count"].is_null());
+    assert_eq!(state["steers"], before["steers"]);
     assert_eq!(state["steers"][0]["op_id"], "human");
     Ok(())
 }

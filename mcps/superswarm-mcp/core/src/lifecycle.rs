@@ -96,8 +96,17 @@ fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
     let mut position = format!("{prefix}{after:020}");
     let mut found = Vec::<Value>::new();
     let mut reply = json!({"tasks":[],"next_cursor":u64::MAX});
-    if doorbell::recommended(account, at) {
-        doorbell::annotate(&mut reply["subscription_health"], account, at);
+    if account["provider"] == "dot" {
+        let mut health =
+            crate::events::slot_subscription_health(tx, text(account, "principal_id")?, at)?;
+        health["remaining_sec"] = health["expires_at"]
+            .as_u64()
+            .map(|end| json!(end.saturating_sub(at) / 1000))
+            .unwrap_or(Value::Null);
+        if doorbell::recommended(account, at) {
+            doorbell::annotate(&mut health, account, at);
+        }
+        reply["subscription_health"] = health;
     }
     let mut bytes = serde_json::to_vec(&reply)?.len();
     let visible = |task: &Value| {

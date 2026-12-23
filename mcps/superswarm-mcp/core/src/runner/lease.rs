@@ -308,7 +308,7 @@ fn find_candidate(
     let mut tasks = tx.active_tasks()?;
     let inspecting = tasks
         .iter()
-        .filter(|task| super::approval::holds_page(task, runner, at))
+        .filter(|task| super::approval::holds_page(tx, task, runner, at))
         .filter_map(|task| task["slot_id"].as_str().map(str::to_owned))
         .collect::<HashSet<_>>();
     if !page_capacity(tx, runner, inspecting.len() as u64)? {

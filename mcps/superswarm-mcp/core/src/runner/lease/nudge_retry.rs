@@ -192,12 +192,12 @@ pub(super) fn prepare<'task>(
     {
         return Ok(None);
     }
-    if approval::holds_page(task, &runner, at) {
+    if approval::holds_page(tx, task, &runner, at) {
         return Ok(None);
     }
     let mut inspecting = 0;
     for other in other_tasks {
-        if approval::holds_page(other, &runner, at) {
+        if approval::holds_page(tx, other, &runner, at) {
             if other["slot_id"] == slot_id {
                 return Ok(None);
             }

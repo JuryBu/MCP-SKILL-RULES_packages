@@ -380,3 +380,85 @@ fn each_duration_reserves_its_own_closed_business_lease_window() -> Result<()> {
     assert_eq!(dispatched["speed_probes"][0]["expires_at"], START + 390_003);
     Ok(())
 }
+
+#[test]
+fn natural_prompt_v3_negotiates_with_capability_and_rejects_mismatched_v2_reports() -> Result<()> {
+    // 1. 未宣称 gemini_natural_prompt_v3 或未宣称 gemini_speed_v2 时，绝不升级，严格保持 high_entropy_zh_en_v1
+    for caps in [
+        json!({"gemini_speed_v2": true}),
+        json!({"gemini_speed_v2": false, "gemini_natural_prompt_v3": true}),
+    ] {
+        let fixture = Fixture::new(START, 1)?;
+        let session = fixture.register_with("boot", START, Some(caps))?;
+        let beat = fixture.beat(session, 1, START + 1, SAMPLE_RAM_MB, 0, "ready")?;
+        assert_eq!(
+            beat["speed_probes"][0]["prompt_profile"],
+            "high_entropy_zh_en_v1"
+        );
+    }
+
+    // 2. 同时宣称 gemini_speed_v2 + gemini_natural_prompt_v3 + gemini_short_turn_verify：升级 natural_prose_zh_v1，拒收错配 v2，验收 v3 成功
+    let fixture = Fixture::new(START, 1)?;
+    let session = fixture.register_with(
+        "boot",
+        START,
+        Some(json!({
+            "gemini_speed_v2": true,
+            "gemini_short_turn_verify": true,
+            "gemini_natural_prompt_v3": true
+        })),
+    )?;
+    let runner_state = fixture
+        .app
+        .read(|tx| tx.require(&format!("runner:{RUNNER}")))?;
+    assert_eq!(runner_state["gemini_natural_prompt_v3"], true);
+    let beat = fixture.beat(session, 1, START + 1, SAMPLE_RAM_MB, 0, "ready")?;
+    let probe = &beat["speed_probes"][0];
+    assert_eq!(probe["prompt_profile"], "natural_prose_zh_v1");
+    assert_eq!(probe["tokenizer_version"], "tok_est_v2");
+    assert_eq!(probe["short_turn_verify_supported"], true);
+
+    // 必红反例：在途 v3 票收到 v2 回执必拒收(applied=false)
+    let mut wrong_v2 = version_two_report();
+    wrong_v2["session_gen"] = json!(session);
+    assert!(!fixture.submit(&wrong_v2, START + 62_100)?);
+
+    // 正例：成对 natural_prose_zh_v1 + prompt_version=3 验收成功
+    let mut v3_ok = version_two_report();
+    v3_ok["session_gen"] = json!(session);
+    v3_ok["prompt_profile"] = json!("natural_prose_zh_v1");
+    v3_ok["prompt_version"] = json!(3);
+    assert!(fixture.submit(&v3_ok, START + 62_101)?);
+    let saved = fixture
+        .app
+        .read(|tx| tx.require(&format!("sample:{PROBE}")))?;
+    assert_eq!(saved["sample_quality"], "ok");
+    assert_eq!(saved["prompt_version"], 3);
+    assert_eq!(saved["experience_valid"], true);
+
+    // 3. v3 短答 + short_turn_verified=true 仍受 V2.2.14 窄分支单次补测保护
+    let fixture_short = Fixture::new(START, 1)?;
+    let s2 = fixture_short.register_with(
+        "boot",
+        START,
+        Some(json!({
+            "gemini_speed_v2": true,
+            "gemini_short_turn_verify": true,
+            "gemini_natural_prompt_v3": true
+        })),
+    )?;
+    fixture_short.beat(s2, 1, START + 1, SAMPLE_RAM_MB, 0, "ready")?;
+    let mut v3_short = short_answer(s2);
+    v3_short["prompt_profile"] = json!("natural_prose_zh_v1");
+    v3_short["prompt_version"] = json!(3);
+    v3_short["short_turn_verified"] = json!(true);
+    assert!(fixture_short.submit(&v3_short, START + 62_100)?);
+    let short_row = fixture_short
+        .app
+        .read(|tx| tx.require(&format!("sample:{PROBE}")))?;
+    assert_eq!(short_row["terminal_reason"], "unclassified_short");
+    assert_eq!(short_row["prompt_version"], 3);
+    assert_eq!(short_row["retry_eligible"], true);
+    assert_eq!(short_row["experience_valid"], false);
+    Ok(())
+}

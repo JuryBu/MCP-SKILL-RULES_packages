@@ -999,3 +999,124 @@ fn generating_clear_extends_up_to_four_times_while_static_clear_never_extends() 
     }
     Ok(())
 }
+
+#[test]
+fn stale_activity_probe_report_releases_page_lock_without_applying_outcome() -> Result<()> {
+    for outcome in ["clear", "finished_without_complete"] {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 1800)?;
+        let issued = claim.claimed_at + 90_000;
+        claim.expect_probe(issued, claim.claimed_at)?;
+        let expected_ref = format!(
+            "probe:{}",
+            task(&app)?["approval_probe_pending"]["heartbeat_seq"]
+                .as_u64()
+                .unwrap()
+        );
+        // 模拟探针开页期间模型独立上报进度刷新了 last_activity_at
+        amend(&app, |t| {
+            t["progress"] = json!({"at": issued + 500, "summary": "模型活跃"});
+        })?;
+        // 在执行器发回关页后的 approval_report 前，物理页锁仍必须保持为 true（零抢页）
+        let runner_state = app
+            .read(|tx| crate::runner::Runner::load(tx, &claim.runner.credentials.runner_id))?
+            .unwrap();
+        assert!(app.read(|tx| Ok(crate::runner::approval::holds_page(
+            tx,
+            &task(&app)?,
+            &runner_state,
+            issued + 1_000
+        )))?);
+        // 不匹配的 probe_ref 绝不能误清在途探针锁
+        let wrong_reply = claim.runner.report_with_ref(
+            claim.request(outcome, Value::Null),
+            Some("probe:99999"),
+            issued + 1_000,
+        )?;
+        assert_eq!(wrong_reply["applied"], false);
+        assert!(app.read(|tx| Ok(crate::runner::approval::holds_page(
+            tx,
+            &task(&app)?,
+            &runner_state,
+            issued + 1_000
+        )))?);
+        // 执行器关页后发回同源 probe_ref 报告：业务结论因新活动忽略(applied=false)，同时安全解除幽灵页锁
+        let reply = claim.runner.report_with_ref(
+            claim.request(outcome, Value::Null),
+            Some(&expected_ref),
+            issued + 1_200,
+        )?;
+        assert_eq!(reply["applied"], false);
+        let after = task(&app)?;
+        assert!(after["approval_probe_pending"].is_null());
+        assert!(after["runner_approval"].is_null());
+        assert!(!app.read(|tx| Ok(crate::runner::approval::holds_page(
+            tx,
+            &after,
+            &runner_state,
+            issued + 1_200
+        )))?);
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_steer_and_file_busy_probe_report_both_release_page_lock_without_409() -> Result<()> {
+    // 1. pending_steers 递增 message_seq 后，执行器关页回报同源 probe_ref 仍须释放 approval_probe_pending
+    let (_dir1, app1) = crate::test_app()?;
+    let mut claim1 = ApprovalClaim::single(&app1, 1800)?;
+    let issued1 = claim1.claimed_at + 90_000;
+    claim1.expect_probe(issued1, claim1.claimed_at)?;
+    let ref1 = format!(
+        "probe:{}",
+        task(&app1)?["approval_probe_pending"]["heartbeat_seq"]
+            .as_u64()
+            .unwrap()
+    );
+    amend(&app1, |t| {
+        t["message_seq"] = json!(1);
+    })?;
+    let r1 = claim1.runner.report_with_ref(
+        claim1.request("clear", Value::Null),
+        Some(&ref1),
+        issued1 + 500,
+    )?;
+    assert_eq!(r1["applied"], false);
+    assert!(task(&app1)?["approval_probe_pending"].is_null());
+    assert!(task(&app1)?["runner_approval"].is_null());
+
+    // 2. 模型正在文件写入预留(file_busy)期间，执行器关页发回同源报告绝不抛 TASK_IO_BUSY，且立刻释放 holds_page
+    let (_dir2, app2) = crate::test_app()?;
+    let mut claim2 = ApprovalClaim::single(&app2, 1800)?;
+    let issued2 = claim2.claimed_at + 90_000;
+    claim2.expect_probe(issued2, claim2.claimed_at)?;
+    let ref2 = format!(
+        "probe:{}",
+        task(&app2)?["approval_probe_pending"]["heartbeat_seq"]
+            .as_u64()
+            .unwrap()
+    );
+    amend(&app2, |t| {
+        t["progress"] = json!({"at": issued2 + 200, "summary": "正写产物"});
+    })?;
+    let runner_state = app2
+        .read(|tx| crate::runner::Runner::load(tx, &claim2.runner.credentials.runner_id))?
+        .unwrap();
+    // 在真实 file_write(Some(FIRST)) 预留期内调用 approval_report：绝不抛 TASK_IO_BUSY(409)，且 holds_page 立刻降为 false
+    app2.file_write(Some(FIRST), |_staged| {
+        let r2 = claim2.runner.report_with_ref(
+            claim2.request("clear", Value::Null),
+            Some(&ref2),
+            issued2 + 400,
+        )?;
+        assert_eq!(r2["applied"], false);
+        assert!(!app2.read(|tx| Ok(crate::runner::approval::holds_page(
+            tx,
+            &task(&app2)?,
+            &runner_state,
+            issued2 + 400
+        )))?);
+        Ok(())
+    })?;
+    Ok(())
+}

@@ -73,18 +73,101 @@ async fn suspect_same_callback_requires_verification_and_renews_at_configured_tt
         assert_eq!(tx.scan(&prefix)?.len(), 1);
         Ok(())
     })?;
+    let still_flagged = app.read(|tx| tx.require("acct:dot-a"))?;
+    assert!(doorbell::recommended(&still_flagged, now()));
+    assert_eq!(still_flagged["dot_suspect_at"].as_u64(), Some(suspect_at));
+    assert_eq!(still_flagged["cooldown_until"], cooldown_until);
+
+    let claimed = crate::lifecycle::call(
+        &app,
+        &principal,
+        "claim_task",
+        &json!({"task_id":"reissue"}),
+        0,
+    )?;
+    assert_eq!(claimed["task"]["task_id"], "reissue");
     let recovered = app.read(|tx| tx.require("acct:dot-a"))?;
     assert!(!doorbell::recommended(&recovered, now()));
     assert_eq!(recovered["dot_suspect_at"].as_u64().unwrap_or_default(), 0);
     assert_eq!(recovered["cooldown_until"], cooldown_until);
 
     subscribe(&app, &principal, &request, |_, _, _| async {
-        panic!("换代恢复后同址常规续订应命中验证缓存");
+        panic!("真实认领恢复后同址常规续订应命中验证缓存");
     })
     .await?;
     let cached = app.read(|tx| read_subscription(tx, id))?.unwrap();
     assert_eq!(cached.generation, verified.generation);
     assert_eq!(cached.verified_at, verified.verified_at);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_same_suspect_callback_renewal_still_requires_new_callback_or_claim() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let principal = account(&app, "dot-a")?;
+    let request = params(17);
+    let first = subscribe(&app, &principal, &request, echo).await?;
+    let old_id = first["id"].as_str().unwrap().to_owned();
+    let stamp = now();
+    app.write(|tx| {
+        let mut stored = tx.require("acct:dot-a")?;
+        doorbell::mark_suspect_with_subs(
+            &mut stored,
+            &json!({"last_claim_reminder_at": stamp}),
+            stamp,
+            vec![old_id.clone()],
+        );
+        tx.put("acct:dot-a", &stored)?;
+        let mut sub = read_subscription(tx, &old_id)?.unwrap();
+        sub.expires_at = stamp.saturating_sub(1_000);
+        save_subscription(tx, &sub)
+    })?;
+
+    let recreated_same = subscribe(&app, &principal, &request, echo).await?;
+    assert_eq!(recreated_same["id"], old_id);
+    let still_flagged = app.read(|tx| tx.require("acct:dot-a"))?;
+    assert!(doorbell::recommended(&still_flagged, now()));
+
+    let mut fresh = params(34);
+    fresh["delivery"]["url"] = json!("https://fresh-trigger.example.com/events");
+    let new_sub = subscribe(&app, &principal, &fresh, echo).await?;
+    assert_ne!(new_sub["id"], old_id);
+    let recovered = app.read(|tx| tx.require("acct:dot-a"))?;
+    assert!(!doorbell::recommended(&recovered, now()));
+    assert!(recovered.get("dot_suspect_sub_ids").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn deactivated_prior_subscription_cannot_fake_recover_even_without_suspect_id_snapshot()
+-> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let principal = account(&app, "dot-a")?;
+    let request = params(17);
+    let first = subscribe(&app, &principal, &request, echo).await?;
+    let old_id = first["id"].as_str().unwrap().to_owned();
+    // 模拟 HTTP 410 / unsubscribe 停用旧订阅（删去 event_route，仅剩 inactive subscription 记录），
+    // 再按升级前存量嫌疑槽形态打标 dot_suspect_at（不含 dot_suspect_sub_ids 快照）
+    let suspect_at = now() + 5;
+    app.write(|tx| {
+        let mut sub = read_subscription(tx, &old_id)?.unwrap();
+        sub.active = false;
+        save_subscription(tx, &sub)?;
+        let mut stored = tx.require("acct:dot-a")?;
+        doorbell::mark_suspect_with_subs(
+            &mut stored,
+            &json!({"last_claim_reminder_at": suspect_at}),
+            suspect_at,
+            Vec::new(),
+        );
+        tx.put("acct:dot-a", &stored)
+    })?;
+    // 用同一旧 URL 重订必须识别历史 verified_at <= suspect_at，绝不假自愈
+    let same_again = subscribe(&app, &principal, &request, echo).await?;
+    assert_eq!(same_again["id"], old_id);
+    let still_flagged = app.read(|tx| tx.require("acct:dot-a"))?;
+    assert!(doorbell::recommended(&still_flagged, now()));
+    assert_eq!(still_flagged["dot_suspect_at"].as_u64(), Some(suspect_at));
     Ok(())
 }
 

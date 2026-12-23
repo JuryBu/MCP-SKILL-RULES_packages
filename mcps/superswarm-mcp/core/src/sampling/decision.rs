@@ -194,13 +194,13 @@ fn gemini_unknown_short_retry(source: &Value, record: &Value) -> bool {
         && source["provider"] == "gemini_web"
         && source["sample_kind"] == "gemini_cdp_stream"
         && source["mode"] == "chat"
-        && source["prompt_profile"] == "high_entropy_zh_en_v1"
+        && ((source["prompt_profile"] == "high_entropy_zh_en_v1" && record["prompt_version"] == 2)
+            || (source["prompt_profile"] == "natural_prose_zh_v1" && record["prompt_version"] == 3))
         && source["target_tokens"]
             .as_u64()
             .is_some_and(|target| target >= 1500)
         && source["short_turn_verify_supported"] == true
         && source["dispatched_at"].is_u64()
-        && record["prompt_version"] == 2
         && record["terminal_reason"] == "unclassified_short"
         && record["skip_or_error_reason"].is_null()
         && record["short_turn_verified"] == true
@@ -229,6 +229,9 @@ pub(super) fn conclude(tx: &mut Tx<'_>, source: &Value, record: &mut Value, at: 
     record["terminal_reason"] = json!(terminal_reason(record));
     if !legacy_dot(record) {
         classify(source, record);
+    }
+    if terminal && !legacy_dot(record) {
+        super::rotation::observe_outcome(tx, source, record, at)?;
     }
     if source["retry_of_group_id"].is_string() {
         record["retry_of_group_id"] = source["retry_of_group_id"].clone();

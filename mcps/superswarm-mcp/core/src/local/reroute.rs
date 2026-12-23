@@ -277,7 +277,8 @@ fn redistribute_waiting(
             if candidate.silent {
                 let key = format!("acct:{source}");
                 let mut account = tx.require(&key)?;
-                doorbell::mark_suspect(&mut account, task, at);
+                let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                doorbell::mark_suspect_with_subs(&mut account, task, at, sub_ids);
                 tx.put(&key, &account)?;
             }
             let mut previous = task["dot_previous_slots"].take();

@@ -235,6 +235,20 @@ fn deactivate(tx: &mut Tx<'_>, sub: &mut Subscription) -> Result<()> {
     outbox::cancel_pending(tx, &sub.id)
 }
 
+pub(crate) fn slot_available_sub_ids(tx: &Tx<'_>, principal_id: &str) -> Result<Vec<String>> {
+    if !ident(principal_id) {
+        return Ok(Vec::new());
+    }
+    let prefix = route_prefix(principal_id, EventKind::Available);
+    let mut ids = Vec::new();
+    for (key, _) in tx.scan(&prefix)? {
+        if let Some(sub_id) = key.strip_prefix(&prefix) {
+            ids.push(sub_id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
 pub(crate) fn slot_subscription_health(
     tx: &Tx<'_>,
     principal_id: &str,
@@ -446,17 +460,24 @@ fn persist_verified(
     app.write(|tx| {
         let mut account = current_account(tx, spec)?;
         let stamp = now();
+        let prior = read_subscription(tx, &spec.id)?.filter(|sub| sub.matches(spec));
+        let known_before_suspect = prior.as_ref().is_some_and(|sub| {
+            sub.live(stamp) || suspect_at.is_some_and(|at| sub.verified_at <= at)
+        });
+        let old = prior.filter(|sub| sub.live(stamp));
+        let same_old_subscription =
+            known_before_suspect || doorbell::is_suspect_sub_id(&account, &spec.id);
         let recovered = suspect_at.is_some_and(|at| {
             spec.is_dot_available()
                 && account["dot_suspect_at"].as_u64() == Some(at)
                 && doorbell::recommended(&account, stamp)
+                && !same_old_subscription
         });
-        let old =
-            read_subscription(tx, &spec.id)?.filter(|sub| sub.matches(spec) && sub.live(stamp));
         let protect_generation = recovered
             || (spec.is_dot_available()
                 && suspect_at.is_some()
-                && account["dot_suspect_at"].is_null());
+                && (account["dot_suspect_at"].is_null()
+                    || account["dot_suspect_at"].as_u64() == suspect_at));
         let needs_backfill = old.is_none() || protect_generation;
         let replaced = old
             .as_ref()

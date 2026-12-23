@@ -194,7 +194,7 @@ fn reason(record: &Value, load: Load, quality: &'static str, valid: bool) -> &'s
     if load.unknown {
         return "load_unknown";
     }
-    if record["prompt_version"] != 2
+    if !matches!(record["prompt_version"].as_u64(), Some(2 | 3))
         || sample_effort(record) == "unknown"
         || (record["provider"] == "dot" && record["runtime_verified"] != true)
     {
