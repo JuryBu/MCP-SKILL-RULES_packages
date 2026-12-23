@@ -22,6 +22,10 @@ import vm from 'node:vm';
 
 import { loadConfig, parseSimpleToml, validatePortInRange } from '../src/config.mjs';
 import {
+  AttachmentDownloadLimiter,
+  classifyAttachmentDownloadSizeClass,
+} from '../src/engine/attachment-download-limiter.mjs';
+import {
   ACTION_KINDS,
   ADMIT_REASONS,
   APPROVAL_CLEAR_REASONS,
@@ -32,9 +36,11 @@ import {
   GEMINI_CHAT_EFFORTS,
   GEMINI_MODEL_OPTION_TEST_IDS,
   GEMINI_MODELS,
+  PERMIT_DENY_REASONS,
   PORT_RANGES,
   PROGRESS_PHASES,
   RECONCILE_ACTIONS,
+  RETRYABLE_ATTACHMENT_PRESERVE_REASONS,
   SAMPLE_OUTCOMES,
   SAMPLE_QUALITIES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
@@ -19156,5 +19162,715 @@ test('V2.2.15 自然中文科普双栈切换（gemini_natural_prompt_v3）、标
     }
   } finally {
     fs.rmSync(v15Dir, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.16 大附件雪崩根修：全机下载并发节流、可重试拒发保留缓存零重下、TTL清理与同代释页幂等消噪', async () => {
+  // 1) AttachmentDownloadLimiter 分类、大附件串行、小附件快车道、抗饥饿与 Abort 退队零泄露
+  assert.equal(classifyAttachmentDownloadSizeClass({ total_bytes: 1024 }, 512 * 1024), 'small');
+  assert.equal(classifyAttachmentDownloadSizeClass({ size_bytes: 512 * 1024 }, 512 * 1024), 'small');
+  assert.equal(classifyAttachmentDownloadSizeClass({ size: 512 * 1024 + 1 }, 512 * 1024), 'large');
+  assert.equal(classifyAttachmentDownloadSizeClass({ file_id: 'no_size' }, 512 * 1024), 'large');
+  assert.equal(classifyAttachmentDownloadSizeClass({ size_bytes: -1 }, 512 * 1024), 'large');
+  assert.equal(classifyAttachmentDownloadSizeClass({ size_bytes: 12.5 }, 512 * 1024), 'large');
+
+  {
+    const limiter = new AttachmentDownloadLimiter({ maxTotalConcurrency: 2, maxLargeConcurrency: 1 });
+    const events = [];
+    const relSmall1 = await limiter.acquire('small');
+    const relSmall2 = await limiter.acquire('small');
+    assert.deepEqual(limiter.getStats(), {
+      totalInFlight: 2,
+      largeInFlight: 0,
+      queued: 0,
+      maxTotalConcurrency: 2,
+      maxLargeConcurrency: 1,
+    });
+
+    // 占满后入队 1 大 + 1 小 + 1 待中止大：释放 1 小后大附件须优先于后入队小附件上车（零饥饿）
+    const pLarge = limiter.acquire('large').then((rel) => {
+      events.push('large_acquired');
+      return rel;
+    });
+    const pSmall3 = limiter.acquire('small').then((rel) => {
+      events.push('small3_acquired');
+      return rel;
+    });
+    const ac = new AbortController();
+    const pAborted = limiter.acquire('large', { signal: ac.signal });
+    ac.abort();
+    await assert.rejects(() => pAborted, (err) => err?.code === 'ABORT_ERR');
+    assert.equal(limiter.getStats().queued, 2);
+
+    relSmall1();
+    relSmall1(); // 双重释放幂等保护
+    const relLarge = await pLarge;
+    assert.deepEqual(events, ['large_acquired']);
+    assert.equal(limiter.getStats().largeInFlight, 1);
+    assert.equal(limiter.getStats().totalInFlight, 2);
+
+    // 此时大附件在飞（largeInFlight=1），再入队 1 大（large2）并释放 relSmall2 -> 后入队 small3 应越过 large2 利用剩余总槽快速放行
+    const pLarge2 = limiter.acquire('large').then((rel) => {
+      events.push('large2_acquired');
+      return rel;
+    });
+    relSmall2();
+    const relSmall3 = await pSmall3;
+    assert.deepEqual(events, ['large_acquired', 'small3_acquired']);
+    assert.equal(limiter.getStats().totalInFlight, 2);
+    assert.equal(limiter.getStats().largeInFlight, 1);
+
+    relLarge();
+    const relLarge2 = await pLarge2;
+    assert.deepEqual(events, ['large_acquired', 'small3_acquired', 'large2_acquired']);
+    relSmall3();
+    relLarge2();
+    assert.deepEqual(limiter.getStats(), {
+      totalInFlight: 0,
+      largeInFlight: 0,
+      queued: 0,
+      maxTotalConcurrency: 2,
+      maxLargeConcurrency: 1,
+    });
+  }
+
+  // 2) 配置参数合法性与非法必红边界校验
+  const tmpRoot = makeTempDir('superswarm-v2216-att-');
+  const prevDataRoot = process.env.SUPERSWARM_DATA_ROOT;
+  try {
+    process.env.SUPERSWARM_DATA_ROOT = tmpRoot;
+    assert.throws(
+      () => loadConfig({ dataRoot: tmpRoot, attachmentDownloadMaxGlobalConcurrency: 0 }),
+      /attachmentDownloadMaxGlobalConcurrency/,
+    );
+    assert.throws(
+      () => loadConfig({
+        dataRoot: tmpRoot,
+        attachmentDownloadMaxGlobalConcurrency: 2,
+        attachmentDownloadMaxLargeConcurrency: 3,
+      }),
+      /attachmentDownloadMaxLargeConcurrency/,
+    );
+    const validCfg = loadConfig({
+      dataRoot: tmpRoot,
+      allowHttpLocalhost: true,
+      allowCustomPorts: true,
+      logicalIngressUrls: ['http://127.0.0.1:18799'],
+      attachmentDownloadMaxGlobalConcurrency: 2,
+      attachmentDownloadMaxLargeConcurrency: 1,
+      attachmentDownloadLargeThresholdBytes: 1024,
+      attachmentCacheTtlMs: 60000,
+      attachmentCachePruneIntervalMs: 1000,
+    });
+    assert.equal(validCfg.attachmentDownloadMaxGlobalConcurrency, 2);
+    assert.equal(validCfg.attachmentDownloadMaxLargeConcurrency, 1);
+    assert.equal(validCfg.attachmentDownloadLargeThresholdBytes, 1024);
+
+    // 3) 真实本地 HTTP 流式服务端 + GatewayClient + RunnerEngine 全链路实证：
+    //    大附件跨双槽严格并发=1、小附件快车道并发=2、已缓存附件零排队秒命中、stale_generation/session_superseded 保留缓存零重下、
+    //    重复 stale_generation 释页幂等零噪音、终态/cancelled/校验错立即删除、TTL 过期精准清理且保护活跃/下载中目录
+    const payloadBig1 = Buffer.alloc(4096, 0x41);
+    const payloadBig2 = Buffer.alloc(4096, 0x42);
+    const payloadBig3 = Buffer.alloc(4096, 0x43);
+    const payloadSmall = Buffer.alloc(256, 0x53);
+    const shaOf = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+    const fileMap = new Map([
+      ['file_big_1', payloadBig1],
+      ['file_big_2', payloadBig2],
+      ['file_big_3', payloadBig3],
+      ['file_small_1', payloadSmall],
+    ]);
+
+    let activeTotal = 0;
+    let activeLarge = 0;
+    let maxActiveTotal = 0;
+    let maxActiveLarge = 0;
+    const getCounts = new Map();
+    let releaseFirstBigGate = null;
+    const firstBigStarted = new Promise((resolve) => {
+      releaseFirstBigGate = { notifyStarted: resolve, release: null };
+    });
+    const firstBigHold = new Promise((resolve) => {
+      releaseFirstBigGate.release = resolve;
+    });
+    let holdFirstBig = true;
+
+    const server = http.createServer(async (req, res) => {
+      const m = String(req.url || '').match(/^\/runner\/v1\/tasks\/([^/]+)\/attachments\/([^/?]+)/);
+      if (!m) {
+        res.writeHead(404);
+        res.end('not found');
+        return;
+      }
+      const fid = decodeURIComponent(m[2]);
+      const buf = fileMap.get(fid);
+      if (!buf) {
+        res.writeHead(404);
+        res.end('missing');
+        return;
+      }
+      const isBig = buf.length > 1024;
+      getCounts.set(fid, (getCounts.get(fid) || 0) + 1);
+      activeTotal += 1;
+      if (isBig) activeLarge += 1;
+      maxActiveTotal = Math.max(maxActiveTotal, activeTotal);
+      maxActiveLarge = Math.max(maxActiveLarge, activeLarge);
+
+      if (isBig && holdFirstBig && fid === 'file_big_1') {
+        holdFirstBig = false;
+        releaseFirstBigGate.notifyStarted();
+        await firstBigHold;
+      } else {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(buf.length) });
+      res.end(buf);
+      activeTotal -= 1;
+      if (isBig) activeLarge -= 1;
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    let gateway = null;
+    try {
+      const port = server.address().port;
+      const cfg = loadConfig({
+        dataRoot: tmpRoot,
+        allowHttpLocalhost: true,
+        allowCustomPorts: true,
+        logicalIngressUrls: [`http://127.0.0.1:${port}`],
+        attachmentDownloadMaxGlobalConcurrency: 2,
+        attachmentDownloadMaxLargeConcurrency: 1,
+        attachmentDownloadLargeThresholdBytes: 1024,
+        attachmentCacheTtlMs: 60000,
+        attachmentCachePruneIntervalMs: 0,
+      });
+      gateway = new GatewayClient({ config: cfg });
+      const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+      const logger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+      const chromePool = new ChromePool({ config: cfg, eventLogger: logger });
+      const fakeDriver = {
+        hasActivePage: () => false,
+        releasePage: async () => true,
+        getActivePageCount: () => 0,
+      };
+      const engine = new RunnerEngine({
+        config: cfg,
+        gateway,
+        ledger,
+        chromePool,
+        driver: fakeDriver,
+        eventLogger: logger,
+      });
+      // 预置一个已落盘 SHA-256 缓存任务（验证大附件占满时缓存命中零排队秒返）
+      const attBig1 = { file_id: 'file_big_1', rel_path: 'P2-07_scan.pdf', sha256: shaOf(payloadBig1), total_bytes: payloadBig1.length };
+      const attBig2 = { file_id: 'file_big_2', rel_path: 'P2-08_scan.pdf', sha256: shaOf(payloadBig2), total_bytes: payloadBig2.length };
+      const attBig3 = { file_id: 'file_big_3', rel_path: 'P2-11_scan.pdf', sha256: shaOf(payloadBig3), total_bytes: payloadBig3.length };
+      const attSmall1 = { file_id: 'file_small_1', rel_path: 'thumb.png', sha256: shaOf(payloadSmall), total_bytes: payloadSmall.length };
+
+      // 预热 task_cached_fast 的缓存（先走一遍正常下载）
+      await engine.downloadFallbackAttachments({
+        taskId: 'task_cached_fast',
+        leaseGeneration: 1,
+        attachments: [attBig3],
+      });
+      assert.equal(getCounts.get('file_big_3'), 1);
+
+      // 重置并发统计，同时跨双槽拉起大附件下载 + 小附件快车道 + 已缓存任务零排队复核
+      maxActiveTotal = 0;
+      maxActiveLarge = 0;
+      const pTaskA = engine.downloadFallbackAttachments({
+        taskId: 'task_big_a',
+        leaseGeneration: 1,
+        attachments: [attBig1, attBig2],
+      });
+      await firstBigStarted;
+
+      // 当 file_big_1 正在下载占用唯一大附件槽位时：
+      // (a) 并发拉起另一任务大附件 task_big_b（须排队不得同时跑第 2 条大流）
+      const pTaskB = engine.downloadFallbackAttachments({
+        taskId: 'task_big_b',
+        leaseGeneration: 1,
+        attachments: [attBig3],
+      });
+      // (b) 并发拉起小附件 task_small_lane（须立即走第 2 个总槽完成，不被大附件卡死）
+      const smallPaths = await engine.downloadFallbackAttachments({
+        taskId: 'task_small_lane',
+        leaseGeneration: 1,
+        attachments: [attSmall1],
+      });
+      assert.equal(smallPaths.length, 1);
+      assert.equal(maxActiveTotal, 2, '大附件在飞时小附件应利用第 2 个总槽并发完成');
+      assert.equal(maxActiveLarge, 1, '全机大附件并发硬上限必须严格等于 1');
+
+      // (c) 并发触发已缓存任务 task_cached_fast（须零网络排队直接秒返，不增加 HTTP GET 次数）
+      const cachedPaths = await engine.downloadFallbackAttachments({
+        taskId: 'task_cached_fast',
+        leaseGeneration: 2,
+        attachments: [attBig3],
+      });
+      assert.equal(cachedPaths.length, 1);
+      assert.equal(getCounts.get('file_big_3'), 1, '已缓存命中不得触发新的 HTTP GET');
+
+      // 放行首个大附件，等全部双槽大附件完成，核实全程大附件并发从未超过 1
+      releaseFirstBigGate.release();
+      const [pathsA, pathsB] = await Promise.all([pTaskA, pTaskB]);
+      assert.equal(pathsA.length, 2);
+      assert.equal(pathsB.length, 1);
+      assert.equal(maxActiveLarge, 1, '跨双槽多份大 PDF 并发下载全程大附件并发不得超过 1');
+      assert.deepEqual(engine.getAttachmentDownloadLimiterStats().totalInFlight, 0);
+
+      // 4) stale_generation 拒发 + 5 次重复 stale_generation 释页 -> 保留缓存、删 .part.、0 重复 page_released、下代 0 GET 秒命中
+      const taskADir = engine.resolveSafeTaskAttachmentDir('task_big_a');
+      const stalePartFile = path.join(taskADir, 'orphan.pdf.part.12345.0');
+      fs.writeFileSync(stalePartFile, 'partial-garbage');
+      ledger.recordIntent({
+        taskId: 'task_big_a',
+        leaseGeneration: 1,
+        slotId: 'gemini-1',
+        slotFenceGen: 1,
+        messageSeq: 0,
+        opId: 'op_big_a_g1_m0',
+        actionKind: ACTION_KINDS.NEW_CHAT,
+      });
+      engine.activeLeases.set('task_big_a', {
+        taskId: 'task_big_a',
+        leaseGeneration: 1,
+        slotId: 'gemini-1',
+        slotFenceGen: 1,
+        messageSeq: 0,
+        state: 'dispatching',
+      });
+      // stub reportProgressSafe 避免向本地测试服发 POST
+      engine.reportProgressSafe = async () => {};
+
+      const notSentRes = await engine.handleSendNotExecuted({
+        taskId: 'task_big_a',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        opId: 'op_big_a_g1_m0',
+        slotId: 'gemini-1',
+        deniedReason: PERMIT_DENY_REASONS.STALE_GENERATION,
+        gateState: { beginSendAttempted: false, permitPersisted: false },
+        keepSlotOnFailure: false,
+      });
+      assert.equal(notSentRes.status, 'not_sent');
+      assert.equal(fs.existsSync(stalePartFile), false, '保留缓存时应顺手清掉孤儿 .part. 半成品');
+      assert.equal(fs.existsSync(pathsA[0]), true, 'stale_generation 必须保留已通过 SHA-256 校验落盘的附件 1');
+      assert.equal(fs.existsSync(pathsA[1]), true, 'stale_generation 必须保留已通过 SHA-256 校验落盘的附件 2');
+
+      // 网关连续推送 5 条同代 stale_generation release_pages -> 全部幂等跳过且绝不误删缓存
+      const beforePageReleasedCount = logger.readRecent(200).filter(
+        (e) => e.event_type === 'page_released' && e.details?.task_id === 'task_big_a',
+      ).length;
+      for (let i = 0; i < 5; i += 1) {
+        const applied = await engine.handleReleasePageDirective({
+          task_id: 'task_big_a',
+          lease_generation: 1,
+          slot_id: 'gemini-1',
+          reason: 'stale_generation',
+        });
+        assert.equal(applied, false, `第 ${i + 1} 条重复 stale_generation 释页应幂等忽略`);
+      }
+      const afterPageReleasedCount = logger.readRecent(200).filter(
+        (e) => e.event_type === 'page_released' && e.details?.task_id === 'task_big_a',
+      ).length;
+      assert.equal(afterPageReleasedCount, beforePageReleasedCount, '同代重复 stale_generation 释页不得再刷冗余 page_released 日志');
+      assert.equal(fs.existsSync(pathsA[0]), true, 'stale_generation 释页指令不得误删保留缓存');
+
+      // 下一代（lease_generation=2）重下 task_big_a -> 零 HTTP GET 秒级双双缓存命中
+      const getBig1Before = getCounts.get('file_big_1') || 0;
+      const getBig2Before = getCounts.get('file_big_2') || 0;
+      const retryPathsA = await engine.downloadFallbackAttachments({
+        taskId: 'task_big_a',
+        leaseGeneration: 2,
+        attachments: [attBig1, attBig2],
+      });
+      assert.deepEqual(retryPathsA, pathsA);
+      assert.equal(getCounts.get('file_big_1'), getBig1Before, 'gen=2 必须零字节秒命中 file_big_1 缓存');
+      assert.equal(getCounts.get('file_big_2'), getBig2Before, 'gen=2 必须零字节秒命中 file_big_2 缓存');
+
+      // session_superseded 同样保留缓存；而 task_cancelled 与终态 cancelled 必须立即清理目录
+      ledger.recordIntent({
+        taskId: 'task_big_a',
+        leaseGeneration: 2,
+        slotId: 'gemini-1',
+        slotFenceGen: 2,
+        messageSeq: 0,
+        opId: 'op_big_a_g2_m0',
+        actionKind: ACTION_KINDS.NEW_CHAT,
+      });
+      await engine.handleSendNotExecuted({
+        taskId: 'task_big_a',
+        leaseGeneration: 2,
+        messageSeq: 0,
+        opId: 'op_big_a_g2_m0',
+        slotId: 'gemini-1',
+        deniedReason: PERMIT_DENY_REASONS.SESSION_SUPERSEDED,
+        gateState: { beginSendAttempted: false, permitPersisted: false },
+        keepSlotOnFailure: false,
+      });
+      assert.equal(fs.existsSync(pathsA[0]), true, 'session_superseded 必须保留缓存供下代秒命中');
+
+      // 后续若网关发来真终态 cancelled 释页 -> 立即彻底清理目录并更新终态（再重复发 cancelled 则幂等忽略）
+      const cancelApplied1 = await engine.handleReleasePageDirective({
+        task_id: 'task_big_a',
+        lease_generation: 2,
+        slot_id: 'gemini-1',
+        reason: 'cancelled',
+      });
+      assert.equal(cancelApplied1, true);
+      assert.equal(fs.existsSync(taskADir), false, '真终态 cancelled 释页必须彻底清理保留的附件目录');
+      const cancelApplied2 = await engine.handleReleasePageDirective({
+        task_id: 'task_big_a',
+        lease_generation: 2,
+        slot_id: 'gemini-1',
+        reason: 'cancelled',
+      });
+      assert.equal(cancelApplied2, false, '重复真终态 cancelled 释页应幂等忽略');
+
+      // 未落账本的早回收任务连收 3 条同代 stale_generation 释页 -> 仅首条落盘 page_released，后续 2 条幂等去重
+      const noLedger1 = await engine.handleReleasePageDirective({
+        task_id: 'task_early_reclaimed_no_ledger',
+        lease_generation: 1,
+        slot_id: 'gemini-2',
+        reason: 'stale_generation',
+      });
+      const noLedger2 = await engine.handleReleasePageDirective({
+        task_id: 'task_early_reclaimed_no_ledger',
+        lease_generation: 1,
+        slot_id: 'gemini-2',
+        reason: 'stale_generation',
+      });
+      const noLedger3 = await engine.handleReleasePageDirective({
+        task_id: 'task_early_reclaimed_no_ledger',
+        lease_generation: 1,
+        slot_id: 'gemini-2',
+        reason: 'stale_generation',
+      });
+      assert.equal(noLedger1, true);
+      assert.equal(noLedger2, false);
+      assert.equal(noLedger3, false);
+
+      // 非可重试拒发（task_cancelled）立即清理 task_big_b 缓存
+      const taskBDir = engine.resolveSafeTaskAttachmentDir('task_big_b');
+      assert.equal(fs.existsSync(taskBDir), true);
+      await engine.handleSendNotExecuted({
+        taskId: 'task_big_b',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        opId: 'op_big_b_g1_m0',
+        slotId: 'gemini-2',
+        deniedReason: PERMIT_DENY_REASONS.TASK_CANCELLED,
+        gateState: { beginSendAttempted: false, permitPersisted: false },
+        keepSlotOnFailure: false,
+      });
+      assert.equal(fs.existsSync(taskBDir), false, 'task_cancelled 拒发必须立即清理本地附件目录');
+
+      // 5) handleDispatchError：SHA-256 校验错立即删目录，普通瞬错保留完整落盘文件仅删 .part.
+      const corruptErr = new Error('sha256 mismatch');
+      corruptErr.code = ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH;
+      const smallDir = engine.resolveSafeTaskAttachmentDir('task_small_lane');
+      assert.equal(fs.existsSync(smallDir), true);
+      await engine.handleDispatchError({
+        err: corruptErr,
+        taskId: 'task_small_lane',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        opId: 'op_small_g1_m0',
+        slotId: 'gemini-1',
+        gateState: { beginSendAttempted: false, permitPersisted: false },
+      });
+      assert.equal(fs.existsSync(smallDir), false, '校验不匹配错误必须立刻清空坏附件目录');
+
+      // 6) TTL 过期兜底清理：精准删过期孤儿目录与过期 .part.，保护新鲜目录、activeLeases 与 activeAttachmentDownloadTasks
+      const nowMs = Date.now();
+      const oldSec = (nowMs - 2 * 3600 * 1000) / 1000;
+      const mkCacheDir = (tid, setOld = false, extraPartOld = false) => {
+        const d = engine.resolveSafeTaskAttachmentDir(tid);
+        fs.mkdirSync(d, { recursive: true });
+        const f = path.join(d, 'sample.pdf');
+        fs.writeFileSync(f, 'pdf');
+        if (setOld) {
+          fs.utimesSync(f, oldSec, oldSec);
+          fs.utimesSync(d, oldSec, oldSec);
+        }
+        if (extraPartOld) {
+          const pf = path.join(d, 'stale.pdf.part.999.0');
+          fs.writeFileSync(pf, 'part');
+          fs.utimesSync(pf, oldSec, oldSec);
+        }
+        return d;
+      };
+      const expiredDir = mkCacheDir('task_ttl_expired', true);
+      const freshDir = mkCacheDir('task_ttl_fresh', false, true);
+      const activeLeaseDir = mkCacheDir('task_ttl_active_lease', true);
+      const downloadingDir = mkCacheDir('task_ttl_downloading', true);
+      engine.activeLeases.set('task_ttl_active_lease', {
+        taskId: 'task_ttl_active_lease',
+        leaseGeneration: 1,
+        slotId: 'gemini-1',
+        slotFenceGen: 1,
+        messageSeq: 0,
+        state: 'waiting_cloud',
+      });
+      engine.activeAttachmentDownloadTasks.set('task_ttl_downloading', 1);
+
+      const pruneRes = engine.pruneStaleTaskAttachments(nowMs, { force: true, maxAgeMs: 30 * 60 * 1000 });
+      assert.equal(pruneRes.pruned, 1, '应仅清理 1 个已过期的孤儿目录');
+      assert.equal(pruneRes.partFilesPruned, 1, '应清理新鲜目录内 1 个超期 .part. 半成品');
+      assert.equal(fs.existsSync(expiredDir), false);
+      assert.equal(fs.existsSync(freshDir), true);
+      assert.equal(fs.existsSync(path.join(freshDir, 'stale.pdf.part.999.0')), false);
+      assert.equal(fs.existsSync(activeLeaseDir), true, '在途 activeLeases 目录不得被 TTL 误删');
+      assert.equal(fs.existsSync(downloadingDir), true, '正在下载中的目录不得被 TTL 误删');
+
+      // 正在下载中的目录也受到 cleanupTaskAttachments 保护
+      engine.cleanupTaskAttachments('task_ttl_downloading');
+      assert.equal(fs.existsSync(downloadingDir), true, '正在下载中的目录不得被 cleanupTaskAttachments 误删');
+      engine.activeAttachmentDownloadTasks.delete('task_ttl_downloading');
+      engine.cleanupTaskAttachments('task_ttl_downloading');
+      assert.equal(fs.existsSync(downloadingDir), false, '下载结束后应可正常清理');
+
+      const recentEvents = logger.readRecent(50);
+      assert.ok(
+        recentEvents.some((e) => e.event_type === 'task_attachments_preserved' && e.details?.task_id === 'task_big_a'),
+        '应记录 task_attachments_preserved 审计事件',
+      );
+      assert.ok(
+        recentEvents.some((e) => e.event_type === 'stale_attachment_cache_pruned' && e.details?.pruned_count === 1),
+        '应记录脱敏 stale_attachment_cache_pruned 审计事件',
+      );
+
+      // 7) 独立对抗红队 5 P1 + 7 P2 全量必红回归反例
+      // 7A) P1-2 & P2-3：同源 AbortSignal 同步 release 交错绝不向已中止 waiter 授槽 + run() 同步抛错零泄槽 + 布尔/null 阈值容错
+      assert.equal(classifyAttachmentDownloadSizeClass({ total_bytes: 10 }, null), 'small', 'P2-3：null 阈值应回退默认 512 KiB');
+      assert.equal(classifyAttachmentDownloadSizeClass({ total_bytes: false }, 1024), 'large', 'P2-3：boolean 体积必保守归 large');
+      {
+        const lim = new AttachmentDownloadLimiter({ maxTotalConcurrency: 1, maxLargeConcurrency: 1 });
+        const sharedAc = new AbortController();
+        const rel1 = await lim.acquire('large');
+        sharedAc.signal.addEventListener('abort', () => {
+          rel1();
+        }, { once: true });
+        const pWaiter = lim.acquire('large', { signal: sharedAc.signal });
+        sharedAc.abort();
+        await assert.rejects(() => pWaiter, (err) => err?.code === 'ABORT_ERR', 'P1-2：同源 signal 同步 release 交错时已中止 waiter 必拒且绝不授槽');
+        assert.deepEqual(lim.getStats(), {
+          totalInFlight: 0,
+          largeInFlight: 0,
+          queued: 0,
+          maxTotalConcurrency: 1,
+          maxLargeConcurrency: 1,
+        });
+        assert.throws(() => {
+          throw new Error('sync boom');
+        });
+        await assert.rejects(
+          () => lim.run('large', () => { throw new Error('sync boom'); }),
+          /sync boom/,
+        );
+        assert.equal(lim.getStats().totalInFlight, 0, 'P1-2：run() 同步抛错必释放槽位');
+      }
+
+      // 7B) P1-1：空环境变量安全回退不崩 + 布尔/空串配置必红或安全回退
+      const prevEnvMaxG = process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_GLOBAL_CONCURRENCY;
+      const prevEnvMaxL = process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_LARGE_CONCURRENCY;
+      try {
+        process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_GLOBAL_CONCURRENCY = '   ';
+        process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_LARGE_CONCURRENCY = '';
+        const envFallbackCfg = loadConfig({
+          dataRoot: tmpRoot,
+          allowHttpLocalhost: true,
+          allowCustomPorts: true,
+          logicalIngressUrls: [`http://127.0.0.1:${port}`],
+          attachmentDownloadLargeThresholdBytes: '',
+          attachmentCachePruneIntervalMs: '',
+        });
+        assert.equal(envFallbackCfg.attachmentDownloadMaxGlobalConcurrency, 2, 'P1-1：空白环境变量须回退默认 2 不炸启动');
+        assert.equal(envFallbackCfg.attachmentDownloadMaxLargeConcurrency, 1);
+        assert.equal(envFallbackCfg.attachmentDownloadLargeThresholdBytes, 512 * 1024, 'P1-1：空串阈值须回退默认 512 KiB');
+        assert.equal(envFallbackCfg.attachmentCachePruneIntervalMs, 5 * 60 * 1000);
+        assert.throws(
+          () => loadConfig({ dataRoot: tmpRoot, attachmentCacheTtlMs: true }),
+          /attachmentCacheTtlMs/,
+          'P1-1：boolean TTL 必红拦截不得变 1ms',
+        );
+        assert.throws(
+          () => loadConfig({ dataRoot: tmpRoot, attachmentDownloadMaxGlobalConcurrency: true }),
+          /attachmentDownloadMaxGlobalConcurrency/,
+        );
+      } finally {
+        if (prevEnvMaxG === undefined) delete process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_GLOBAL_CONCURRENCY;
+        else process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_GLOBAL_CONCURRENCY = prevEnvMaxG;
+        if (prevEnvMaxL === undefined) delete process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_LARGE_CONCURRENCY;
+        else process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_LARGE_CONCURRENCY = prevEnvMaxL;
+      }
+
+      // 7C) P1-3 & P2-4：同代真终态 completed 绝不被迟到 stale_generation 降级覆写为 released + 不刷 slot.lastActiveAt + 非法 lease_generation 早退
+      ledger.recordIntent({
+        taskId: 'task_no_downgrade',
+        leaseGeneration: 1,
+        slotId: 'gemini-1',
+        slotFenceGen: 1,
+        messageSeq: 0,
+        opId: 'op_nd_g1_m0',
+        actionKind: ACTION_KINDS.NEW_CHAT,
+      });
+      assert.equal(
+        await engine.handleReleasePageDirective({
+          task_id: 'task_no_downgrade',
+          lease_generation: 1,
+          slot_id: 'gemini-1',
+          reason: 'completed',
+        }),
+        true,
+      );
+      assert.equal(ledger.getTask('task_no_downgrade').status, 'completed');
+      const slotBeforeDup = chromePool.getSlot('gemini-1');
+      slotBeforeDup.lastActiveAt = 123456;
+      const staleAfterCompleted = await engine.handleReleasePageDirective({
+        task_id: 'task_no_downgrade',
+        lease_generation: 1,
+        slot_id: 'gemini-1',
+        reason: 'stale_generation',
+      });
+      assert.equal(staleAfterCompleted, false, 'P1-3：真终态后迟到 stale_generation 必幂等忽略');
+      assert.equal(ledger.getTask('task_no_downgrade').status, 'completed', 'P1-3：严禁将 completed 降级覆写为 released');
+      assert.equal(chromePool.getSlot('gemini-1').lastActiveAt, 123456, 'P2-4：重复释页不得刷新 slot.lastActiveAt');
+      assert.equal(
+        await engine.handleReleasePageDirective({ task_id: 'task_no_downgrade', lease_generation: NaN, slot_id: 'gemini-1', reason: 'completed' }),
+        false,
+        'P2-4：非法 lease_generation 必在副作用前早退',
+      );
+
+      // 7D) P1-4 & P2-6：_applyReconcileDirective 真终态 terminal_status 压倒 reason='stale_generation' 必须清盘 + MARK_UNKNOWN 必清盘
+      const recDir = mkCacheDir('task_rec_cancelled', false);
+      ledger.recordIntent({
+        taskId: 'task_rec_cancelled',
+        leaseGeneration: 1,
+        slotId: 'gemini-2',
+        slotFenceGen: 1,
+        messageSeq: 0,
+        opId: 'op_rec_c_g1_m0',
+        actionKind: ACTION_KINDS.NEW_CHAT,
+      });
+      await engine._applyReconcileDirective({
+        task_id: 'task_rec_cancelled',
+        lease_generation: 1,
+        slot_id: 'gemini-2',
+        action: RECONCILE_ACTIONS.RELEASE_PAGE,
+        reason: 'stale_generation',
+        terminal_status: 'cancelled',
+      });
+      assert.equal(fs.existsSync(recDir), false, 'P1-4：reconcile 真终态 cancelled 压倒 reason=stale_generation 必须清理附件目录');
+
+      const unkDir = mkCacheDir('task_rec_unknown', false);
+      await engine._applyReconcileDirective({
+        task_id: 'task_rec_unknown',
+        lease_generation: 1,
+        slot_id: 'gemini-2',
+        action: RECONCILE_ACTIONS.MARK_UNKNOWN_NEEDS_RECONCILE,
+      });
+      assert.equal(fs.existsSync(unkDir), false, 'P2-6：MARK_UNKNOWN_NEEDS_RECONCILE 必清理本地附件目录');
+
+      // 7E) P1-5 & P2-5：删 .part. 不给过期完整文件续命、仅含 .part. 的目录删完立刻回收空目录、pruneStaleTaskAttachments(null) 容错
+      const t0 = nowMs;
+      const partNoExtendDir = engine.resolveSafeTaskAttachmentDir('task_part_no_extend');
+      fs.mkdirSync(partNoExtendDir, { recursive: true });
+      const goodPdf = path.join(partNoExtendDir, 'good.pdf');
+      const oldPart = path.join(partNoExtendDir, 'good.pdf.part.1.0');
+      fs.writeFileSync(goodPdf, 'pdf');
+      fs.writeFileSync(oldPart, 'part');
+      const t0Sec = (t0 - 10 * 60 * 1000) / 1000;
+      fs.utimesSync(goodPdf, t0Sec, t0Sec);
+      fs.utimesSync(oldPart, t0Sec, t0Sec);
+      fs.utimesSync(partNoExtendDir, t0Sec, t0Sec);
+
+      const onlyPartDir = engine.resolveSafeTaskAttachmentDir('task_only_part');
+      fs.mkdirSync(onlyPartDir, { recursive: true });
+      const orphanPart = path.join(onlyPartDir, 'only.pdf.part.1.0');
+      fs.writeFileSync(orphanPart, 'part');
+      fs.utimesSync(orphanPart, t0Sec, t0Sec);
+      fs.utimesSync(onlyPartDir, t0Sec, t0Sec);
+
+      // T+10min：清理 .part. -> onlyPartDir 立刻清空回收；partNoExtendDir 的 .part. 被删但 goodPdf 仍在
+      const p1 = engine.pruneStaleTaskAttachments(t0, { force: true, maxAgeMs: 30 * 60 * 1000, partFileMaxAgeMs: 5 * 60 * 1000 });
+      assert.equal(p1.partFilesPruned, 2);
+      assert.equal(fs.existsSync(onlyPartDir), false, 'P1-5：仅含 .part. 的目录删完半成品后须立即回收空目录');
+      assert.equal(fs.existsSync(partNoExtendDir), true);
+      // T+31min（相对 t0 为 +21min，即距 goodPdf 写入已 31min）：即使 T+10min unlink 刷新了父目录 mtime，仍须按 goodPdf mtime 精准清理
+      const p2 = engine.pruneStaleTaskAttachments(t0 + 21 * 60 * 1000, { force: true, maxAgeMs: 30 * 60 * 1000 });
+      assert.equal(p2.pruned, 1, 'P1-5：删 .part. 绝不可刷新父目录 mtime 给过期完整文件续命');
+      assert.equal(fs.existsSync(partNoExtendDir), false);
+      assert.equal(engine.pruneStaleTaskAttachments(null, { force: true }).skipped, false, 'P2-5：nowMs=null 须回退 Date.now() 不归零');
+
+      // 7F) P2-1 & P2-2 & P2-7：本地预检非法规格 download_attempts=0 + retryable=false + download_path 防穿越 + file_id.trim 去重 + 单任务 [L1,L2,S1] 零 HOL
+      await assert.rejects(
+        () => engine.downloadFallbackAttachments({
+          taskId: 'task_bad_spec',
+          leaseGeneration: 1,
+          attachments: [{ file_id: '../evil', sha256: shaOf(payloadSmall), total_bytes: 256 }],
+        }),
+        (err) => err?.retryable === false && err?.downloadAttempts === 0,
+        'P2-1：本地规格非法必标 retryable=false 且 downloadAttempts=0',
+      );
+      const badSpecEvt = logger.readRecent(10).find(
+        (e) => e.event_type === 'attachment_download_failed' && e.details?.task_id === 'task_bad_spec',
+      );
+      assert.equal(badSpecEvt?.details?.download_attempts, 0, 'P2-1：本地预检失败审计不得谎报 download_attempts=1');
+
+      await assert.rejects(
+        () => gateway.tryGetCachedAttachment({
+          taskId: 'task_bad_route',
+          attachment: {
+            file_id: 'f1',
+            sha256: shaOf(payloadSmall),
+            download_path: '/runner/v1/tasks/../other/attachments/f1?x=1',
+          },
+          destDir: engine.resolveSafeTaskAttachmentDir('task_bad_route'),
+        }),
+        (err) => err?.retryable === false,
+        'P2-7：download_path 含 .. 或 ?query 必拒',
+      );
+
+      // P2-2：同批 'file_small_1' 与 ' file_small_1 ' 必须 trim 后合并去重，且单任务 [L1, L2, S1] 小附件不被 L2 头队阻塞
+      const dedupBefore = getCounts.get('file_small_1') || 0;
+      const dedupRes = await engine.downloadFallbackAttachments({
+        taskId: 'task_trim_dedup',
+        leaseGeneration: 1,
+        attachments: [
+          attSmall1,
+          { ...attSmall1, file_id: ' file_small_1 ' },
+        ],
+      });
+      assert.equal(dedupRes.length, 2);
+      assert.equal(dedupRes[0], dedupRes[1]);
+      assert.equal(getCounts.get('file_small_1'), dedupBefore + 1, 'P2-2：首尾空格 file_id 必合并去重仅下载 1 次');
+      engine.cleanupTaskAttachments('task_trim_dedup');
+
+      // 单任务 [L1, L2, S1] 零 HOL：用全新大文件 + 小文件验证并发执行期间 total=2 且 large=1
+      maxActiveTotal = 0;
+      maxActiveLarge = 0;
+      const holRes = await engine.downloadFallbackAttachments({
+        taskId: 'task_hol_mixed',
+        leaseGeneration: 1,
+        attachments: [attBig1, attBig2, attSmall1],
+      });
+      assert.equal(holRes.length, 3);
+      assert.equal(maxActiveTotal, 2, 'P2-2：单任务 [L1, L2, S1] 中小附件须利用第 2 总槽与大附件并行，零 HOL 阻塞');
+      assert.equal(maxActiveLarge, 1, 'P2-2：单任务 [L1, L2, S1] 大附件并发仍严格受限于 1');
+      engine.cleanupTaskAttachments('task_hol_mixed');
+    } finally {
+      gateway?.destroy();
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    if (prevDataRoot === undefined) delete process.env.SUPERSWARM_DATA_ROOT;
+    else process.env.SUPERSWARM_DATA_ROOT = prevDataRoot;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

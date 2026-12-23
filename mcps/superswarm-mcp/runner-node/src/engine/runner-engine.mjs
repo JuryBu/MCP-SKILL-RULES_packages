@@ -25,6 +25,7 @@ import {
   MACHINE_ROLES,
   PROGRESS_PHASES,
   RECONCILE_ACTIONS,
+  RETRYABLE_ATTACHMENT_PRESERVE_REASONS,
   SAMPLE_OUTCOMES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
   SLOT_STATES,
@@ -48,6 +49,10 @@ import {
 } from '../browser/gemini-driver.mjs';
 import { GeminiSpeedSampler } from '../sampling/gemini-speed-sampler.mjs';
 import {
+  AttachmentDownloadLimiter,
+  classifyAttachmentDownloadSizeClass,
+} from './attachment-download-limiter.mjs';
+import {
   buildNonCompletedSampleReport,
   resolveSpeedPromptVersion,
 } from '../sampling/speed-metrics.mjs';
@@ -56,10 +61,41 @@ import { TERMINAL_STATUSES } from '../storage/runner-ledger.mjs';
 
 const SAFE_TASK_ID_PATTERN = /^[a-zA-Z0-9._-]{1,128}$/;
 const MAX_ACTIVE_LEASES_REPORT = 320;
+const RETRYABLE_ATTACHMENT_PRESERVE_REASON_SET = new Set(
+  RETRYABLE_ATTACHMENT_PRESERVE_REASONS.map((r) => String(r).trim().toLowerCase()),
+);
+
+function shouldPreserveTaskAttachmentsForReason(reason) {
+  const normalized = String(reason ?? '').trim().toLowerCase();
+  return Boolean(normalized && RETRYABLE_ATTACHMENT_PRESERVE_REASON_SET.has(normalized));
+}
 
 function normalizeTerminalStatus(raw, fallback = 'released') {
   const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'task_cancelled') return 'cancelled';
   return TERMINAL_STATUSES.has(s) ? s : fallback;
+}
+
+function isExplicitNumericOpt(val) {
+  return val !== undefined && val !== null && val !== '' && typeof val !== 'boolean';
+}
+
+function parseStrictNonNegIntOpt(val, fallback) {
+  if (!isExplicitNumericOpt(val)) return fallback;
+  const n = Number(val);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+function parseStrictPosFiniteOpt(val, fallback) {
+  if (!isExplicitNumericOpt(val)) return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function parseStrictNonNegFiniteOpt(val, fallback) {
+  if (!isExplicitNumericOpt(val)) return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 function isExplicitTaskTerminalStatus(raw) {
@@ -255,6 +291,29 @@ export class RunnerEngine {
     this.inFlightWork = new Set();
     // 单槽轻量冷却到期自动唤醒计时器（slotId -> Timeout）
     this._cooldownWakeTimers = new Map();
+    // 全机回退附件网络下载并发节流器（总并发默认 2、大附件默认 1，防多槽大 PDF 打爆跨机隧道拖垮心跳）
+    this.attachmentDownloadLimiter = new AttachmentDownloadLimiter({
+      maxTotalConcurrency: config?.attachmentDownloadMaxGlobalConcurrency ?? DEFAULTS.ATTACHMENT_DOWNLOAD_MAX_GLOBAL_CONCURRENCY,
+      maxLargeConcurrency: config?.attachmentDownloadMaxLargeConcurrency ?? DEFAULTS.ATTACHMENT_DOWNLOAD_MAX_LARGE_CONCURRENCY,
+    });
+    this.attachmentDownloadLargeThresholdBytes = parseStrictNonNegIntOpt(
+      config?.attachmentDownloadLargeThresholdBytes,
+      DEFAULTS.ATTACHMENT_DOWNLOAD_LARGE_THRESHOLD_BYTES,
+    );
+    this.attachmentCacheTtlMs = parseStrictPosFiniteOpt(
+      config?.attachmentCacheTtlMs,
+      DEFAULTS.ATTACHMENT_CACHE_TTL_MS,
+    );
+    this.attachmentCachePruneIntervalMs = parseStrictNonNegFiniteOpt(
+      config?.attachmentCachePruneIntervalMs,
+      DEFAULTS.ATTACHMENT_CACHE_PRUNE_INTERVAL_MS,
+    );
+    // 正在执行回退附件下载的任务引用计数（taskId -> count），防止竞态清理或 TTL 扫描误删正在下载的新代目录
+    this.activeAttachmentDownloadTasks = new Map();
+    this._lastAttachmentPruneAt = 0;
+    // 同代终态/释页指令有界幂等去重集（key = taskId|leaseGen|terminalStatus，上限 256 条防增长），
+    // 兼顾尚未写入本地账本的早回收场景，杜绝网关重放同代 release_pages 刷屏重复 page_released 日志。
+    this._releasedPageDedupKeys = new Set();
 
     // 活跃页在点击发送 4～8s 后异步落地真实会话 URL 时自动补写进本机账本（保障后续 follow_up / 对账）
     if (this.driver && typeof this.driver.setChatUrlObserver === 'function') {
@@ -920,7 +979,11 @@ export class RunnerEngine {
         leaseGeneration: leaseGen,
         terminalStatus: normalizeTerminalStatus(dir.terminal_status, 'completed'),
       });
-      this.cleanupTaskAttachments(taskId);
+      if (!isExplicitTaskTerminalStatus(dir.terminal_status) && shouldPreserveTaskAttachmentsForReason(dir.reason || dir.terminal_status)) {
+        this.cleanupTaskAttachmentPartFiles(taskId);
+      } else {
+        this.cleanupTaskAttachments(taskId);
+      }
       return { task_id: taskId, action, result: 'released' };
     }
 
@@ -1104,6 +1167,7 @@ export class RunnerEngine {
       if (!this.driver.hasActivePage(taskId)) {
         if (slotId) this.chromePool.markSlotIdle(slotId, taskId);
         this.activeLeases.delete(taskId);
+        this.cleanupTaskAttachments(taskId);
       }
       this.eventLogger?.emit('task_unknown_needs_reconcile', {
         task_id: taskId,
@@ -1661,6 +1725,7 @@ export class RunnerEngine {
           return [];
         })
         .finally(() => {
+          this.pruneStaleTaskAttachments(Date.now());
           if (this._idleReapPromise === work) {
             this._idleReapPromise = null;
           }
@@ -2554,6 +2619,9 @@ export class RunnerEngine {
   async handleReleasePageDirective(rel) {
     const taskId = rel.task_id;
     const leaseGen = Number(rel.lease_generation);
+    if (!taskId || !Number.isInteger(leaseGen) || leaseGen < 0) {
+      return false;
+    }
     const active = this.activeLeases.get(taskId);
     const localEntry = this.ledger.getTask(taskId);
 
@@ -2591,6 +2659,38 @@ export class RunnerEngine {
       }
     }
 
+    const hadOpenPage = this.driver.hasActivePage(taskId);
+    const preserveAttachments = !isEarlyCloseAfterClaim && shouldPreserveTaskAttachmentsForReason(reasonStr);
+    const nextTerminalStatus = normalizeTerminalStatus(rel.reason, 'released');
+    const localTerminalStatus = String(localEntry?.status || '').trim().toLowerCase();
+    const releaseDedupKey = `${taskId}|${leaseGen}|${nextTerminalStatus}`;
+
+    // 同代终态/释页幂等与防反向降级前置守卫：
+    // 1) 同代已关页且无活跃租约时，严禁让非显式终态 'released'（如迟到 stale_generation）反向覆写显式真终态（completed/failed/cancelled/expired）；
+    // 2) 命中同代重复释页时提前返回 false，避免反复调用 markSlotIdle 刷新 slot.lastActiveAt 拖延闲置回收，并杜绝刷屏 page_released。
+    if (!isEarlyCloseAfterClaim && !hadOpenPage && !active) {
+      const sameGenLedgerTerminal = Boolean(
+        localEntry &&
+        Number(localEntry.lease_generation) === leaseGen &&
+        TERMINAL_STATUSES.has(localTerminalStatus),
+      );
+      const isDowngradeToReleased =
+        !isExplicitTaskTerminalStatus(nextTerminalStatus) &&
+        (sameGenLedgerTerminal || this._hasAnyReleasedDedupForGen(taskId, leaseGen));
+      const isDuplicateExplicitTerminal =
+        isExplicitTaskTerminalStatus(nextTerminalStatus) &&
+        (
+          this._releasedPageDedupKeys.has(releaseDedupKey) ||
+          (sameGenLedgerTerminal && localTerminalStatus === nextTerminalStatus)
+        );
+      if (isDowngradeToReleased || isDuplicateExplicitTerminal) {
+        if (!preserveAttachments) {
+          this.cleanupTaskAttachments(taskId);
+        }
+        return false;
+      }
+    }
+
     // 关页前最后补抓一次活跃页最新具体会话 URL 并落盘，避免异步路由刚生成即关页导致后续续聊 CHAT_URL_MISSING
     if (!this.ledger.getChatUrl(taskId) && typeof this.driver.captureActiveChatUrl === 'function') {
       const capturedUrl = await this.driver.captureActiveChatUrl(taskId).catch(() => null);
@@ -2599,7 +2699,6 @@ export class RunnerEngine {
       }
     }
 
-    const hadOpenPage = this.driver.hasActivePage(taskId);
     const closedOk = await this.driver.releasePage(taskId).catch(() => false);
     const stillOpen = this.driver.hasActivePage(taskId);
     const slotId = active?.slotId || localEntry?.slot_id || rel.slot_id;
@@ -2618,7 +2717,11 @@ export class RunnerEngine {
     if (slotId) {
       this.chromePool.markSlotIdle(slotId, taskId);
     }
-    this.cleanupTaskAttachments(taskId);
+    if (preserveAttachments) {
+      this.cleanupTaskAttachmentPartFiles(taskId);
+    } else {
+      this.cleanupTaskAttachments(taskId);
+    }
 
     if (isEarlyCloseAfterClaim) {
       // 自动早关页（云端已认领，仅关前端 Chrome 页释放内存与槽位开页名额）：
@@ -2671,8 +2774,9 @@ export class RunnerEngine {
     this.ledger.markTerminal({
       taskId,
       leaseGeneration: leaseGen,
-      terminalStatus: normalizeTerminalStatus(rel.reason, 'released'),
+      terminalStatus: nextTerminalStatus,
     });
+    this._recordReleasedPageDedupKey(releaseDedupKey);
     this.eventLogger?.emit('page_released', {
       task_id: taskId,
       lease_generation: leaseGen,
@@ -3301,6 +3405,23 @@ export class RunnerEngine {
       errorCode: deniedReason || ERROR_CODES.BEGIN_SEND_DENIED,
     });
     const hasOtherPermitted = this.ledger.hasOtherPermittedMessages(taskId, leaseGeneration, messageSeq);
+    const preserveAttachments = shouldPreserveTaskAttachmentsForReason(deniedReason);
+    const handleTaskAttachmentCleanup = () => {
+      if (preserveAttachments) {
+        this.cleanupTaskAttachmentPartFiles(taskId);
+        this.eventLogger?.emit(
+          'task_attachments_preserved',
+          {
+            task_id: taskId,
+            lease_generation: leaseGeneration,
+            reason: deniedReason || 'retryable_denied',
+          },
+          'info',
+        );
+      } else {
+        this.cleanupTaskAttachments(taskId);
+      }
+    };
     if (!keepSlotOnFailure && !hasOtherPermitted) {
       // 严守关页未证实（pageStillOpen===true）时绝不释槽删表谎报空槽
       if (!pageStillOpen) {
@@ -3312,7 +3433,7 @@ export class RunnerEngine {
           terminalStatus: 'released',
         });
       }
-      this.cleanupTaskAttachments(taskId);
+      handleTaskAttachmentCleanup();
     } else if (hasOtherPermitted && !pageStillOpen) {
       // 续聊/steer 未过门控且原页已不在（包含 steer 期间页意外关闭）：保留 activeLeases，释放前端开页锁并单调推进 messageSeq
       if (this.earlyCloseVerified || keepSlotOnFailure) {
@@ -3323,7 +3444,7 @@ export class RunnerEngine {
         existingLease.state = 'early_closed_cloud';
         existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
       }
-      this.cleanupTaskAttachments(taskId);
+      handleTaskAttachmentCleanup();
     } else {
       // keepSlotOnFailure 且原页仍在：不关页不释槽，但同样单调推进 messageSeq 防止核心序列号领先漏巡检
       if (keepSlotOnFailure && !pageStillOpen) {
@@ -3336,7 +3457,7 @@ export class RunnerEngine {
           existingLease.state = 'early_closed_cloud';
         }
       }
-      this.cleanupTaskAttachments(taskId);
+      handleTaskAttachmentCleanup();
     }
     await this.reportProgressSafe({
       taskId,
@@ -3449,18 +3570,55 @@ export class RunnerEngine {
     return { permitGranted: true };
   }
 
+  getAttachmentDownloadLimiterStats() {
+    return this.attachmentDownloadLimiter.getStats();
+  }
+
+  _recordReleasedPageDedupKey(key) {
+    if (!key) return;
+    if (this._releasedPageDedupKeys.has(key)) {
+      this._releasedPageDedupKeys.delete(key);
+    }
+    this._releasedPageDedupKeys.add(key);
+    if (this._releasedPageDedupKeys.size > 256) {
+      const oldest = this._releasedPageDedupKeys.values().next().value;
+      if (oldest !== undefined) {
+        this._releasedPageDedupKeys.delete(oldest);
+      }
+    }
+  }
+
+  _hasAnyReleasedDedupForGen(taskId, leaseGen) {
+    for (const status of TERMINAL_STATUSES) {
+      if (this._releasedPageDedupKeys.has(`${taskId}|${leaseGen}|${status}`)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async downloadFallbackAttachments({ taskId, leaseGeneration, attachments }) {
     if (!attachments || attachments.length === 0) return [];
     const safeDir = this.resolveSafeTaskAttachmentDir(taskId);
     const total = attachments.length;
     const results = new Array(total);
     const batchAbort = new AbortController();
-    // 对同批重复附件做 in-flight singleflight 合并，严禁多 worker 并发写同一落盘文件
+    const outerSignal = this.abortController?.signal || null;
+    const onOuterAbort = () => batchAbort.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) {
+        batchAbort.abort();
+      } else {
+        outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+    }
+
+    // 对同批重复附件做 in-flight singleflight 合并（file_id 与 gateway-client 统一 trim），严禁多 worker 并发写同一落盘文件
     const uniqueWork = [];
     const workByKey = new Map();
     for (let idx = 0; idx < total; idx += 1) {
       const att = attachments[idx];
-      const fileId = String(att?.file_id || 'unknown');
+      const fileId = String(att?.file_id || 'unknown').trim() || 'unknown';
       const relPath = String(att?.rel_path || '');
       const shaLower = String(att?.sha256 || '').toLowerCase();
       const dedupeKey = shaLower ? `${fileId}\0${relPath}\0${shaLower}` : `idx:${idx}`;
@@ -3468,88 +3626,182 @@ export class RunnerEngine {
       if (existing) {
         existing.indices.push(idx);
       } else {
-        const entry = { att, fileId, indices: [idx] };
+        const sizeClass = classifyAttachmentDownloadSizeClass(att, this.attachmentDownloadLargeThresholdBytes);
+        const entry = { att, fileId, sizeClass, indices: [idx] };
         workByKey.set(dedupeKey, entry);
         uniqueWork.push(entry);
       }
     }
 
-    const concurrency = Math.min(3, uniqueWork.length);
-    let nextWorkIdx = 0;
+    this.activeAttachmentDownloadTasks.set(taskId, (this.activeAttachmentDownloadTasks.get(taskId) || 0) + 1);
+    const hasCachePrecheck = typeof this.gateway?.tryGetCachedAttachment === 'function';
     let firstError = null;
 
-    const worker = async () => {
-      while (!firstError) {
-        const wIdx = nextWorkIdx;
-        nextWorkIdx += 1;
-        if (wIdx >= uniqueWork.length) return;
-        const { att, fileId, indices } = uniqueWork[wIdx];
-        try {
-          const dl = await this.gateway.downloadAttachment({
-            taskId,
-            leaseGeneration,
-            attachment: att,
-            destDir: safeDir,
-            signal: batchAbort.signal,
-          });
-          if (dl?.cacheHit) {
-            this.eventLogger?.emit(
-              'attachment_download_cache_hit',
-              {
-                task_id: taskId,
-                lease_generation: leaseGeneration,
-                file_id: fileId,
-                total_bytes: Number(dl.totalBytes) || 0,
-              },
-              'info',
-            );
-          } else if (Number(dl?.downloadAttempts) > 1) {
-            this.eventLogger?.emit(
-              'attachment_download_retried',
-              {
-                task_id: taskId,
-                lease_generation: leaseGeneration,
-                file_id: fileId,
-                download_attempts: Number(dl.downloadAttempts),
-                total_bytes: Number(dl.totalBytes) || 0,
-              },
-              'info',
-            );
-          }
-          for (const outIdx of indices) {
-            results[outIdx] = dl.destPath;
-          }
-        } catch (err) {
-          if (!firstError) {
-            firstError = err;
-            batchAbort.abort();
-            this.eventLogger?.emit(
-              'attachment_download_failed',
-              {
-                task_id: taskId,
-                lease_generation: leaseGeneration,
-                file_id: fileId,
-                download_attempts: Number(err?.downloadAttempts) || 1,
-                error_code: err?.code || null,
-                status_code: Number.isInteger(err?.statusCode) ? err.statusCode : null,
-              },
-              'warn',
-            );
-          }
-          return;
-        }
+    const recordFailure = (fileId, err) => {
+      if (!firstError) {
+        firstError = err;
+        batchAbort.abort();
+        const attempts = Number.isInteger(err?.downloadAttempts) && err.downloadAttempts >= 0
+          ? err.downloadAttempts
+          : 0;
+        this.eventLogger?.emit(
+          'attachment_download_failed',
+          {
+            task_id: taskId,
+            lease_generation: leaseGeneration,
+            file_id: fileId,
+            download_attempts: attempts,
+            error_code: err?.code || null,
+            status_code: Number.isInteger(err?.statusCode) ? err.statusCode : null,
+          },
+          'warn',
+        );
       }
     };
 
-    const workers = [];
-    for (let w = 0; w < concurrency; w += 1) {
-      workers.push(worker());
+    const touchCachedFileMtime = (filePath) => {
+      if (!filePath) return;
+      try {
+        const nowSec = Date.now() / 1000;
+        fs.utimesSync(filePath, nowSec, nowSec);
+      } catch {
+        // 刷新热缓存 mtime 失败不阻断主流程
+      }
+    };
+
+    try {
+      // 第一阶段：本地无锁 SHA-256 缓存全量预检（零占网络槽位；避免同批内 [大未命中, 已缓存] 被迫串行干等）
+      const missedWork = [];
+      if (hasCachePrecheck) {
+        for (const item of uniqueWork) {
+          if (firstError) break;
+          try {
+            const cached = await this.gateway.tryGetCachedAttachment({
+              taskId,
+              attachment: item.att,
+              destDir: safeDir,
+              signal: batchAbort.signal,
+            });
+            if (cached) {
+              touchCachedFileMtime(cached.destPath);
+              this.eventLogger?.emit(
+                'attachment_download_cache_hit',
+                {
+                  task_id: taskId,
+                  lease_generation: leaseGeneration,
+                  file_id: item.fileId,
+                  total_bytes: Number(cached.totalBytes) || 0,
+                },
+                'info',
+              );
+              for (const outIdx of item.indices) {
+                results[outIdx] = cached.destPath;
+              }
+            } else {
+              missedWork.push(item);
+            }
+          } catch (err) {
+            recordFailure(item.fileId, err);
+            break;
+          }
+        }
+      } else {
+        missedWork.push(...uniqueWork);
+      }
+
+      if (firstError) {
+        throw firstError;
+      }
+      if (missedWork.length === 0) {
+        return results;
+      }
+
+      // 第二阶段：对未命中项让小附件优先入 worker 且留出足额 worker（实际跨机网络并发仍由全局 AttachmentDownloadLimiter 硬控），
+      // 消除单任务内 [L1, L2, S1] 因 worker 被 L2 排队占用导致 S1 头队阻塞的问题。
+      const orderedMissed = [
+        ...missedWork.filter((x) => x.sizeClass === 'small'),
+        ...missedWork.filter((x) => x.sizeClass !== 'small'),
+      ];
+      const workerCount = Math.min(
+        Math.max(this.attachmentDownloadLimiter.maxTotalConcurrency + 1, 3),
+        orderedMissed.length,
+      );
+      let nextWorkIdx = 0;
+
+      const worker = async () => {
+        while (!firstError) {
+          const wIdx = nextWorkIdx;
+          nextWorkIdx += 1;
+          if (wIdx >= orderedMissed.length) return;
+          const { att, fileId, sizeClass, indices } = orderedMissed[wIdx];
+          try {
+            const dl = await this.attachmentDownloadLimiter.run(
+              sizeClass,
+              () => this.gateway.downloadAttachment({
+                taskId,
+                leaseGeneration,
+                attachment: att,
+                destDir: safeDir,
+                signal: batchAbort.signal,
+                skipCacheCheck: hasCachePrecheck,
+              }),
+              { signal: batchAbort.signal },
+            );
+            if (dl?.cacheHit) {
+              touchCachedFileMtime(dl.destPath);
+              this.eventLogger?.emit(
+                'attachment_download_cache_hit',
+                {
+                  task_id: taskId,
+                  lease_generation: leaseGeneration,
+                  file_id: fileId,
+                  total_bytes: Number(dl.totalBytes) || 0,
+                },
+                'info',
+              );
+            } else if (Number(dl?.downloadAttempts) > 1) {
+              this.eventLogger?.emit(
+                'attachment_download_retried',
+                {
+                  task_id: taskId,
+                  lease_generation: leaseGeneration,
+                  file_id: fileId,
+                  download_attempts: Number(dl.downloadAttempts),
+                  total_bytes: Number(dl.totalBytes) || 0,
+                },
+                'info',
+              );
+            }
+            for (const outIdx of indices) {
+              results[outIdx] = dl.destPath;
+            }
+          } catch (err) {
+            recordFailure(fileId, err);
+            return;
+          }
+        }
+      };
+
+      const workers = [];
+      for (let w = 0; w < workerCount; w += 1) {
+        workers.push(worker());
+      }
+      await Promise.all(workers);
+      if (firstError) {
+        throw firstError;
+      }
+      return results;
+    } finally {
+      if (outerSignal) {
+        outerSignal.removeEventListener('abort', onOuterAbort);
+      }
+      const nextCount = (this.activeAttachmentDownloadTasks.get(taskId) || 1) - 1;
+      if (nextCount <= 0) {
+        this.activeAttachmentDownloadTasks.delete(taskId);
+      } else {
+        this.activeAttachmentDownloadTasks.set(taskId, nextCount);
+      }
     }
-    await Promise.all(workers);
-    if (firstError) {
-      throw firstError;
-    }
-    return results;
   }
 
   resolveSafeTaskAttachmentDir(taskId) {
@@ -3566,14 +3818,202 @@ export class RunnerEngine {
   }
 
   cleanupTaskAttachments(taskId) {
+    if (this.activeAttachmentDownloadTasks.has(taskId)) {
+      // 保护正在下载中的新代任务目录，防止迟到指令误删
+      return;
+    }
     try {
       const dir = this.resolveSafeTaskAttachmentDir(taskId);
-      if (fs.existsSync(dir)) {
-        fs.rmSync(dir, { recursive: true, force: true });
+      let stat;
+      try {
+        stat = fs.lstatSync(dir);
+      } catch {
+        return;
+      }
+      if (stat.isSymbolicLink()) {
+        return;
+      }
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    } catch (err) {
+      // 忽略非法 taskId，但对真实文件占用清理失败记录脱敏告警（不含本地路径）
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'ENOTEMPTY')) {
+        this.eventLogger?.emit(
+          'task_attachments_cleanup_failed',
+          {
+            task_id: String(taskId || ''),
+            error_code: String(err.code),
+          },
+          'warn',
+        );
+      }
+    }
+  }
+
+  /**
+   * 仅清理任务缓存目录中残留的未完成 .part. 临时文件，保留已通过 SHA-256 校验落盘的完整文件。
+   */
+  cleanupTaskAttachmentPartFiles(taskId) {
+    if (this.activeAttachmentDownloadTasks.has(taskId)) {
+      return 0;
+    }
+    let removed = 0;
+    try {
+      const dir = this.resolveSafeTaskAttachmentDir(taskId);
+      let stat;
+      try {
+        stat = fs.lstatSync(dir);
+      } catch {
+        return 0;
+      }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        return 0;
+      }
+      const entries = fs.readdirSync(dir);
+      for (const name of entries) {
+        if (!name.includes('.part.')) continue;
+        const fullPath = path.join(dir, name);
+        try {
+          const itemStat = fs.lstatSync(fullPath);
+          if (itemStat.isFile() && !itemStat.isSymbolicLink()) {
+            fs.unlinkSync(fullPath);
+            removed += 1;
+          }
+        } catch {
+          // 忽略单个文件清理异常
+        }
       }
     } catch {
-      // 忽略非法 taskId 或清理异常，绝不跨出 attachmentsCacheDir
+      // 忽略非法 taskId 或目录异常
     }
+    return removed;
+  }
+
+  /**
+   * 定期 TTL 兜底清理过期且非活跃的任务附件缓存目录及残留 .part. 半成品，
+   * 避免因可重试拒发保留的临时大附件在任务最终放弃后长期占盘。
+   */
+  pruneStaleTaskAttachments(nowMs = Date.now(), { force = false, maxAgeMs = null, partFileMaxAgeMs = null } = {}) {
+    const cacheRoot = this.config?.paths?.attachmentsCacheDir;
+    if (!cacheRoot) {
+      return { pruned: 0, partFilesPruned: 0, skipped: true };
+    }
+    const effectiveNow = isExplicitNumericOpt(nowMs) && Number.isFinite(Number(nowMs))
+      ? Number(nowMs)
+      : Date.now();
+    if (!force && this.attachmentCachePruneIntervalMs > 0 && effectiveNow - this._lastAttachmentPruneAt < this.attachmentCachePruneIntervalMs) {
+      return { pruned: 0, partFilesPruned: 0, skipped: true };
+    }
+    this._lastAttachmentPruneAt = effectiveNow;
+
+    const effectiveMaxAgeMs = parseStrictPosFiniteOpt(maxAgeMs, this.attachmentCacheTtlMs);
+    const effectivePartMaxAgeMs = parseStrictPosFiniteOpt(partFileMaxAgeMs, DEFAULTS.ATTACHMENT_PART_FILE_TTL_MS);
+
+    let pruned = 0;
+    let partFilesPruned = 0;
+    try {
+      const resolvedBase = path.resolve(cacheRoot);
+      let rootStat;
+      try {
+        rootStat = fs.lstatSync(resolvedBase);
+      } catch {
+        return { pruned: 0, partFilesPruned: 0, skipped: false };
+      }
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+        return { pruned: 0, partFilesPruned: 0, skipped: false };
+      }
+      const names = fs.readdirSync(resolvedBase);
+      for (const name of names) {
+        if (!SAFE_TASK_ID_PATTERN.test(name) || name === '.' || name === '..') continue;
+        if (this.activeAttachmentDownloadTasks.has(name) || this.activeLeases.has(name)) continue;
+
+        const dirPath = path.resolve(resolvedBase, name);
+        if (!dirPath.startsWith(resolvedBase + path.sep)) continue;
+        let dirStat;
+        try {
+          dirStat = fs.lstatSync(dirPath);
+        } catch {
+          continue;
+        }
+        if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) continue;
+
+        let entries = [];
+        try {
+          entries = fs.readdirSync(dirPath);
+        } catch {
+          continue;
+        }
+        let remainingCount = 0;
+        let removedPartInDir = 0;
+        let maxChildMtimeMs = -Infinity;
+
+        for (const childName of entries) {
+          const childPath = path.join(dirPath, childName);
+          let childStat;
+          try {
+            childStat = fs.lstatSync(childPath);
+          } catch {
+            continue;
+          }
+          if (childStat.isSymbolicLink()) {
+            remainingCount += 1;
+            continue;
+          }
+          if (childStat.isFile() && childName.includes('.part.') && effectiveNow - childStat.mtimeMs >= effectivePartMaxAgeMs) {
+            try {
+              fs.unlinkSync(childPath);
+              partFilesPruned += 1;
+              removedPartInDir += 1;
+              continue;
+            } catch {
+              // 删除失败计入剩余项，不丢弃
+            }
+          }
+          remainingCount += 1;
+          if (childStat.mtimeMs > maxChildMtimeMs) {
+            maxChildMtimeMs = childStat.mtimeMs;
+          }
+        }
+
+        // 若删完过期 .part. 后目录已清空，立即回收空目录；
+        // 若仍有剩余文件，严格按剩余文件最大 mtimeMs 判定 TTL，彻底避免 unlink 刷新父目录 mtimeMs 给过期缓存误续命。
+        if (remainingCount === 0) {
+          if (removedPartInDir > 0 || effectiveNow - dirStat.mtimeMs >= effectiveMaxAgeMs) {
+            try {
+              fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 2, retryDelay: 30 });
+              pruned += 1;
+            } catch {
+              // 忽略空目录清理异常
+            }
+          }
+          continue;
+        }
+
+        const effectiveLatestMtimeMs = Number.isFinite(maxChildMtimeMs) ? maxChildMtimeMs : dirStat.mtimeMs;
+        if (effectiveNow - effectiveLatestMtimeMs >= effectiveMaxAgeMs) {
+          try {
+            fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 2, retryDelay: 30 });
+            pruned += 1;
+          } catch {
+            // 忽略单个过期目录删除异常
+          }
+        }
+      }
+    } catch {
+      // 忽略扫描异常，绝不拖垮主循环
+    }
+
+    if (pruned > 0 || partFilesPruned > 0) {
+      this.eventLogger?.emit(
+        'stale_attachment_cache_pruned',
+        {
+          pruned_count: pruned,
+          part_files_pruned: partFilesPruned,
+          max_age_ms: effectiveMaxAgeMs,
+        },
+        'info',
+      );
+    }
+    return { pruned, partFilesPruned, skipped: false };
   }
 
   async reportProgressSafe({
@@ -3638,7 +4078,8 @@ export class RunnerEngine {
           this.chromePool.markSlotIdle(slotId, taskId);
           this.activeLeases.delete(taskId);
         }
-        this.cleanupTaskAttachments(taskId);
+        // 槽位暂停后网关将换健康槽重试，保留已通过 SHA-256 校验的本地附件供下代秒命中（由终态/TTL 兜底清理）
+        this.cleanupTaskAttachmentPartFiles(taskId);
       } else if (!keepSlotOnFailure && !gateState.beginSendAttempted && !gateState.permitPersisted && hasOtherPermitted && !hasOpenPage) {
         // 清理该任务在暂停槽上残留的 activeTaskId（不覆写暂停态），确保人工补登 resumeSlot 后槽位回到 READY 而非卡 BUSY
         this.chromePool.markSlotIdle(slotId, taskId);
@@ -3647,13 +4088,14 @@ export class RunnerEngine {
           existingLease.state = 'early_closed_cloud';
           existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
         }
-        this.cleanupTaskAttachments(taskId);
+        this.cleanupTaskAttachmentPartFiles(taskId);
       } else if (keepSlotOnFailure && !hasOpenPage) {
         this.chromePool.markSlotIdle(slotId, taskId);
         const existingLease = this.activeLeases.get(taskId);
         if (existingLease && Number(existingLease.leaseGeneration) === leaseGeneration) {
           existingLease.state = 'early_closed_cloud';
         }
+        this.cleanupTaskAttachmentPartFiles(taskId);
       }
       this.ledger.markPhase({
         taskId,
@@ -3751,12 +4193,23 @@ export class RunnerEngine {
       ? (err?.pageCloseConfirmed === true && !this.driver.hasActivePage(taskId))
       : !this.driver.hasActivePage(taskId);
     const pageStillOpen = !pageCloseConfirmed;
+    const isCorruptOrOversizeAttachmentErr =
+      err?.code === ERROR_CODES.ATTACHMENT_CHECKSUM_MISMATCH ||
+      err?.code === ERROR_CODES.ATTACHMENT_TOO_LARGE;
+    const handlePreSendErrorAttachments = () => {
+      if (isCorruptOrOversizeAttachmentErr) {
+        this.cleanupTaskAttachments(taskId);
+      } else {
+        // begin_send 前的瞬态错误（如下载多附件中第 2 个超时、页面加载瞬错或 follow_up 延后）保留已通过 SHA-256 校验落盘的缓存
+        this.cleanupTaskAttachmentPartFiles(taskId);
+      }
+    };
     if (!keepSlotOnFailure && !keepCloudLease) {
       if (!pageStillOpen) {
         this.chromePool.markSlotIdle(slotId, taskId);
         this.activeLeases.delete(taskId);
       }
-      this.cleanupTaskAttachments(taskId);
+      handlePreSendErrorAttachments();
     } else if (!keepSlotOnFailure && keepCloudLease) {
       if (!pageStillOpen && this.earlyCloseVerified) {
         this.chromePool.markSlotIdle(slotId, taskId);
@@ -3766,7 +4219,7 @@ export class RunnerEngine {
         existingLease.state = pageStillOpen ? 'waiting_cloud' : 'early_closed_cloud';
         existingLease.messageSeq = maxNonNegativeIntSeq(existingLease.messageSeq, messageSeq);
       }
-      this.cleanupTaskAttachments(taskId);
+      handlePreSendErrorAttachments();
     } else if (keepSlotOnFailure) {
       // steer 活跃页失败双向闭环：若活跃页在异常期间已关闭/失联，必须释放槽位并转 early_closed_cloud，
       // 无论页面是否存活均单调推进同代 activeLeases.messageSeq，防止漏巡检与锁槽死锁。
@@ -3780,7 +4233,7 @@ export class RunnerEngine {
           existingLease.state = 'early_closed_cloud';
         }
       }
-      this.cleanupTaskAttachments(taskId);
+      handlePreSendErrorAttachments();
     }
 
     let approvalReported = false;
@@ -4133,6 +4586,9 @@ export class RunnerEngine {
     }
 
     if (!this.running) return;
+
+    // 启动对账恢复完 activeLeases 后顺手清理上次异常退出遗留的超期临时附件目录
+    this.pruneStaleTaskAttachments(Date.now(), { force: true });
 
     // 注册后立即发送首拍心跳，消除启动前一个心跳周期内网关判定 offline 与 pull_lease 空转窗口
     await this._runImmediateHeartbeatAfterRegister('startup');

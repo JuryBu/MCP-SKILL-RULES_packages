@@ -125,6 +125,15 @@ export const PERMIT_DENY_REASONS = Object.freeze({
 });
 
 /**
+ * 门控拒发或释页指令命中以下可重试非终态原因时，保留同 task_id 已通过 SHA-256 校验落盘的本地附件，
+ * 供下一代租约重试实现零字节秒级缓存命中（最终由真终态指令或 TTL 过期清理兜底）。
+ */
+export const RETRYABLE_ATTACHMENT_PRESERVE_REASONS = Object.freeze([
+  PERMIT_DENY_REASONS.STALE_GENERATION,
+  PERMIT_DENY_REASONS.SESSION_SUPERSEDED,
+]);
+
+/**
  * §4.1 端口避让与资源默认硬约束。
  */
 export const PORT_RANGES = Object.freeze({
@@ -167,6 +176,12 @@ export const DEFAULTS = Object.freeze({
   PULL_LEASE_TIMEOUT_MS: 25000, // 长轮询上限 <= 25s
   HTTP_REQUEST_TIMEOUT_MS: 15000,
   ATTACHMENT_DOWNLOAD_RETRY_DELAYS_MS: Object.freeze([400, 1200]), // 幂等附件 GET 下载遇瞬态断流/5xx/429 的有界退避重试间隔（首试 + 2 次退避共 3 试）
+  ATTACHMENT_DOWNLOAD_MAX_GLOBAL_CONCURRENCY: 2, // 全机并发附件网络下载总上限（避免多槽并发大流打爆跨机隧道拖垮心跳）
+  ATTACHMENT_DOWNLOAD_MAX_LARGE_CONCURRENCY: 1, // 全机大附件（>512 KiB 或未知大小）并发下载硬上限（防双槽同时拉十几 MB PDF 引发 HTTP/2 拥塞）
+  ATTACHMENT_DOWNLOAD_LARGE_THRESHOLD_BYTES: 512 * 1024, // 区分小附件快车道与大附件串行通道的体积阈值（512 KiB）
+  ATTACHMENT_CACHE_TTL_MS: 30 * 60 * 1000, // 可重试保留附件目录的兜底过期 TTL（30 分钟，防放弃任务长期占盘）
+  ATTACHMENT_CACHE_PRUNE_INTERVAL_MS: 5 * 60 * 1000, // 周期闲置回收时扫描过期临时附件目录的最小间隔（5 分钟）
+  ATTACHMENT_PART_FILE_TTL_MS: 5 * 60 * 1000, // 非活跃任务目录内残留 .part. 半成品文件的清理 TTL（5 分钟）
   BACKOFF_BASE_MS: 1000,
   BACKOFF_MAX_MS: 30000,
   EVENT_LOG_MAX_BYTES: 16 * 1024 * 1024, // 16 MiB 单文件上限

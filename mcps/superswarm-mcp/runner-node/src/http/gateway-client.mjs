@@ -903,30 +903,43 @@ export class GatewayClient {
     );
   }
 
-  /**
-   * 4. GET /runner/v1/tasks/{task_id}/attachments/{file_id}
-   * 携带认证头、X-Runner-Id 与 X-Lease-Generation 流式下载并强制校验 SHA-256。
-   * 严防 file_id / taskId / rel_path 路径穿越。
-   */
-  async downloadAttachment({ taskId, leaseGeneration, attachment, destDir, signal }) {
-    const rawFileId = String(attachment.file_id || '').trim();
+  _prepareAttachmentDownloadSpec({ taskId, attachment, destDir }) {
+    const makeSpecError = (message, code = 'INVALID_ATTACHMENT_SPEC') => {
+      const err = new Error(message);
+      err.code = code;
+      err.retryable = false;
+      err.downloadAttempts = 0;
+      return err;
+    };
+    const rawFileId = String(attachment?.file_id || '').trim();
     if (!/^[a-zA-Z0-9._-]{1,128}$/.test(rawFileId) || rawFileId === '.' || rawFileId === '..') {
-      throw new Error(`附件 file_id 非法（拒绝路径穿越风险）：${rawFileId}`);
+      throw makeSpecError(`附件 file_id 非法（拒绝路径穿越风险）：${rawFileId}`);
     }
     const rawTaskId = String(taskId || '').trim();
     if (!/^[a-zA-Z0-9._-]{1,128}$/.test(rawTaskId) || rawTaskId === '.' || rawTaskId === '..') {
-      throw new Error(`任务 task_id 非法（拒绝路径穿越风险）：${rawTaskId}`);
+      throw makeSpecError(`任务 task_id 非法（拒绝路径穿越风险）：${rawTaskId}`);
     }
-    if (!attachment.sha256 || !/^[0-9a-f]{64}$/i.test(String(attachment.sha256))) {
-      const err = new Error(`附件 ${rawFileId} 缺少合法 64 位 SHA-256，拒绝下载`);
-      err.code = 'ATTACHMENT_CHECKSUM_MISMATCH';
-      throw err;
+    if (!attachment?.sha256 || !/^[0-9a-f]{64}$/i.test(String(attachment.sha256))) {
+      throw makeSpecError(`附件 ${rawFileId} 缺少合法 64 位 SHA-256，拒绝下载`, 'ATTACHMENT_CHECKSUM_MISMATCH');
     }
     const fileId = encodeURIComponent(rawFileId);
     const defaultRoute = `/runner/v1/tasks/${encodeURIComponent(rawTaskId)}/attachments/${fileId}`;
-    const routePath = attachment.download_path ? String(attachment.download_path) : defaultRoute;
-    if (!/^\/runner\/v1\/tasks\/[^/]+\/attachments\/[^/]+$/.test(routePath)) {
-      throw new Error(`附件 download_path 超出允许路由前缀，已拒绝：${routePath}`);
+    const routePath = attachment.download_path ? String(attachment.download_path).trim() : defaultRoute;
+    const routeMatch = routePath.match(/^\/runner\/v1\/tasks\/([^/?#]+)\/attachments\/([^/?#]+)$/);
+    const isSafeRouteSegment = (seg) => {
+      if (!seg || !/^[a-zA-Z0-9._%-]{1,256}$/.test(seg) || seg === '.' || seg === '..') return false;
+      try {
+        const decoded = decodeURIComponent(seg);
+        if (!decoded || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+      return true;
+    };
+    if (!routeMatch || !isSafeRouteSegment(routeMatch[1]) || !isSafeRouteSegment(routeMatch[2])) {
+      throw makeSpecError(`附件 download_path 超出允许路由前缀，已拒绝：${routePath}`);
     }
     const safeBaseName = path.basename(String(attachment.rel_path || rawFileId)).replace(/[<>:"/\\|?*]/g, '_');
     // 引入 12 位稳定键哈希彻底隔绝 (a, b_c) vs (a_b, c) 下划线拼接与 Windows NTFS 大小写不敏感碰撞，同时同项重试 100% 命中同一路径
@@ -938,16 +951,41 @@ export class GatewayClient {
     const resolvedDir = path.resolve(destDir);
     const destPath = path.resolve(resolvedDir, `${fileKeyHash}_${rawFileId}_${safeBaseName}`);
     if (!destPath.startsWith(resolvedDir + path.sep)) {
-      throw new Error('附件目标落盘路径越界，已拒绝写入');
+      throw makeSpecError('附件目标落盘路径越界，已拒绝写入');
     }
     const expectedSize = attachment.total_bytes ?? attachment.size_bytes ?? attachment.size ?? null;
-    const cached = await tryVerifyCachedAttachment(destPath, attachment.sha256, expectedSize, signal);
-    if (cached) {
-      return cached;
-    }
-    return this.http.downloadStreamToFile(routePath, {
+    return {
+      routePath,
       destPath,
       expectedSha256: attachment.sha256,
+      expectedSize,
+    };
+  }
+
+  /**
+   * 4a. 本地 SHA-256 附件缓存预检（不消耗跨机网络并发槽位；命中直接返回 cacheHit=true）。
+   */
+  async tryGetCachedAttachment({ taskId, attachment, destDir, signal }) {
+    const spec = this._prepareAttachmentDownloadSpec({ taskId, attachment, destDir });
+    return tryVerifyCachedAttachment(spec.destPath, spec.expectedSha256, spec.expectedSize, signal);
+  }
+
+  /**
+   * 4. GET /runner/v1/tasks/{task_id}/attachments/{file_id}
+   * 携带认证头、X-Runner-Id 与 X-Lease-Generation 流式下载并强制校验 SHA-256。
+   * 严防 file_id / taskId / rel_path 路径穿越。
+   */
+  async downloadAttachment({ taskId, leaseGeneration, attachment, destDir, signal, skipCacheCheck = false }) {
+    const spec = this._prepareAttachmentDownloadSpec({ taskId, attachment, destDir });
+    if (!skipCacheCheck) {
+      const cached = await tryVerifyCachedAttachment(spec.destPath, spec.expectedSha256, spec.expectedSize, signal);
+      if (cached) {
+        return cached;
+      }
+    }
+    return this.http.downloadStreamToFile(spec.routePath, {
+      destPath: spec.destPath,
+      expectedSha256: spec.expectedSha256,
       headers: this.buildAuthHeaders({
         'X-Lease-Generation': String(leaseGeneration),
       }),

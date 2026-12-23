@@ -462,6 +462,90 @@ export function loadConfig(overrides = {}) {
     return raw;
   })();
 
+  const attachmentDownloadMaxGlobalConcurrency = (() => {
+    const rawVal = pickDefinedNonEmpty(
+      overrides.attachmentDownloadMaxGlobalConcurrency,
+      process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_GLOBAL_CONCURRENCY,
+      runnerSection.attachment_download_max_global_concurrency,
+      DEFAULTS.ATTACHMENT_DOWNLOAD_MAX_GLOBAL_CONCURRENCY,
+    );
+    if (typeof rawVal === 'boolean') {
+      throw new Error(`attachmentDownloadMaxGlobalConcurrency 配置非法（不得为布尔值）：${rawVal}`);
+    }
+    const raw = Number(rawVal);
+    if (!Number.isInteger(raw) || raw < 1 || raw > 16) {
+      throw new Error(`attachmentDownloadMaxGlobalConcurrency 配置非法（须为 1..16 整数）：${raw}`);
+    }
+    return raw;
+  })();
+
+  const attachmentDownloadMaxLargeConcurrency = (() => {
+    const rawVal = pickDefinedNonEmpty(
+      overrides.attachmentDownloadMaxLargeConcurrency,
+      process.env.SUPERSWARM_ATTACHMENT_DOWNLOAD_MAX_LARGE_CONCURRENCY,
+      runnerSection.attachment_download_max_large_concurrency,
+      Math.min(DEFAULTS.ATTACHMENT_DOWNLOAD_MAX_LARGE_CONCURRENCY, attachmentDownloadMaxGlobalConcurrency),
+    );
+    if (typeof rawVal === 'boolean') {
+      throw new Error(`attachmentDownloadMaxLargeConcurrency 配置非法（不得为布尔值）：${rawVal}`);
+    }
+    const raw = Number(rawVal);
+    if (!Number.isInteger(raw) || raw < 1 || raw > attachmentDownloadMaxGlobalConcurrency) {
+      throw new Error(
+        `attachmentDownloadMaxLargeConcurrency 配置非法（须为 1..${attachmentDownloadMaxGlobalConcurrency} 整数）：${raw}`,
+      );
+    }
+    return raw;
+  })();
+
+  const attachmentDownloadLargeThresholdBytes = (() => {
+    const rawVal = pickDefinedNonEmpty(
+      overrides.attachmentDownloadLargeThresholdBytes,
+      runnerSection.attachment_download_large_threshold_bytes,
+      DEFAULTS.ATTACHMENT_DOWNLOAD_LARGE_THRESHOLD_BYTES,
+    );
+    if (typeof rawVal === 'boolean') {
+      throw new Error(`attachmentDownloadLargeThresholdBytes 配置非法（不得为布尔值）：${rawVal}`);
+    }
+    const raw = Number(rawVal);
+    if (!Number.isInteger(raw) || raw < 0) {
+      throw new Error(`attachmentDownloadLargeThresholdBytes 配置非法（须为非负整数）：${raw}`);
+    }
+    return raw;
+  })();
+
+  const attachmentCacheTtlMs = (() => {
+    const rawVal = pickDefinedNonEmpty(
+      overrides.attachmentCacheTtlMs,
+      runnerSection.attachment_cache_ttl_ms,
+      DEFAULTS.ATTACHMENT_CACHE_TTL_MS,
+    );
+    if (typeof rawVal === 'boolean') {
+      throw new Error(`attachmentCacheTtlMs 配置非法（不得为布尔值）：${rawVal}`);
+    }
+    const raw = Number(rawVal);
+    if (!Number.isFinite(raw) || raw <= 0) {
+      throw new Error(`attachmentCacheTtlMs 配置非法（须为正数）：${raw}`);
+    }
+    return raw;
+  })();
+
+  const attachmentCachePruneIntervalMs = (() => {
+    const rawVal = pickDefinedNonEmpty(
+      overrides.attachmentCachePruneIntervalMs,
+      runnerSection.attachment_cache_prune_interval_ms,
+      DEFAULTS.ATTACHMENT_CACHE_PRUNE_INTERVAL_MS,
+    );
+    if (typeof rawVal === 'boolean') {
+      throw new Error(`attachmentCachePruneIntervalMs 配置非法（不得为布尔值）：${rawVal}`);
+    }
+    const raw = Number(rawVal);
+    if (!Number.isFinite(raw) || raw < 0) {
+      throw new Error(`attachmentCachePruneIntervalMs 配置非法（须为非负数）：${raw}`);
+    }
+    return raw;
+  })();
+
   const paths = Object.freeze({
     dataRoot,
     configPath,
@@ -540,6 +624,11 @@ export function loadConfig(overrides = {}) {
     autoApproveSuperswarmMcpTool,
     autoApproveBlacklistMode,
     maxAutoApprovalsPerTask,
+    attachmentDownloadMaxGlobalConcurrency,
+    attachmentDownloadMaxLargeConcurrency,
+    attachmentDownloadLargeThresholdBytes,
+    attachmentCacheTtlMs,
+    attachmentCachePruneIntervalMs,
     heartbeatIntervalSec: Number(overrides.heartbeatIntervalSec ?? runnerSection.heartbeat_interval_sec ?? DEFAULTS.HEARTBEAT_INTERVAL_SEC),
     pullLeaseTimeoutMs: Number(overrides.pullLeaseTimeoutMs ?? runnerSection.pull_lease_timeout_ms ?? DEFAULTS.PULL_LEASE_TIMEOUT_MS),
     httpRequestTimeoutMs: Number(overrides.httpRequestTimeoutMs ?? runnerSection.http_request_timeout_ms ?? DEFAULTS.HTTP_REQUEST_TIMEOUT_MS),
@@ -549,6 +638,15 @@ export function loadConfig(overrides = {}) {
     geminiUsageUrl: String(overrides.geminiUsageUrl ?? runnerSection.gemini_usage_url ?? DEFAULTS.GEMINI_USAGE_URL),
     paths,
   });
+}
+
+function pickDefinedNonEmpty(...candidates) {
+  for (const val of candidates) {
+    if (val === undefined || val === null) continue;
+    if (typeof val === 'string' && val.trim() === '') continue;
+    return val;
+  }
+  return undefined;
 }
 
 function parseBooleanStrict(raw, fallback = false) {
