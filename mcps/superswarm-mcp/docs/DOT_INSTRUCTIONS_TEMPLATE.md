@@ -50,7 +50,7 @@
 - 涉及图片、文档、代码或数据附件时，通过 workspace_list / workspace_read_chunk / workspace_read_image 读取（图片直接查看），不要臆测文件内容。
 
 3. 在途巡盯与纠偏
-- 耗时较长的任务定期调用 heartbeat_task 或 report_progress 续租并同步进度；每次检查返回值中的 pending_steers，有中途纠偏指令立即转达对应子代理落实。
+- 领单并派出云端子代理后，建议在 5 分钟内尽快回报一次初始 `report_progress` 或 `heartbeat_task`（网关 V2.2.16 起会对领单满 300 秒且完全零首报、零工作区读写的普通业务单自动触发死胎回收热改派至其他健康槽）；耗时较长的任务定期调用 heartbeat_task 或 report_progress 续租并同步进度；每次检查返回值中的 pending_steers，有中途纠偏指令立即转达对应子代理落实。
 - 执行蜂群任务期间，严禁调用邮件、日历、支付等任何与当前任务无关的外部插件。
 
 4. 准确理解交卷权限并正式出账（不丢稿、不草率退单）
@@ -75,9 +75,9 @@
 
 ---
 
-## 4. 配置云端 30 分钟静默定时巡检与门铃全自动自愈（V2.2.15 推荐全池标配）
+## 4. 配置云端 30 分钟静默定时巡检与门铃全自动自愈（V2.2.15 ～ V2.2.16 推荐全池标配）
 
-上游平台偶发在单笔异常、中断或 24 小时订阅自然过期前静默挂起 `task.available` 事件管线（Webhook 仍返回 `200 OK` 但后台不再唤醒）。V2.2.12 ～ V2.2.15 核心在 `270` 秒无人认领时自动将任务无损热改派至健康槽位，在远程 `list_tasks` 返回中**常驻附带 `subscription_health.{live, active_count, expires_at, remaining_sec}`**（以及哑槽触发后的 24 小时 `resubscribe_recommended = true` 信号），同时封堵旧 `sub.id` 原地续约假自愈并将疑似哑槽在 15 分钟避让窗结束后自动收紧为单笔原子试探。
+上游平台偶发在单笔异常、中断或 24 小时订阅自然过期前静默挂起 `task.available` 事件管线（Webhook 仍返回 `200 OK` 但后台不再唤醒）。V2.2.12 ～ V2.2.16 核心在 `270` 秒无人认领或 `300` 秒领单零首报死胎时自动将任务无损热改派至健康槽位，在远程 `list_tasks` 返回中**常驻附带 `subscription_health.{live, active_count, expires_at, remaining_sec}`**（以及哑槽/死胎触发后的 24 小时 `resubscribe_recommended = true` 信号），同时封堵旧 `sub.id` 原地续约假自愈并将疑似哑槽在 15 分钟避让窗结束后自动收紧为单笔原子试探。
 
 > **状态边界说明**：当某账号当前无有效订阅（`subscription_health.live == false`）或历史接口未返回到期字段时，`expires_at` 与 `remaining_sec` 为 `null`，不应将未知到期时间误判为已临期，但其余两项独立条件仍照常生效。
 

@@ -119,6 +119,15 @@ allowed_origins = ["https://chatgpt.com", "https://gemini.google.com"]
 allow_capability_urls = false # 推荐保持 false，强制走持久化 OAuth 2.1（免去静态令牌 URL 泄露风险）
 early_close_verified = true   # 接入 runner-node 时设为 true：Gemini 认领任务后即关闭标签页释放 Chrome 内存
 
+# 可选：Dot 门铃静音改派与领单零首报自动回收超时（秒；0 表示关闭）
+# dot_reroute_after_sec = 270
+# dot_first_report_timeout_sec = 300
+
+# 可选：跨公网大附件传输场景的 Runner 离线与租约窗口（V2.2.16 默认即 60 / 180，可按网络实况调整）
+[runner]
+offline_threshold_sec = 60
+lease_ttl_sec = 180
+
 # ========== 默认模型配置（按当前平台可用型号与 pool_status 实返清单填写） ==========
 # 说明：dot 普通派单省略 model 时从 [dot_defaults].model 读取；仅当本次选用模型与此处一致且省略 effort 时
 # 才继承下方 effort，显式指定另一 dot 型号且省略 effort 时不继承默认模型的档位。
@@ -569,9 +578,9 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 
 控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可。本机控制面另提供仅限手动触发的零污染取样接口（`POST /api/sample/trigger`、`GET /api/samples`、`GET /api/calibration`，绝不开启自动定时采样，且与业务用量账本完全隔离；V2.2.1-C 起支持优先挑全空槽、无全空槽时按剩余并发名额新开独立线程带载测速，同时保持跨渠道全机单路测速互斥；有剩余名额时仍以业务优先：Gemini 有排队、占页、可用内存不足 4608 MiB，或同账号任务需要重开网页、临近到期时，仍会暂缓测速；带载样本按 `concurrent_tasks` 独立标注并发数且绝不覆盖空载基线，03 栏在仅含带载样本时诚实标示暂不缩放）；公网入口访问 `/ui/` 与 `/api/sample/*` 均永远返回 `404`。
 
-### 11.2 日常 6 工具核心要点速查（V2.2.15）
+### 11.2 日常 6 工具核心要点速查（V2.2.16）
 
-| 工具 | 核心用法与 V2.1 ～ V2.2.15 新特性 |
+| 工具 | 核心用法与 V2.1 ～ V2.2.16 新特性 |
 |---|---|
 | `pool_status` | 派前查软/硬空位、各账号 `weight`/`priority` 及 V2.2.10 `budget`（本地 15 分钟整桶估算血条，非官方精确余额）与 `subscription` 在线态（`include_slots=true`；V2.2.12 起同步透出 `suspected`/`suspect_until`/`resubscribe_recommended`/`resubscribe_until` 并将疑似哑槽置顶防截断；V2.2.15 起疑似哑槽在 15 分钟避让窗结束后自动收紧有效并发为单笔试探并排在全部健康槽之后，直至全新订阅 ID 验证通过或真实认领成功才解除）、三态计数（采样占位与业务在途任务计数解耦）、按模型细分合法档位的 `providers.dot.model_efforts`、按模式细分的 `providers.gemini_web.mode_efforts`（`chat: ["low","medium","high"]`, `task: []`；规范型号 `carbon`/`helium`/`neon`）、执行器内存、`capabilities`（含 V2.2.11 `gemini_speed_v2`、V2.2.14 `gemini_short_turn_verify` 与 V2.2.15 `gemini_natural_prompt_v3`）与 `admit_reason`、Gemini 用量采样 |
 | `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)` 与 **`read_globs` / `write_globs` 读写权限分离**（兼容 `allowed_globs`）；**V2.2.6 看图防呆**：Gemini 网页端看图须经 `attachments` 原生直传（单单建议 `<=10` 张），不吃 `workspace_read_image` 图像块，动态读工作区图片用 `dot`；受理 `gemini_web` 时若最终 `inbox_manifest`（含导入产物）超 10 件或零附件但生效读规则（`read_globs` 优先）显式匹配常见图片后缀，回执附不阻断、不改参的 `warnings` 软提示（远端 `workspace_read_image` 亦对 `gemini_web` 附运行时文字警示）；按平台与模式本地秒拒不兼容思考档位（如 `gpt-6.2-astra`/`gpt-6.2-sol` 拒 `persistent`；`gemini_web` 主力 `task` 模式无思考等级拒传 `effort`，仅 `chat` 支持 `low/medium/high` 且省略沿用网页并如实读回、不补 `low`；`gemini_web` 双向兼容 `carbon↔4_carbon`/`neon↔4_neon` 并统一规范化点号 `.`，`4_hydrogen` 明拒并引导改用 `helium`）；大工程推荐在本地传 **`lease_ttl_sec = 7200`**（远端领单/续租省略 `lease_seconds` 直接继承），写盘活跃滑窗保底续租扩至 5 分钟窗 / 30 分钟额度且显式心跳可重置；**V2.2.5 平滑加权分流**：在 `soft_cap` 保护与偏好之后按 `priority`（小值优先）→ 瞬时加权载荷 → 单调 Stride 游标分配多号（新入/改权/解冷自动对齐同组基线防暴灌），缺省等权轮转，且精准区分执行器能力不足与槽满；`dot` 滞留 `queued` 90 秒/240 秒自动有限补铃（最多 2 次），单槽连空 2 单自动 15 分钟可逆短冷却、收到无产物 `PLATFORM_TRANSIENT` 显式退单自动 240 秒微冷却导流至健康号；同账号同队列 Dot 活单仅在运行环境重置确失凭证时可重调 `claim_task` 安全换新证；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；新单撞执行器短时巡检（确认未发 `SLOT_NOT_AVAILABLE`）自动有限重排（5s/15s，最多 2 次），单笔 `unknown_needs_reconcile` 锁槽时允许同槽合法初始 `queued` 新单自动重排至健康槽（原待核单保持不动，未知态严禁重投）；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
@@ -591,8 +600,8 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 3. **集中备份至独立目录**（切勿在 `bin/` 留 `.bak`）：备份旧版 `superswarm-core.exe`、`config.toml` 与静态 `state/ledger.redb`，记录 SHA-256 并留存一键回退脚本；
 4. 原子替换新版 `superswarm-core.exe` 并核对 SHA-256；
 5. 启动 `SuperSwarmServices` 拉起新版 `serve`（下一次客户端调 `pool_status` 时共享 Broker 会自动拉起新版 `stdio`）；
-6. **若本次升级修改了远端 `/mcp` 工具描述或参数模式**：升级后需到 Gemini 网页端核查对应变更工具的权限是否被重置为「始终询问」，并仅复锁原已允许的 12/12 工具；若远端工具定义零改动（例如 V2.1、V2.2.14、V2.2.15），则无需任何权限重设；
-7. **协议字段与题库版本双向协商及回退顺序（V2.2.14 ～ V2.2.15+）**：当新版本引入双向能力协商字段或新版测速题库（如 V2.2.14 `short_turn_verify_supported` / `short_turn_verified`、V2.2.15 `gemini_natural_prompt_v3` / `natural_prose_zh_v1` / `prompt_version: 3`）时，**升级遵循「先核心、后执行器」顺序**（老执行器未宣称新能力位时，核心自动下发旧版 `high_entropy_zh_en_v1` 无缝兼容；新执行器按票面 `prompt_profile` 自动切换双栈并在核心支持时点亮 v3）；**若需从 V2.2.15 核心紧急回退至 V2.2.14 旧核，必须先确认无在途测速（`speed:pending`，含 `awaiting_close`）与延迟关页补报（`speed:late:*`）残留，或先将执行器回退至旧版**，切勿仅看普通业务单为空便直接切回旧核（V2.2.14 旧核不识别 `natural_prose_zh_v1` 与 `prompt_version=3`，且 `deny_unknown_fields` 会拒收不兼容字段；在途测速归零后，V2.2.15 执行器连接 V2.2.14 旧核会自动按票面 `high_entropy_zh_en_v1` 零故障回落至 `prompt_version=2`，且新版补测票独立存储不与旧核混用）。
+6. **若本次升级修改了远端 `/mcp` 工具描述或参数模式**：升级后需到 Gemini 网页端核查对应变更工具的权限是否被重置为「始终询问」，并仅复锁原已允许的 12/12 工具；若远端工具定义零改动（例如 V2.1、V2.2.14、V2.2.15、V2.2.16），则无需任何权限重设；
+7. **协议字段与题库版本双向协商及回退顺序（V2.2.14 ～ V2.2.16）**：当新版本引入双向能力协商字段或新版测速题库（如 V2.2.14 `short_turn_verify_supported` / `short_turn_verified`、V2.2.15 `gemini_natural_prompt_v3` / `natural_prose_zh_v1` / `prompt_version: 3`）时，**升级遵循「先核心、后执行器」顺序**（老执行器未宣称新能力位时，核心自动下发旧版 `high_entropy_zh_en_v1` 无缝兼容；新执行器按票面 `prompt_profile` 自动切换双栈并在核心支持时点亮 v3）；V2.2.16 仅在核心账本与配置新增向后兼容的可选字段，紧急回退至 V2.2.15 核心或执行器均无格式冲突（仅需注意：为守住 `workspace_list` 零写事务性能契约，`ReadLedger` 为内存态，极窄核心热切重启窗口内仅调过 `workspace_list` 尚未读正文/报进度的单不持久豁免，建议热切仍选低峰空窗）；**若需回退至 V2.2.14 旧核，仍须先确认无在途测速（`speed:pending`，含 `awaiting_close`）与延迟关页补报（`speed:late:*`）残留，或先将执行器回退至旧版**。
 
 ### 12.2 常见故障速查表
 
@@ -613,4 +622,6 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 | Windows `workspace(rw)` 覆写从 `outbox/` 拷贝的文件报 `WORKSPACE_IO_ERROR` | `outbox/` 成品自带只读位，直接拷入外部工作区会继承只读属性致覆写被系统拒绝 | V2.2.10 核心在外部 `workspace(rw)` 显式覆写路径引入 Windows 句柄级安全清只读机制（严格校验非重解析点、非硬链接且仅限 `workspace`，绝不触碰 `outbox/`，失败自动回滚原属性），无需手工提前去除工作区文件只读位 |
 | 某型号测速连续无效或看板未显示超时样本 | 上游网页静默无响应/短答，或旧版只展示有速度值样本而吞掉超时尝试 | V2.2.10 起核心与看板按终判组汇总全部尝试并跨未知档累计连续无效次数，`/api/samples` 输出 `group_final` / `released` / `retry_eligible` / `terminal_reason` 与 10 项脱敏诊断字段（仅在 `retry_eligible=true` 时允许单源触发脚本在 15 分钟内至多补测 1 次，且不向业务抢占槽位）；执行器侧亦持久化未关页探针防跨重启漏清；V2.2.11 起进一步升级 `tok_est_v2` 中文工程散文估词与原始字速并列展示、双轨分离 `experience_valid`（云端变载或回执缺字段无冲突时保留体验趋势）与 `baseline_eligible`（严格空载且身份核实基线）、Dot 支持 `requested_effort` 透传与 `dot_progress_diff` `target_bytes`（最高 20,000 B，采样 `summary` 限 24 KiB，与 `dot_result_long` 独立分栏），以及 Gemini 经 `gemini_speed_v2` 能力协商支持 `max_duration_sec` 最高 360 秒与预建长连 `preconnected_stream` 前端滞后观测（`render_lag_ms`）；V2.2.13+ ～ V2.2.14 起彻底解除 Island 状态栏解包误判与现代累积流锚定限制、废除死板的自由文本抽风句式枚举（仅保留限流、鉴权、双锚明确安全/政策拒答与确定性系统 UI 报错 4 道硬拦截），改由核心结构化窄分支配合执行器 5 重本轮采集自证（`short_turn_verified`）对自建固定科普测速中的未知极短答（`1..=160` 码点、`unclassified_short`）签发最多 1 次独立冷却补测票（按原组 `created_at + 15m` 封顶、服务端 60 秒冷却未满返回 `HTTP 409 SAMPLE_RETRY_COOLDOWN` + `retry_after_sec`，脚本绝不循环重发，首测仍记无效）；同通道连续 2 个原组出现同类未知短答自动持久化熔断暂停补测并记 `retry_suppressed_reason="consecutive_unclassified_short"`，任一后续有效成绩立即清零；此外，Gemini 网页端云端并发不影响测速结果，同槽其他云端业务数仅作背景记录，不据此降级或排除有效成绩 |
 | Gemini 网页端正常提问偶发或连续吐出简短能力兜底句（如「我只是一个语言模型/文本 AI…」）或测速反覆命中同一异常槽 / 遭遇 35s `dispatch_expired` | ① 执行器所在网络出口 IP 质量偏低（常见于数据中心/机房共享出口触发网页端软风控或能力抽风降级）；② 冰冷英文/格式化测试口令在特定槽位或时段易触发网页端零思考能力兜底；③ 旧版测速缺少跨槽轮转与失败槽避让，或探针回报遇模型新活动/`file_busy` 未释放 90 秒 `holds_page` 幽灵页锁封死 35s 测速待派窗 | ① 优先核查并优化执行器浏览器使用的合规代理出口 IP 质量：实测对照表明，将数据中心共享出口切换至合规区域的干净住宅出口后，常规无害提问的能力抽风短答率可显著下降；排查时请务必将「能力抽风短答」与「流式正文停推/0 字超时」分开统计与归因；② V2.2.15 起经 `capabilities.gemini_natural_prompt_v3` 双向协商默认升级为去测试腔自然中文科普长文与动态自然中文标题锚点（`natural_prose_zh_v1` / `prompt_version: 3`，老执行器自动兼容 `v2`），并保留全套 V2.2.14 5 重本轮采集自证、单次冷却补测与连续 2 组熔断护栏；③ V2.2.15 核心同步升级测速选槽为通道级单调序号 LRU 跨槽轮转 + 模型/通道双层 60 分钟自动避毒 + Dot 24h 血条分档保护（跳过 24h 疑似哑槽），并根治 `runner/approval.rs` 同源关页回报因模型新活动或 `file_busy` 遗留 90 秒幽灵页锁的问题，大幅提升双池测速有效率与跨槽均衡度 |
+| `dot` 任务已领单但长期零进度干挂（云端环境重置未派子代理） | Dot 主会话刚调 `claim_task` 领单瞬间遭遇上游云端运行环境重置中断，未实际派出子代理且门铃管线挂起，在 1 小时长租约下长时间无进展 | V2.2.16 核心新增可配 `dot_first_report_timeout_sec`（默认 `300` 秒、设 `0` 关闭、非零 `60..=3600` 秒）自动回收热改派：当普通业务 Dot 单自认领起满 300 秒且严格确认零心跳、零进度、零工作区读写（含 `workspace_list`）、零产物/半成品/分块上传与零 `verified_runtime`，且池内存在健康活门铃替代 Dot 槽时，自动废除旧租约（旧 `lease_token` 与旧槽重领均被拒）、刷新排队窗并无损热改派至健康槽立即按铃（详情视图可见 `reroute_count` 与 `dot_first_report_reroutes`），同时给原槽自动挂上 `suspected`/`resubscribe_recommended=true`（供 30 分钟云端巡检自动换新门铃）并计入连续失速冷却；若池内暂无健康替代槽则保留原单避免误杀 |
+| 多单带大扫描 PDF 并发派发触发跨隧道心跳超时与 `stale_generation` 雪崩 | 多单同时通过跨公网隧道拉取 10+ MiB 扫描 PDF 附件压满单连接带宽，叠加旧版过窄默认 `offline_threshold_sec=20s` / `lease_ttl_sec=45s` 与发前拒发清空本地缓存引发反复重下循环 | V2.2.16 双机同步根治：① 开发机核心默认及 `[runner]` 推荐将 `offline_threshold_sec` / `lease_ttl_sec` 提升至 `60s / 180s`；② 训练机执行器新增全机附件下载并发节流（默认总并发 `2`、大附件 `>512 KiB` 并发上限 `1`、小附件快车道）、本地 SHA-256 缓存无锁秒返预检，以及可重试拒发保留完整缓存仅清 `.part.` 碎片（配 30 分钟 TTL 自动清理）与重复释页消噪 |
 | 脱敏发布前自检 | 向共享仓库提交文档或代码前需防止私有信息混入 | 运行 `python mcps/superswarm-mcp/scripts/check_redaction.py mcps/superswarm-mcp`（V2.2.8 起已覆盖 JSON 双反斜杠 Windows 路径、非 UTF-8 混合文本、明文 Bearer/密钥赋值与非保留公网 IPv6），确认 `0 findings` |
