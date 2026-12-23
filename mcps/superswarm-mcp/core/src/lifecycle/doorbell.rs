@@ -8,6 +8,9 @@ mod tests;
 const AVOID_MS: u64 = 15 * 60_000;
 const RECOMMEND_MS: u64 = 24 * 60 * 60_000;
 pub(crate) const AFTER_REMINDER_MS: u64 = 30_000;
+const DEFAULT_FIRST_REPORT_TIMEOUT_SEC: u64 = 300;
+const MIN_FIRST_REPORT_TIMEOUT_SEC: u64 = 60;
+const MAX_FIRST_REPORT_TIMEOUT_SEC: u64 = 3600;
 
 fn since(account: &Value) -> Option<u64> {
     if account["provider"] != "dot" {
@@ -57,19 +60,7 @@ pub(crate) fn mark_suspect(account: &mut Value, task: &Value, at: u64) {
     mark_suspect_with_subs(account, task, at, Vec::new());
 }
 
-pub(crate) fn mark_suspect_with_subs(
-    account: &mut Value,
-    task: &Value,
-    at: u64,
-    sub_ids: Vec<String>,
-) {
-    if avoid_until(account) > at
-        || account["dot_last_live_at"].as_u64().is_some_and(|alive| {
-            alive >= task["last_claim_reminder_at"].as_u64().unwrap_or_default()
-        })
-    {
-        return;
-    }
+fn apply_suspect(account: &mut Value, at: u64, sub_ids: Vec<String>) {
     account["dot_suspect_at"] = json!(at);
     let mut merged = account["dot_suspect_sub_ids"]
         .as_array()
@@ -90,6 +81,49 @@ pub(crate) fn mark_suspect_with_subs(
     if !merged.is_empty() {
         account["dot_suspect_sub_ids"] = json!(merged);
     }
+}
+
+pub(crate) fn mark_suspect_with_subs(
+    account: &mut Value,
+    task: &Value,
+    at: u64,
+    sub_ids: Vec<String>,
+) {
+    if avoid_until(account) > at
+        || account["dot_last_live_at"].as_u64().is_some_and(|alive| {
+            alive >= task["last_claim_reminder_at"].as_u64().unwrap_or_default()
+        })
+    {
+        return;
+    }
+    apply_suspect(account, at, sub_ids);
+}
+
+pub(crate) fn mark_stalled_suspect_with_subs(
+    account: &mut Value,
+    claim_start: u64,
+    at: u64,
+    sub_ids: Vec<String>,
+) {
+    if avoid_until(account) > at
+        || account["dot_last_live_at"]
+            .as_u64()
+            .is_some_and(|alive| alive > claim_start)
+    {
+        return;
+    }
+    apply_suspect(account, at, sub_ids);
+}
+
+pub(crate) fn first_report_timeout_ms(app: &App) -> Option<u64> {
+    let seconds = app.config["dot_first_report_timeout_sec"]
+        .as_u64()
+        .unwrap_or(DEFAULT_FIRST_REPORT_TIMEOUT_SEC);
+    (seconds > 0).then(|| {
+        seconds
+            .clamp(MIN_FIRST_REPORT_TIMEOUT_SEC, MAX_FIRST_REPORT_TIMEOUT_SEC)
+            .saturating_mul(1000)
+    })
 }
 
 pub(crate) fn slot_start(task: &Value) -> Option<u64> {

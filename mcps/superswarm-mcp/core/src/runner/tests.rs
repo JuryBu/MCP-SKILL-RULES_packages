@@ -699,3 +699,21 @@ fn wrong_token_or_role_and_stale_heartbeat_do_not_reauthorize() -> Result<()> {
     assert_eq!(snapshot["last_seen_at"], START + 1);
     Ok(())
 }
+
+#[test]
+fn runner_policy_defaults_and_config_override_protect_tunnel_jitter() -> Result<()> {
+    let (_directory, mut app) = crate::test_app()?;
+    let default_policy = Policy::from_app(&app);
+    assert_eq!(default_policy.heartbeat_sec, 5);
+    assert_eq!(default_policy.offline_sec, 60);
+    assert_eq!(default_policy.lease_sec, 180);
+
+    std::sync::Arc::make_mut(&mut app.config)["runner"] = json!({
+        "offline_threshold_sec": 90,
+        "lease_ttl_sec": 240
+    });
+    let custom = Policy::from_app(&app);
+    assert_eq!(custom.offline_sec, 90);
+    assert_eq!(custom.lease_sec, 240);
+    Ok(())
+}

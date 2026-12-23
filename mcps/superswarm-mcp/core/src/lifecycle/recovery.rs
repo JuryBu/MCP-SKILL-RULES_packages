@@ -23,7 +23,12 @@ pub(crate) fn claim_deadline(app: &App, task: &Value) -> Option<u64> {
         .as_u64()
         .unwrap_or(900)
         .clamp(30, 86400);
-    Some(claimable_at(task)?.saturating_add(timeout * 1000))
+    let start = claimable_at(task)?.max(
+        task["dot_first_report_rerouted_at"]
+            .as_u64()
+            .unwrap_or_default(),
+    );
+    Some(start.saturating_add(timeout * 1000))
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -91,7 +96,7 @@ impl StopReason {
         )
     }
 
-    pub(super) fn has_release_output(task: &Value) -> bool {
+    pub(crate) fn has_release_output(task: &Value) -> bool {
         Self::has_artifacts(task)
             || task["artifact_count"]
                 .as_u64()

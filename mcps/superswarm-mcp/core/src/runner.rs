@@ -114,8 +114,8 @@ impl Policy {
         let heartbeat_sec = setting("heartbeat_interval_sec", 5).clamp(1, 30);
         Self {
             heartbeat_sec,
-            offline_sec: setting("offline_threshold_sec", 20).clamp(heartbeat_sec * 2, 300),
-            lease_sec: setting("lease_ttl_sec", 45).clamp(1, 600),
+            offline_sec: setting("offline_threshold_sec", 60).clamp(heartbeat_sec * 2, 300),
+            lease_sec: setting("lease_ttl_sec", 180).clamp(1, 600),
             grace_sec: setting("claim_grace_timeout_sec", 240).clamp(1, 3600),
             max_pages: setting("max_browser_pages", 3).clamp(1, MAX_SLOTS as u64),
             early_close_verified: early_close_verified(&app.config),

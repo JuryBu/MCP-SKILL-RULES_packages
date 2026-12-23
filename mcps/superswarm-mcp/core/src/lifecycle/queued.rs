@@ -1,5 +1,5 @@
 use super::{doorbell, io, lease_elapsed, recovery::StopReason};
-use crate::{Tx, events, ident, text};
+use crate::{App, Tx, events, ident, text};
 use anyhow::Result;
 use serde_json::{Value, json};
 
@@ -110,6 +110,7 @@ pub(crate) fn reset_stalled(tx: &mut Tx<'_>, slot: &str, epoch: u64) -> Result<(
     reset_stalled_record(&mut record, epoch);
     record["manual_reset_generation"] = json!(stalled_generation(&record));
     record["manual_reset_at"] = json!(epoch);
+    record["last_activity_at"] = json!(epoch);
     tx.put(&key, &record)
 }
 
@@ -129,20 +130,75 @@ pub(crate) fn reset_stalled_on_activity(tx: &mut Tx<'_>, task: &Value, epoch: u6
     let mut record = tx.get(&key)?.unwrap_or_else(|| json!({}));
     if activity_since_manual_reset(&record, task) {
         reset_stalled_record(&mut record, epoch);
+        record["last_activity_at"] = json!(epoch);
         tx.put(&key, &record)?;
     }
     Ok(())
+}
+
+pub(crate) fn stalled_activity_after(tx: &Tx<'_>, slot: &str, claim_start: u64) -> Result<bool> {
+    if !ident(slot) {
+        return Ok(false);
+    }
+    Ok(tx
+        .get(&stalled_key(slot))?
+        .and_then(|record| record["last_activity_at"].as_u64())
+        .is_some_and(|at| at > claim_start))
 }
 
 fn has_lease_signal(value: &Value, stamp: Option<u64>, claimed_at: u64) -> bool {
     !value.is_null() && stamp.is_none_or(|at| at >= claimed_at)
 }
 
-pub(super) fn record_stalled(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Result<()> {
-    let (Some(slot), Some(claimed_at)) = (stalled_slot(task), task["claimed_at"].as_u64()) else {
-        return Ok(());
+pub(crate) fn claim_start_at(task: &Value) -> Option<u64> {
+    let claimed_at = task["claimed_at"].as_u64()?;
+    Some(
+        task["lease_recovered_at"]
+            .as_u64()
+            .unwrap_or(claimed_at)
+            .max(claimed_at),
+    )
+}
+
+pub(crate) fn has_no_claim_activity(app: &App, tx: &Tx<'_>, task: &Value) -> Result<bool> {
+    let Some(id) = task["id"].as_str().filter(|id| ident(id)) else {
+        return Ok(false);
     };
-    if !lease_elapsed(task, epoch)
+    let Some(claimed_at) = task["claimed_at"].as_u64() else {
+        return Ok(false);
+    };
+    if has_lease_signal(
+        &task["last_heartbeat_at"],
+        task["last_heartbeat_at"].as_u64(),
+        claimed_at,
+    ) || has_lease_signal(
+        &task["progress"],
+        task["progress"]["at"].as_u64(),
+        claimed_at,
+    ) || io::last_activity_at(task).is_some()
+        || task["dot_had_io_activity"] == true
+        || StopReason::has_release_output(task)
+        || !task["verified_runtime"].is_null()
+        || app.workspace_reads.has_any_read(id)
+        || tx.file_busy(task)
+        || app.workspace_read_busy(id)?
+    {
+        return Ok(false);
+    }
+    let upload_prefix = format!("workspace_upload:{id}:");
+    Ok(tx.page(&upload_prefix, &upload_prefix, 1)?.is_empty())
+}
+
+fn record_stalled_inner(
+    tx: &mut Tx<'_>,
+    task: &Value,
+    epoch: u64,
+    require_elapsed: bool,
+) -> Result<bool> {
+    let (Some(slot), Some(claimed_at)) = (stalled_slot(task), task["claimed_at"].as_u64()) else {
+        return Ok(false);
+    };
+    if (require_elapsed && !lease_elapsed(task, epoch))
         || has_lease_signal(
             &task["last_heartbeat_at"],
             task["last_heartbeat_at"].as_u64(),
@@ -154,21 +210,29 @@ pub(super) fn record_stalled(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Resul
             claimed_at,
         )
         || io::last_activity_at(task).is_some()
+        || task["dot_had_io_activity"] == true
         || StopReason::has_release_output(task)
+        || !task["verified_runtime"].is_null()
     {
-        return Ok(());
+        return Ok(false);
+    }
+    if let Some(id) = task["id"].as_str().filter(|id| ident(id)) {
+        let upload_prefix = format!("workspace_upload:{id}:");
+        if !tx.page(&upload_prefix, &upload_prefix, 1)?.is_empty() {
+            return Ok(false);
+        }
     }
     let account_key = format!("acct:{slot}");
     let Some(mut account) = tx
         .get(&account_key)?
         .filter(|account| account["provider"] == "dot")
     else {
-        return Ok(());
+        return Ok(false);
     };
     let key = stalled_key(slot);
     let mut record = tx.get(&key)?.unwrap_or_else(|| json!({}));
     if !current_stalled_claim(&record, task) {
-        return Ok(());
+        return Ok(false);
     }
     let count = record["consecutive_stalled"]
         .as_u64()
@@ -183,7 +247,21 @@ pub(super) fn record_stalled(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Resul
     } else {
         record["consecutive_stalled"] = json!(count);
     }
-    tx.put(&key, &record)
+    tx.put(&key, &record)?;
+    Ok(true)
+}
+
+pub(super) fn record_stalled(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Result<()> {
+    let _ = record_stalled_inner(tx, task, epoch, true)?;
+    Ok(())
+}
+
+pub(crate) fn record_stalled_first_report(
+    tx: &mut Tx<'_>,
+    task: &Value,
+    epoch: u64,
+) -> Result<bool> {
+    record_stalled_inner(tx, task, epoch, false)
 }
 
 pub(super) fn record_retry(tx: &Tx<'_>, task: &mut Value, epoch: u64, delay: u64) -> Result<()> {

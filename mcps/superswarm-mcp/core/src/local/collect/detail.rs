@@ -114,6 +114,15 @@ pub(super) fn task_metadata(
     if let Some(deadline) = crate::lifecycle::claim_deadline(app, task) {
         item["claim_deadline"] = json!(deadline);
     }
+    if let Some(reroutes) = task["reroute_count"].as_u64().filter(|count| *count > 0) {
+        item["reroute_count"] = json!(reroutes);
+    }
+    if let Some(recovered) = task["dot_first_report_reroutes"]
+        .as_u64()
+        .filter(|count| *count > 0)
+    {
+        item["dot_first_report_reroutes"] = json!(recovered);
+    }
     if task["provider"] == "dot" && task["message_seq"].as_u64().unwrap_or(0) > 0 {
         let offered = task["delivered_steer_seq"].as_u64().unwrap_or(0);
         let confirmed = task["acknowledged_steer_seq"].as_u64().unwrap_or(0);

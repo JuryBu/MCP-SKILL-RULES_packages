@@ -2,11 +2,11 @@ use super::{
     pool::{self, Pool},
     revise,
 };
-use crate::lifecycle::doorbell;
-use crate::{
-    App, Tx, ident, ledger::ASSIGNMENT_COUNTER, lifecycle::claim_deadline, now, phase, sampling,
-    text,
+use crate::lifecycle::{
+    StopReason, claim_deadline, claim_start_at, doorbell, has_no_claim_activity,
+    record_stalled_first_report, stalled_activity_after,
 };
+use crate::{App, Tx, ident, ledger::ASSIGNMENT_COUNTER, now, phase, sampling, text};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,11 +36,20 @@ fn fresh_slot(task: &Value) -> Option<&str> {
         }
         _ => false,
     };
+    let valid_generation = task["lease_generation"] == 0
+        || (task["provider"] == "dot"
+            && task["lease_generation"]
+                .as_u64()
+                .is_some_and(|generation| generation > 0)
+            && task["dot_first_report_rerouted_gen"] == task["lease_generation"]
+            && task["verified_runtime"].is_null()
+            && task["ws_io"].is_null()
+            && !StopReason::has_release_output(task));
     if !supported
         || phase(task) != "queued"
         || sampling::is_sample(task)
         || task["message_seq"] != 0
-        || task["lease_generation"] != 0
+        || !valid_generation
         || !task["send_permitted_at"].is_null()
         || !task["claimed_at"].is_null()
         || !task["lease_expires_at"].is_null()
@@ -60,6 +69,62 @@ fn fresh_slot(task: &Value) -> Option<&str> {
         return None;
     }
     task["slot_id"].as_str().filter(|slot| ident(slot))
+}
+
+fn dot_previous_slots_valid(task: &Value) -> bool {
+    let visited = match &task["dot_previous_slots"] {
+        Value::Null => 0,
+        Value::Array(slots) if slots.iter().all(|item| item.as_str().is_some_and(ident)) => {
+            slots.len()
+        }
+        _ => return false,
+    };
+    visited as u64 == task["reroute_count"].as_u64().unwrap_or_default()
+}
+
+fn stalled_first_report_slot<'task>(
+    app: &App,
+    tx: &Tx<'_>,
+    task: &'task Value,
+    at: u64,
+) -> Result<Option<(&'task str, u64)>> {
+    let Some(timeout_ms) = doorbell::first_report_timeout_ms(app) else {
+        return Ok(None);
+    };
+    let Some(model) = task["model"].as_str() else {
+        return Ok(None);
+    };
+    if task["provider"] != "dot"
+        || !task["mode"].is_null()
+        || !pool::valid_model(model)
+        || sampling::is_sample(task)
+        || phase(task) != "claimed_by_model"
+        || task["message_seq"] != 0
+        || !task["lease_generation"]
+            .as_u64()
+            .is_some_and(|generation| generation > 0)
+        || task["retry_count"].as_u64().unwrap_or_default() != 0
+        || task["reroute_count"].as_u64().unwrap_or_default() >= 2
+        || !(task["steers"].is_null() || task["steers"].as_array().is_some_and(Vec::is_empty))
+        || !dot_previous_slots_valid(task)
+    {
+        return Ok(None);
+    }
+    let Some(slot) = task["slot_id"].as_str().filter(|slot| ident(slot)) else {
+        return Ok(None);
+    };
+    let Some(start) = claim_start_at(task) else {
+        return Ok(None);
+    };
+    if at.saturating_sub(start) < timeout_ms
+        || !task["lease_expires_at"]
+            .as_u64()
+            .is_some_and(|deadline| at < deadline)
+        || !has_no_claim_activity(app, tx, task)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((slot, start)))
 }
 
 pub(super) fn account_closed(account: &Value, at: u64) -> bool {
@@ -88,15 +153,31 @@ fn deadline_too_close(app: &App, task: &Value, at: u64) -> bool {
     })
 }
 
+enum CandidateKind {
+    Queued { silent: bool },
+    StalledFirstReport { claim_start: u64 },
+}
+
 struct Candidate {
     index: usize,
-    silent: bool,
+    kind: CandidateKind,
 }
 
 impl Candidate {
+    fn requires_live_doorbell(&self) -> bool {
+        match self.kind {
+            CandidateKind::Queued { silent } => silent,
+            CandidateKind::StalledFirstReport { .. } => true,
+        }
+    }
+
+    fn excludes_source_slot(&self) -> bool {
+        self.requires_live_doorbell()
+    }
+
     fn accepts(&self, pool: &Pool<'_>, task: &Value, slot: &str) -> bool {
         task["slot_id"] != slot
-            && (!self.silent || pool.has_live_doorbell(slot))
+            && (!self.requires_live_doorbell() || pool.has_live_doorbell(slot))
             && !task["dot_previous_slots"]
                 .as_array()
                 .is_some_and(|visited| visited.iter().any(|previous| previous == slot))
@@ -114,50 +195,62 @@ fn waiting(
     let mut accounts = BTreeMap::<&str, Option<Value>>::new();
     let mut rows = Vec::new();
     for (index, task) in tasks.iter().enumerate() {
-        let Some(slot) = fresh_slot(task) else {
-            continue;
-        };
-        if only.is_some_and(|source| source != slot)
-            || tx.file_busy(task)
-            || deadline_too_close(app, task, at)
-        {
-            continue;
-        }
-        let account = match accounts.entry(slot) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(tx.get(&format!("acct:{slot}"))?)
-            }
-        };
-        let Some(account) = account.as_ref().filter(|account| {
-            account["provider"] == task["provider"] && account["queue"] == task["queue"]
-        }) else {
-            continue;
-        };
-        if task["provider"] == "dot" {
-            let visited = match &task["dot_previous_slots"] {
-                Value::Null => 0,
-                Value::Array(slots)
-                    if slots.iter().all(|item| item.as_str().is_some_and(ident)) =>
-                {
-                    slots.len()
-                }
-                _ => continue,
-            };
-            if visited as u64 != task["reroute_count"].as_u64().unwrap_or_default()
-                || task["available_at"]
-                    .as_u64()
-                    .is_some_and(|ready| ready > at)
+        if let Some(slot) = fresh_slot(task) {
+            if only.is_some_and(|source| source != slot)
+                || tx.file_busy(task)
+                || deadline_too_close(app, task, at)
             {
                 continue;
             }
+            let account = match accounts.entry(slot) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(tx.get(&format!("acct:{slot}"))?)
+                }
+            };
+            let Some(account) = account.as_ref().filter(|account| {
+                account["provider"] == task["provider"] && account["queue"] == task["queue"]
+            }) else {
+                continue;
+            };
+            if task["provider"] == "dot"
+                && (!dot_previous_slots_valid(task)
+                    || task["available_at"]
+                        .as_u64()
+                        .is_some_and(|ready| ready > at))
+            {
+                continue;
+            }
+            let silent = !account_closed(account, at) && !blocked.contains(slot);
+            if !silent
+                || (doorbell::overdue(app, task, at)
+                    && !crate::events::waiting_for_bell(tx, task, at, doorbell::AFTER_REMINDER_MS)?)
+            {
+                rows.push(Candidate {
+                    index,
+                    kind: CandidateKind::Queued { silent },
+                });
+            }
+            continue;
         }
-        let silent = !account_closed(account, at) && !blocked.contains(slot);
-        if !silent
-            || (doorbell::overdue(app, task, at)
-                && !crate::events::waiting_for_bell(tx, task, at, doorbell::AFTER_REMINDER_MS)?)
+        if only.is_none()
+            && let Some((slot, claim_start)) = stalled_first_report_slot(app, tx, task, at)?
         {
-            rows.push(Candidate { index, silent });
+            let account = match accounts.entry(slot) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(tx.get(&format!("acct:{slot}"))?)
+                }
+            };
+            let Some(_account) = account.as_ref().filter(|account| {
+                account["provider"] == "dot" && account["queue"] == task["queue"]
+            }) else {
+                continue;
+            };
+            rows.push(Candidate {
+                index,
+                kind: CandidateKind::StalledFirstReport { claim_start },
+            });
         }
     }
     Ok(rows)
@@ -179,7 +272,7 @@ fn routing_pool<'config>(
 ) -> Result<Pool<'config>> {
     let silent_sources: BTreeSet<_> = waiting
         .iter()
-        .filter(|candidate| candidate.silent)
+        .filter(|candidate| candidate.excludes_source_slot())
         .filter_map(|candidate| tasks[candidate.index]["slot_id"].as_str())
         .collect();
     let mut pool = Pool::load_at(app, tx, at, |_| {})?;
@@ -258,6 +351,17 @@ fn redistribute_waiting(
         if deadline_too_close(app, task, at) {
             continue;
         }
+        if matches!(candidate.kind, CandidateKind::StalledFirstReport { .. }) {
+            let task_id = text(task, "id")?;
+            if tx
+                .workspace_reads
+                .as_deref_mut()
+                .is_some_and(|reads| reads.has_any_read(task_id))
+                || tx.file_busy(task)
+            {
+                continue;
+            }
+        }
         let (route, units) = route(task)?;
         let Ok((mut target, cohort)) =
             pool.choose_where(&route, units, task["effort"].as_str(), |slot| {
@@ -274,12 +378,66 @@ fn redistribute_waiting(
         let is_dot = route[0].0 == "dot";
         if is_dot {
             let source = text(task, "slot_id")?.to_owned();
-            if candidate.silent {
-                let key = format!("acct:{source}");
-                let mut account = tx.require(&key)?;
-                let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
-                doorbell::mark_suspect_with_subs(&mut account, task, at, sub_ids);
-                tx.put(&key, &account)?;
+            match candidate.kind {
+                CandidateKind::Queued { silent } if silent => {
+                    let key = format!("acct:{source}");
+                    let mut account = tx.require(&key)?;
+                    let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                    doorbell::mark_suspect_with_subs(&mut account, task, at, sub_ids);
+                    tx.put(&key, &account)?;
+                }
+                CandidateKind::StalledFirstReport { claim_start } => {
+                    let key = format!("acct:{source}");
+                    let source_account = tx.require(&key)?;
+                    let manual_closed = source_account["enabled"] == false
+                        || (source_account["cooldown_until"]
+                            .as_u64()
+                            .unwrap_or_default()
+                            > at
+                            && source_account["cooldown_reason"] != "auto_stalled_cooldown");
+                    if !manual_closed {
+                        let _ = record_stalled_first_report(tx, task, at)?;
+                        if !stalled_activity_after(tx, &source, claim_start)? {
+                            let mut account = tx.require(&key)?;
+                            let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                            doorbell::mark_stalled_suspect_with_subs(
+                                &mut account,
+                                claim_start,
+                                at,
+                                sub_ids,
+                            );
+                            tx.put(&key, &account)?;
+                        }
+                    }
+                    task["internal_phase"] = json!("queued");
+                    task["status"] = json!("queued");
+                    task["lease_hash"] = Value::Null;
+                    task["claimed_at"] = Value::Null;
+                    task["lease_expires_at"] = Value::Null;
+                    task["lease_recovered_at"] = Value::Null;
+                    task["last_heartbeat_at"] = Value::Null;
+                    task["progress"] = Value::Null;
+                    task["reminders"] = json!(0);
+                    task["last_reminder_at"] = Value::Null;
+                    task["available_at"] = Value::Null;
+                    if let Some(fields) = task.as_object_mut() {
+                        fields.remove("ws_io");
+                        fields.remove("stalled_generation");
+                        fields.remove("partial_present");
+                        fields.remove("delivered_steer_seq");
+                        fields.remove("acknowledged_steer_seq");
+                        fields.remove("steer_lease_generation");
+                        fields.remove("dot_had_io_activity");
+                    }
+                    let recovered = task["dot_first_report_reroutes"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .saturating_add(1);
+                    task["dot_first_report_reroutes"] = json!(recovered);
+                    task["dot_first_report_rerouted_gen"] = task["lease_generation"].clone();
+                    task["dot_first_report_rerouted_at"] = json!(at);
+                }
+                _ => {}
             }
             let mut previous = task["dot_previous_slots"].take();
             if previous.is_null() {

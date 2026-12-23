@@ -16,10 +16,14 @@ mod tests;
 pub(crate) mod web_recovery;
 pub(crate) const MAX_LEASE_SECONDS: u64 = 7200;
 const PLATFORM_TRANSIENT_COOLDOWN_MS: u64 = 240_000;
+pub(crate) use queued::claim_start_at;
+pub(crate) use queued::has_no_claim_activity;
 pub(crate) use queued::record_cooldown as record_rate_limit;
+pub(crate) use queued::record_stalled_first_report;
 pub(crate) use queued::reset_stalled;
 pub(crate) use queued::reset_stalled_on_activity;
 pub(crate) use queued::reset_unclaimed;
+pub(crate) use queued::stalled_activity_after;
 pub(crate) use recovery::{
     GEMINI_MAX_SUBAGENTS, GeminiParallelism, StopReason, claim_deadline, compare_runtime,
 };
@@ -292,6 +296,7 @@ fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value>
         task["available_at"].as_u64().unwrap_or(0) <= epoch,
         "NOT_READY"
     );
+    let prior_io = recovering && io::last_activity_at(task).is_some();
     if web_rotation {
         app.recovery.consume(task, args, epoch)?;
     } else if task["provider"] == "gemini_web" {
@@ -336,9 +341,18 @@ fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value>
     let lease = token();
     task["lease_hash"] = json!(sha(&lease));
     if recovering {
+        if prior_io {
+            task["dot_had_io_activity"] = json!(true);
+        }
         task["lease_recovered_at"] = json!(epoch);
     } else {
         task["claimed_at"] = json!(epoch);
+        task["lease_recovered_at"] = Value::Null;
+        if let Some(fields) = task.as_object_mut() {
+            fields.remove("dot_first_report_rerouted_gen");
+            fields.remove("dot_first_report_rerouted_at");
+            fields.remove("dot_had_io_activity");
+        }
     }
     task["internal_phase"] = json!("claimed_by_model");
     task["status"] = json!("running");
@@ -766,6 +780,7 @@ fn call_at(
                     task["lease_hash"] = Value::Null;
                     if let Some(fields) = task.as_object_mut() {
                         fields.remove("ws_io");
+                        fields.remove("dot_had_io_activity");
                     }
                     task["verified_runtime"] = Value::Null;
                     task["runtime_mismatch"] = Value::Null;
@@ -907,6 +922,30 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
             };
             if epoch >= deadline {
                 queued::record_stalled(tx, task, epoch)?;
+                if task["provider"] == "dot"
+                    && !crate::sampling::is_sample(task)
+                    && let (Some(slot), Some(claim_start)) = (
+                        task["slot_id"].as_str().filter(|slot| ident(slot)),
+                        queued::claim_start_at(task),
+                    )
+                    && queued::has_no_claim_activity(app, tx, task)?
+                    && !queued::stalled_activity_after(tx, slot, claim_start)?
+                {
+                    let key = format!("acct:{slot}");
+                    if let Some(mut account) = tx
+                        .get(&key)?
+                        .filter(|acct| acct["provider"] == "dot" && acct["enabled"] == true)
+                    {
+                        let sub_ids = events::slot_available_sub_ids(tx, slot)?;
+                        doorbell::mark_stalled_suspect_with_subs(
+                            &mut account,
+                            claim_start,
+                            epoch,
+                            sub_ids,
+                        );
+                        tx.put(&key, &account)?;
+                    }
+                }
                 task["internal_phase"] = json!("expired");
                 let (code, message) = StopReason::expiry(&task).description();
                 task["error"] = json!({"code":code,"message":message});

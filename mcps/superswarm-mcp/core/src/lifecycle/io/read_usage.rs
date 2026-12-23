@@ -68,6 +68,7 @@ impl Traffic {
 struct ReadReport {
     traffic: Traffic,
     activity: Option<(u64, u64)>,
+    seen_generation: u64,
 }
 
 impl ReadReport {
@@ -76,12 +77,15 @@ impl ReadReport {
         if let Some(generation) = task["lease_generation"]
             .as_u64()
             .filter(|value| *value != 0)
-            && let Some(at) = activity_at
-            && self.activity.is_none_or(|(old_generation, old_at)| {
-                generation > old_generation || (generation == old_generation && at > old_at)
-            })
         {
-            self.activity = Some((generation, at));
+            self.seen_generation = self.seen_generation.max(generation);
+            if let Some(at) = activity_at
+                && self.activity.is_none_or(|(old_generation, old_at)| {
+                    generation > old_generation || (generation == old_generation && at > old_at)
+                })
+            {
+                self.activity = Some((generation, at));
+            }
         }
     }
 
@@ -98,12 +102,30 @@ type Reports = HashMap<String, ReadReport>;
 #[derive(Default)]
 pub(crate) struct ReadLedger {
     reports: Mutex<Reports>,
+    seen: Mutex<HashMap<String, u64>>,
     checkpoint: Mutex<()>,
 }
 
 impl ReadLedger {
     fn lock(&self) -> MutexGuard<'_, Reports> {
         self.reports.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_seen(&self) -> MutexGuard<'_, HashMap<String, u64>> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn has_any_read(&self, id: &str) -> bool {
+        self.lock_seen().get(id).is_some_and(|seen| *seen > 0)
+    }
+
+    fn record_seen(&self, id: &str, generation: u64) {
+        if generation == 0 {
+            return;
+        }
+        let mut seen = self.lock_seen();
+        let entry = seen.entry(id.to_owned()).or_insert(0);
+        *entry = (*entry).max(generation);
     }
 
     pub(crate) fn begin_write(&self) -> ReadWrite<'_> {
@@ -117,6 +139,7 @@ impl ReadLedger {
 
 pub(crate) trait ReadChanges {
     fn accept(&mut self, task: &Value, traffic: Traffic, activity_at: u64) -> Result<()>;
+    fn has_any_read(&mut self, id: &str) -> bool;
     fn merge_terminal(&mut self, task: &mut Value) -> Result<()>;
 }
 
@@ -136,11 +159,19 @@ impl ReadWrite<'_> {
         let Some(mut reports) = self.reports else {
             return;
         };
-        for (id, report) in self.edits {
-            if let Some(report) = report {
-                reports.insert(id, report);
-            } else {
-                reports.remove(&id);
+        if !self.edits.is_empty() {
+            let mut seen = self.ledger.lock_seen();
+            for (id, report) in self.edits {
+                if let Some(report) = report {
+                    if report.seen_generation > 0 {
+                        let entry = seen.entry(id.clone()).or_insert(0);
+                        *entry = (*entry).max(report.seen_generation);
+                    }
+                    reports.insert(id, report);
+                } else {
+                    seen.remove(&id);
+                    reports.remove(&id);
+                }
             }
         }
     }
@@ -156,6 +187,17 @@ impl ReadChanges for ReadWrite<'_> {
             .get_or_insert_with(ReadReport::default)
             .add(task, traffic, Some(activity_at));
         Ok(())
+    }
+
+    fn has_any_read(&mut self, id: &str) -> bool {
+        if let Some(edited) = self.edits.get(id) {
+            return edited
+                .as_ref()
+                .is_some_and(|report| report.seen_generation > 0);
+        }
+        self.lock()
+            .get(id)
+            .is_some_and(|report| report.seen_generation > 0)
     }
 
     fn merge_terminal(&mut self, task: &mut Value) -> Result<()> {
@@ -183,10 +225,10 @@ fn accept_without_checkpoint(
     if active && read_checkpoint(&task, at).is_some() {
         return Ok(false);
     }
-    reports
-        .entry(id.to_owned())
-        .or_default()
-        .add(&task, traffic, active.then_some(at));
+    let entry = reports.entry(id.to_owned()).or_default();
+    entry.add(&task, traffic, active.then_some(at));
+    let seen_generation = entry.seen_generation;
+    app.workspace_reads.record_seen(id, seen_generation);
     Ok(true)
 }
 
