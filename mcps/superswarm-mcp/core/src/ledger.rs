@@ -34,6 +34,7 @@ pub struct App {
     pub(crate) recovery: crate::lifecycle::web_recovery::Signer,
     pub(crate) oauth_rate: Arc<crate::auth::RateLimiter>,
     pub(crate) workspace_reads: Arc<crate::lifecycle::ReadLedger>,
+    pub(crate) dot_polls: Arc<crate::lifecycle::doorbell::PollLedger>,
     pub(crate) sample_clock: Arc<crate::sampling::timing::Clock>,
     files: Arc<files::Lane>,
     browse_upgrade: Arc<Mutex<browse::Upgrade>>,
@@ -99,6 +100,7 @@ impl App {
             recovery: crate::lifecycle::web_recovery::Signer::new(&key)?,
             oauth_rate: Arc::default(),
             workspace_reads: Arc::default(),
+            dot_polls: Arc::default(),
             sample_clock: Arc::default(),
             files: Arc::default(),
             browse_upgrade: Arc::default(),
@@ -113,7 +115,8 @@ impl App {
             } else {
                 tx.put("system:key_check", &json!(fingerprint))?;
             }
-            usage::rebuild(tx)
+            usage::rebuild(tx)?;
+            app.dot_polls.init_from_tx(tx)
         })?;
         crate::workspace::prepare(&app)?;
         Ok(app)

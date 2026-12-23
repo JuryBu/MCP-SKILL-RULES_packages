@@ -6,6 +6,9 @@ use subtle::ConstantTimeEq;
 pub(crate) mod doorbell;
 mod io;
 pub(crate) use io::{ReadChanges, ReadLedger};
+pub(crate) fn has_ws_io_activity(task: &Value) -> bool {
+    io::last_activity_at(task).is_some()
+}
 #[cfg(test)]
 mod io_tests;
 mod queued;
@@ -88,21 +91,34 @@ fn permitted_account(tx: &Tx<'_>, principal: &Value) -> Result<Value> {
     Ok(account)
 }
 
+#[cfg(test)]
 fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
+    list_at(None, tx, account, args, now())
+}
+
+fn list_at(
+    polls: Option<&doorbell::PollLedger>,
+    tx: &Tx<'_>,
+    account: &Value,
+    args: &Value,
+    at: u64,
+) -> Result<Value> {
     const BATCH: usize = 256;
     const BUDGET: usize = 384 * 1024;
 
-    let prefix = format!("queue:{}:", text(account, "principal_id")?);
+    let slot = text(account, "principal_id")?;
+    let prefix = format!("queue:{slot}:");
     ensure!(args["queue"] == account["queue"], "FORBIDDEN");
     let after = args["after"].as_u64().unwrap_or_default();
     let limit = args["limit"].as_u64().unwrap_or(25) as usize;
-    let at = now();
     let mut position = format!("{prefix}{after:020}");
     let mut found = Vec::<Value>::new();
     let mut reply = json!({"tasks":[],"next_cursor":u64::MAX});
     if account["provider"] == "dot" {
-        let mut health =
-            crate::events::slot_subscription_health(tx, text(account, "principal_id")?, at)?;
+        if let Some(ledger) = polls {
+            ledger.record_poll(slot, at);
+        }
+        let mut health = crate::events::slot_subscription_health(tx, slot, at)?;
         health["remaining_sec"] = health["expires_at"]
             .as_u64()
             .map(|end| json!(end.saturating_sub(at) / 1000))
@@ -573,7 +589,15 @@ fn call_at(
     trace: Option<&crate::sampling::timing::Exchange>,
 ) -> Result<Value> {
     if name == "list_tasks" {
-        return app.read(|tx| list(tx, &permitted_account(tx, principal)?, args));
+        return app.read(|tx| {
+            list_at(
+                Some(&app.dot_polls),
+                tx,
+                &permitted_account(tx, principal)?,
+                args,
+                clock(),
+            )
+        });
     }
     let id = text(args, "task_id")?;
     ensure!(ident(id), "TASK_NOT_FOUND");
@@ -765,6 +789,14 @@ fn call_at(
                     task["cooldown_until"] = account["cooldown_until"].clone();
                     tx.put(&key, &account)?;
                 }
+                if !sample && task["provider"] == "dot" {
+                    let acct_key = format!("acct:{}", text(&task, "slot_id")?);
+                    if let Some(mut account) = tx.get(&acct_key)?
+                        && doorbell::clear_pending_reprobe_for_task(&mut account, id)
+                    {
+                        tx.put(&acct_key, &account)?;
+                    }
+                }
                 let tries = task["retry_count"].as_u64().unwrap_or_default();
                 if !sample
                     && cooldown_until.is_none()
@@ -874,24 +906,42 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
         }
         Ok((due, check_files))
     })?;
-    if !due && check_files.is_empty() {
+    let needs_poll_flush = app.dot_polls.needs_flush(at);
+    if !due && check_files.is_empty() && !needs_poll_flush {
         return Ok(());
     }
     let mut partial = std::collections::HashMap::new();
-    for id in check_files {
-        if ident(&id) {
-            let folder = app.root().join("workspaces").join(&id).join("outbox");
+    for id in &check_files {
+        if ident(id) {
+            let folder = app.root().join("workspaces").join(id).join("outbox");
             partial.insert(
-                id,
+                id.clone(),
                 folder
                     .read_dir()
                     .is_ok_and(|mut files| files.next().is_some()),
             );
         }
     }
-    let assignment_lane = app.try_assignment_lane();
-    app.write(|tx| {
+    let assignment_lane = if due || !check_files.is_empty() {
+        app.try_assignment_lane()
+    } else {
+        None
+    };
+    let dirty_polls = app.dot_polls.dirty_snapshot(at, false);
+    let mut flushed_polls = Vec::new();
+    let mut wrote_poll_meta = false;
+    let flush_epoch = app.write(|tx| {
         let epoch = clock();
+        if !dirty_polls.is_empty() || app.dot_polls.needs_meta_flush(epoch) {
+            let (outcomes, meta_written) = app
+                .dot_polls
+                .write_dirty_in_tx(tx, &dirty_polls, epoch)?;
+            flushed_polls = outcomes;
+            wrote_poll_meta = meta_written;
+        }
+        if !due && check_files.is_empty() {
+            return Ok(epoch);
+        }
         let mut tasks = tx.active_tasks()?;
         runner::tick_with_tasks(app, tx, &mut tasks, epoch)?;
         crate::sampling::expire(tx, epoch)?;
@@ -906,6 +956,20 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                 task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
                 if !crate::sampling::is_sample(&task) {
                     queued::record_unclaimed(tx, &task, epoch)?;
+                    if task["provider"] == "dot"
+                        && let Some(slot) = task["slot_id"].as_str().filter(|slot| ident(slot))
+                    {
+                        let key = format!("acct:{slot}");
+                        if let Some(mut account) = tx.get(&key)?.filter(|acct| {
+                            acct["provider"] == "dot"
+                                && acct["enabled"] == true
+                                && doorbell::recommended(acct, epoch)
+                        }) {
+                            let sub_ids = events::slot_available_sub_ids(tx, slot)?;
+                            doorbell::mark_suspect_with_subs(&mut account, &task, epoch, sub_ids);
+                            tx.put(&key, &account)?;
+                        }
+                    }
                 }
                 tx.save_task(&task)?;
                 continue;
@@ -939,10 +1003,21 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                         let sub_ids = events::slot_available_sub_ids(tx, slot)?;
                         doorbell::mark_stalled_suspect_with_subs(
                             &mut account,
+                            text(task, "id")?,
                             claim_start,
                             epoch,
                             sub_ids,
                         );
+                        tx.put(&key, &account)?;
+                    }
+                } else if task["provider"] == "dot"
+                    && !crate::sampling::is_sample(task)
+                    && let Some(slot) = task["slot_id"].as_str().filter(|slot| ident(slot))
+                {
+                    let key = format!("acct:{slot}");
+                    if let Some(mut account) = tx.get(&key)?
+                        && doorbell::clear_pending_reprobe_for_task(&mut account, text(task, "id")?)
+                    {
                         tx.put(&key, &account)?;
                     }
                 }
@@ -966,6 +1041,11 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
         if assignment_lane.is_some() {
             crate::local::reroute::redistribute(app, tx, &mut tasks, epoch)?;
         }
-        Ok(())
-    })
+        Ok(epoch)
+    })?;
+    if !flushed_polls.is_empty() || wrote_poll_meta {
+        app.dot_polls
+            .mark_flushed(&flushed_polls, wrote_poll_meta, flush_epoch);
+    }
+    Ok(())
 }

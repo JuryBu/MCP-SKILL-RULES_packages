@@ -298,7 +298,7 @@ pub(crate) fn can_redistribute(app: &App, tx: &Tx<'_>, tasks: &[Value], at: u64)
         let task = &tasks[candidate.index];
         let (route, units) = route(task)?;
         if pool
-            .choose_where(&route, units, task["effort"].as_str(), |slot| {
+            .choose_where(&route, units, task["effort"].as_str(), false, |slot| {
                 candidate.accepts(&pool, task, slot)
             })
             .is_ok()
@@ -364,7 +364,7 @@ fn redistribute_waiting(
         }
         let (route, units) = route(task)?;
         let Ok((mut target, cohort)) =
-            pool.choose_where(&route, units, task["effort"].as_str(), |slot| {
+            pool.choose_where(&route, units, task["effort"].as_str(), false, |slot| {
                 candidate.accepts(&pool, task, slot)
             })
         else {
@@ -395,6 +395,8 @@ fn redistribute_waiting(
                             .unwrap_or_default()
                             > at
                             && source_account["cooldown_reason"] != "auto_stalled_cooldown");
+                    let task_id = text(task, "id")?.to_owned();
+                    let mut marked = false;
                     if !manual_closed {
                         let _ = record_stalled_first_report(tx, task, at)?;
                         if !stalled_activity_after(tx, &source, claim_start)? {
@@ -402,10 +404,18 @@ fn redistribute_waiting(
                             let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
                             doorbell::mark_stalled_suspect_with_subs(
                                 &mut account,
+                                &task_id,
                                 claim_start,
                                 at,
                                 sub_ids,
                             );
+                            tx.put(&key, &account)?;
+                            marked = true;
+                        }
+                    }
+                    if !marked {
+                        let mut account = tx.require(&key)?;
+                        if doorbell::clear_pending_reprobe_for_task(&mut account, &task_id) {
                             tx.put(&key, &account)?;
                         }
                     }

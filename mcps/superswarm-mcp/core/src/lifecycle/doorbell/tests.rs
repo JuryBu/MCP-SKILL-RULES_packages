@@ -359,7 +359,32 @@ async fn recommended_slot_after_avoidance_is_single_unit_and_ranked_below_health
         .to_string();
     assert!(t4_err.contains("NO_FREE_SLOTS"), "unexpected err: {t4_err}");
 
-    claim(&app, "alpha", &t3_id, now())?;
+    let claim_grant = claim(&app, "alpha", &t3_id, now())?;
+    let pending_after_claim =
+        local::call(&app, "pool_status", &json!({"include_slots":true})).await?;
+    let alpha_pending = pending_after_claim["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["principal_id"] == "alpha")
+        .unwrap();
+    // Until first activity arrives, reprobe single-slot cap stays enforced (0 free while 1 held)
+    assert_eq!(alpha_pending["soft_free"], 0);
+    assert_eq!(alpha_pending["hard_free"], 0);
+
+    call_with_clock(
+        &app,
+        &json!({"principal_id":"alpha"}),
+        "report_progress",
+        &json!({
+            "task_id": t3_id,
+            "lease_token": claim_grant["lease_token"],
+            "percent": 10,
+            "summary": "first report"
+        }),
+        0,
+        now,
+    )?;
     let after = local::call(&app, "pool_status", &json!({"include_slots":true})).await?;
     let alpha_after = after["slots"]
         .as_array()
@@ -1237,5 +1262,556 @@ fn recovered_gen2_silent_stall_can_reroute_and_still_second_hop_if_next_slot_sil
     assert_eq!(hop2["slot_id"], "gamma");
     assert_eq!(hop2["reroute_count"], 2);
     assert_eq!(hop2["dot_previous_slots"], json!(["alpha", "beta"]));
+    Ok(())
+}
+
+fn list_at_clock(app: &App, slot: &str, at: u64) -> Result<Value> {
+    call_with_clock(
+        app,
+        &json!({"principal_id":slot}),
+        "list_tasks",
+        &json!({"queue":format!("{slot}_q"),"status":"queued"}),
+        0,
+        || at,
+    )
+}
+
+#[tokio::test]
+async fn poll_ledger_tracks_list_tasks_real_subscribe_errors_and_hotswap_continuity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = json!({"logical_ingress_urls":["https://gateway.example.com"]});
+    let t0 = now();
+    let app = App::open(dir.path(), cfg.clone())?;
+    account(&app, "alpha", true)?;
+
+    // Healthy cold slot omits null poll fields and default "healthy" diagnosis to keep compact wire budget
+    let before = local::call(&app, "pool_status", &json!({"include_slots":true})).await?;
+    let a0 = &before["slots"][0]["subscription"];
+    assert!(a0.get("last_poll_at").is_none());
+    assert!(a0.get("poll_idle_sec").is_none());
+    assert!(a0.get("diagnosis").is_none());
+
+    list_at_clock(&app, "alpha", t0 + 5_000)?;
+    let mid = local::call(&app, "pool_status", &json!({"include_slots":true})).await?;
+    let a1 = &mid["slots"][0]["subscription"];
+    assert_eq!(a1["last_poll_at"], t0 + 5_000);
+    assert!(a1["poll_idle_sec"].is_u64());
+    assert!(a1.get("diagnosis").is_none());
+
+    // Real events::rpc invalid URL & non_public_address errors map to callback_rejected
+    let principal = read(&app, "acct:alpha")?;
+    let bad_url_err = crate::events::rpc(
+        &app,
+        &principal,
+        "events/subscribe",
+        &json!({
+            "name":"task.available",
+            "arguments":{"queue":"alpha_q"},
+            "delivery":{"mode":"webhook","url":"http://127.0.0.1/events"}
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(!bad_url_err.is_empty());
+    assert_eq!(
+        super::poll_ledger::sanitize_error_code("timeout"),
+        "network_error"
+    );
+    assert_eq!(
+        super::poll_ledger::sanitize_error_code("dns_failed"),
+        "network_error"
+    );
+    assert_eq!(
+        super::poll_ledger::sanitize_error_code("non_public_address"),
+        "callback_rejected"
+    );
+    assert_eq!(
+        super::poll_ledger::sanitize_error_code("response_too_large"),
+        "response_rejected"
+    );
+
+    maintain_with_clock(&app, || t0 + 6_000)?;
+    let orig_started = app.dot_polls.started_at();
+
+    // Quick hotswap reopen (<5m gap) preserves observed_since and persisted poll & subscribe error
+    drop(app);
+    let reopened = App::open(dir.path(), cfg.clone())?;
+    assert_eq!(reopened.dot_polls.started_at(), orig_started);
+    let after = local::call(&reopened, "pool_status", &json!({"include_slots":true})).await?;
+    let a2 = &after["slots"][0]["subscription"];
+    assert_eq!(a2["last_poll_at"], t0 + 5_000);
+    assert_eq!(a2["last_subscribe_error"], "callback_rejected");
+
+    // Success clears error and persists cleanly across a second reopen; same-ms late error cannot overwrite
+    let ok_ts = now() + 5_000;
+    reopened.dot_polls.record_subscribe_ok("alpha", ok_ts);
+    reopened
+        .dot_polls
+        .record_subscribe_error("alpha", ok_ts, "challenge_failed");
+    maintain_with_clock(&reopened, || ok_ts + 70_000)?;
+    drop(reopened);
+
+    let reopened2 = App::open(dir.path(), cfg)?;
+    let cleared = local::call(
+        &reopened2,
+        "pool_manage",
+        &json!({"action":"list_accounts","provider":"dot"}),
+    )
+    .await?;
+    let a3 = &cleared["accounts"][0]["subscription"];
+    assert_eq!(a3["last_subscribe_at"], ok_ts);
+    assert!(a3.get("last_subscribe_error").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reprobe_breaks_24h_deadlock_with_single_slot_cap_priority_and_first_report_unlock()
+-> Result<()> {
+    let (_dir, app) = test_app()?;
+    let stamp = now();
+    let suspect_at = stamp.saturating_sub(20 * 60_000);
+    app.write(|tx| {
+        for (slot, soft, hard, priority, suspect) in [
+            ("alpha", 3, 6, 0, true),
+            ("beta", 5, 6, 0, false),
+            ("low_prio_suspect", 3, 6, 5, true),
+            ("soft_zero_suspect", 0, 1, 0, true),
+        ] {
+            let queue = format!("{slot}_q");
+            let mut acct = json!({
+                "principal_id":slot,"provider":"dot","enabled":true,"queue":queue,
+                "models":["gpt-6.2-astra"],"scopes":["read","work","subscribe"],
+                "soft_cap":soft,"hard_cap":hard,"weight":3,"priority":priority
+            });
+            if suspect {
+                acct["dot_suspect_at"] = json!(suspect_at);
+                acct["dot_suspect_updated_at"] = json!(suspect_at);
+                acct["dot_reprobe_failures"] = json!(0);
+                acct["dot_reprobe_next_at"] = json!(suspect_at + 15 * 60_000);
+                acct["dot_suspect_sub_ids"] = json!([format!("sub_{slot}")]);
+            }
+            tx.put(&format!("acct:{slot}"), &acct)?;
+            let sub = format!("sub_{slot}");
+            tx.put(
+                &format!("event_route:{slot}:task.available:{sub}"),
+                &Value::Null,
+            )?;
+            tx.put(
+                &format!("subscription:{sub}"),
+                &json!({
+                    "id":sub,"principal_id":slot,"provider":"dot","queue":queue,
+                    "tenant":"default","kind":"task.available","active":true,
+                    "url":"https://callback.example.com/events","sealed_key":"fixture",
+                    "generation":"first","expires_at":stamp+86_400_000,"verified_at":stamp
+                }),
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let list_res = local::call(
+        &app,
+        "pool_manage",
+        &json!({"action":"list_accounts","provider":"dot"}),
+    )
+    .await?;
+    let alpha_view = list_res["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["principal_id"] == "alpha")
+        .unwrap();
+    assert_eq!(
+        alpha_view["subscription"]["diagnosis"],
+        "suspect_reprobe_ready"
+    );
+
+    // Multi-unit (subagent_count=2) must NOT trigger reprobe promotion
+    let multi = local::call(
+        &app,
+        "swarm_spawn",
+        &json!({"provider":"dot","model":"gpt-6.2-astra","prompt":"heavy","subagent_count":2}),
+    )
+    .await?;
+    assert_eq!(
+        read(&app, &format!("task:{}", multi["task_id"].as_str().unwrap()))?["slot_id"],
+        "beta"
+    );
+
+    // Batch of 3 single-unit tasks: alpha gets EXACTLY 1 reprobe task;
+    // low_prio_suspect (priority=5) and soft_zero_suspect (soft_cap=0) must NOT jump ahead of healthy beta!
+    let batch = local::call(
+        &app,
+        "swarm_spawn",
+        &json!({
+            "workers": [
+                {"provider":"dot","model":"gpt-6.2-astra","prompt":"p1"},
+                {"provider":"dot","model":"gpt-6.2-astra","prompt":"p2"},
+                {"provider":"dot","model":"gpt-6.2-astra","prompt":"p3"}
+            ]
+        }),
+    )
+    .await?;
+    let mut slots = Vec::new();
+    let mut alpha_task = None;
+    for t in batch["tasks"].as_array().unwrap() {
+        let tid = t["task_id"].as_str().unwrap().to_owned();
+        let slot = read(&app, &format!("task:{tid}"))?["slot_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if slot == "alpha" {
+            alpha_task = Some(tid);
+        }
+        slots.push(slot);
+    }
+    assert_eq!(slots.iter().filter(|s| s.as_str() == "alpha").count(), 1);
+    assert_eq!(slots.iter().filter(|s| s.as_str() == "beta").count(), 2);
+
+    // Claiming holds single-slot cap until first report arrives, then unlocks full capacity
+    let tid = alpha_task.unwrap();
+    let grant = claim(&app, "alpha", &tid, now())?;
+    let mid_list = local::call(
+        &app,
+        "pool_manage",
+        &json!({"action":"list_accounts","provider":"dot"}),
+    )
+    .await?;
+    let alpha_mid = mid_list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["principal_id"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_mid["soft_free"], 0);
+    assert_eq!(alpha_mid["hard_free"], 0);
+
+    call_with_clock(
+        &app,
+        &json!({"principal_id":"alpha"}),
+        "report_progress",
+        &json!({"task_id":tid,"lease_token":grant["lease_token"],"percent":15,"summary":"alive"}),
+        0,
+        now,
+    )?;
+    let after = local::call(
+        &app,
+        "pool_manage",
+        &json!({"action":"list_accounts","provider":"dot"}),
+    )
+    .await?;
+    let alpha_after = after["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["principal_id"] == "alpha")
+        .unwrap();
+    assert!(alpha_after["subscription"].get("diagnosis").is_none());
+    assert_eq!(alpha_after["soft_free"], 2);
+    assert_eq!(alpha_after["hard_free"], 5);
+    Ok(())
+}
+
+fn claim_and_finish(app: &App, slot: &str, id: &str, at: u64) -> Result<()> {
+    let g = claim(app, slot, id, at)?;
+    call_with_clock(
+        app,
+        &json!({"principal_id":slot}),
+        "complete_task",
+        &json!({"task_id":id,"lease_token":g["lease_token"],"result":{"ok":true}}),
+        0,
+        || at + 1_000,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn reprobe_backoff_ladder_24h_boundary_unclaimed_and_poll_wake() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let start = app.dot_polls.started_at();
+    for slot in ["alpha", "beta"] {
+        account(&app, slot, true)?;
+    }
+    app.write(|tx| {
+        let mut beta = tx.require("acct:beta")?;
+        beta["soft_cap"] = json!(6);
+        beta["hard_cap"] = json!(6);
+        tx.put("acct:beta", &beta)?;
+        for slot in ["alpha", "beta"] {
+            let mut sub = tx.require(&format!("subscription:sub_{slot}"))?;
+            sub["expires_at"] = json!(start + 48 * 3_600_000);
+            tx.put(&format!("subscription:sub_{slot}"), &sub)?;
+        }
+        Ok(())
+    })?;
+
+    // 1st failure: suspect_at = t1, avoid = t1 + 15m, failures = 0
+    let t1 = start + 270_000;
+    enqueue(&app, "j1", "alpha", start)?;
+    tick(&app, start + 240_000)?;
+    tick(&app, t1)?;
+    assert_eq!(read(&app, "task:j1")?["slot_id"], "beta");
+    claim_and_finish(&app, "beta", "j1", t1 + 1_000)?;
+    let a1 = read(&app, "acct:alpha")?;
+    assert_eq!(a1["dot_suspect_at"], t1);
+    assert_eq!(super::reprobe_failures(&a1), 0);
+    assert_eq!(avoid_until(&a1), t1 + 15 * 60_000);
+    // Even after 65m quiet night with failures==0, first reprobe attempt is still preserved
+    assert!(super::reprobe_promote_ready(
+        &a1,
+        None,
+        start,
+        t1 + 70 * 60_000
+    ));
+
+    // 2nd failure: failures = 1, backoff = 30m
+    let t2_start = t1 + 15 * 60_000;
+    let t2 = t2_start + 270_000;
+    enqueue(&app, "j2", "alpha", t2_start)?;
+    tick(&app, t2_start + 240_000)?;
+    tick(&app, t2)?;
+    assert_eq!(read(&app, "task:j2")?["slot_id"], "beta");
+    claim_and_finish(&app, "beta", "j2", t2 + 1_000)?;
+    let a2 = read(&app, "acct:alpha")?;
+    assert_eq!(a2["dot_suspect_at"], t1);
+    assert_eq!(super::reprobe_failures(&a2), 1);
+    assert_eq!(avoid_until(&a2), t2 + 30 * 60_000);
+
+    // After 30m backoff but without new poll: awaiting poll, NO promotion
+    let t_after_30 = t2 + 30 * 60_000;
+    assert!(!super::reprobe_promote_ready(&a2, None, start, t_after_30));
+    assert_eq!(
+        super::diagnosis(&a2, true, None, start, t_after_30),
+        "suspect_awaiting_poll"
+    );
+
+    // 3rd failure: failures = 2, backoff = 60m
+    let t3_start = t_after_30;
+    let t3 = t3_start + 270_000;
+    enqueue(&app, "j3", "alpha", t3_start)?;
+    tick(&app, t3_start + 240_000)?;
+    tick(&app, t3)?;
+    assert_eq!(read(&app, "task:j3")?["slot_id"], "beta");
+    claim_and_finish(&app, "beta", "j3", t3 + 1_000)?;
+    let a3 = read(&app, "acct:alpha")?;
+    assert_eq!(super::reprobe_failures(&a3), 2);
+    assert_eq!(avoid_until(&a3), t3 + 60 * 60_000);
+
+    // 4th failure near 23h59m: failures = 3, backoff = 120m -> extends recommend_until past 24h (no ghost lock!)
+    let t4_start = t1 + 23 * 60 * 60_000 + 54 * 60_000;
+    let t4 = t4_start + 270_000;
+    enqueue(&app, "j4", "alpha", t4_start)?;
+    tick(&app, t4_start + 240_000)?;
+    tick(&app, t4)?;
+    assert_eq!(read(&app, "task:j4")?["slot_id"], "beta");
+    claim_and_finish(&app, "beta", "j4", t4 + 1_000)?;
+    let a4 = read(&app, "acct:alpha")?;
+    assert_eq!(super::reprobe_failures(&a4), 3);
+    assert_eq!(avoid_until(&a4), t4 + 120 * 60_000);
+    let t_24h05m = t1 + 24 * 60 * 60_000 + 5 * 60_000;
+    assert!(recommended(&a4, t_24h05m));
+    assert_eq!(super::recommend_until(&a4), avoid_until(&a4));
+    assert_eq!(
+        super::diagnosis(&a4, true, None, start, t_24h05m),
+        "cloud_background_stalled"
+    );
+    assert!(!recommended(&a4, avoid_until(&a4)));
+
+    // Cold-restart guard: if started_at is only 10m before t_65m, must NOT falsely declare stalled
+    let t_65m = t1 + 65 * 60_000;
+    assert!(super::is_cloud_background_stalled(&a2, None, start, t_65m));
+    assert!(!super::is_cloud_background_stalled(
+        &a2,
+        None,
+        t_65m - 10 * 60_000,
+        t_65m
+    ));
+
+    // Once alpha actually polls list_tasks after t2, cloud_background_stalled clears and reprobe unlocks
+    list_at_clock(&app, "alpha", t_65m + 1_000)?;
+    let poll = app.dot_polls.snapshot_all().get("alpha").cloned();
+    assert!(!super::is_cloud_background_stalled(
+        &a2,
+        poll.as_ref(),
+        start,
+        t_65m + 2_000
+    ));
+    assert!(super::reprobe_promote_ready(
+        &a2,
+        poll.as_ref(),
+        start,
+        t_65m + 2_000
+    ));
+    Ok(())
+}
+
+#[test]
+fn single_slot_unclaimed_expiry_also_advances_reprobe_backoff() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let start = now();
+    account(&app, "alpha", true)?;
+
+    // Put alpha into suspicion (failures = 0, avoid = start + 15m), then single-slot reprobe expires at 900s
+    app.write(|tx| {
+        let mut alpha = tx.require("acct:alpha")?;
+        alpha["dot_suspect_at"] = json!(start);
+        alpha["dot_suspect_updated_at"] = json!(start);
+        alpha["dot_reprobe_failures"] = json!(0);
+        alpha["dot_reprobe_next_at"] = json!(start + 15 * 60_000);
+        tx.put("acct:alpha", &alpha)
+    })?;
+
+    let t2_start = start + 15 * 60_000;
+    enqueue(&app, "solo_reprobe", "alpha", t2_start)?;
+    tick(&app, t2_start + 240_000)?;
+    tick(&app, t2_start + 900_000)?;
+    let a2 = read(&app, "acct:alpha")?;
+    assert_eq!(super::reprobe_failures(&a2), 1);
+    assert_eq!(avoid_until(&a2), t2_start + 900_000 + 30 * 60_000);
+    Ok(())
+}
+
+#[test]
+fn claimed_reprobe_recovery_stall_preserves_backoff_and_release_clears_pending() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let start = now();
+    for slot in ["alpha", "beta"] {
+        account(&app, slot, true)?;
+    }
+    app.write(|tx| {
+        let mut beta = tx.require("acct:beta")?;
+        beta["soft_cap"] = json!(6);
+        beta["hard_cap"] = json!(6);
+        tx.put("acct:beta", &beta)?;
+        for slot in ["alpha", "beta"] {
+            let mut sub = tx.require(&format!("subscription:sub_{slot}"))?;
+            sub["expires_at"] = json!(start + 48 * 3_600_000);
+            tx.put(&format!("subscription:sub_{slot}"), &sub)?;
+        }
+        Ok(())
+    })?;
+
+    // Initial silent failure puts alpha in suspicion (failures = 0)
+    let t1 = start + 270_000;
+    enqueue(&app, "j1", "alpha", start)?;
+    tick(&app, start + 240_000)?;
+    tick(&app, t1)?;
+    assert_eq!(read(&app, "task:j1")?["slot_id"], "beta");
+    claim_and_finish(&app, "beta", "j1", t1 + 1_000)?;
+    assert_eq!(super::reprobe_failures(&read(&app, "acct:alpha")?), 0);
+
+    // At t1 + 15m, alpha claims reprobe task j2, then executes a recovery claim (shifting lease_recovered_at)
+    // and still stalls 300s without first report -> MUST still carry failures=1 & sub_ids & 30m backoff!
+    let t_claim = t1 + 15 * 60_000;
+    enqueue(&app, "j2", "alpha", t_claim)?;
+    claim(&app, "alpha", "j2", t_claim)?;
+    let rec = claim(&app, "alpha", "j2", t_claim + 20_000)?;
+    assert_eq!(rec["recovered"], true);
+    let mid = read(&app, "acct:alpha")?;
+    assert_eq!(mid["dot_reprobe_pending_task_id"], "j2");
+    assert_eq!(mid["dot_reprobe_pending_failures"], 1);
+
+    tick(&app, t_claim + 20_000 + 300_000)?;
+    assert_eq!(read(&app, "task:j2")?["slot_id"], "beta");
+    let after = read(&app, "acct:alpha")?;
+    assert!(recommended(&after, t_claim + 320_000));
+    assert_eq!(after["dot_suspect_at"], t1);
+    assert_eq!(super::reprobe_failures(&after), 1);
+    assert!(super::is_suspect_sub_id(&after, "sub_alpha"));
+    assert_eq!(avoid_until(&after), t_claim + 320_000 + 30 * 60_000);
+
+    // Release on a claimed reprobe task cleanly clears pending cap so account isn't locked at 1
+    let t_rel = avoid_until(&after);
+    enqueue(&app, "j3", "alpha", t_rel)?;
+    let g3 = claim(&app, "alpha", "j3", t_rel)?;
+    assert!(super::has_pending_reprobe(&read(&app, "acct:alpha")?, t_rel));
+    call_with_clock(
+        &app,
+        &json!({"principal_id":"alpha"}),
+        "release_task",
+        &json!({"task_id":"j3","lease_token":g3["lease_token"],"error":{"code":"NEEDS_LOCAL_VERIFICATION"}}),
+        0,
+        || t_rel + 5_000,
+    )?;
+    assert!(!super::has_pending_reprobe(
+        &read(&app, "acct:alpha")?,
+        t_rel + 5_000
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn swarm_send_on_claimed_reprobe_does_not_clear_pending_or_escape_backoff() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let start = now();
+    for slot in ["alpha", "beta"] {
+        account(&app, slot, true)?;
+    }
+    app.write(|tx| {
+        for slot in ["alpha", "beta"] {
+            let mut acct = tx.require(&format!("acct:{slot}"))?;
+            acct["soft_cap"] = json!(3);
+            acct["hard_cap"] = json!(6);
+            tx.put(&format!("acct:{slot}"), &acct)?;
+            let mut sub = tx.require(&format!("subscription:sub_{slot}"))?;
+            sub["expires_at"] = json!(start + 48 * 3_600_000);
+            tx.put(&format!("subscription:sub_{slot}"), &sub)?;
+        }
+        Ok(())
+    })?;
+
+    // 1) Initial silent stall marks alpha suspect (failures = 0)
+    let t1 = start + 270_000;
+    enqueue(&app, "s1", "alpha", start)?;
+    tick(&app, start + 240_000)?;
+    tick(&app, t1)?;
+    assert_eq!(read(&app, "task:s1")?["slot_id"], "beta");
+    claim_and_finish(&app, "beta", "s1", t1 + 1_000)?;
+
+    // 2) At t1 + 15m, alpha claims reprobe task s2 (ws_io is initialized with last_at: null)
+    let t_claim = t1 + 15 * 60_000;
+    enqueue(&app, "s2", "alpha", t_claim)?;
+    claim(&app, "alpha", "s2", t_claim)?;
+    assert!(super::has_pending_reprobe(
+        &read(&app, "acct:alpha")?,
+        t_claim
+    ));
+
+    // 3) Local caller sends a steer message via swarm_send (goes through app.file_write -> publish)
+    //    MUST NOT clear dot_reprobe_pending_* just because ws_io object exists!
+    let sent = local::call(
+        &app,
+        "swarm_send",
+        &json!({"task_id": "s2", "message": "ping steer before first report"}),
+    )
+    .await?;
+    assert_eq!(sent["ok"], true);
+    let mid = read(&app, "acct:alpha")?;
+    assert!(super::has_pending_reprobe(&mid, t_claim));
+    assert_eq!(mid["dot_reprobe_pending_task_id"], "s2");
+    assert_eq!(mid["dot_reprobe_pending_failures"], 1);
+
+    // Effective cap must still stay pinned at (1, 1) -> 0 free while s2 is held
+    let status = local::call(&app, "pool_status", &json!({"include_slots": true})).await?;
+    let alpha_view = status["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["principal_id"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_view["soft_free"], 0);
+    assert_eq!(alpha_view["hard_free"], 0);
+
+    // 4) Because swarm_send incremented message_seq, 300s first-report reroute intentionally skips it;
+    //    when its lease expires with zero remote activity, expiry MUST still inherit failures=1 & 30m backoff
+    let deadline = read(&app, "task:s2")?["lease_expires_at"].as_u64().unwrap();
+    tick(&app, deadline)?;
+    assert_eq!(read(&app, "task:s2")?["internal_phase"], "expired");
+    let after = read(&app, "acct:alpha")?;
+    assert!(recommended(&after, deadline));
+    assert_eq!(after["dot_suspect_at"], t1);
+    assert_eq!(super::reprobe_failures(&after), 1);
+    assert_eq!(avoid_until(&after), deadline + 30 * 60_000);
     Ok(())
 }

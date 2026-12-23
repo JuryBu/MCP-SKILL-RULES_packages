@@ -326,6 +326,62 @@ fn parse_spec<'request>(
     })
 }
 
+fn parse_spec_with_error_hook<'request>(
+    app: &App,
+    principal: &'request Value,
+    params: &'request Value,
+    attempt_at: u64,
+) -> Result<SubscriptionSpec<'request>> {
+    let principal_id = field(principal, "principal_id")?;
+    let provider = field(principal, "provider")?;
+    let kind = EventKind::parse(field(params, "name")?)?;
+    let arguments = &params["arguments"];
+    let delivery = &params["delivery"];
+    let queue = field(arguments, "queue")?;
+    ensure!(
+        ident(principal_id)
+            && ident(queue)
+            && matches!(provider, "dot" | "gemini_web")
+            && principal["enabled"].as_bool() == Some(true)
+            && principal["queue"].as_str() == Some(queue)
+            && scope(principal, "subscribe")
+            && scope(principal, kind.scope())
+            && keys_are(arguments, &["queue"])
+            && keys_are(delivery, &["mode", "url", "secret"])
+            && delivery["mode"].as_str() == Some("webhook"),
+        "invalid_params"
+    );
+    let record_url_err = |reason: &str| {
+        if provider == "dot" && kind == EventKind::Available {
+            app.dot_polls
+                .record_subscribe_error(principal_id, attempt_at, reason);
+        }
+    };
+    let raw_url = match field(delivery, "url") {
+        Ok(url) => url,
+        Err(_) => {
+            record_url_err("invalid_url");
+            bail!("invalid_url");
+        }
+    };
+    let url = match network::callback_url(raw_url) {
+        Ok(url) => url,
+        Err(error) => {
+            record_url_err(&error.to_string());
+            return Err(error.into());
+        }
+    };
+    Ok(SubscriptionSpec {
+        principal_id,
+        provider,
+        queue,
+        kind,
+        raw_url,
+        url,
+        id: sub_id(principal_id, kind, queue, raw_url)?,
+    })
+}
+
 fn current_account(tx: &Tx<'_>, spec: &SubscriptionSpec<'_>) -> Result<Value> {
     allowed_account(tx, spec.principal_id, spec.provider, spec.queue, spec.kind)?
         .ok_or_else(|| anyhow!("invalid_params"))
@@ -543,9 +599,19 @@ where
     Response: Future<Output = Result<network::Reply>>,
 {
     ensure!(params["cursor"].is_null(), "invalid_params");
-    let spec = parse_spec(principal, params)?;
+    let attempt_at = now();
+    let spec = parse_spec_with_error_hook(app, principal, params, attempt_at)?;
     let key = decode_key(field(&params["delivery"], "secret")?)?;
-    network::check_policy(app, &spec.url)?;
+    let record_error = |reason: &str| {
+        if spec.is_dot_available() {
+            app.dot_polls
+                .record_subscribe_error(spec.principal_id, attempt_at, reason);
+        }
+    };
+    if let Err(error) = network::check_policy(app, &spec.url) {
+        record_error(&error.to_string());
+        return Err(error.into());
+    }
     let cap = app.config["subscription_ttl_ms"]
         .as_u64()
         .unwrap_or(DEFAULT_TTL_MS)
@@ -557,7 +623,12 @@ where
         .unwrap_or(cap)
         .clamp(1000, cap);
     let suspect_at = match refresh_or_verify(app, &spec, key.as_slice(), ttl)? {
-        Renewal::Refreshed(response) => return Ok(response),
+        Renewal::Refreshed(response) => {
+            if spec.is_dot_available() {
+                app.dot_polls.record_subscribe_ok(spec.principal_id, now());
+            }
+            return Ok(response);
+        }
         Renewal::Verify { suspect_at } => suspect_at,
     };
     let challenge = token();
@@ -570,17 +641,36 @@ where
         now(),
         &body,
     )?;
-    let response = verify(spec.url.clone(), headers, body).await?;
-    ensure!(response.status.is_success(), "challenge_failed");
-    let echo: Value =
-        serde_json::from_slice(&response.body).map_err(|_| anyhow!("challenge_failed"))?;
-    ensure!(
-        echo["challenge"]
-            .as_str()
-            .is_some_and(|echo| bool::from(echo.as_bytes().ct_eq(challenge.as_bytes()))),
-        "challenge_failed"
-    );
-    persist_verified(app, &spec, key.as_slice(), ttl, suspect_at)
+    let response = match verify(spec.url.clone(), headers, body).await {
+        Ok(response) => response,
+        Err(error) => {
+            record_error(&error.to_string());
+            return Err(error);
+        }
+    };
+    if !response.status.is_success() {
+        record_error("challenge_failed");
+        bail!("challenge_failed");
+    }
+    let echo: Value = match serde_json::from_slice(&response.body) {
+        Ok(echo) => echo,
+        Err(_) => {
+            record_error("challenge_failed");
+            bail!("challenge_failed");
+        }
+    };
+    if !echo["challenge"]
+        .as_str()
+        .is_some_and(|echo| bool::from(echo.as_bytes().ct_eq(challenge.as_bytes())))
+    {
+        record_error("challenge_failed");
+        bail!("challenge_failed");
+    }
+    let answer = persist_verified(app, &spec, key.as_slice(), ttl, suspect_at)?;
+    if spec.is_dot_available() {
+        app.dot_polls.record_subscribe_ok(spec.principal_id, now());
+    }
+    Ok(answer)
 }
 
 fn list(app: &App, principal: &Value) -> Result<Value> {

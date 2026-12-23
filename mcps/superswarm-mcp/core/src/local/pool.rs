@@ -62,6 +62,8 @@ pub(crate) struct Pool<'config> {
     active_claimed_ms: BTreeMap<String, u128>,
     budgets: BTreeMap<String, budget::AccountBudget>,
     subscriptions: BTreeMap<String, Value>,
+    dot_polls: BTreeMap<String, doorbell::PollRecord>,
+    poll_started_at: u64,
     providers: BTreeMap<String, Held>,
     runners: Vec<Runner>,
     ingress: Vec<Value>,
@@ -183,7 +185,7 @@ fn caps(account: &Value, config: &Value) -> (u64, u64) {
 
 fn effective_caps(account: &Value, config: &Value, time: u64) -> (u64, u64) {
     let (soft, hard) = caps(account, config);
-    if doorbell::recommended(account, time) {
+    if doorbell::recommended(account, time) || doorbell::has_pending_reprobe(account, time) {
         (soft.min(1), hard.min(1))
     } else {
         (soft, hard)
@@ -471,6 +473,8 @@ impl<'config> Pool<'config> {
             active_claimed_ms: BTreeMap::new(),
             budgets: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
+            dot_polls: app.dot_polls.snapshot_all(),
+            poll_started_at: app.dot_polls.started_at(),
             providers: BTreeMap::new(),
             runners: runners(tx, time)?,
             ingress: ingress_snapshot(app, tx, time)?,
@@ -916,7 +920,16 @@ impl<'config> Pool<'config> {
         units: u64,
         effort: Option<&str>,
     ) -> Result<(Value, stride::Cohort)> {
-        self.choose_where(candidates, units, effort, |_| true)
+        self.choose_where(candidates, units, effort, false, |_| true)
+    }
+
+    pub(super) fn choose_for_spawn(
+        &self,
+        candidates: &[(&str, String)],
+        units: u64,
+        effort: Option<&str>,
+    ) -> Result<(Value, stride::Cohort)> {
+        self.choose_where(candidates, units, effort, true, |_| true)
     }
 
     pub(super) fn has_live_doorbell(&self, slot: &str) -> bool {
@@ -930,6 +943,7 @@ impl<'config> Pool<'config> {
         candidates: &[(&str, String)],
         units: u64,
         effort: Option<&str>,
+        allow_reprobe: bool,
         allowed: impl Fn(&str) -> bool,
     ) -> Result<(Value, stride::Cohort)> {
         let mut choices = Vec::new();
@@ -1017,7 +1031,7 @@ impl<'config> Pool<'config> {
         if let Some((_, _, _, group, _, _, _, chosen)) = choices.into_iter().min_by_key(
             |(over_soft, preference, priority, group, used, projected, tie, account)| {
                 let slot = tie.2;
-                let (tier, pressure, over_ms) = if budgeted_groups.contains(group) {
+                let (band, tier, pressure, over_ms) = if budgeted_groups.contains(group) {
                     let weight = stride::weight(account);
                     let (band, (pressure, over_ms)) = match self.budgets.get(slot) {
                         Some(b) => (b.band, b.pressure(*projected, weight)),
@@ -1027,6 +1041,7 @@ impl<'config> Pool<'config> {
                         ),
                     };
                     (
+                        band,
                         budget::AccountBudget::tier(band, *over_soft),
                         pressure,
                         over_ms,
@@ -1035,12 +1050,38 @@ impl<'config> Pool<'config> {
                     let tier = budget::AccountBudget::tier(0, *over_soft);
                     let load = u128::from(*used).saturating_mul(1_000)
                         / u128::from(stride::weight(account).max(1));
-                    (tier, load, 0)
+                    (0, tier, load, 0)
                 };
-                let suspect_probe = doorbell::recommended(account, self.time);
+                let suspect = doorbell::recommended(account, self.time);
+                let promote = allow_reprobe
+                    && suspect
+                    && account["provider"] == "dot"
+                    && units == 1
+                    && *used == 0
+                    && !*over_soft
+                    && band <= 1
+                    && self.has_live_doorbell(slot)
+                    && doorbell::reprobe_promote_ready(
+                        account,
+                        self.dot_polls.get(slot),
+                        self.poll_started_at,
+                        self.time,
+                    );
+                let non_promoted_suspect = suspect && !promote;
+                let promote_order = if promote {
+                    doorbell::avoid_until(account)
+                } else {
+                    0
+                };
                 (
-                    suspect_probe,
-                    (tier, *preference, *priority, pressure, over_ms),
+                    non_promoted_suspect,
+                    tier,
+                    *preference,
+                    *priority,
+                    !promote,
+                    promote_order,
+                    pressure,
+                    over_ms,
                     groups.get(group).map(|cohort| cohort.pass(account)),
                     *tie,
                 )
@@ -1080,7 +1121,7 @@ impl<'config> Pool<'config> {
         bail!("NO_FREE_SLOTS 没有足够的可用名额");
     }
 
-    fn account_view(&self, account: &Value) -> Value {
+    fn account_view(&self, account: &Value, compact: bool) -> Value {
         let slot = account["principal_id"].as_str().unwrap_or_default();
         let used = self.held.get(slot).map_or(0, |held| held.units);
         let (soft, hard) = caps(account, self.config);
@@ -1108,6 +1149,14 @@ impl<'config> Pool<'config> {
         {
             view["subscription"] = sub.clone();
             doorbell::annotate(&mut view["subscription"], account, self.time);
+            doorbell::annotate_observability(
+                &mut view["subscription"],
+                account,
+                self.dot_polls.get(slot),
+                self.poll_started_at,
+                self.time,
+                compact,
+            );
         }
         if until > self.time
             && matches!(
@@ -1125,7 +1174,7 @@ impl<'config> Pool<'config> {
             .iter()
             .filter(|account| account["principal_id"].as_str().is_some_and(ident))
             .map(move |account| {
-                let mut item = self.account_view(account);
+                let mut item = self.account_view(account, true);
                 if account["provider"] == "gemini_web"
                     && let Some(slot_id) = account["principal_id"].as_str()
                     && let Some(sample) = crate::runner::quota::latest(tx, slot_id)?
@@ -1141,7 +1190,7 @@ impl<'config> Pool<'config> {
             .iter()
             .filter(|account| account["principal_id"].as_str().is_some_and(ident))
             .map(|account| {
-                let mut item = self.account_view(account);
+                let mut item = self.account_view(account, false);
                 item["models"] = json!(
                     account["models"]
                         .as_array()
@@ -1194,7 +1243,7 @@ pub(super) fn counters(pool: &Pool<'_>) -> Value {
             .iter()
             .filter(|account| account["provider"] == provider)
         {
-            let slot = pool.account_view(account);
+            let slot = pool.account_view(account, true);
             soft = soft.saturating_add(slot["soft_free"].as_u64().unwrap_or_default());
             hard = hard.saturating_add(slot["hard_free"].as_u64().unwrap_or_default());
             if let Some(until) = slot["cooldown_until"]
@@ -1254,8 +1303,26 @@ pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Res
         if include_slots {
             response["slots"] = json!([]);
             let at = pool.time;
+            let dot_polls = &pool.dot_polls;
+            let subscriptions = &pool.subscriptions;
+            let poll_started_at = pool.poll_started_at;
             pool.accounts.sort_by_key(|account| {
-                (doorbell::avoid_until(account) <= at, !doorbell::recommended(account, at))
+                let slot = account["principal_id"].as_str().unwrap_or_default();
+                let live = subscriptions
+                    .get(slot)
+                    .is_some_and(|sub| sub["live"] == true);
+                let stalled = live
+                    && doorbell::is_cloud_background_stalled(
+                        account,
+                        dot_polls.get(slot),
+                        poll_started_at,
+                        at,
+                    );
+                (
+                    !stalled,
+                    doorbell::avoid_until(account) <= at,
+                    !doorbell::recommended(account, at),
+                )
             });
             for account in pool.observed_accounts(tx) {
                 if !append(&mut response, "slots", account?) { break; }

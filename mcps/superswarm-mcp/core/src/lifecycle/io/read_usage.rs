@@ -258,6 +258,20 @@ pub(in crate::lifecycle) fn finish_read(
         if record_read(&mut task, at) {
             task["revision"] = json!(task["revision"].as_u64().unwrap_or_default() + 1);
             tx.save_task(&task)?;
+            if task["provider"] == "dot"
+                && !crate::sampling::is_sample(&task)
+                && let (Some(slot), Some(id)) = (
+                    task["slot_id"].as_str().filter(|slot| crate::ident(slot)),
+                    task["id"].as_str(),
+                )
+            {
+                let key = format!("acct:{slot}");
+                if let Some(mut account) = tx.get(&key)?
+                    && crate::lifecycle::doorbell::clear_pending_reprobe_for_task(&mut account, id)
+                {
+                    tx.put(&key, &account)?;
+                }
+            }
         }
         tx.workspace_reads
             .as_deref_mut()

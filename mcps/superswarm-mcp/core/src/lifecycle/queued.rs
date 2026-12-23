@@ -54,7 +54,7 @@ pub(crate) fn record_cooldown(account: &mut Value, until: u64) {
 pub(super) fn record_claim(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Result<()> {
     let key = format!("acct:{}", text(task, "slot_id")?);
     let mut account = tx.require(&key)?;
-    doorbell::mark_alive(&mut account, epoch);
+    doorbell::mark_alive_on_claim(&mut account, text(task, "id")?, epoch);
     reset_unclaimed(&mut account, epoch);
     tx.put(&key, &account)
 }
@@ -132,6 +132,13 @@ pub(crate) fn reset_stalled_on_activity(tx: &mut Tx<'_>, task: &Value, epoch: u6
         reset_stalled_record(&mut record, epoch);
         record["last_activity_at"] = json!(epoch);
         tx.put(&key, &record)?;
+    }
+    let acct_key = format!("acct:{slot}");
+    if let Some(mut account) = tx.get(&acct_key)?
+        && account.get("dot_reprobe_pending_task_id").is_some()
+    {
+        doorbell::clear_pending_reprobe(&mut account);
+        tx.put(&acct_key, &account)?;
     }
     Ok(())
 }

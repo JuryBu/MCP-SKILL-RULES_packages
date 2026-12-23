@@ -329,6 +329,21 @@ impl Changes {
         }
         for task in &self.tasks {
             writer.save_task(task)?;
+            if task["provider"] == "dot"
+                && !crate::sampling::is_sample(task)
+                && (crate::phase(task) == "completed" || crate::lifecycle::has_ws_io_activity(task))
+                && let (Some(slot), Some(id)) = (
+                    task["slot_id"].as_str().filter(|slot| crate::ident(slot)),
+                    task["id"].as_str(),
+                )
+            {
+                let key = format!("acct:{slot}");
+                if let Some(mut account) = writer.get(&key)?
+                    && crate::lifecycle::doorbell::clear_pending_reprobe_for_task(&mut account, id)
+                {
+                    writer.put(&key, &account)?;
+                }
+            }
         }
         Ok(())
     }

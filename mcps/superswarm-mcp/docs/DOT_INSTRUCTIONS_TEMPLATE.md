@@ -75,9 +75,9 @@
 
 ---
 
-## 4. 配置云端 30 分钟静默定时巡检与门铃全自动自愈（V2.2.15 ～ V2.2.16 推荐全池标配）
+## 4. 配置云端 30 分钟静默定时巡检与门铃全自动自愈（V2.2.15 ～ V2.2.17 推荐全池标配）
 
-上游平台偶发在单笔异常、中断或 24 小时订阅自然过期前静默挂起 `task.available` 事件管线（Webhook 仍返回 `200 OK` 但后台不再唤醒）。V2.2.12 ～ V2.2.16 核心在 `270` 秒无人认领或 `300` 秒领单零首报死胎时自动将任务无损热改派至健康槽位，在远程 `list_tasks` 返回中**常驻附带 `subscription_health.{live, active_count, expires_at, remaining_sec}`**（以及哑槽/死胎触发后的 24 小时 `resubscribe_recommended = true` 信号），同时封堵旧 `sub.id` 原地续约假自愈并将疑似哑槽在 15 分钟避让窗结束后自动收紧为单笔原子试探。
+上游平台偶发在单笔异常、中断或 24 小时订阅自然过期前静默挂起 `task.available` 事件管线（Webhook 仍返回 `200 OK` 但后台不再唤醒，极端情况下连同云端 30 分钟定时也会一起停摆）。V2.2.12 ～ V2.2.17 核心在 `270` 秒无人认领或 `300` 秒领单零首报死胎时自动将任务无损热改派至健康槽位，在远程 `list_tasks` 返回中**常驻附带 `subscription_health.{live, active_count, expires_at, remaining_sec}`**（以及哑槽/死胎触发后的 `resubscribe_recommended = true` 信号），封堵旧 `sub.id` 原地续约假自愈，并实时观测各账号最近一次调用 `list_tasks` 的时间戳（`last_poll_at` / `poll_idle_sec`）与 6 态 `diagnosis`：避让窗按复验失败次数有界指数递增（`15m → 30m → 60m → 120m`），单笔复验领单未首报前锁定 `(1, 1)` 并发上限防逃逸；若某疑似槽连续 65 分钟未观测到任何新 `list_tasks` 巡检，网关将标出 `cloud_background_stalled` 并停止继续拿业务单试探，直至云端定时恢复或人工在前台对话发消息拍醒重订（切勿为同一账号同 IP 另挂多端后台浏览器以免触发平台风控）。
 
 > **状态边界说明**：当某账号当前无有效订阅（`subscription_health.live == false`）或历史接口未返回到期字段时，`expires_at` 与 `remaining_sec` 为 `null`，不应将未知到期时间误判为已临期，但其余两项独立条件仍照常生效。
 

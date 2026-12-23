@@ -581,7 +581,8 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
                 (*fitting, std::cmp::Reverse(*seats), *index)
             });
             for (index, request, candidates, name, _, seats) in pending {
-                let (account, cohort) = pool.choose(&candidates.models, seats, request.effort)?;
+                let (account, cohort) =
+                    pool.choose_for_spawn(&candidates.models, seats, request.effort)?;
                 let provider = text(&account, "provider")?;
                 let model = candidates
                     .models
