@@ -7,11 +7,11 @@ import {
   writeJson,
 } from "./http-utils.mjs";
 
-export const CATLINK_BRIDGE_VERSION = "3.1.4";
+export const CATLINK_BRIDGE_VERSION = "3.1.5";
 export const CATLINK_PROTOCOL_VERSION = "3.0";
 
 /**
- * Handles `GET /api/v1/bootstrap` (22-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
+ * Handles `GET /api/v1/bootstrap` (23-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
  */
 export async function handleBootstrapAndSocialRoutes({
   upperMethod,
@@ -74,6 +74,7 @@ export async function handleBootstrapAndSocialRoutes({
             domain_admin_console: Boolean(domainService),
             array_access_pass_v3: Boolean(domainService),
             remote_relay_tenant_tickets: false,
+            profile_avatars_v1: true,
           },
         },
       },

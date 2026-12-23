@@ -2,8 +2,10 @@ import crypto from "node:crypto";
 import { CATLINK_PEER_SYNC_ENTITY, DEFAULT_RING_TTL_MS, ORIGIN_KINDS, resolveOwnerLogicalEntity, shouldAdvanceStateTrack } from "./protocol.mjs";
 import { decryptRelayPayload } from "./crypto.mjs";
 
-// Bounded fetch batch keeps cloud-node peak serialization RAM tiny even on cold-start sync of large messages
+// Bounded fetch batches prevent cloud-node serialization OOM & >16 MiB RangeSyncRes frame drops
 const FETCH_BATCH_SIZE = 32;
+const FETCH_BATCH_SIZE_AVATAR = 4; // 4 x ~172 KiB << 16 MiB
+const FETCH_BATCH_SIZE_PROFILE = 1; // 1 x ~1.35 MiB << 16 MiB (prevents >16 MiB frame silent drop on 12+ offline edits)
 const BACKFILL_CONCURRENCY = 8;
 
 export function isEphemeralControlEntity(entity) {
@@ -68,35 +70,55 @@ async function runWithConcurrency(items, limit, worker, signal) {
   return results;
 }
 
+const DURABLE_PEER_SYNC_OPS = new Set([
+  "catlink_thumb_sync",
+  "catlink_avatar_sync",
+  "catlink_profile_sync",
+]);
+
+function isDurablePeerSyncMsgId(msgId) {
+  return (
+    typeof msgId === "string" &&
+    (msgId.startsWith("msg_thumb_") || msgId.startsWith("msg_avatar_") || msgId.startsWith("msg_prof_"))
+  );
+}
+
 function inspectInboundEnvelopeBeforeStore(clusterSecret, env, envelopeCryptoProvider = null) {
-  if (!env || typeof env !== "object" || !env.msg_id) return { ok: false, logicalEntity: null, isDurableThumbSync: false };
+  if (!env || typeof env !== "object" || !env.msg_id) {
+    return { ok: false, logicalEntity: null, isDurablePeerSync: false, ignoreEphemeral: false };
+  }
   if (envelopeCryptoProvider && typeof envelopeCryptoProvider.decryptEnvelope === "function") {
     try {
       const dec = envelopeCryptoProvider.decryptEnvelope({ envelope: env, parseJson: true });
-      const isThumbOp = dec.payload?.op === "catlink_thumb_sync";
-      if (isThumbOp && (dec.historicalReadOnly || dec.externalUntrusted)) {
-        return { ok: false, logicalEntity: null, isDurableThumbSync: false };
+      const isPeerSyncOp = DURABLE_PEER_SYNC_OPS.has(dec.payload?.op);
+      if (isPeerSyncOp && (dec.historicalReadOnly || dec.externalUntrusted)) {
+        return {
+          ok: false,
+          logicalEntity: null,
+          isDurablePeerSync: false,
+          ignoreEphemeral: env.target_entity === CATLINK_PEER_SYNC_ENTITY,
+        };
       }
-      const isDurableThumbSync = isThumbOp && env.target_entity === CATLINK_PEER_SYNC_ENTITY;
+      const isDurablePeerSync = isPeerSyncOp && env.target_entity === CATLINK_PEER_SYNC_ENTITY;
       const logicalEntity = resolveOwnerLogicalEntity(dec.payload);
-      return { ok: true, logicalEntity, isDurableThumbSync };
+      return { ok: true, logicalEntity, isDurablePeerSync, ignoreEphemeral: false };
     } catch {
-      return { ok: false, logicalEntity: null, isDurableThumbSync: false };
+      return { ok: false, logicalEntity: null, isDurablePeerSync: false, ignoreEphemeral: false };
     }
   }
-  if (!clusterSecret) return { ok: false, logicalEntity: null, isDurableThumbSync: false };
+  if (!clusterSecret) return { ok: false, logicalEntity: null, isDurablePeerSync: false, ignoreEphemeral: false };
   try {
     const dec = decryptRelayPayload({
       clusterSecret,
       envelope: env,
       parseJson: true,
     });
-    const isDurableThumbSync =
-      dec.payload?.op === "catlink_thumb_sync" && env.target_entity === CATLINK_PEER_SYNC_ENTITY;
+    const isDurablePeerSync =
+      DURABLE_PEER_SYNC_OPS.has(dec.payload?.op) && env.target_entity === CATLINK_PEER_SYNC_ENTITY;
     const logicalEntity = resolveOwnerLogicalEntity(dec.payload);
-    return { ok: true, logicalEntity, isDurableThumbSync };
+    return { ok: true, logicalEntity, isDurablePeerSync, ignoreEphemeral: false };
   } catch {
-    return { ok: false, logicalEntity: null, isDurableThumbSync: false };
+    return { ok: false, logicalEntity: null, isDurablePeerSync: false, ignoreEphemeral: false };
   }
 }
 
@@ -163,14 +185,17 @@ export async function runRangeSync({
         continue;
       }
       const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env, envelopeCryptoProvider);
-      if (!inspected.ok) continue;
-      if (inspected.isDurableThumbSync) {
-        // Defer marking `ignored_ephemeral_ids` until downstream `ingestTransferThumb` finishes
-        // persisting to disk (or deterministically rejects), so crashes/transient I/O never lose thumbs.
+      if (!inspected.ok) {
+        if (inspected.ignoreEphemeral && env.msg_id) ignoredBatch.push(env.msg_id);
+        continue;
+      }
+      if (inspected.isDurablePeerSync) {
+        // Defer marking `ignored_ephemeral_ids` until downstream consumer finishes
+        // persisting (or deterministically rejects), so crashes/transient I/O never drop peer sync frames.
         if (!ringStore.isIgnoredEphemeral?.(env.msg_id)) {
           fetchedEnvelopes += 1;
           if (onEnvelopeFetched) {
-            await onEnvelopeFetched(env, { inserted: true, localCursorSeq: 0, fromRangeSync: true, ephemeralThumbSync: true });
+            await onEnvelopeFetched(env, { inserted: true, localCursorSeq: 0, fromRangeSync: true, ephemeralPeerSync: true });
           }
         }
         continue;
@@ -236,20 +261,52 @@ export async function runRangeSync({
     });
     diffBucketCount = diff.diffBucketCount;
 
-    // Step B.1: Pull client-missing envelopes and latest state tracks in bounded batches.
-    for (let i = 0; i < diff.clientMissingIds.length; i += FETCH_BATCH_SIZE) {
+    // Step B.1: Pull client-missing envelopes and latest state tracks in size-aware bounded batches.
+    // Isolate heavy msg_prof_* (batch=1) and msg_avatar_* (batch=4) from chat messages (batch=32) so
+    // RangeSyncRes NEVER exceeds the 16 MiB wire frame cap or starves ordinary chat sync.
+    const fetchBatches = [];
+    const regularIds = [];
+    const avatarIds = [];
+    const profileIds = [];
+    for (const id of diff.clientMissingIds) {
+      if (typeof id === "string" && id.startsWith("msg_prof_")) {
+        profileIds.push(id);
+      } else if (typeof id === "string" && id.startsWith("msg_avatar_")) {
+        avatarIds.push(id);
+      } else {
+        regularIds.push(id);
+      }
+    }
+    for (let i = 0; i < regularIds.length; i += FETCH_BATCH_SIZE) {
+      fetchBatches.push({ ids: regularIds.slice(i, i + FETCH_BATCH_SIZE), isolateFailure: false });
+    }
+    for (let i = 0; i < avatarIds.length; i += FETCH_BATCH_SIZE_AVATAR) {
+      fetchBatches.push({ ids: avatarIds.slice(i, i + FETCH_BATCH_SIZE_AVATAR), isolateFailure: true });
+    }
+    for (let i = 0; i < profileIds.length; i += FETCH_BATCH_SIZE_PROFILE) {
+      fetchBatches.push({ ids: profileIds.slice(i, i + FETCH_BATCH_SIZE_PROFILE), isolateFailure: true });
+    }
+
+    for (const { ids: batch, isolateFailure } of fetchBatches) {
       signal?.throwIfAborted();
-      const batch = diff.clientMissingIds.slice(i, i + FETCH_BATCH_SIZE);
-      const fetchRes = await connection.sendRangeSyncReq(
-        {
-          req_id: makeReqId("rsync_fetch"),
-          phase: "fetch",
-          ...(namespace ? { namespace } : {}),
-          want_msg_ids: batch,
-          want_states_for: batch,
-        },
-        { timeoutMs, signal }
-      );
+      let fetchRes;
+      try {
+        fetchRes = await connection.sendRangeSyncReq(
+          {
+            req_id: makeReqId("rsync_fetch"),
+            phase: "fetch",
+            ...(namespace ? { namespace } : {}),
+            want_msg_ids: batch,
+            want_states_for: batch,
+          },
+          { timeoutMs, signal }
+        );
+      } catch (err) {
+        if (isolateFailure && !signal?.aborted) {
+          continue;
+        }
+        throw err;
+      }
       if (Array.isArray(fetchRes?.envelopes)) {
         const ignoredBatch = [];
         for (const env of fetchRes.envelopes) {
@@ -258,13 +315,16 @@ export async function runRangeSync({
             continue;
           }
           const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env, envelopeCryptoProvider);
-          if (!inspected.ok) continue;
-          if (inspected.isDurableThumbSync) {
-            if (env.msg_id) ignoredBatch.push(env.msg_id);
+          if (!inspected.ok) {
+            if (inspected.ignoreEphemeral && env.msg_id) ignoredBatch.push(env.msg_id);
+            continue;
+          }
+          if (inspected.isDurablePeerSync) {
+            // Defer marking `ignored_ephemeral_ids` to downstream consumer after confirmed persistence.
             if (!ringStore.isIgnoredEphemeral?.(env.msg_id)) {
               fetchedEnvelopes += 1;
               if (onEnvelopeFetched) {
-                await onEnvelopeFetched(env, { inserted: true, localCursorSeq: 0, fromRangeSync: true, ephemeralThumbSync: true });
+                await onEnvelopeFetched(env, { inserted: true, localCursorSeq: 0, fromRangeSync: true, ephemeralPeerSync: true });
               }
             }
             continue;
@@ -299,7 +359,7 @@ export async function runRangeSync({
         async (env) => {
           if (
             isEphemeralControlEnvelope(env) ||
-            (env.target_entity === CATLINK_PEER_SYNC_ENTITY && typeof env.msg_id === "string" && env.msg_id.startsWith("msg_thumb_")) ||
+            (env.target_entity === CATLINK_PEER_SYNC_ENTITY && isDurablePeerSyncMsgId(env.msg_id)) ||
             ringStore.isTombstoned(env.msg_id, env.target_entity)
           ) return;
           try {
@@ -395,7 +455,7 @@ export async function runRangeSync({
               async (env) => {
                 if (
             isEphemeralControlEnvelope(env) ||
-            (env.target_entity === CATLINK_PEER_SYNC_ENTITY && typeof env.msg_id === "string" && env.msg_id.startsWith("msg_thumb_")) ||
+            (env.target_entity === CATLINK_PEER_SYNC_ENTITY && isDurablePeerSyncMsgId(env.msg_id)) ||
             ringStore.isTombstoned(env.msg_id, env.target_entity)
           ) return;
                 try {

@@ -499,3 +499,23 @@
   - 接受可选 `source_machine`、`read_until_ts_ms`、`read_msg_id`；当为跨机上报（`source_machine !== pool.machineId`）、省略 `read_cursor_seq` 或传入序号大于本机最大 cursor 时，改经 `resolveLocalCursorForReadSync` 按逻辑锚点折算本机序号，防止开发机高游标写入训练机永久清空未读计数。
 - **交流板 `uncertain` 核对去重透传**：
   - `GET /api/v1/messages?target_entity=board:*` 在顶层与 `meta` 同时透传 `origin_client_post_id`，便于客户端核对无回执发帖幂等去重。
+
+---
+
+## 15. v3.1.5 增量扩展规范（独立头像库 `profile_avatars_v1`、48h 跨机持久同步与 5G 413 显式回包）
+
+> 零改动云端 Rust `cat-relay-server` 二进制，将 `entity_avatars` 从 1 MiB 主 `profile/sync` 包解耦至独立 SQLite 表 `owner_entity_avatars`，彻底消除第 65 个头像触发 `413 PROFILE_TOO_LARGE` 的硬上限墙。
+
+- **能力协商与版本**：`GET /api/v1/bootstrap` 升级至 `bridge_version: "3.1.5"`，新增 `capabilities.profile_avatars_v1: true`（共 23 项）。
+- **独立头像库 REST + 5G RPC 接口（均纳入 `isAllowedRemoteRpcRoute` 白名单）**：
+  - 活头像上限 `1024`、单张上限 `32 KiB`（严格校验 WebP/PNG/JPEG/GIF 魔数并规范化 `data_url`，`sha256 = sha256(utf8(data_url))`）、单次读写批量上限 `32` 条；SQLite 独立表 `owner_entity_avatars` 自带 90 天 LWW 删除墓碑防止离线删头像复活，启动时自动无损导入旧 `profile.entity_avatars`。
+  - `GET /api/v1/profile/avatars?manifest=1[&include_deleted=1]`：返回 `{ max_avatars, max_avatar_bytes, max_batch_items, count, updated_at_ms, manifest: { [entity_id]: { sha256, bytes, updated_at_ms, deleted } } }`。
+  - `POST /api/v1/profile/avatars/fetch` `{ keys: string[], include_deleted?: boolean }`（并兼容 `GET /api/v1/profile/avatars?keys=a,b`）：按需批量拉取缺失或变化头像，返回 `{ items, missing }`。
+  - `PUT /api/v1/profile/avatars` `{ items: [{ entity_id, data_url, updated_at_ms? }] }`（兼单条简写）：LWW 事务入库，仅变更项广播 WS `profile_avatars_updated` 与双轨云增量 `catlink_avatar_sync`。
+  - `DELETE /api/v1/profile/avatars`（`{ entity_id | entity_ids }` 或 `?entity_id=`）及 `DELETE /api/v1/profile/avatars/:entityId`：写入 LWW 删除墓碑并广播 WS/云端。
+- **旧 `profile/sync` 瘦身与过渡兼容**：
+  - `PUT /api/v1/profile/sync` 支持显式传入 `allowed_empty_categories` 白名单（`custom_stickers` / `entity_aliases`，并自动从 `profile` JSON 中剥离不落盘，且随非空状态自动持久化/清零）；携带 `avatars_managed_separately: true` 时在主包通过校验并应用后的**同一 SQLite 事务内**保底迁移既有头像入独立表，再将主包 `entity_avatars` 瘦身为 `{}`（独立模式一旦激活即保持粘滞，老端回写不会覆盖新图或复活墓碑，其他类别防清空守卫保持不变）。
+  - `GET /api/v1/profile/sync?omit_avatars=1` 返回瘦身主包及 `avatars_managed_separately` / `avatar_count` / `allowed_empty_categories` 元数据；未传 `omit_avatars=1` 的旧端兼容回填最新 ≤64 张头像（严格控序列化后总包在 1 MiB 安全预算内）。
+- **双轨 48h 持久化与同源可靠性加固**：
+  - `catlink_profile_sync`（`sync_proof_v2` 严格仅含 `custom_stickers` 保证 100% 兼容 `v3.1.4`，可选 `entity_aliases` 走 `sync_proof_v3`）与 `catlink_avatar_sync`（云端按 `4` 条分块适配 `v3` `256 KiB` 帧上限，WS 按 `8` 条分块，RangeSync 隔离拉取 `msg_prof_*` 批大小 `1`、`msg_avatar_*` 批大小 `4`）均采用双轨发送（`P_owner` `SYSTEM_CONTROL` 实时推手机 + `L_catlink_owner_sync` 48h `HUMAN_OWNER` `ephemeral` 帧经 RangeSync 兜底离线 PC 换班，消费落盘后标 `ignored_ephemeral_ids` 永不污染聊天流）。
+  - `reconcileFromPeer` 放宽至 15s 超时、正确透传 `allowed_empty_categories`、补齐独立头像 `manifest` 差量拉补与同戳确定性决胜（`delete > active`，高 `sha256` 胜出，入站同步含 `+128` 并发收敛软缓冲），失败按 `10s -> 30s -> 90s` 有界退避重试；5G `catlink_rpc` 入站超 `2 MiB`（支持外层 `meta.req_id` 及首尾扫描 + 独立去重限流）改为显式回发 `413 RPC_REQUEST_TOO_LARGE`；跨机缩略图广播上限对齐至 `128 KiB`。

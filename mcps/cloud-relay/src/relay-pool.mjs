@@ -1387,12 +1387,14 @@ export class CloudRelayPool extends EventEmitter {
       return;
     }
 
-    // Durable 48h bridge-to-bridge thumbnail sync on L_catlink_owner_sync:
+    // Durable 48h bridge-to-bridge peer sync on L_catlink_owner_sync (thumb / avatar / profile):
     // persists on cloud for offline shift recovery via RangeSync without ever bloating local ringStore `envelopes`.
-    // Downstream `catlink-rpc.mjs` marks `ignored_ephemeral_ids` ONLY after disk persistence succeeds (or deterministic rejection).
+    // Downstream `catlink-rpc.mjs` marks `ignored_ephemeral_ids` ONLY after persistence succeeds (or deterministic rejection).
     if (
       envelope.target_entity === CATLINK_PEER_SYNC_ENTITY &&
-      decrypted.payload?.op === "catlink_thumb_sync"
+      (decrypted.payload?.op === "catlink_thumb_sync" ||
+        decrypted.payload?.op === "catlink_avatar_sync" ||
+        decrypted.payload?.op === "catlink_profile_sync")
     ) {
       if (isHistoricalReadOnly || isExternalUntrusted || envelope.from_peer === this.#peerId) {
         try {
@@ -2823,6 +2825,38 @@ export class CloudRelayPool extends EventEmitter {
 
   saveOwnerProfileSync(input) {
     return this.#ringStore.saveOwnerProfileSync(input);
+  }
+
+  seedOwnerEntityAvatarsFromMap(entityAvatarsMap, fallbackUpdatedAtMs, opts) {
+    return this.#ringStore.seedOwnerEntityAvatarsFromMap(entityAvatarsMap, fallbackUpdatedAtMs, opts);
+  }
+
+  getOwnerEntityAvatarStats() {
+    return this.#ringStore.getOwnerEntityAvatarStats();
+  }
+
+  getOwnerEntityAvatarManifest(opts) {
+    return this.#ringStore.getOwnerEntityAvatarManifest(opts);
+  }
+
+  getOwnerEntityAvatarsByKeys(keys, opts) {
+    return this.#ringStore.getOwnerEntityAvatarsByKeys(keys, opts);
+  }
+
+  getLegacyFallbackEntityAvatars(opts) {
+    return this.#ringStore.getLegacyFallbackEntityAvatars(opts);
+  }
+
+  upsertOwnerEntityAvatars(items, opts) {
+    return this.#ringStore.upsertOwnerEntityAvatars(items, opts);
+  }
+
+  deleteOwnerEntityAvatars(items, opts) {
+    return this.#ringStore.deleteOwnerEntityAvatars(items, opts);
+  }
+
+  applyInboundOwnerEntityAvatarSync(items, opts) {
+    return this.#ringStore.applyInboundOwnerEntityAvatarSync(items, opts);
   }
 
   getMessageById(msgId) {

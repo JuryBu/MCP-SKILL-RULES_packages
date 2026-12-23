@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +10,7 @@ import {
   shouldAdvanceStateTrack,
 } from "./protocol.mjs";
 import { computeItemDigestBytes, computeStateDigestBytes, xorDigestInto } from "./crypto.mjs";
+import { validateAvatarDataUrl, validateAvatarEntityId } from "./gateway/profile-avatars.mjs";
 
 const DEFAULT_MAX_ENTRIES = 4096;
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
@@ -17,8 +19,11 @@ const DEFAULT_MAX_SYSTEM_CONTROL_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap for 
 const IGNORED_EPHEMERAL_TTL_MS = 16 * 24 * 60 * 60 * 1000; // 16 days (> 7d owner & 14d tenant cloud retention)
 const IGNORED_EPHEMERAL_MAX_ROWS = 16_384;
 const EPHEMERAL_ENV_SQL_WHERE =
-  "(origin_kind = 'system_control' OR target_entity = 'L_catlink_rpc' OR target_entity LIKE 'L_catlink_rpc:%' OR (target_entity = 'L_catlink_owner_sync' AND msg_id LIKE 'msg_thumb_%'))";
+  "(origin_kind = 'system_control' OR target_entity = 'L_catlink_rpc' OR target_entity LIKE 'L_catlink_rpc:%' OR (target_entity = 'L_catlink_owner_sync' AND (msg_id LIKE 'msg_thumb_%' OR msg_id LIKE 'msg_avatar_%' OR msg_id LIKE 'msg_prof_%')))";
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000; // Prevent future-clock LWW lockouts
+const AVATAR_TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days LWW tombstone retention
+const DEFAULT_MAX_OWNER_AVATARS = 1024;
+const MAX_OWNER_AVATAR_TOMBSTONES = 2048;
 const PROFILE_HISTORY_META_KEY = "catlink_owner_profile_history";
 const MAX_PROFILE_HISTORY_ENTRIES = 5;
 const MAX_PROFILE_HISTORY_TOTAL_BYTES = 6 * 1024 * 1024; // 6 MiB rolling cap (preserves 5 full 1 MiB snapshots)
@@ -116,6 +121,14 @@ function assessProfileRichness(profile) {
   };
   return {
     flags,
+    counts: {
+      ownerAvatar: hasOwnerAvatar ? 1 : 0,
+      entityAvatars: entAvCount,
+      entityAliases: entAliasCount,
+      entityNotes: entNotesCount,
+      customStickers: stickerCount,
+      myContacts: contactCount,
+    },
     coreCategories,
     totalCategories: coreCategories + (nonDefaultPinnedCount > 0 ? 1 : 0),
     totalRichItems,
@@ -131,15 +144,29 @@ function isDestructiveProfileWipe(currentProfile, nextProfile, { allowedEmptyCat
   const next = assessProfileRichness(nextProfile);
 
   const allowedSet = new Set(
-    (Array.isArray(allowedEmptyCategories) ? allowedEmptyCategories : []).map((x) =>
-      String(x ?? "").trim() === "custom_stickers" ? "customStickers" : String(x ?? "").trim()
-    )
+    (Array.isArray(allowedEmptyCategories) ? allowedEmptyCategories : []).map((x) => {
+      const s = String(x ?? "").trim();
+      if (s === "custom_stickers") return "customStickers";
+      if (s === "entity_avatars") return "entityAvatars";
+      if (s === "entity_aliases") return "entityAliases";
+      return s;
+    })
   );
   const coreKeys = ["ownerAvatar", "entityAvatars", "entityAliases", "entityNotes", "customStickers", "myContacts"];
   let wipedCoreCategories = 0;
+  let effectiveCoreCategories = 0;
+  let effectiveRichItems = 0;
+  let effectiveHasAvatar = false;
   for (const k of coreKeys) {
     if (allowedSet.has(k)) continue;
-    if (cur.flags[k] && !next.flags[k]) wipedCoreCategories += 1;
+    if (cur.flags[k]) {
+      effectiveCoreCategories += 1;
+      effectiveRichItems += Number(cur.counts?.[k] ?? 0);
+      if (k === "ownerAvatar" || (k === "entityAvatars" && Number(cur.counts?.[k] ?? 0) >= 2)) {
+        effectiveHasAvatar = true;
+      }
+      if (!next.flags[k]) wipedCoreCategories += 1;
+    }
   }
   const pinnedAllowed = allowedSet.has("nonDefaultPinned");
   const wipedAny = wipedCoreCategories + (!pinnedAllowed && cur.flags.nonDefaultPinned && !next.flags.nonDefaultPinned ? 1 : 0);
@@ -153,8 +180,8 @@ function isDestructiveProfileWipe(currentProfile, nextProfile, { allowedEmptyCat
   if (wipedCoreCategories >= 2) {
     return true;
   }
-  // Case 3: Single substantial asset category (owner avatar, >=2 entity avatars, or >=3 items) wiped to zero at once
-  if (cur.coreCategories === 1 && wipedCoreCategories === 1 && (cur.hasAvatar || cur.totalRichItems >= 3)) {
+  // Case 3: Single remaining non-exempt substantial asset category (owner avatar, >=2 entity avatars, or >=3 items) wiped to zero at once
+  if (effectiveCoreCategories === 1 && wipedCoreCategories === 1 && (effectiveHasAvatar || effectiveRichItems >= 3)) {
     return true;
   }
   return false;
@@ -205,6 +232,7 @@ export class RelayRingStore {
     `);
     this.#initSchema();
     this.#stmts = this.#prepareStatements();
+    this.#seedOwnerEntityAvatarsFromLegacyProfile();
   }
 
   get dbPath() {
@@ -382,6 +410,18 @@ export class RelayRingStore {
 
       CREATE INDEX IF NOT EXISTS idx_ignored_ephemeral_seen
         ON ignored_ephemeral_ids (seen_at_ms ASC);
+
+      CREATE TABLE IF NOT EXISTS owner_entity_avatars (
+        entity_id TEXT PRIMARY KEY,
+        data_url TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_owner_entity_avatars_updated
+        ON owner_entity_avatars (deleted, updated_at_ms DESC);
     `);
 
     // Safe migration for pre-v1.1 SQLite databases lacking logical_entity column.
@@ -474,6 +514,42 @@ export class RelayRingStore {
       pruneOldestIgnoredEphemeral: this.#db.prepare(`
         DELETE FROM ignored_ephemeral_ids WHERE msg_id IN (
           SELECT msg_id FROM ignored_ephemeral_ids ORDER BY seen_at_ms ASC LIMIT ?
+        )
+      `),
+      listAllOwnerEntityAvatars: this.#db.prepare(
+        "SELECT entity_id, sha256, bytes, updated_at_ms, deleted FROM owner_entity_avatars ORDER BY updated_at_ms DESC, entity_id ASC"
+      ),
+      listActiveOwnerEntityAvatars: this.#db.prepare(
+        "SELECT entity_id, data_url, sha256, bytes, updated_at_ms, deleted FROM owner_entity_avatars WHERE deleted = 0 ORDER BY updated_at_ms DESC, entity_id ASC"
+      ),
+      getOwnerEntityAvatarById: this.#db.prepare(
+        "SELECT entity_id, data_url, sha256, bytes, updated_at_ms, deleted FROM owner_entity_avatars WHERE entity_id = ?"
+      ),
+      upsertOwnerEntityAvatar: this.#db.prepare(`
+        INSERT INTO owner_entity_avatars (entity_id, data_url, sha256, bytes, updated_at_ms, deleted)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(entity_id) DO UPDATE SET
+          data_url = excluded.data_url,
+          sha256 = excluded.sha256,
+          bytes = excluded.bytes,
+          updated_at_ms = excluded.updated_at_ms,
+          deleted = excluded.deleted
+      `),
+      countActiveOwnerEntityAvatars: this.#db.prepare(
+        "SELECT COUNT(*) AS count, COALESCE(MAX(updated_at_ms), 0) AS max_updated FROM owner_entity_avatars WHERE deleted = 0"
+      ),
+      maxAnyOwnerEntityAvatarUpdated: this.#db.prepare(
+        "SELECT COALESCE(MAX(updated_at_ms), 0) AS max_updated FROM owner_entity_avatars"
+      ),
+      deleteExpiredAvatarTombstones: this.#db.prepare(
+        "DELETE FROM owner_entity_avatars WHERE deleted = 1 AND updated_at_ms < ?"
+      ),
+      countAvatarTombstones: this.#db.prepare(
+        "SELECT COUNT(*) AS c FROM owner_entity_avatars WHERE deleted = 1"
+      ),
+      pruneOldestAvatarTombstones: this.#db.prepare(`
+        DELETE FROM owner_entity_avatars WHERE entity_id IN (
+          SELECT entity_id FROM owner_entity_avatars WHERE deleted = 1 ORDER BY updated_at_ms ASC LIMIT ?
         )
       `),
       deleteEnvById: this.#db.prepare("DELETE FROM envelopes WHERE msg_id = ?"),
@@ -1564,6 +1640,9 @@ export class RelayRingStore {
     allowDestructiveWipe = false,
     allowedEmptyCategories = [],
     validateMerged = null,
+    preserveLegacyAvatarsFromCurrent = false,
+    seedAvatarsAfterApply = null,
+    maxActiveAvatars = DEFAULT_MAX_OWNER_AVATARS,
     nowMs = Date.now(),
   } = {}) {
     this.#assertOpen();
@@ -1580,13 +1659,19 @@ export class RelayRingStore {
           ? Math.min(Math.floor(rawTs), maxAllowedTs)
           : safeNow;
       if (safeTs < Number(current.updated_at_ms ?? 0)) {
-        return { applied: false, current };
+        return { applied: false, current, seededItems: [] };
       }
       const mergedProfile = forceReplace
         ? { ...profile }
         : { ...(current.profile ?? {}), ...profile };
       if (Object.prototype.hasOwnProperty.call(mergedProfile, "solar_location")) {
         delete mergedProfile.solar_location;
+      }
+      if (Object.prototype.hasOwnProperty.call(mergedProfile, "confirm_wipe")) {
+        delete mergedProfile.confirm_wipe;
+      }
+      if (Object.prototype.hasOwnProperty.call(mergedProfile, "allowed_empty_categories")) {
+        delete mergedProfile.allowed_empty_categories;
       }
       if (typeof validateMerged === "function") {
         validateMerged(mergedProfile);
@@ -1620,13 +1705,486 @@ export class RelayRingStore {
           this.setMetaJson(PROFILE_HISTORY_META_KEY, history);
         }
       }
+      // Preserve previously authorized empty-category flags while those categories remain empty,
+      // so subsequent edits (e.g. changing theme/name) never break offline peer reconciliation.
+      const prevAllowed = Array.isArray(current.allowed_empty_categories) ? current.allowed_empty_categories : [];
+      const mergedAllowed = new Set(
+        Array.isArray(allowedEmptyCategories)
+          ? allowedEmptyCategories.filter((x) => x === "custom_stickers" || x === "entity_aliases" || x === "entity_avatars")
+          : []
+      );
+      if (
+        prevAllowed.includes("custom_stickers") &&
+        (!Array.isArray(mergedProfile.custom_stickers) || mergedProfile.custom_stickers.length === 0)
+      ) {
+        mergedAllowed.add("custom_stickers");
+      }
+      if (
+        prevAllowed.includes("entity_aliases") &&
+        (!mergedProfile.entity_aliases ||
+          typeof mergedProfile.entity_aliases !== "object" ||
+          Object.keys(mergedProfile.entity_aliases).length === 0)
+      ) {
+        mergedAllowed.add("entity_aliases");
+      }
+      if (
+        (prevAllowed.includes("entity_avatars") || mergedProfile.avatars_managed_separately === true) &&
+        (!mergedProfile.entity_avatars ||
+          typeof mergedProfile.entity_avatars !== "object" ||
+          Object.keys(mergedProfile.entity_avatars).length === 0)
+      ) {
+        mergedAllowed.add("entity_avatars");
+      }
+      // Clear exemption once category is repopulated
+      if (Array.isArray(mergedProfile.custom_stickers) && mergedProfile.custom_stickers.length > 0) {
+        mergedAllowed.delete("custom_stickers");
+      }
+      if (
+        mergedProfile.entity_aliases &&
+        typeof mergedProfile.entity_aliases === "object" &&
+        Object.keys(mergedProfile.entity_aliases).length > 0
+      ) {
+        mergedAllowed.delete("entity_aliases");
+      }
+      if (
+        mergedProfile.entity_avatars &&
+        typeof mergedProfile.entity_avatars === "object" &&
+        Object.keys(mergedProfile.entity_avatars).length > 0
+      ) {
+        mergedAllowed.delete("entity_avatars");
+      }
       const next = {
         version: Number(current.version ?? 0) + 1,
         updated_at_ms: Math.max(Number(current.updated_at_ms ?? 0), safeTs),
         profile: mergedProfile,
+        allowed_empty_categories: [...mergedAllowed],
       };
       this.setMetaJson("catlink_owner_profile_sync", next);
-      return { applied: true, current: next };
+
+      // Atomically migrate / mirror avatars in the exact same SQLite transaction only AFTER profile commit succeeds
+      const seededItems = [];
+      if (
+        preserveLegacyAvatarsFromCurrent &&
+        current.profile?.entity_avatars &&
+        typeof current.profile.entity_avatars === "object" &&
+        !Array.isArray(current.profile.entity_avatars) &&
+        Object.keys(current.profile.entity_avatars).length > 0
+      ) {
+        const resPrev = this.#seedOwnerEntityAvatarsInTx(
+          current.profile.entity_avatars,
+          current.updated_at_ms || 1,
+          { nowMs: safeNow, maxActive: maxActiveAvatars, overwriteExisting: false }
+        );
+        seededItems.push(...resPrev.seededItems);
+      }
+      if (Array.isArray(seedAvatarsAfterApply)) {
+        for (const seedSpec of seedAvatarsAfterApply) {
+          if (!seedSpec?.map || typeof seedSpec.map !== "object" || Array.isArray(seedSpec.map)) continue;
+          const resSeed = this.#seedOwnerEntityAvatarsInTx(
+            seedSpec.map,
+            seedSpec.updatedAtMs ?? next.updated_at_ms,
+            {
+              nowMs: safeNow,
+              maxActive: maxActiveAvatars,
+              overwriteExisting: Boolean(seedSpec.overwriteExisting),
+            }
+          );
+          seededItems.push(...resSeed.seededItems);
+        }
+      }
+
+      return { applied: true, current: next, seededItems };
+    });
+  }
+
+  #pruneAvatarTombstones(safeNow) {
+    this.#stmts.deleteExpiredAvatarTombstones.run(Math.max(0, safeNow - AVATAR_TOMBSTONE_TTL_MS));
+    const tombCount = Number(this.#stmts.countAvatarTombstones.get()?.c ?? 0);
+    if (tombCount > MAX_OWNER_AVATAR_TOMBSTONES) {
+      this.#stmts.pruneOldestAvatarTombstones.run(tombCount - MAX_OWNER_AVATAR_TOMBSTONES);
+    }
+  }
+
+  #seedOwnerEntityAvatarsFromLegacyProfile() {
+    try {
+      const stats = this.#stmts.countActiveOwnerEntityAvatars.get();
+      const maxAny = Number(this.#stmts.maxAnyOwnerEntityAvatarUpdated.get()?.max_updated ?? 0);
+      if (Number(stats?.count ?? 0) > 0 || maxAny > 0) return;
+      const saved = this.getOwnerProfileSync();
+      const legacyMap = saved?.profile?.entity_avatars;
+      if (!legacyMap || typeof legacyMap !== "object" || Array.isArray(legacyMap)) return;
+      const fallbackTs = Math.max(1, Number(saved?.updated_at_ms ?? 1));
+      this.seedOwnerEntityAvatarsFromMap(legacyMap, fallbackTs, {
+        nowMs: Date.now(),
+        maxActive: DEFAULT_MAX_OWNER_AVATARS,
+        overwriteExisting: false,
+      });
+    } catch {
+      // Best-effort one-time bootstrap migration from legacy profile JSON
+    }
+  }
+
+  #seedOwnerEntityAvatarsInTx(
+    entityAvatarsMap,
+    fallbackUpdatedAtMs = Date.now(),
+    { nowMs = Date.now(), maxActive = DEFAULT_MAX_OWNER_AVATARS, overwriteExisting = false } = {}
+  ) {
+    if (!entityAvatarsMap || typeof entityAvatarsMap !== "object" || Array.isArray(entityAvatarsMap)) {
+      return { seeded: 0, seededItems: [], count: Number(this.#stmts.countActiveOwnerEntityAvatars.get()?.count ?? 0) };
+    }
+    const entries = Object.entries(entityAvatarsMap);
+    if (entries.length === 0) {
+      return { seeded: 0, seededItems: [], count: Number(this.#stmts.countActiveOwnerEntityAvatars.get()?.count ?? 0) };
+    }
+    const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
+    const maxAllowedTs = safeNow + MAX_FUTURE_CLOCK_SKEW_MS;
+    const rawTs = Number(fallbackUpdatedAtMs);
+    const safeTs = Number.isFinite(rawTs) && rawTs > 0 ? Math.min(Math.floor(rawTs), maxAllowedTs) : safeNow;
+    let activeCount = Number(this.#stmts.countActiveOwnerEntityAvatars.get()?.count ?? 0);
+    let seeded = 0;
+    const seededItems = [];
+    for (const [rawId, rawVal] of entries) {
+      let entityId;
+      let checked;
+      try {
+        entityId = validateAvatarEntityId(rawId);
+        checked = validateAvatarDataUrl(rawVal);
+      } catch {
+        continue;
+      }
+      const existing = this.#stmts.getOwnerEntityAvatarById.get(entityId);
+      if (existing) {
+        if (!overwriteExisting) continue;
+        const exDeleted = Number(existing.deleted) === 1;
+        if (Number(existing.updated_at_ms) >= safeTs) continue;
+        if (!exDeleted && existing.sha256 === checked.sha256) continue;
+        if (exDeleted && activeCount >= maxActive) continue;
+      } else {
+        if (activeCount >= maxActive) break;
+      }
+      const wasActive = Boolean(existing && Number(existing.deleted) === 0);
+      this.#stmts.upsertOwnerEntityAvatar.run(entityId, checked.data_url, checked.sha256, checked.bytes, safeTs, 0);
+      if (!wasActive) activeCount += 1;
+      seeded += 1;
+      seededItems.push({
+        entity_id: entityId,
+        data_url: checked.data_url,
+        sha256: checked.sha256,
+        bytes: checked.bytes,
+        updated_at_ms: safeTs,
+        deleted: false,
+      });
+    }
+    return { seeded, seededItems, count: activeCount };
+  }
+
+  seedOwnerEntityAvatarsFromMap(
+    entityAvatarsMap,
+    fallbackUpdatedAtMs = Date.now(),
+    { nowMs = Date.now(), maxActive = DEFAULT_MAX_OWNER_AVATARS, overwriteExisting = false } = {}
+  ) {
+    this.#assertOpen();
+    if (!entityAvatarsMap || typeof entityAvatarsMap !== "object" || Array.isArray(entityAvatarsMap)) {
+      return { seeded: 0, seededItems: [], count: this.getOwnerEntityAvatarStats().count };
+    }
+    const entries = Object.entries(entityAvatarsMap);
+    if (entries.length === 0) {
+      return { seeded: 0, seededItems: [], count: this.getOwnerEntityAvatarStats().count };
+    }
+    return this.#withTransaction(() =>
+      this.#seedOwnerEntityAvatarsInTx(entityAvatarsMap, fallbackUpdatedAtMs, {
+        nowMs,
+        maxActive,
+        overwriteExisting,
+      })
+    );
+  }
+
+  getOwnerEntityAvatarStats() {
+    this.#assertOpen();
+    const active = this.#stmts.countActiveOwnerEntityAvatars.get();
+    const maxAny = this.#stmts.maxAnyOwnerEntityAvatarUpdated.get();
+    return {
+      count: Number(active?.count ?? 0),
+      updated_at_ms: Math.max(Number(active?.max_updated ?? 0), Number(maxAny?.max_updated ?? 0)),
+    };
+  }
+
+  getOwnerEntityAvatarManifest({ includeDeleted = false } = {}) {
+    this.#assertOpen();
+    const rows = this.#stmts.listAllOwnerEntityAvatars.all();
+    const manifest = {};
+    let activeCount = 0;
+    let maxUpdatedAtMs = 0;
+    for (const r of rows) {
+      const isDeleted = Number(r.deleted) === 1;
+      const ts = Number(r.updated_at_ms ?? 0);
+      if (ts > maxUpdatedAtMs) maxUpdatedAtMs = ts;
+      if (!isDeleted) activeCount += 1;
+      if (!isDeleted || includeDeleted) {
+        manifest[r.entity_id] = {
+          sha256: String(r.sha256 ?? ""),
+          bytes: Number(r.bytes ?? 0),
+          updated_at_ms: ts,
+          deleted: isDeleted,
+        };
+      }
+    }
+    return { count: activeCount, updated_at_ms: maxUpdatedAtMs, manifest };
+  }
+
+  getOwnerEntityAvatarsByKeys(keys, { includeDeleted = false } = {}) {
+    this.#assertOpen();
+    const items = {};
+    const missing = [];
+    const seen = new Set();
+    for (const rawKey of Array.isArray(keys) ? keys : []) {
+      const entityId = String(rawKey ?? "").trim();
+      if (!entityId || seen.has(entityId)) continue;
+      seen.add(entityId);
+      const row = this.#stmts.getOwnerEntityAvatarById.get(entityId);
+      if (!row || (Number(row.deleted) === 1 && !includeDeleted)) {
+        missing.push(entityId);
+        continue;
+      }
+      const isDeleted = Number(row.deleted) === 1;
+      items[entityId] = {
+        data_url: isDeleted ? "" : String(row.data_url ?? ""),
+        sha256: isDeleted ? "" : String(row.sha256 ?? ""),
+        bytes: isDeleted ? 0 : Number(row.bytes ?? 0),
+        updated_at_ms: Number(row.updated_at_ms ?? 0),
+        deleted: isDeleted,
+      };
+    }
+    return { items, missing };
+  }
+
+  getLegacyFallbackEntityAvatars({ maxEntries = 64, maxTotalBytes = 900 * 1024 } = {}) {
+    this.#assertOpen();
+    const rows = this.#stmts.listActiveOwnerEntityAvatars.all();
+    const out = {};
+    let count = 0;
+    let usedBytes = 2;
+    for (const row of rows) {
+      if (count >= maxEntries) break;
+      const dataUrl = String(row.data_url ?? "");
+      if (!dataUrl) continue;
+      const entryBytes =
+        Buffer.byteLength(JSON.stringify(row.entity_id), "utf8") +
+        Buffer.byteLength(JSON.stringify(dataUrl), "utf8") +
+        2;
+      if (usedBytes + entryBytes > maxTotalBytes) continue;
+      out[row.entity_id] = dataUrl;
+      usedBytes += entryBytes;
+      count += 1;
+    }
+    return out;
+  }
+
+  upsertOwnerEntityAvatars(items, { nowMs = Date.now(), maxActive = DEFAULT_MAX_OWNER_AVATARS } = {}) {
+    this.#assertOpen();
+    return this.#withTransaction(() => {
+      const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
+      const maxAllowedTs = safeNow + MAX_FUTURE_CLOCK_SKEW_MS;
+      this.#pruneAvatarTombstones(safeNow);
+
+      const activeCount = Number(this.#stmts.countActiveOwnerEntityAvatars.get()?.count ?? 0);
+      const pendingNewActive = new Set();
+      const toApply = [];
+      const skipped = [];
+
+      for (const item of Array.isArray(items) ? items : []) {
+        const entityId = String(item.entity_id);
+        const rawTs = Number(item.updated_at_ms);
+        const explicitTs = item.explicit_ts !== false && Number.isFinite(rawTs) && rawTs > 0;
+        let safeTs = Number.isFinite(rawTs) && rawTs > 0 ? Math.min(Math.floor(rawTs), maxAllowedTs) : safeNow;
+        const existing = this.#stmts.getOwnerEntityAvatarById.get(entityId);
+        if (existing) {
+          const exTs = Number(existing.updated_at_ms ?? 0);
+          const exDeleted = Number(existing.deleted) === 1;
+          if (!explicitTs && safeTs <= exTs) {
+            safeTs = Math.min(exTs + 1, maxAllowedTs);
+          }
+          if (safeTs < exTs) {
+            skipped.push({ entity_id: entityId, reason: "stale_timestamp" });
+            continue;
+          }
+          if (safeTs === exTs) {
+            // Consistent with inbound LWW: delete tombstone beats active on identical timestamp
+            if (exDeleted) {
+              skipped.push({ entity_id: entityId, reason: "stale_timestamp" });
+              continue;
+            }
+            if (existing.sha256 === item.sha256) {
+              skipped.push({ entity_id: entityId, reason: "unchanged" });
+              continue;
+            }
+            if (item.sha256 <= existing.sha256) {
+              skipped.push({ entity_id: entityId, reason: "tie_breaker_lost" });
+              continue;
+            }
+          }
+          if (exDeleted) pendingNewActive.add(entityId);
+        } else {
+          pendingNewActive.add(entityId);
+        }
+        toApply.push({
+          entity_id: entityId,
+          data_url: item.data_url,
+          sha256: item.sha256,
+          bytes: Number(item.bytes),
+          updated_at_ms: safeTs,
+          deleted: false,
+        });
+      }
+
+      if (activeCount + pendingNewActive.size > maxActive) {
+        throw createRelayError(
+          "PROFILE_TOO_LARGE",
+          `Owner entity avatars limit (${maxActive}) exceeded (${activeCount} existing + ${pendingNewActive.size} new)`
+        );
+      }
+
+      for (const it of toApply) {
+        this.#stmts.upsertOwnerEntityAvatar.run(
+          it.entity_id,
+          it.data_url,
+          it.sha256,
+          it.bytes,
+          it.updated_at_ms,
+          0
+        );
+      }
+
+      const stats = this.getOwnerEntityAvatarStats();
+      return {
+        applied: toApply,
+        skipped,
+        count: stats.count,
+        updated_at_ms: stats.updated_at_ms,
+      };
+    });
+  }
+
+  deleteOwnerEntityAvatars(items, { nowMs = Date.now() } = {}) {
+    this.#assertOpen();
+    return this.#withTransaction(() => {
+      const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
+      const maxAllowedTs = safeNow + MAX_FUTURE_CLOCK_SKEW_MS;
+      this.#pruneAvatarTombstones(safeNow);
+
+      const deleted = [];
+      const skipped = [];
+      for (const item of Array.isArray(items) ? items : []) {
+        const entityId = String(item.entity_id);
+        const rawTs = Number(item.updated_at_ms);
+        const explicitTs = item.explicit_ts !== false && Number.isFinite(rawTs) && rawTs > 0;
+        let safeTs = Number.isFinite(rawTs) && rawTs > 0 ? Math.min(Math.floor(rawTs), maxAllowedTs) : safeNow;
+        const existing = this.#stmts.getOwnerEntityAvatarById.get(entityId);
+        if (existing) {
+          const exTs = Number(existing.updated_at_ms ?? 0);
+          const exDeleted = Number(existing.deleted) === 1;
+          if (!explicitTs && safeTs <= exTs) {
+            safeTs = Math.min(exTs + 1, maxAllowedTs);
+          }
+          if (safeTs < exTs || (exDeleted && safeTs <= exTs)) {
+            skipped.push({ entity_id: entityId, reason: exDeleted ? "already_deleted" : "stale_timestamp" });
+            continue;
+          }
+        }
+        const effectiveTs = existing ? Math.max(safeTs, Number(existing.updated_at_ms ?? 0)) : safeTs;
+        this.#stmts.upsertOwnerEntityAvatar.run(entityId, "", "", 0, effectiveTs, 1);
+        deleted.push({
+          entity_id: entityId,
+          data_url: "",
+          sha256: "",
+          bytes: 0,
+          updated_at_ms: effectiveTs,
+          deleted: true,
+        });
+      }
+      this.#pruneAvatarTombstones(safeNow);
+      const stats = this.getOwnerEntityAvatarStats();
+      return {
+        deleted,
+        skipped,
+        count: stats.count,
+        updated_at_ms: stats.updated_at_ms,
+      };
+    });
+  }
+
+  applyInboundOwnerEntityAvatarSync(items, { nowMs = Date.now(), maxActive = DEFAULT_MAX_OWNER_AVATARS } = {}) {
+    this.#assertOpen();
+    return this.#withTransaction(() => {
+      const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
+      const maxAllowedTs = safeNow + MAX_FUTURE_CLOCK_SKEW_MS;
+      this.#pruneAvatarTombstones(safeNow);
+
+      // Soft headroom for authenticated peer sync so concurrent offline additions near maxActive (e.g. 1023 + 1 on two PCs)
+      // still converge identically on both peers instead of diverging on first-come-first-served drops.
+      const inboundMaxActive = maxActive + 128;
+      let activeCount = Number(this.#stmts.countActiveOwnerEntityAvatars.get()?.count ?? 0);
+      const applied = [];
+      for (const item of Array.isArray(items) ? items : []) {
+        const entityId = String(item.entity_id);
+        const rawTs = Number(item.updated_at_ms);
+        const safeTs = Number.isFinite(rawTs) && rawTs > 0 ? Math.min(Math.floor(rawTs), maxAllowedTs) : safeNow;
+        const isDelete = Boolean(item.deleted);
+        const existing = this.#stmts.getOwnerEntityAvatarById.get(entityId);
+        if (existing) {
+          const exTs = Number(existing.updated_at_ms ?? 0);
+          const exDeleted = Number(existing.deleted) === 1;
+          if (safeTs < exTs) continue;
+          if (safeTs === exTs) {
+            // Deterministic total order: delete beats active; for active-vs-active higher sha256 wins
+            if (!isDelete && exDeleted) continue;
+            if (isDelete && exDeleted) continue;
+            if (!isDelete && !exDeleted && item.sha256 <= existing.sha256) continue;
+          }
+          if (isDelete) {
+            this.#stmts.upsertOwnerEntityAvatar.run(entityId, "", "", 0, safeTs, 1);
+            if (!exDeleted) activeCount = Math.max(0, activeCount - 1);
+            applied.push({ entity_id: entityId, data_url: "", sha256: "", bytes: 0, updated_at_ms: safeTs, deleted: true });
+          } else {
+            if (exDeleted && activeCount >= inboundMaxActive) continue;
+            this.#stmts.upsertOwnerEntityAvatar.run(entityId, item.data_url, item.sha256, Number(item.bytes), safeTs, 0);
+            if (exDeleted) activeCount += 1;
+            applied.push({
+              entity_id: entityId,
+              data_url: item.data_url,
+              sha256: item.sha256,
+              bytes: Number(item.bytes),
+              updated_at_ms: safeTs,
+              deleted: false,
+            });
+          }
+        } else {
+          if (isDelete) {
+            this.#stmts.upsertOwnerEntityAvatar.run(entityId, "", "", 0, safeTs, 1);
+            applied.push({ entity_id: entityId, data_url: "", sha256: "", bytes: 0, updated_at_ms: safeTs, deleted: true });
+          } else {
+            if (activeCount >= inboundMaxActive) continue;
+            this.#stmts.upsertOwnerEntityAvatar.run(entityId, item.data_url, item.sha256, Number(item.bytes), safeTs, 0);
+            activeCount += 1;
+            applied.push({
+              entity_id: entityId,
+              data_url: item.data_url,
+              sha256: item.sha256,
+              bytes: Number(item.bytes),
+              updated_at_ms: safeTs,
+              deleted: false,
+            });
+          }
+        }
+      }
+      this.#pruneAvatarTombstones(safeNow);
+      const stats = this.getOwnerEntityAvatarStats();
+      return {
+        applied,
+        count: stats.count,
+        updated_at_ms: stats.updated_at_ms,
+      };
     });
   }
 

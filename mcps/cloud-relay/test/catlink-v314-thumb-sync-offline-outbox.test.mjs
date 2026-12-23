@@ -728,8 +728,9 @@ test("v3.1.4 E2E with real cat-relay-server: 48KB/50KB/outbound thumbs survive n
     const outboundFileId = aiMsg.payload.meta.attachments[0].file_id;
     assert.equal(aiMsg.payload.meta.attachments[0].has_thumb, true);
 
-    // 1d. Oversized 80 KiB WebP thumb (> 64 KiB cloud push cap -> simulates pre-existing / oversized thumb
-    //     that must report 503 while Dev is offline and auto-backfill once Dev & Training reconnect!)
+    // 1d. Pre-existing / un-broadcast 80 KiB WebP thumb stored directly in Dev's local chat-thumbs store
+    //     (simulates a historical thumb missed while Training was offline -> must report 503 while Dev is
+    //     offline and auto-backfill once Dev & Training reconnect!)
     const thumb80k = makeFakeWebp(80 * 1024, 33);
     const bigThumbUpload = await uploadFile(devBridge.gateway.baseUrl, {
       filename: "historical-big-thumb.png",
@@ -737,7 +738,7 @@ test("v3.1.4 E2E with real cat-relay-server: 48KB/50KB/outbound thumbs survive n
       bytesBuf: SAMPLE_PNG_1X1,
       scope: "transfer",
     });
-    await putThumb(devBridge.gateway.baseUrl, bigThumbUpload.file_id, thumb80k, "image/webp");
+    await devBridge.gateway.mediaStore.storeChatThumb(bigThumbUpload.file_id, thumb80k, "image/webp");
 
     // Send an owner:transfer message referencing bigThumbUpload AND carrying an Outbox client_created_at_ms
     const origOutboxTs = Date.now() - 90 * 60 * 1000;
@@ -905,7 +906,7 @@ test("v3.1.4 E2E with real cat-relay-server: 48KB/50KB/outbound thumbs survive n
     assert.equal(sha256Hex(got80k), sha256Hex(thumb80k), "Auto-backfilled 80KB thumb bytes must match exactly");
 
     // Phase 5 (P0-1 regression): BOTH Dev & Training already know each other in `#remotePeers` ->
-    // Dev creates a NEW 82 KiB thumb (> 64 KiB push cap) while Training misses it -> Dev goes OFFLINE ->
+    // Dev stores a NEW 82 KiB thumb directly without live push while Training misses it -> Dev goes OFFLINE ->
     // Dev comes BACK ONLINE -> Training's `peer_presence` / `machine_presence` false->true transition MUST
     // fire `reconcileFromPeer` + `backfillMissingThumbsFromPeer` even when `prev` already exists!
     await waitFor(
@@ -920,7 +921,7 @@ test("v3.1.4 E2E with real cat-relay-server: 48KB/50KB/outbound thumbs survive n
       bytesBuf: SAMPLE_PNG_1X1,
       scope: "transfer",
     });
-    await putThumb(devBridge.gateway.baseUrl, secondBigUpload.file_id, thumb82k, "image/webp");
+    await devBridge.gateway.mediaStore.storeChatThumb(secondBigUpload.file_id, thumb82k, "image/webp");
     const msg2Res = await apiJson(devBridge.gateway.baseUrl, "POST", "/api/v1/messages", {
       body: {
         target_entity: "owner:transfer",

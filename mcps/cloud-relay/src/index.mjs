@@ -35,3 +35,10 @@ export { SocialService } from "./social/social-service.mjs";
 export * from "./core-relay-transport.mjs";
 export * from "./fallback-relay-transport.mjs";
 export { runCli, getHelpText } from "./cli.mjs";
+export {
+  MAX_OWNER_ENTITY_AVATARS,
+  MAX_AVATAR_BATCH_ITEMS,
+  buildAvatarSyncProofPayload,
+  validateAvatarDataUrl,
+  validateAvatarEntityId,
+} from "./gateway/profile-avatars.mjs";

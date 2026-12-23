@@ -10,6 +10,15 @@ import {
 } from "./crypto.mjs";
 import { buildCbinV1GoldenVector } from "./catlink-bin-crypto.mjs";
 import { buildProfileSyncWsData } from "./gateway/http-utils.mjs";
+import {
+  AVATAR_WS_BROADCAST_CHUNK,
+  CATLINK_OP_AVATAR_SYNC,
+  MAX_AVATAR_BATCH_ITEMS,
+  MAX_OWNER_ENTITY_AVATARS,
+  buildAvatarSyncProofPayload,
+  validateAvatarDataUrl,
+  validateAvatarEntityId,
+} from "./gateway/profile-avatars.mjs";
 
 const deflateAsync = promisify(zlib.deflate);
 const inflateAsync = promisify(zlib.inflate);
@@ -22,6 +31,7 @@ export const CATLINK_OP_RPC_RES = "catlink_rpc_reply";
 export const CATLINK_OP_READ_SYNC = "catlink_read_sync";
 export const CATLINK_OP_PREF_SYNC = "catlink_pref_sync";
 export const CATLINK_OP_PROFILE_SYNC = "catlink_profile_sync";
+export { CATLINK_OP_AVATAR_SYNC };
 export const CATLINK_OP_REQUEST_CLIENT_LOGS = "catlink_request_client_logs";
 export const CATLINK_OP_REMOTE_CLIPBOARD = "catlink_remote_clipboard";
 export const CATLINK_OP_REMOTE_PRIVACY_STATE = "catlink_remote_privacy_state";
@@ -45,6 +55,10 @@ const RPC_COMPRESS_THRESHOLD_BYTES = 16 * 1024; // 16 KiB
 const RPC_TIMESTAMP_WINDOW_MS = 5 * 60 * 1000; // ±5 minutes
 const RPC_REPLAY_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_SEEN_RPC_IDS = 4096;
+const OVERSIZE_RPC_REPLAY_TTL_MS = 60 * 1000; // 60 seconds
+const MAX_SEEN_OVERSIZE_RPC_IDS = 256;
+const OVERSIZE_RPC_RATE_WINDOW_MS = 10 * 1000; // 10 seconds
+const OVERSIZE_RPC_MAX_REPLIES_PER_WINDOW = 10;
 export const MAX_PROFILE_SYNC_BYTES = 1024 * 1024; // 1 MiB total cloud-synced owner profile cap (fits 60 WebP stickers + avatars)
 export const MAX_PROFILE_AVATAR_BYTES = 32 * 1024; // 32 KiB per avatar / sticker cap
 export const MAX_PROFILE_STICKERS = 60; // Aligned with CatLink UI custom_stickers cap
@@ -66,7 +80,8 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "CLIPBOARD_TOO_LARGE" ||
     code === "SIGNAL_TOO_LARGE" ||
     code === "TERMINAL_INPUT_TOO_LARGE" ||
-    code === "AVATAR_TOO_LARGE"
+    code === "AVATAR_TOO_LARGE" ||
+    code === "RPC_REQUEST_TOO_LARGE"
   ) {
     return 413;
   }
@@ -274,7 +289,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "BUNDLE_ID_INVALID" ||
     code === "WEBP_INVALID" ||
     code === "WEBP_TOO_LARGE" ||
-    code === "AVATAR_TOO_LARGE" ||
+    code === "AVATAR_INVALID" ||
     code === "MESSAGE_BODY_TOO_LARGE" ||
     code === "TOO_MANY_ATTACHMENTS" ||
     code === "STICKER_TOO_LARGE" ||
@@ -326,12 +341,14 @@ export function sanitizeProfileSyncPayload(profileObj) {
   }
   const hasSolar = Object.prototype.hasOwnProperty.call(profileObj, "solar_location");
   const hasConfirmWipe = Object.prototype.hasOwnProperty.call(profileObj, "confirm_wipe");
-  if (!hasSolar && !hasConfirmWipe) {
+  const hasAllowedEmpty = Object.prototype.hasOwnProperty.call(profileObj, "allowed_empty_categories");
+  if (!hasSolar && !hasConfirmWipe && !hasAllowedEmpty) {
     return profileObj;
   }
   const clone = { ...profileObj };
   delete clone.solar_location;
   delete clone.confirm_wipe;
+  delete clone.allowed_empty_categories;
   return clone;
 }
 
@@ -489,6 +506,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/messages/search" ||
       pathname === "/api/v1/conversations/state" ||
       pathname === "/api/v1/profile/sync" ||
+      pathname === "/api/v1/profile/avatars" ||
       pathname === "/api/v1/profile/stickers" ||
       pathname === "/api/v1/storage/stats" ||
       pathname === "/api/v1/transfer/items" ||
@@ -512,7 +530,11 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
   }
 
   if (m === "PUT") {
-    if (pathname === "/api/v1/profile/sync" || pathname === "/api/v1/social/settings") return true;
+    if (
+      pathname === "/api/v1/profile/sync" ||
+      pathname === "/api/v1/profile/avatars" ||
+      pathname === "/api/v1/social/settings"
+    ) return true;
     if (/^\/api\/v1\/files\/[a-zA-Z0-9_-]{8,64}\/thumb$/.test(pathname)) return true;
     return false;
   }
@@ -522,6 +544,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/messages" ||
       pathname === "/api/v1/boards" ||
       pathname === "/api/v1/profile/sync" ||
+      pathname === "/api/v1/profile/avatars/fetch" ||
       pathname === "/api/v1/profile/stickers" ||
       pathname === "/api/v1/sync" ||
       pathname === "/api/v1/storage/clear-cache" ||
@@ -572,6 +595,8 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
   }
 
   if (m === "DELETE") {
+    if (pathname === "/api/v1/profile/avatars") return true;
+    if (/^\/api\/v1\/profile\/avatars\/[^/]+$/.test(pathname)) return true;
     if (/^\/api\/v1\/transfer\/files\/[a-zA-Z0-9_-]{8,64}$/.test(pathname)) return true;
     if (/^\/api\/v1\/profile\/stickers\/[^/]+$/.test(pathname)) return true;
     if (/^\/api\/v1\/social\/friends\/[^/]+$/.test(pathname)) return true;
@@ -599,6 +624,8 @@ export class CatLinkRpcResponder {
   #started = false;
   #inflight = new Set();
   #seenReqIds = new Map(); // req_id -> seenAtMs (bounded anti-replay window)
+  #seenOversizeReqIds = new Map(); // separate bounded dedupe so oversize requests never pollute #seenReqIds
+  #oversizeReplyTimestamps = []; // sliding window rate limit for unauthenticated 413 replies
 
   constructor({
     pool,
@@ -647,6 +674,8 @@ export class CatLinkRpcResponder {
     this.#pool.off("message", this.#onMessageBound);
     this.#inflight.clear();
     this.#seenReqIds.clear();
+    this.#seenOversizeReqIds.clear();
+    this.#oversizeReplyTimestamps = [];
   }
 
   #pruneSeenReqIds(nowMs) {
@@ -657,6 +686,43 @@ export class CatLinkRpcResponder {
         break;
       }
     }
+  }
+
+  #allowOversizeReply(reqId, nowMs) {
+    for (const [id, seenAt] of this.#seenOversizeReqIds.entries()) {
+      if (nowMs - seenAt > OVERSIZE_RPC_REPLAY_TTL_MS || this.#seenOversizeReqIds.size > MAX_SEEN_OVERSIZE_RPC_IDS) {
+        this.#seenOversizeReqIds.delete(id);
+      } else {
+        break;
+      }
+    }
+    if (!reqId || this.#inflight.has(reqId) || this.#seenReqIds.has(reqId) || this.#seenOversizeReqIds.has(reqId)) {
+      return false;
+    }
+    this.#oversizeReplyTimestamps = this.#oversizeReplyTimestamps.filter(
+      (ts) => nowMs - ts <= OVERSIZE_RPC_RATE_WINDOW_MS
+    );
+    if (this.#oversizeReplyTimestamps.length >= OVERSIZE_RPC_MAX_REPLIES_PER_WINDOW) {
+      return false;
+    }
+    this.#seenOversizeReqIds.set(reqId, nowMs);
+    this.#oversizeReplyTimestamps.push(nowMs);
+    return true;
+  }
+
+  #extractOversizeReqId(payload) {
+    if (typeof payload?.meta?.req_id === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(payload.meta.req_id.trim())) {
+      return payload.meta.req_id.trim();
+    }
+    if (typeof payload?.body === "string") {
+      const headMatch = /"req_id"\s*:\s*"([A-Za-z0-9._:-]{1,128})"/.exec(payload.body.slice(0, 1024));
+      if (headMatch) return headMatch[1];
+      if (payload.body.length > 1024) {
+        const tailMatch = /"req_id"\s*:\s*"([A-Za-z0-9._:-]{1,128})"/.exec(payload.body.slice(-2048));
+        if (tailMatch) return tailMatch[1];
+      }
+    }
+    return "";
   }
 
   async #handleInboundRecord(record) {
@@ -827,57 +893,161 @@ export class CatLinkRpcResponder {
       return;
     }
 
-    // Cross-device owner profile sync (strictly requires v2 payload-bound sync_proof + full validation)
+    // Cross-device owner profile sync (strictly requires v2 payload-bound sync_proof + full validation;
+    // delivered over both real-time P_owner SYSTEM_CONTROL and durable 48h L_catlink_owner_sync)
     if (
       payload.op === CATLINK_OP_PROFILE_SYNC &&
       record.from_peer !== this.#pool.peerId &&
-      record.target_entity === this.#ownerEntity
+      (record.target_entity === this.#ownerEntity || record.target_entity === CATLINK_PEER_SYNC_ENTITY)
     ) {
+      const markProfIgnored = () => {
+        if (record.target_entity === CATLINK_PEER_SYNC_ENTITY && record.msg_id) {
+          try {
+            this.#pool.ringStore?.markIgnoredEphemeralBatch?.([record.msg_id], Date.now());
+          } catch {}
+        }
+      };
       const meta = payload.meta ?? {};
       const updatedAtMs = Number(meta.updated_at_ms);
-      if (!Number.isFinite(updatedAtMs) || updatedAtMs <= 0) return;
+      if (!Number.isFinite(updatedAtMs) || updatedAtMs <= 0) {
+        markProfIgnored();
+        return;
+      }
       let profileObj = meta.profile;
       if (!profileObj && typeof payload.body === "string" && payload.body.trim()) {
-        if (Buffer.byteLength(payload.body, "utf8") > MAX_PROFILE_SYNC_BYTES + 4096) return;
+        if (Buffer.byteLength(payload.body, "utf8") > MAX_PROFILE_SYNC_BYTES + 4096) {
+          markProfIgnored();
+          return;
+        }
         try {
           profileObj = JSON.parse(payload.body);
         } catch {
+          markProfIgnored();
           return;
         }
       }
       try {
         validateProfileSyncPayload(profileObj);
       } catch {
+        markProfIgnored();
         return;
       }
       const replaceFlag = Boolean(meta.replace);
-      const rawAllowedEmpty = Array.isArray(meta.allowed_empty_categories)
+      // Keep sync_proof_v2 strictly bound to "custom_stickers" for 100% v3.1.4 interoperability
+      const proofV2Allowed = Array.isArray(meta.allowed_empty_categories)
         ? meta.allowed_empty_categories.filter((x) => x === "custom_stickers")
         : [];
       const proofPayload =
-        rawAllowedEmpty.length > 0
-          ? { profile: profileObj, replace: replaceFlag, allowed_empty_categories: rawAllowedEmpty }
+        proofV2Allowed.length > 0
+          ? { profile: profileObj, replace: replaceFlag, allowed_empty_categories: proofV2Allowed }
           : { profile: profileObj, replace: replaceFlag };
       const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_PROFILE_SYNC, "profile", String(updatedAtMs), proofPayload);
       const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
       if (!timingSafeHexEqual(proofProvided, expectedV2)) {
+        markProfIgnored();
         return;
       }
+
+      const effectiveAllowedEmpty = [...proofV2Allowed];
+      const extraAllowed = Array.isArray(meta.allowed_empty_extra)
+        ? meta.allowed_empty_extra.filter((x) => x === "entity_aliases")
+        : [];
+      if (extraAllowed.length > 0 && typeof meta.sync_proof_v3 === "string") {
+        const expectedV3 = computeSyncProofV2(this.#authToken, CATLINK_OP_PROFILE_SYNC, "profile", String(updatedAtMs), {
+          profile: profileObj,
+          replace: replaceFlag,
+          allowed_empty_categories: [...proofV2Allowed, ...extraAllowed],
+        });
+        if (timingSafeHexEqual(meta.sync_proof_v3, expectedV3)) {
+          effectiveAllowedEmpty.push(...extraAllowed);
+        }
+      }
+
       let saved;
       const sanitizedProfile = sanitizeProfileSyncPayload(profileObj);
+      const curLocal = this.#pool.getOwnerProfileSync?.();
+      const localManagesSeparately = curLocal?.profile?.avatars_managed_separately === true;
+      const remoteManagesSeparately = sanitizedProfile?.avatars_managed_separately === true;
+      const incomingAvatars =
+        sanitizedProfile?.entity_avatars &&
+        typeof sanitizedProfile.entity_avatars === "object" &&
+        !Array.isArray(sanitizedProfile.entity_avatars) &&
+        Object.keys(sanitizedProfile.entity_avatars).length > 0
+          ? sanitizedProfile.entity_avatars
+          : null;
+      let preserveLegacyAvatarsFromCurrent = false;
+      const seedAvatarsAfterApply = [];
+
+      if (remoteManagesSeparately || localManagesSeparately) {
+        // Keep avatars_managed_separately sticky once enabled; never regress back to legacy mode
+        // from an older v3.1.4 peer, and atomically seed avatars ONLY after saveOwnerProfileSync applies.
+        sanitizedProfile.avatars_managed_separately = true;
+        sanitizedProfile.entity_avatars = {};
+        if (!effectiveAllowedEmpty.includes("entity_avatars")) {
+          effectiveAllowedEmpty.push("entity_avatars");
+        }
+        preserveLegacyAvatarsFromCurrent = true;
+        if (incomingAvatars) {
+          seedAvatarsAfterApply.push({
+            map: incomingAvatars,
+            updatedAtMs,
+            overwriteExisting: false,
+          });
+        }
+      } else if (incomingAvatars) {
+        seedAvatarsAfterApply.push({
+          map: incomingAvatars,
+          updatedAtMs,
+          overwriteExisting: true,
+        });
+      }
+
       try {
         saved = this.#pool.saveOwnerProfileSync({
           profile: sanitizedProfile,
           updatedAtMs,
           forceReplace: replaceFlag,
           allowDestructiveWipe: false,
-          allowedEmptyCategories: rawAllowedEmpty,
+          allowedEmptyCategories: effectiveAllowedEmpty,
           validateMerged: validateProfileSyncPayload,
+          preserveLegacyAvatarsFromCurrent,
+          seedAvatarsAfterApply,
         });
-      } catch {
+      } catch (err) {
+        const code = err?.code;
+        if (
+          code === "PROFILE_DESTRUCTIVE_WIPE_REJECTED" ||
+          code === "PROFILE_INVALID" ||
+          code === "PROFILE_TOO_LARGE"
+        ) {
+          markProfIgnored();
+        }
+        // Transient SQLite / I/O errors remain unignored so next RangeSync retries safely
         return;
       }
+      markProfIgnored();
       if (saved.applied) {
+        if (
+          Array.isArray(saved.seededItems) &&
+          saved.seededItems.length > 0 &&
+          saved.current.profile?.avatars_managed_separately === true
+        ) {
+          const stats = this.#pool.getOwnerEntityAvatarStats?.() ?? {
+            count: saved.seededItems.length,
+            updated_at_ms: saved.current.updated_at_ms,
+          };
+          for (let i = 0; i < saved.seededItems.length; i += AVATAR_WS_BROADCAST_CHUNK) {
+            this.#gateway.broadcastExternalEvent(
+              "profile_avatars_updated",
+              {
+                items: saved.seededItems.slice(i, i + AVATAR_WS_BROADCAST_CHUNK),
+                count: stats.count,
+                updated_at_ms: stats.updated_at_ms,
+              },
+              null
+            );
+          }
+        }
         this.#gateway.broadcastExternalEvent(
           "profile_sync",
           buildProfileSyncWsData(saved.current.profile, {
@@ -886,6 +1056,125 @@ export class CatLinkRpcResponder {
           }),
           null
         );
+      }
+      return;
+    }
+
+    // Cross-device incremental owner entity avatar sync (<= 512 KiB, V2 authenticated;
+    // delivered over both durable 48h L_catlink_owner_sync and real-time P_owner)
+    if (
+      payload.op === CATLINK_OP_AVATAR_SYNC &&
+      record.from_peer !== this.#pool.peerId &&
+      (record.target_entity === this.#ownerEntity || record.target_entity === CATLINK_PEER_SYNC_ENTITY)
+    ) {
+      const markAvatarIgnored = () => {
+        if (record.target_entity === CATLINK_PEER_SYNC_ENTITY && record.msg_id) {
+          try {
+            this.#pool.ringStore?.markIgnoredEphemeralBatch?.([record.msg_id], Date.now());
+          } catch {}
+        }
+      };
+      if (typeof payload.body !== "string") {
+        markAvatarIgnored();
+        return;
+      }
+      if (Buffer.byteLength(payload.body, "utf8") > 512 * 1024) {
+        markAvatarIgnored();
+        return;
+      }
+      const meta = payload.meta ?? {};
+      const updatedAtMs = Number(meta.updated_at_ms);
+      if (!Number.isFinite(updatedAtMs) || updatedAtMs <= 0) {
+        markAvatarIgnored();
+        return;
+      }
+      let parsedBody;
+      try {
+        parsedBody = JSON.parse(payload.body);
+      } catch {
+        markAvatarIgnored();
+        return;
+      }
+      const rawItems = Array.isArray(parsedBody?.items) ? parsedBody.items : [];
+      if (rawItems.length === 0 || rawItems.length > MAX_AVATAR_BATCH_ITEMS) {
+        markAvatarIgnored();
+        return;
+      }
+      const validated = [];
+      try {
+        for (const it of rawItems) {
+          if (!it || typeof it !== "object" || Array.isArray(it)) {
+            markAvatarIgnored();
+            return;
+          }
+          const entityId = validateAvatarEntityId(it.entity_id);
+          const itemTs = Number(it.updated_at_ms);
+          if (!Number.isFinite(itemTs) || itemTs <= 0) {
+            markAvatarIgnored();
+            return;
+          }
+          if (it.deleted === true) {
+            validated.push({
+              entity_id: entityId,
+              data_url: "",
+              sha256: "",
+              bytes: 0,
+              updated_at_ms: Math.floor(itemTs),
+              deleted: true,
+            });
+          } else {
+            const checked = validateAvatarDataUrl(it.data_url);
+            if (typeof it.sha256 === "string" && it.sha256 && it.sha256.toLowerCase() !== checked.sha256) {
+              markAvatarIgnored();
+              return;
+            }
+            validated.push({
+              entity_id: entityId,
+              data_url: checked.data_url,
+              sha256: checked.sha256,
+              bytes: checked.bytes,
+              updated_at_ms: Math.floor(itemTs),
+              deleted: false,
+            });
+          }
+        }
+      } catch {
+        markAvatarIgnored();
+        return;
+      }
+      const expectedV2 = computeSyncProofV2(
+        this.#authToken,
+        CATLINK_OP_AVATAR_SYNC,
+        "avatars",
+        String(updatedAtMs),
+        buildAvatarSyncProofPayload(validated)
+      );
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) {
+        markAvatarIgnored();
+        return;
+      }
+      try {
+        const res = this.#pool.applyInboundOwnerEntityAvatarSync(validated, {
+          nowMs: Date.now(),
+          maxActive: MAX_OWNER_ENTITY_AVATARS,
+        });
+        markAvatarIgnored();
+        if (res.applied.length > 0) {
+          for (let i = 0; i < res.applied.length; i += AVATAR_WS_BROADCAST_CHUNK) {
+            this.#gateway.broadcastExternalEvent(
+              "profile_avatars_updated",
+              {
+                items: res.applied.slice(i, i + AVATAR_WS_BROADCAST_CHUNK),
+                count: res.count,
+                updated_at_ms: res.updated_at_ms,
+              },
+              null
+            );
+          }
+        }
+      } catch {
+        // Leave unignored on transient SQLite I/O error so next RangeSync retries
       }
       return;
     }
@@ -1053,13 +1342,12 @@ export class CatLinkRpcResponder {
       return;
     }
 
-    // Cross-machine persistent thumbnail sync (<= 64 KiB raw -> <= 96 KiB base64, V2 authenticated;
+    // Cross-machine persistent thumbnail sync (<= 128 KiB raw -> <= 192 KiB base64, V2 authenticated;
     // delivered over durable 48h L_catlink_owner_sync or legacy P_owner channel)
     if (
       payload.op === CATLINK_OP_THUMB_SYNC &&
       record.from_peer !== this.#pool.peerId &&
-      (record.target_entity === this.#ownerEntity || record.target_entity === CATLINK_PEER_SYNC_ENTITY) &&
-      typeof payload.body === "string"
+      (record.target_entity === this.#ownerEntity || record.target_entity === CATLINK_PEER_SYNC_ENTITY)
     ) {
       const markThumbIgnored = () => {
         if (record.target_entity === CATLINK_PEER_SYNC_ENTITY && record.msg_id) {
@@ -1068,7 +1356,11 @@ export class CatLinkRpcResponder {
           } catch {}
         }
       };
-      if (Buffer.byteLength(payload.body, "utf8") > 96 * 1024) {
+      if (typeof payload.body !== "string") {
+        markThumbIgnored();
+        return;
+      }
+      if (Buffer.byteLength(payload.body, "utf8") > 192 * 1024) {
         markThumbIgnored();
         return;
       }
@@ -1288,12 +1580,55 @@ export class CatLinkRpcResponder {
     if (record.from_peer === this.#pool.peerId) return;
 
     let req;
+    const sendOversizeReply = (bodyBytes) => {
+      const oversizeReqId = this.#extractOversizeReqId(payload);
+      const now = Date.now();
+      if (!this.#allowOversizeReply(oversizeReqId, now)) return;
+      const inboundNodeId = record.node_id ?? record.received_from_node ?? null;
+      void this.#pool
+        .sendMessage({
+          targetEntity: this.#ownerEntity,
+          originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+          dedupeKey: `catlink-rpc-reply:${oversizeReqId}:${record.msg_id}`,
+          preferredNodeId: inboundNodeId,
+          fanoutAllNodes: false,
+          payload: {
+            op: CATLINK_OP_RPC_RES,
+            source: this.#pool.peerId,
+            recipients: [record.from_peer],
+            in_reply_to: record.msg_id,
+            body: JSON.stringify({
+              ok: false,
+              error_code: "RPC_REQUEST_TOO_LARGE",
+              error_message: `RPC request body (${bodyBytes} bytes) exceeds ${MAX_RPC_REQUEST_BODY_BYTES} bytes limit`,
+            }),
+            meta: {
+              req_id: oversizeReqId,
+              status: 413,
+              encoding: "json",
+              responded_at_ms: now,
+            },
+          },
+        })
+        .catch(() => {});
+    };
     try {
       if (typeof payload.body === "string") {
-        if (Buffer.byteLength(payload.body, "utf8") > MAX_RPC_REQUEST_BODY_BYTES) return;
+        const bodyBytes = Buffer.byteLength(payload.body, "utf8");
+        if (bodyBytes > MAX_RPC_REQUEST_BODY_BYTES) {
+          sendOversizeReply(bodyBytes);
+          return;
+        }
         req = JSON.parse(payload.body);
-      } else {
+      } else if (payload.meta && typeof payload.meta === "object") {
+        const metaBytes = Buffer.byteLength(JSON.stringify(payload.meta), "utf8");
+        if (metaBytes > MAX_RPC_REQUEST_BODY_BYTES) {
+          sendOversizeReply(metaBytes);
+          return;
+        }
         req = payload.meta;
+      } else {
+        return;
       }
     } catch {
       return;
@@ -1596,6 +1931,7 @@ export class CatLinkRpcClient {
           op: CATLINK_OP_RPC_REQ,
           source: this.#pool.peerId,
           recipients: [targetRpcEntity],
+          meta: { req_id: reqId },
           body: JSON.stringify({
             req_id: reqId,
             ts_ms: tsMs,

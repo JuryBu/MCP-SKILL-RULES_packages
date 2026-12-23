@@ -1,13 +1,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { ORIGIN_KINDS, isSocialEntity } from "../protocol.mjs";
+import { CATLINK_PEER_SYNC_ENTITY, ORIGIN_KINDS, isSocialEntity } from "../protocol.mjs";
 import { extractPureDataBundle } from "../pure-data-bundle.mjs";
 import {
   CATLINK_OP_PREF_SYNC,
   CATLINK_OP_PROFILE_SYNC,
   CATLINK_OP_READ_SYNC,
   CATLINK_OWNER_ENTITY,
+  MAX_PROFILE_SYNC_BYTES,
   computeSyncProof,
   computeSyncProofV2,
   sanitizeProfileSyncPayload,
@@ -15,6 +16,15 @@ import {
 } from "../catlink-rpc.mjs";
 import { buildProfileSyncWsData, safeDecodeURIComponent } from "./http-utils.mjs";
 import { handleProfileStickerRoutes } from "./profile-stickers.mjs";
+import {
+  AVATAR_WS_BROADCAST_CHUNK,
+  LEGACY_PROFILE_FALLBACK_MAX_AVATARS,
+  LEGACY_PROFILE_FALLBACK_MAX_BYTES,
+  broadcastAvatarSyncItems,
+  handleProfileAvatarRoutes,
+} from "./profile-avatars.mjs";
+
+const PROFILE_SYNC_CLOUD_TTL_SEC = 48 * 3600;
 
 const LOCAL_ONLY_ADMIN_PATHS = new Set([
   "/api/v1/nodes/add",
@@ -54,11 +64,19 @@ export async function handleSystemAndSyncRoutes({
     forceReplace = true,
     allowDestructiveWipe = false,
     allowedEmptyCategories = [],
+    preserveLegacyAvatarsFromCurrent = false,
+    seedAvatarsAfterApply = null,
   }) => {
     const cleanProfile = sanitizeProfileSyncPayload(profileObj);
     validateProfileSyncPayload(cleanProfile);
     const safeAllowedEmpty = Array.isArray(allowedEmptyCategories)
-      ? allowedEmptyCategories.filter((x) => x === "custom_stickers")
+      ? [
+          ...new Set(
+            allowedEmptyCategories.filter(
+              (x) => x === "custom_stickers" || x === "entity_aliases" || x === "entity_avatars"
+            )
+          ),
+        ]
       : [];
     const saved = pool.saveOwnerProfileSync({
       profile: cleanProfile,
@@ -67,12 +85,17 @@ export async function handleSystemAndSyncRoutes({
       allowDestructiveWipe,
       allowedEmptyCategories: safeAllowedEmpty,
       validateMerged: validateProfileSyncPayload,
+      preserveLegacyAvatarsFromCurrent,
+      seedAvatarsAfterApply,
     });
     const responseData = {
       applied: saved.applied,
       sync_version: Number(saved.current.version ?? 0),
       updated_at_ms: Number(saved.current.updated_at_ms ?? 0),
       profile: saved.current.profile,
+      allowed_empty_categories: Array.isArray(saved.current.allowed_empty_categories)
+        ? saved.current.allowed_empty_categories
+        : [],
     };
     if (saved.applied) {
       broadcastWs(
@@ -85,10 +108,42 @@ export async function handleSystemAndSyncRoutes({
         },
         null
       );
+      if (
+        Array.isArray(saved.seededItems) &&
+        saved.seededItems.length > 0 &&
+        responseData.profile?.avatars_managed_separately === true
+      ) {
+        const avatarStats = pool.getOwnerEntityAvatarStats?.() ?? { count: saved.seededItems.length, updated_at_ms: responseData.updated_at_ms };
+        for (let i = 0; i < saved.seededItems.length; i += AVATAR_WS_BROADCAST_CHUNK) {
+          broadcastWs(
+            {
+              type: "profile_avatars_updated",
+              data: {
+                items: saved.seededItems.slice(i, i + AVATAR_WS_BROADCAST_CHUNK),
+                count: avatarStats.count,
+                updated_at_ms: avatarStats.updated_at_ms,
+              },
+            },
+            null
+          );
+        }
+        void broadcastAvatarSyncItems({
+          pool,
+          authToken,
+          ownerSyncEntity,
+          items: saved.seededItems,
+          computeProofV2: computeSyncProofV2,
+        }).catch(() => {});
+      }
       if (ownerSyncEntity && pool.getAuthenticatedNodeIds().length > 0) {
+        // Keep sync_proof_v2 allowed_empty_categories strictly limited to "custom_stickers"
+        // so v3.1.4 peers/mobile verify sync_proof_v2 with 100% backward compatibility.
+        // v3.1.5 receivers derive "entity_avatars" from HMAC-protected profile.avatars_managed_separately
+        // and verify optional "entity_aliases" via sync_proof_v3.
+        const proofV2Allowed = safeAllowedEmpty.filter((x) => x === "custom_stickers");
         const proofPayload =
-          safeAllowedEmpty.length > 0
-            ? { profile: responseData.profile, replace: true, allowed_empty_categories: safeAllowedEmpty }
+          proofV2Allowed.length > 0
+            ? { profile: responseData.profile, replace: true, allowed_empty_categories: proofV2Allowed }
             : { profile: responseData.profile, replace: true };
         const syncProofV2 = computeSyncProofV2(
           authToken,
@@ -97,6 +152,32 @@ export async function handleSystemAndSyncRoutes({
           String(responseData.updated_at_ms),
           proofPayload
         );
+        const extraAllowedEmpty = safeAllowedEmpty.filter((x) => x === "entity_aliases");
+        const syncProofV3 =
+          extraAllowedEmpty.length > 0
+            ? computeSyncProofV2(
+                authToken,
+                CATLINK_OP_PROFILE_SYNC,
+                "profile",
+                String(responseData.updated_at_ms),
+                {
+                  profile: responseData.profile,
+                  replace: true,
+                  allowed_empty_categories: [...proofV2Allowed, ...extraAllowedEmpty],
+                }
+              )
+            : null;
+        const sharedMeta = {
+          version: responseData.sync_version,
+          updated_at_ms: responseData.updated_at_ms,
+          replace: true,
+          ...(proofV2Allowed.length > 0 ? { allowed_empty_categories: proofV2Allowed } : {}),
+          ...(extraAllowedEmpty.length > 0 ? { allowed_empty_extra: extraAllowedEmpty, sync_proof_v3: syncProofV3 } : {}),
+          sync_proof: syncProofV2,
+          sync_proof_v2: syncProofV2,
+        };
+        const bodyStr = JSON.stringify(responseData.profile);
+        // 1. Real-time transient notification on P_owner (for live 5G mobile & online peers)
         void pool
           .sendMessage({
             targetEntity: ownerSyncEntity,
@@ -108,15 +189,39 @@ export async function handleSystemAndSyncRoutes({
               op: CATLINK_OP_PROFILE_SYNC,
               source: pool.peerId,
               recipients: [ownerSyncEntity],
-              body: JSON.stringify(responseData.profile),
-              meta: {
-                version: responseData.sync_version,
-                updated_at_ms: responseData.updated_at_ms,
-                replace: true,
-                ...(safeAllowedEmpty.length > 0 ? { allowed_empty_categories: safeAllowedEmpty } : {}),
-                sync_proof: syncProofV2,
-                sync_proof_v2: syncProofV2,
-              },
+              body: bodyStr,
+              meta: sharedMeta,
+            },
+          })
+          .catch(() => {});
+
+        // 2. Durable 48h peer-sync envelope on L_catlink_owner_sync (survives offline PC shifts via RangeSync)
+        // Use non-deterministic random suffix (blocks ABA / same-ms cross-PC msg_id collision) and pre-mark
+        // ignored_ephemeral_ids BEFORE sendMessage so partial-node errors or RTT reconnects never self-echo!
+        const profDigest = crypto
+          .createHash("sha256")
+          .update(`${pool.peerId}:${responseData.updated_at_ms}:${responseData.sync_version}:${bodyStr}`)
+          .digest("hex");
+        const durableProfMsgId = `msg_prof_${profDigest.slice(0, 16)}_${crypto.randomBytes(6).toString("hex")}`;
+        try {
+          pool.ringStore?.markIgnoredEphemeralBatch?.([durableProfMsgId], responseData.updated_at_ms);
+        } catch {}
+        void pool
+          .sendMessage({
+            targetEntity: CATLINK_PEER_SYNC_ENTITY,
+            originKind: ORIGIN_KINDS.HUMAN_OWNER,
+            msgId: durableProfMsgId,
+            dedupeKey: `profile-sync-durable:${responseData.updated_at_ms}:${profDigest.slice(0, 16)}`,
+            ttlSec: PROFILE_SYNC_CLOUD_TTL_SEC,
+            ephemeral: true,
+            fanoutAllNodes: true,
+            timeoutMs: 12_000,
+            payload: {
+              op: CATLINK_OP_PROFILE_SYNC,
+              source: pool.peerId,
+              recipients: [CATLINK_PEER_SYNC_ENTITY],
+              body: bodyStr,
+              meta: sharedMeta,
             },
           })
           .catch(() => {});
@@ -160,6 +265,31 @@ export async function handleSystemAndSyncRoutes({
   if (upperMethod === "GET" && pathname === "/api/v1/profile/sync") {
     const saved = pool.getOwnerProfileSync();
     const hasProfile = Number(saved?.version ?? 0) > 0 && saved?.profile && Object.keys(saved.profile).length > 0;
+    const omitAvatars =
+      typeof getParam === "function" &&
+      (getParam("omit_avatars") === "1" || getParam("omit_avatars") === "true");
+    const avatarStats = pool.getOwnerEntityAvatarStats?.() ?? { count: 0, updated_at_ms: 0 };
+    let outProfile = hasProfile ? saved.profile : null;
+    if (outProfile) {
+      if (omitAvatars) {
+        outProfile = { ...outProfile, entity_avatars: {} };
+      } else if (
+        outProfile.avatars_managed_separately === true &&
+        (!outProfile.entity_avatars || Object.keys(outProfile.entity_avatars).length === 0) &&
+        avatarStats.count > 0
+      ) {
+        // Legacy client transition compatibility: backfill up to 64 newest avatars while staying under 1 MiB cap
+        const baseBytes = Buffer.byteLength(JSON.stringify({ ...outProfile, entity_avatars: {} }), "utf8");
+        const budget = Math.max(0, Math.min(LEGACY_PROFILE_FALLBACK_MAX_BYTES, MAX_PROFILE_SYNC_BYTES - 16 * 1024 - baseBytes));
+        if (budget > 256) {
+          const fallbackAvatars = pool.getLegacyFallbackEntityAvatars({
+            maxEntries: LEGACY_PROFILE_FALLBACK_MAX_AVATARS,
+            maxTotalBytes: budget,
+          });
+          outProfile = { ...outProfile, entity_avatars: fallbackAvatars };
+        }
+      }
+    }
     return {
       status: 200,
       body: {
@@ -167,7 +297,12 @@ export async function handleSystemAndSyncRoutes({
         data: {
           sync_version: Number(saved?.version ?? 0),
           updated_at_ms: Number(saved?.updated_at_ms ?? 0),
-          profile: hasProfile ? saved.profile : null,
+          avatars_managed_separately: Boolean(saved?.profile?.avatars_managed_separately === true),
+          avatar_count: avatarStats.count,
+          allowed_empty_categories: Array.isArray(saved?.allowed_empty_categories)
+            ? saved.allowed_empty_categories
+            : [],
+          profile: outProfile,
         },
       },
     };
@@ -186,14 +321,89 @@ export async function handleSystemAndSyncRoutes({
     const rawProfileObj = isWrapped ? payload.profile : payload;
     const forceReplace = isWrapped ? Boolean(payload.replace) : true;
     const updatedAtMs = Number(payload.updated_at_ms ?? rawProfileObj?.updated_at_ms ?? Date.now()) || Date.now();
+    const currentSaved = pool.getOwnerProfileSync();
+    const requestManagesSeparately =
+      payload?.avatars_managed_separately === true || rawProfileObj?.avatars_managed_separately === true;
+    const currentManagesSeparately = currentSaved?.profile?.avatars_managed_separately === true;
+
+    // Allow authenticated clients to explicitly declare intentional empty categories
+    // (stripped from profile JSON by sanitizeProfileSyncPayload).
+    // "entity_avatars" exemption is strictly controlled by avatars_managed_separately mode, never by unmigrated callers.
+    const rawReqAllowed = Array.isArray(payload?.allowed_empty_categories)
+      ? payload.allowed_empty_categories
+      : Array.isArray(rawProfileObj?.allowed_empty_categories)
+        ? rawProfileObj.allowed_empty_categories
+        : [];
+    const allowedEmpty = [
+      ...new Set(rawReqAllowed.filter((x) => x === "custom_stickers" || x === "entity_aliases")),
+    ];
+
+    let effectiveProfile = rawProfileObj;
+    let preserveLegacyAvatarsFromCurrent = false;
+    const seedAvatarsAfterApply = [];
+    const incomingAvatars =
+      rawProfileObj?.entity_avatars &&
+      typeof rawProfileObj.entity_avatars === "object" &&
+      !Array.isArray(rawProfileObj.entity_avatars) &&
+      Object.keys(rawProfileObj.entity_avatars).length > 0
+        ? rawProfileObj.entity_avatars
+        : null;
+
+    if (requestManagesSeparately || currentManagesSeparately) {
+      // Never mutate avatar table BEFORE saveOwnerProfileSync passes validation & timestamp checks!
+      // Both legacy preservation and optional incoming fill-missing execute inside the same SQLite transaction.
+      preserveLegacyAvatarsFromCurrent = true;
+      if (incomingAvatars) {
+        // Once decoupled mode is active (or being entered), legacy PUT backfilled avatars MUST use
+        // overwriteExisting=false so an older client editing only its nickname NEVER resurrects tombstones
+        // or overwrites newer v3.1.5 avatar edits.
+        seedAvatarsAfterApply.push({
+          map: incomingAvatars,
+          updatedAtMs,
+          overwriteExisting: false,
+        });
+      }
+      if (rawProfileObj && typeof rawProfileObj === "object" && !Array.isArray(rawProfileObj)) {
+        effectiveProfile = {
+          ...rawProfileObj,
+          avatars_managed_separately: true,
+          entity_avatars: {},
+        };
+      }
+      allowedEmpty.push("entity_avatars");
+    } else if (incomingAvatars) {
+      // Pure legacy pre-migration mode: mirror entity_avatars into dedicated table atomically after apply
+      seedAvatarsAfterApply.push({
+        map: incomingAvatars,
+        updatedAtMs,
+        overwriteExisting: true,
+      });
+    }
+
     const responseData = commitOwnerProfile({
-      profileObj: rawProfileObj,
+      profileObj: effectiveProfile,
       updatedAtMs,
       forceReplace,
       allowDestructiveWipe: payload?.confirm_wipe === true,
+      allowedEmptyCategories: allowedEmpty,
+      preserveLegacyAvatarsFromCurrent,
+      seedAvatarsAfterApply,
     });
     return { status: 200, body: { ok: true, data: responseData } };
   }
+
+  const avatarRes = await handleProfileAvatarRoutes({
+    upperMethod,
+    pathname,
+    getParam,
+    body,
+    pool,
+    authToken,
+    ownerSyncEntity,
+    computeProofV2: computeSyncProofV2,
+    broadcastWs,
+  });
+  if (avatarRes) return avatarRes;
 
   const stickerRes = await handleProfileStickerRoutes({
     upperMethod,

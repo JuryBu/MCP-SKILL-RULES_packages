@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { CATLINK_PEER_SYNC_ENTITY, ORIGIN_KINDS, TRANSFER_TOMBSTONE_ENTITY_ID, createRelayError } from "./protocol.mjs";
 import {
+  CATLINK_OP_AVATAR_SYNC,
   CATLINK_OP_DEVICE_PRESENCE,
   CATLINK_OP_PREF_SYNC,
   CATLINK_OP_PROFILE_SYNC,
@@ -493,6 +494,7 @@ export class LocalAppGateway {
         op === CATLINK_OP_READ_SYNC ||
         op === CATLINK_OP_PREF_SYNC ||
         op === CATLINK_OP_PROFILE_SYNC ||
+        op === CATLINK_OP_AVATAR_SYNC ||
         op === CATLINK_OP_REQUEST_CLIENT_LOGS ||
         op === CATLINK_OP_REMOTE_CLIPBOARD ||
         op === CATLINK_OP_REMOTE_PRIVACY_STATE ||
@@ -1284,9 +1286,12 @@ export class LocalAppGateway {
       return;
     }
 
-    // Standard JSON API endpoints
+    // Standard JSON API endpoints (include DELETE so JSON bodies like /api/v1/profile/avatars are parsed & drained cleanly)
     const token = extractBearerToken(req, urlObj, { allowQueryToken: false });
-    const body = method === "POST" || method === "PUT" || method === "PATCH" ? await readJsonBody(req) : null;
+    const body =
+      method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE"
+        ? await readJsonBody(req)
+        : null;
     const result = await this.dispatchInternal({
       method,
       path: pathname,

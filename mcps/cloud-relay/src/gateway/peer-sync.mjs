@@ -28,6 +28,13 @@ import {
   validateProfileSyncPayload,
 } from "../catlink-rpc.mjs";
 import {
+  AVATAR_WS_BROADCAST_CHUNK,
+  MAX_AVATAR_BATCH_ITEMS,
+  MAX_OWNER_ENTITY_AVATARS,
+  validateAvatarDataUrl,
+  validateAvatarEntityId,
+} from "./profile-avatars.mjs";
+import {
   DEFAULT_EXPORT_INLINE_MAX_BYTES,
   MAX_CHAT_THUMB_BYTES,
   SHA256_HEX_RE,
@@ -44,6 +51,8 @@ const PEER_ONLINE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_PRESENCE_INTERVAL_MS = 60_000;
 const MIN_REPLY_PRESENCE_GAP_MS = 1_000;
 const MIN_RECONCILE_GAP_MS = 30_000;
+const RECONCILE_PROFILE_TIMEOUT_MS = 15_000;
+const RECONCILE_RETRY_DELAYS_MS = [10_000, 30_000, 90_000];
 const LAN_FETCH_TIMEOUT_MS = 2_500;
 const LAN_DIR_IDLE_TIMEOUT_MS = 4_500;
 const LAN_DIR_TOTAL_TIMEOUT_MS = 6_000;
@@ -51,7 +60,7 @@ const LAN_SMALL_IDLE_TIMEOUT_MS = 3_000;
 const LAN_SMALL_TOTAL_TIMEOUT_MS = 6_000;
 const LAN_FILE_IDLE_TIMEOUT_MS = 15_000;
 const MAX_REMOTE_CATALOG_EXTRAS = 500;
-const MAX_SYNC_THUMB_BYTES = 64 * 1024;
+const MAX_SYNC_THUMB_BYTES = MAX_CHAT_THUMB_BYTES;
 const THUMB_SYNC_CLOUD_TTL_SEC = 48 * 3600;
 const MISSING_THUMB_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_MISSING_THUMB_COOLDOWNS = 512;
@@ -131,6 +140,7 @@ export class CatLinkPeerSync {
   #remoteCatalogExtras = new Map(); // fileId -> metadata from peer snapshots (covers pre-7d history)
   #inflightFileFetches = new Map(); // `${fileId}:${variant}` -> Promise
   #inflightReconciles = new Map(); // machineId -> Promise
+  #reconcileRetryState = new Map(); // machineId -> { attempts, timer }
   #inflightThumbBackfills = new Map(); // machineId -> Promise
   #missingThumbCooldowns = new Map(); // fileId -> expiresAtMs
   #lastReconcileAtMs = new Map(); // machineId -> ts
@@ -239,6 +249,7 @@ export class CatLinkPeerSync {
         if (existing.online_nodes.size === 0 && existing.online !== false) {
           existing.online = false;
           this.#lastReconcileAtMs.delete(mId);
+          this.#clearReconcileRetry(mId);
           this.#broadcastWs({ type: "remote_devices_updated", data: { machine_id: mId, online: false } }, null);
         }
       }
@@ -258,6 +269,7 @@ export class CatLinkPeerSync {
           existing.online = false;
           existing.online_nodes?.clear?.();
           this.#lastReconcileAtMs.delete(mId);
+          this.#clearReconcileRetry(mId);
           this.#broadcastWs({ type: "remote_devices_updated", data: { machine_id: mId, device_id: existing.device_id, online: false } }, null);
         }
       } else if (ev.online === true) {
@@ -309,6 +321,10 @@ export class CatLinkPeerSync {
     this.#activeLanSockets.clear();
     this.#inflightFileFetches.clear();
     this.#inflightReconciles.clear();
+    for (const st of this.#reconcileRetryState.values()) {
+      if (st?.timer) clearTimeout(st.timer);
+    }
+    this.#reconcileRetryState.clear();
     this.#inflightThumbBackfills.clear();
     this.#missingThumbCooldowns.clear();
     this.#peerDirectories.clear();
@@ -359,7 +375,7 @@ export class CatLinkPeerSync {
       targetEntity: TRANSFER_TOMBSTONE_ENTITY_ID,
       matchLogicalEntity: true,
       excludeSystemControl: false,
-      limit: 500,
+      limit: 2000,
       order: "desc",
       latest: true,
     });
@@ -2337,9 +2353,186 @@ export class CatLinkPeerSync {
     return results.filter((r) => r.status === "fulfilled" && r.value).map((r) => r.value);
   }
 
+  #clearReconcileRetry(machineId) {
+    const st = this.#reconcileRetryState.get(machineId);
+    if (st?.timer) clearTimeout(st.timer);
+    this.#reconcileRetryState.delete(machineId);
+  }
+
+  #scheduleReconcileRetry(machineId) {
+    if (this.#closed) return;
+    const peer = this.#remotePeers.get(machineId);
+    if (peer && !this.isPeerOnline(peer)) {
+      this.#clearReconcileRetry(machineId);
+      return;
+    }
+    const prev = this.#reconcileRetryState.get(machineId);
+    const attempt = (prev?.attempts ?? 0) + 1;
+    if (attempt > RECONCILE_RETRY_DELAYS_MS.length) {
+      this.#clearReconcileRetry(machineId);
+      return;
+    }
+    if (prev?.timer) clearTimeout(prev.timer);
+    const delayMs = RECONCILE_RETRY_DELAYS_MS[attempt - 1];
+    const timer = setTimeout(() => {
+      const cur = this.#reconcileRetryState.get(machineId);
+      if (cur && cur.timer === timer) {
+        cur.timer = null;
+      }
+      if (this.#closed) return;
+      const livePeer = this.#remotePeers.get(machineId);
+      if (livePeer && !this.isPeerOnline(livePeer)) {
+        this.#clearReconcileRetry(machineId);
+        return;
+      }
+      void this.reconcileFromPeer(machineId, { force: true }).catch(() => {});
+    }, delayMs);
+    timer.unref?.();
+    this.#reconcileRetryState.set(machineId, { attempts: attempt, timer });
+  }
+
+  async #reconcileAvatarsFromPeer(mId, manifestRes) {
+    if (this.#closed || this.#pool.ringStore?.isClosed) return { avatarsUpdated: 0, ok: false };
+    if (manifestRes.status !== "fulfilled" || manifestRes.value?.status !== 200) {
+      // 404 / 403 means older peer Bridge without profile_avatars_v1 -> do not retry
+      const status = manifestRes.status === "fulfilled" ? Number(manifestRes.value?.status ?? 0) : 0;
+      return { avatarsUpdated: 0, ok: status === 404 || status === 403 };
+    }
+    const remoteManifest = manifestRes.value.body?.data?.manifest;
+    if (!remoteManifest || typeof remoteManifest !== "object" || Array.isArray(remoteManifest)) {
+      return { avatarsUpdated: 0, ok: true };
+    }
+    const localManifest = this.#pool.getOwnerEntityAvatarManifest({ includeDeleted: true }).manifest;
+    const tombstonesToApply = [];
+    const keysToFetch = [];
+
+    for (const [rawEntityId, rMeta] of Object.entries(remoteManifest)) {
+      if (!rMeta || typeof rMeta !== "object") continue;
+      let entityId;
+      try {
+        entityId = validateAvatarEntityId(rawEntityId);
+      } catch {
+        continue;
+      }
+      const rTs = Number(rMeta.updated_at_ms ?? 0);
+      if (!Number.isFinite(rTs) || rTs <= 0) continue;
+      const rDeleted = Boolean(rMeta.deleted);
+      const lMeta = localManifest[entityId];
+      const lTs = Number(lMeta?.updated_at_ms ?? 0);
+      const lDeleted = Boolean(lMeta?.deleted);
+
+      if (lMeta && rTs < lTs) continue;
+      if (lMeta && rTs === lTs) {
+        if (!rDeleted && lDeleted) continue;
+        if (rDeleted && lDeleted) continue;
+        if (!rDeleted && !lDeleted && String(rMeta.sha256 ?? "") <= String(lMeta.sha256 ?? "")) continue;
+      }
+      if (rDeleted) {
+        tombstonesToApply.push({
+          entity_id: entityId,
+          data_url: "",
+          sha256: "",
+          bytes: 0,
+          updated_at_ms: Math.floor(rTs),
+          deleted: true,
+        });
+      } else {
+        keysToFetch.push(entityId);
+      }
+    }
+
+    const totalApplied = [];
+    let fetchAllOk = true;
+    if (tombstonesToApply.length > 0) {
+      try {
+        const res = this.#pool.applyInboundOwnerEntityAvatarSync(tombstonesToApply, {
+          nowMs: Date.now(),
+          maxActive: MAX_OWNER_ENTITY_AVATARS,
+        });
+        totalApplied.push(...res.applied);
+      } catch {
+        fetchAllOk = false;
+      }
+    }
+
+    for (let i = 0; i < keysToFetch.length; i += MAX_AVATAR_BATCH_ITEMS) {
+      if (this.#closed || this.#pool.ringStore?.isClosed) break;
+      const batch = keysToFetch.slice(i, i + MAX_AVATAR_BATCH_ITEMS);
+      try {
+        const fetchRes = await this.callPeerRpc(mId, {
+          method: "POST",
+          path: "/api/v1/profile/avatars/fetch",
+          body: { keys: batch, include_deleted: true },
+          timeoutMs: RECONCILE_PROFILE_TIMEOUT_MS,
+        });
+        if (fetchRes?.status !== 200 || !fetchRes.body?.data?.items) {
+          fetchAllOk = false;
+          continue;
+        }
+        const validated = [];
+        for (const [rawId, it] of Object.entries(fetchRes.body.data.items)) {
+          if (!it || typeof it !== "object") continue;
+          try {
+            const entityId = validateAvatarEntityId(rawId);
+            const ts = Number(it.updated_at_ms ?? 0);
+            if (!Number.isFinite(ts) || ts <= 0) continue;
+            if (it.deleted === true) {
+              validated.push({
+                entity_id: entityId,
+                data_url: "",
+                sha256: "",
+                bytes: 0,
+                updated_at_ms: Math.floor(ts),
+                deleted: true,
+              });
+            } else {
+              const checked = validateAvatarDataUrl(it.data_url);
+              validated.push({
+                entity_id: entityId,
+                data_url: checked.data_url,
+                sha256: checked.sha256,
+                bytes: checked.bytes,
+                updated_at_ms: Math.floor(ts),
+                deleted: false,
+              });
+            }
+          } catch {}
+        }
+        if (validated.length > 0) {
+          const appliedRes = this.#pool.applyInboundOwnerEntityAvatarSync(validated, {
+            nowMs: Date.now(),
+            maxActive: MAX_OWNER_ENTITY_AVATARS,
+          });
+          totalApplied.push(...appliedRes.applied);
+        }
+      } catch {
+        fetchAllOk = false;
+      }
+    }
+
+    if (totalApplied.length > 0) {
+      const stats = this.#pool.getOwnerEntityAvatarStats();
+      for (let i = 0; i < totalApplied.length; i += AVATAR_WS_BROADCAST_CHUNK) {
+        this.#broadcastWs(
+          {
+            type: "profile_avatars_updated",
+            data: {
+              items: totalApplied.slice(i, i + AVATAR_WS_BROADCAST_CHUNK),
+              count: stats.count,
+              updated_at_ms: stats.updated_at_ms,
+            },
+          },
+          null
+        );
+      }
+    }
+    return { avatarsUpdated: totalApplied.length, ok: fetchAllOk };
+  }
+
   /**
-   * Pulls lightweight LWW state snapshots (profile, conversation read/pref, transfer catalog & tombstones)
-   * from an online peer Bridge on startup / reconnect so offline changes converge immediately.
+   * Pulls lightweight LWW state snapshots (profile, decoupled avatars, conversation read/pref,
+   * transfer catalog & tombstones) from an online peer Bridge on startup / reconnect so offline
+   * changes converge immediately.
    */
   async reconcileFromPeer(targetMachineId, { force = false } = {}) {
     const mId = String(targetMachineId ?? "").trim();
@@ -2354,8 +2547,19 @@ export class CatLinkPeerSync {
 
     const task = (async () => {
       this.#lastReconcileAtMs.set(mId, Date.now());
-      const [profileRes, stateRes, transferRes, dirRes] = await Promise.allSettled([
-        this.callPeerRpc(mId, { method: "GET", path: "/api/v1/profile/sync", timeoutMs: 8_000 }),
+      const [profileRes, avatarManifestRes, stateRes, transferRes, dirRes] = await Promise.allSettled([
+        this.callPeerRpc(mId, {
+          method: "GET",
+          path: "/api/v1/profile/sync",
+          query: { omit_avatars: "1" },
+          timeoutMs: RECONCILE_PROFILE_TIMEOUT_MS,
+        }),
+        this.callPeerRpc(mId, {
+          method: "GET",
+          path: "/api/v1/profile/avatars",
+          query: { manifest: "1", include_deleted: "1" },
+          timeoutMs: RECONCILE_PROFILE_TIMEOUT_MS,
+        }),
         this.callPeerRpc(mId, { method: "GET", path: "/api/v1/conversations/state", timeoutMs: 8_000 }),
         this.callPeerRpc(mId, {
           method: "GET",
@@ -2371,21 +2575,84 @@ export class CatLinkPeerSync {
       }
 
       let profileUpdated = false;
-      if (profileRes.status === "fulfilled" && profileRes.value?.status === 200) {
+      const profileFetchOk = profileRes.status === "fulfilled" && profileRes.value?.status === 200;
+      if (profileFetchOk) {
         const d = profileRes.value.body?.data;
         if (d?.profile && Number(d.updated_at_ms) > 0) {
           try {
             const sanitized = sanitizeProfileSyncPayload(d.profile);
             validateProfileSyncPayload(sanitized);
+            const allowedEmpty = Array.isArray(d.allowed_empty_categories)
+              ? d.allowed_empty_categories.filter((x) => x === "custom_stickers" || x === "entity_aliases")
+              : [];
+            const localBefore = this.#pool.getOwnerProfileSync();
+            const localManagesSeparately = localBefore?.profile?.avatars_managed_separately === true;
+            const remoteManagesSeparately =
+              sanitized.avatars_managed_separately === true || d.avatars_managed_separately === true;
+            const incomingAvatars =
+              sanitized.entity_avatars &&
+              typeof sanitized.entity_avatars === "object" &&
+              !Array.isArray(sanitized.entity_avatars) &&
+              Object.keys(sanitized.entity_avatars).length > 0
+                ? sanitized.entity_avatars
+                : null;
+            let preserveLegacyAvatarsFromCurrent = false;
+            const seedAvatarsAfterApply = [];
+
+            if (remoteManagesSeparately || localManagesSeparately) {
+              // Sticky decoupled mode: never regress from v3.1.5 back to legacy v3.1.4 mode,
+              // and perform all avatar seeding atomically inside saveOwnerProfileSync only if applied.
+              sanitized.avatars_managed_separately = true;
+              sanitized.entity_avatars = {};
+              if (!allowedEmpty.includes("entity_avatars")) allowedEmpty.push("entity_avatars");
+              preserveLegacyAvatarsFromCurrent = true;
+              if (incomingAvatars) {
+                seedAvatarsAfterApply.push({
+                  map: incomingAvatars,
+                  updatedAtMs: Number(d.updated_at_ms),
+                  overwriteExisting: false,
+                });
+              }
+            } else if (incomingAvatars) {
+              seedAvatarsAfterApply.push({
+                map: incomingAvatars,
+                updatedAtMs: Number(d.updated_at_ms),
+                overwriteExisting: true,
+              });
+            }
+
             const saved = this.#pool.saveOwnerProfileSync({
               profile: sanitized,
               updatedAtMs: Number(d.updated_at_ms),
               forceReplace: true,
               allowDestructiveWipe: false,
+              allowedEmptyCategories: allowedEmpty,
               validateMerged: validateProfileSyncPayload,
+              preserveLegacyAvatarsFromCurrent,
+              seedAvatarsAfterApply,
             });
             if (saved.applied) {
               profileUpdated = true;
+              if (
+                Array.isArray(saved.seededItems) &&
+                saved.seededItems.length > 0 &&
+                saved.current.profile?.avatars_managed_separately === true
+              ) {
+                const stats = this.#pool.getOwnerEntityAvatarStats();
+                for (let i = 0; i < saved.seededItems.length; i += AVATAR_WS_BROADCAST_CHUNK) {
+                  this.#broadcastWs(
+                    {
+                      type: "profile_avatars_updated",
+                      data: {
+                        items: saved.seededItems.slice(i, i + AVATAR_WS_BROADCAST_CHUNK),
+                        count: stats.count,
+                        updated_at_ms: stats.updated_at_ms,
+                      },
+                    },
+                    null
+                  );
+                }
+              }
               this.#broadcastWs(
                 {
                   type: "profile_sync",
@@ -2401,6 +2668,13 @@ export class CatLinkPeerSync {
             // Ignore invalid remote profile
           }
         }
+      }
+
+      const avatarReconcile = await this.#reconcileAvatarsFromPeer(mId, avatarManifestRes);
+      if (profileFetchOk && avatarReconcile.ok) {
+        this.#clearReconcileRetry(mId);
+      } else {
+        this.#scheduleReconcileRetry(mId);
       }
 
       let prefsMerged = 0;
@@ -2500,6 +2774,7 @@ export class CatLinkPeerSync {
       return {
         ok: true,
         profileUpdated,
+        avatarsUpdated: avatarReconcile.avatarsUpdated,
         prefsMerged,
         tombstonesMerged,
         catalogAdded,
