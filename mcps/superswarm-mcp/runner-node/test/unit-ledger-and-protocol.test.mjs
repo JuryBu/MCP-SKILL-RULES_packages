@@ -42,6 +42,7 @@ import {
   SPEED_DISPATCH_STAGES,
   SPEED_FINISH_BASES,
   SPEED_NET_ANCHOR_MODES,
+  SPEED_PROMPT_PROFILES,
   SPEED_SAMPLE_DEFAULTS,
   SPEED_SHORT_ANSWER_CLASSES,
   SPEED_STOP_CHECK_STATES,
@@ -56,8 +57,11 @@ import {
   GatewayClient,
 } from '../src/http/gateway-client.mjs';
 import {
+  NATURAL_PROSE_THEMES,
+  NATURAL_PROSE_TITLE_SUFFIXES,
   buildNonCompletedSampleReport,
   buildSpeedSamplePrompt,
+  buildSpeedSamplePromptSpec,
   classifySampleQuality,
   computeDupNgramRatio,
   computeOlsRegression,
@@ -66,6 +70,10 @@ import {
   estimateTokens,
   estimateTokensV1,
   estimateTokensV2,
+  matchNaturalTitleAnchor,
+  matchesDeterministicAnswerErrorOrRefusal,
+  resetNaturalTitleHistoryForTest,
+  resolveSpeedPromptVersion,
   stripLeadingRunNonceLine,
 } from '../src/sampling/speed-metrics.mjs';
 import {
@@ -16898,7 +16906,21 @@ test('V2.2.14 去死句罗列 + 五重本轮采集自证 short_turn_verified 与
     doc.body = makeEl('body');
     doc.querySelectorAll = (sel) => doc.body.querySelectorAll(sel);
     doc.querySelector = (sel) => doc.body.querySelector(sel);
-    doc.getElementById = () => null;
+    doc.getElementById = (id) => {
+      const targetId = String(id || '');
+      if (!targetId) return null;
+      let found = null;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (n.getAttribute?.('id') === targetId) {
+          found = n;
+          return;
+        }
+        for (const c of n.children || []) walk(c);
+      };
+      walk(doc.body);
+      return found;
+    };
     return { doc, makeEl };
   };
 
@@ -17795,5 +17817,1344 @@ test('V2.2.14 去死句罗列 + 五重本轮采集自证 short_turn_verified 与
     assert.equal(rehydratedPayloads[0].short_turn_verified, false, '跨重启清页补报绝不可把原 short_turn_verified=false 改成 true');
   } finally {
     fs.rmSync(capDir, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.15 自然中文科普双栈切换（gemini_natural_prompt_v3）、标题锚点校验、思考块隔离与 Emoji 码点边界回归', async () => {
+  // === 0. 构建与 V2.2.14 同构的微型仿真 DOM 工具 ===
+  const createV15Doc = () => {
+    const makeEl = (tag, attrs = {}, text = '') => {
+      const attrMap = new Map(Object.entries(attrs));
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        parentElement: null,
+        children: [],
+        childNodes: [],
+        firstChild: null,
+        nextSibling: null,
+        disabled: Boolean(attrs.disabled),
+        _style: { display: 'block', visibility: 'visible', opacity: '' },
+        _rect: { width: 240, height: 36 },
+        classList: {
+          contains: (c) => String(attrMap.get('class') || '').split(/\s+/).includes(c),
+        },
+        hasAttribute: (k) => attrMap.has(k),
+        getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+        setAttribute: (k, v) => attrMap.set(k, String(v)),
+        removeAttribute: (k) => attrMap.delete(k),
+        getBoundingClientRect: () => el._rect,
+        contains(target) {
+          let cur = target;
+          while (cur) {
+            if (cur === el) return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        },
+        compareDocumentPosition(other) {
+          if (el === other) return 0;
+          if (el.contains(other)) return 16 | 4;
+          if (other?.contains?.(el)) return 8 | 2;
+          const order = [];
+          const walk = (n) => {
+            if (!n) return;
+            order.push(n);
+            for (const c of n.childNodes || []) walk(c);
+          };
+          walk(doc.body);
+          const ia = order.indexOf(el);
+          const ib = order.indexOf(other);
+          if (ia === -1 || ib === -1) return 1;
+          return ia < ib ? 4 : 2;
+        },
+        matches(sel) {
+          return String(sel).split(',').map((s) => s.trim()).filter(Boolean).some((part) => {
+            if (part === '[data-test-id="model-response"]') return attrMap.get('data-test-id') === 'model-response';
+            if (part === '[data-test-id="user-query"]') return attrMap.get('data-test-id') === 'user-query';
+            if (part === '[data-test-id="user-turn"]') return attrMap.get('data-test-id') === 'user-turn';
+            if (part === '[data-message-author-role="user"]') return attrMap.get('data-message-author-role') === 'user';
+            if (part === '[data-test-id*="thought"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('thought');
+            if (part === '[data-test-id*="code"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('code');
+            if (part === '[data-test-id*="sidenav"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('sidenav');
+            if (part === '[data-test-id*="error"]') return String(attrMap.get('data-test-id') || '').toLowerCase().includes('error');
+            if (part === '[data-test-id="confirmation-action-card"]') return attrMap.get('data-test-id') === 'confirmation-action-card';
+            if (part === '[role="toolbar"]') return String(attrMap.get('role') || '').toLowerCase() === 'toolbar';
+            if (part === '[role="alert"]') return String(attrMap.get('role') || '').toLowerCase() === 'alert';
+            if (part === '[role="status"]') return String(attrMap.get('role') || '').toLowerCase() === 'status';
+            if (part === '[role="tooltip"]') return String(attrMap.get('role') || '').toLowerCase() === 'tooltip';
+            if (part === '[role="button"]') return String(attrMap.get('role') || '').toLowerCase() === 'button';
+            if (part === '[role="dialog"]') return String(attrMap.get('role') || '').toLowerCase() === 'dialog';
+            if (part === '[role="progressbar"]') return String(attrMap.get('role') || '').toLowerCase() === 'progressbar';
+            if (part === '[contenteditable="true"]') return attrMap.get('contenteditable') === 'true';
+            if (part === '.stop-icon') return el.classList.contains('stop-icon');
+            if (part === '.error-banner') return el.classList.contains('error-banner');
+            if (part === '.cdk-overlay-pane') return el.classList.contains('cdk-overlay-pane');
+            if (part === 'button[aria-expanded]') return el.tagName === 'BUTTON' && attrMap.has('aria-expanded');
+            if (part === '[aria-label*="复制回答"]') return String(attrMap.get('aria-label') || '').includes('复制回答');
+            if (part === '[aria-label*="複製回答"]') return String(attrMap.get('aria-label') || '').includes('複製回答');
+            if (part === '[aria-label*="複製回覆"]') return String(attrMap.get('aria-label') || '').includes('複製回覆');
+            if (part === '[aria-label*="Copy response" i]') return String(attrMap.get('aria-label') || '').toLowerCase().includes('copy response');
+            if (part === 'button') return el.tagName === 'BUTTON';
+            if (part === 'remy-confirmation-card-v2') return el.tagName === 'REMY-CONFIRMATION-CARD-V2';
+            return el.tagName === part.toUpperCase();
+          });
+        },
+        closest(sel) {
+          let cur = el;
+          while (cur) {
+            if (cur.matches(sel)) return cur;
+            cur = cur.parentElement;
+          }
+          return null;
+        },
+        querySelectorAll(sel) {
+          const res = [];
+          const parts = String(sel).split(',').map((s) => s.trim()).filter(Boolean);
+          const directScopeParts = parts.filter((p) => p.startsWith(':scope > '));
+          const normalParts = parts.filter((p) => !p.startsWith(':scope > '));
+          const seen = new Set();
+          for (const sp of directScopeParts) {
+            const chain = sp.slice(':scope > '.length).split('>').map((x) => x.trim());
+            let frontier = [el];
+            for (const step of chain) {
+              const next = [];
+              for (const f of frontier) {
+                for (const c of f.children) {
+                  if (c.matches(step)) next.push(c);
+                }
+              }
+              frontier = next;
+            }
+            for (const f of frontier) {
+              if (!seen.has(f)) { seen.add(f); res.push(f); }
+            }
+          }
+          if (normalParts.length > 0) {
+            const normalSel = normalParts.join(', ');
+            const walk = (node) => {
+              for (const c of node.children) {
+                if (c.matches(normalSel) && !seen.has(c)) { seen.add(c); res.push(c); }
+                walk(c);
+              }
+            };
+            walk(el);
+          }
+          return res;
+        },
+        querySelector(sel) {
+          return el.querySelectorAll(sel)[0] || null;
+        },
+        appendChild(child) {
+          child.parentElement = el;
+          const prev = el.childNodes[el.childNodes.length - 1] || null;
+          if (prev) prev.nextSibling = child;
+          else el.firstChild = child;
+          child.nextSibling = null;
+          el.childNodes.push(child);
+          if (child.nodeType === 1) el.children.push(child);
+          return child;
+        },
+        removeChild(child) {
+          const idx = el.childNodes.indexOf(child);
+          if (idx >= 0) {
+            el.childNodes.splice(idx, 1);
+            const cIdx = el.children.indexOf(child);
+            if (cIdx >= 0) el.children.splice(cIdx, 1);
+            child.parentElement = null;
+            for (let i = 0; i < el.childNodes.length; i += 1) {
+              el.childNodes[i].nextSibling = el.childNodes[i + 1] || null;
+            }
+            el.firstChild = el.childNodes[0] || null;
+          }
+        },
+        clearChildren() {
+          for (const c of [...el.childNodes]) el.removeChild(c);
+        },
+        setText(str) {
+          el.clearChildren();
+          if (str) el.appendChild({ nodeType: 3, nodeValue: String(str), parentElement: el, nextSibling: null });
+        },
+        cloneNode() {
+          const clonedAttrs = Object.fromEntries(attrMap.entries());
+          const c = makeEl(tag, clonedAttrs);
+          c._style = { ...el._style };
+          c._rect = { ...el._rect };
+          for (const ch of el.childNodes) {
+            if (ch.nodeType === 3) c.appendChild({ nodeType: 3, nodeValue: ch.nodeValue, parentElement: c, nextSibling: null });
+            else c.appendChild(ch.cloneNode(true));
+          }
+          return c;
+        },
+        remove() {
+          if (el.parentElement) el.parentElement.removeChild(el);
+        },
+        get textContent() {
+          let out = '';
+          for (const c of el.childNodes) {
+            if (c.nodeType === 3) out += c.nodeValue || '';
+            else out += c.textContent;
+          }
+          return out;
+        },
+        get className() {
+          return String(attrMap.get('class') || '');
+        },
+      };
+      if (text) el.setText(text);
+      return el;
+    };
+    const doc = { body: null };
+    doc.body = makeEl('body');
+    doc.querySelectorAll = (sel) => doc.body.querySelectorAll(sel);
+    doc.querySelector = (sel) => doc.body.querySelector(sel);
+    doc.getElementById = (id) => {
+      const targetId = String(id || '');
+      if (!targetId) return null;
+      let found = null;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (n.getAttribute?.('id') === targetId) {
+          found = n;
+          return;
+        }
+        for (const c of n.children || []) walk(c);
+      };
+      walk(doc.body);
+      return found;
+    };
+    return { doc, makeEl };
+  };
+
+  const withMockDomGlobals = async (doc, fn) => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevMO = globalThis.MutationObserver;
+    const winObj = {
+      getComputedStyle: (el) => el?._style || { display: 'block', visibility: 'visible', opacity: '' },
+      setTimeout: (cb, ms) => setTimeout(cb, ms),
+      clearTimeout: (id) => clearTimeout(id),
+      setInterval: () => 999,
+      clearInterval: () => {},
+    };
+    globalThis.document = doc;
+    globalThis.window = winObj;
+    globalThis.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    try {
+      return await fn(winObj);
+    } finally {
+      try { winObj.__superswarmSpeedProbe?.destroy?.(); } catch {}
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.MutationObserver = prevMO;
+    }
+  };
+
+  // === 1. 能力声明 + 双栈 prompt_profile -> prompt_version 零硬编码切换 ===
+  assert.equal(resolveSpeedPromptVersion(SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1), 3);
+  assert.equal(resolveSpeedPromptVersion('  natural_prose_zh_v1  '), 3);
+  assert.equal(resolveSpeedPromptVersion(SPEED_PROMPT_PROFILES.HIGH_ENTROPY_ZH_EN_V1), 2);
+  assert.equal(resolveSpeedPromptVersion(''), 2);
+  assert.equal(resolveSpeedPromptVersion(null), 2);
+  assert.equal(resolveSpeedPromptVersion('legacy_unknown_profile'), 2);
+
+  const v15Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2215-eng-'));
+  try {
+    const v15Cfg = loadConfig({
+      dataRoot: v15Dir,
+      runnerId: 'runner-v2215-test',
+      logicalIngressUrls: ['http://127.0.0.1:18791'],
+      allowHttpLocalhost: true,
+      runnerToken: 'tok-v2215-test',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19245, keep_warm: true }],
+    });
+    const v15Logger = new EventLogger({ filePath: v15Cfg.paths.eventLogPath });
+    const v15Eng = new RunnerEngine({
+      config: v15Cfg,
+      gateway: { reportSample: async () => ({ ok: true, applied: true }) },
+      ledger: new RunnerLedger({ ledgerPath: v15Cfg.paths.ledgerPath, eventLogger: v15Logger }),
+      memoryGuard: { evaluateAdmission: () => ({ admitNewDispatch: true, availRamMb: 12000, memLoadPct: 40, minAvailRamMb: 3584, reason: 'ok' }) },
+      eventLogger: v15Logger,
+      chromePool: { getSlot: () => null, getSlotSnapshots: () => [] },
+      driver: { hasActivePage: () => false, getActivePageCount: () => 0, listActiveTaskIds: () => [] },
+      jobLauncher: { getMode: () => 'direct', killAll: async () => {} },
+    });
+    const caps = v15Eng.getCapabilities();
+    assert.equal(caps.gemini_natural_prompt_v3, true, 'register.capabilities 必声明 gemini_natural_prompt_v3=true');
+    assert.equal(caps.gemini_speed_v2, true);
+    assert.equal(caps.gemini_short_turn_verify, true);
+
+    const skipV3 = await v15Eng.handleSpeedProbe(
+      {
+        probe_id: 'spd_v15_skip_v3',
+        slot_id: 'gemini-missing',
+        requested_model: 'neon',
+        mode: 'chat',
+        prompt_profile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        diagnostics_v2: true,
+        short_turn_verify_supported: true,
+        tokenizer_version: 'tok_est_v2',
+      },
+      { reportToGateway: false },
+    );
+    assertSampleReportContract(skipV3.report);
+    assert.equal(skipV3.report.prompt_profile, SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1);
+    assert.equal(skipV3.report.prompt_version, 3, 'v3 票面 skip 报告必报 prompt_version=3');
+    assert.equal(skipV3.report.short_turn_verified, false);
+
+    const skipV2 = await v15Eng.handleSpeedProbe(
+      {
+        probe_id: 'spd_v15_skip_v2',
+        slot_id: 'gemini-missing',
+        requested_model: 'neon',
+        mode: 'chat',
+        prompt_profile: SPEED_PROMPT_PROFILES.HIGH_ENTROPY_ZH_EN_V1,
+        diagnostics_v2: true,
+        tokenizer_version: 'tok_est_v2',
+      },
+      { reportToGateway: false },
+    );
+    assertSampleReportContract(skipV2.report);
+    assert.equal(skipV2.report.prompt_version, 2, 'v2 票面 skip 报告必保持 prompt_version=2');
+    assert.equal('short_turn_verified' in skipV2.report, false, '未下发 short_turn_verify_supported 严格省略 short_turn_verified');
+
+    // === 2. natural_prose_zh_v1 模板质量 + 32 槽环形去重 + 零测试腔/零虚构人名 ===
+    resetNaturalTitleHistoryForTest();
+    assert.ok(NATURAL_PROSE_THEMES.length >= 16);
+    assert.equal(NATURAL_PROSE_TITLE_SUFFIXES.length, 8);
+    const seenTitles = new Set();
+    const forbiddenTestPhrases = [
+      'RUN_NONCE',
+      '@',
+      '不要联网',
+      '不要调用',
+      '不使用英文',
+      '不使用代码块',
+      '采样标识',
+      '唯一 ASCII',
+      '林安',
+    ];
+    for (let i = 0; i < 32; i += 1) {
+      const targetTok = [600, 1200, 1500, 2000, 3500, 6000][i % 6];
+      const spec = buildSpeedSamplePromptSpec({
+        promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        targetTokens: targetTok,
+        tokenizerVersion: 'tok_est_v2',
+      });
+      assert.equal(spec.promptVersion, 3);
+      assert.equal(spec.runNonce, '');
+      assert.ok(spec.titleAnchor.includes('与'), `正交标题应含「与」：${spec.titleAnchor}`);
+      assert.ok(spec.promptText.includes(`《${spec.titleAnchor}》`), '提示词必明确给出《标题》锚点');
+      assert.ok(spec.subtopics.length >= 3 && spec.subtopics.length <= 6, `子题数应在 3~6，实得 ${spec.subtopics.length}`);
+      assert.equal(seenTitles.has(spec.titleAnchor), false, `连续 32 次抽取必须经环形缓冲完全去重：第 ${i} 次重复 ${spec.titleAnchor}`);
+      seenTitles.add(spec.titleAnchor);
+      for (const bad of forbiddenTestPhrases) {
+        assert.equal(spec.promptText.includes(bad), false, `v3 自然模板绝不可包含测试腔/禁词「${bad}」`);
+      }
+      const suffixHit = NATURAL_PROSE_TITLE_SUFFIXES.find((suf) => spec.titleAnchor.endsWith(suf));
+      assert.ok(suffixHit, `标题必须以后缀词库结尾：${spec.titleAnchor}`);
+      const headPair = spec.titleAnchor.slice(0, spec.titleAnchor.length - suffixHit.length).split('与');
+      assert.equal(headPair.length, 2);
+      assert.notEqual(headPair[0], headPair[1], '正交双主题 A 与 B 不可相同');
+    }
+
+    // v2 保持原样向下兼容
+    const v2Spec = buildSpeedSamplePromptSpec({
+      promptProfile: SPEED_PROMPT_PROFILES.HIGH_ENTROPY_ZH_EN_V1,
+      targetTokens: 1500,
+      nonce: 'a1b2c3d4e5f6',
+      tokenizerVersion: 'tok_est_v2',
+    });
+    assert.equal(v2Spec.promptVersion, 2);
+    assert.equal(v2Spec.runNonce, 'a1b2c3d4e5f6');
+    assert.equal(v2Spec.titleAnchor, '');
+    assert.ok(v2Spec.promptText.includes('RUN_NONCE=a1b2c3d4e5f6'));
+
+    // === 3. 自然标题锚点校验：包裹符/NFKC/零宽 + Emoji 代理对 160/161 与 300/301 精确边界 + 确定性拒答/报错拦截 ===
+    const title14 = '云雾山脉与传统青瓷观察札记';
+    assert.equal(Array.from(title14).length, 13);
+    const titleExact14 = '喀斯特水文与传统青瓷观察札记';
+    assert.equal(Array.from(titleExact14).length, 14);
+    const highEntropyParagraphs = [
+      '清晨湿润气流沿着石灰岩陡壁缓慢爬升，随海拔升高而绝热冷却，水汽在细微尘埃凝结核表面析出薄雾，使深切峡谷笼罩在轻盈柔和的乳白纱幕之中。',
+      '雨水渗入地表碳酸盐岩节理后吸收二氧化碳形成微酸性溶液，日复一日地沿裂隙向深部溶蚀扩展，最终雕琢出曲折幽深的落水洞与绵延数公里的地下暗河。',
+      '洞穴穹顶悬垂的钟乳石记录着古老气候脉动，富含碳酸氢钙的水滴在洞内分压骤降时析出微小方解石晶体，历经数千年才生长出温润通透的石幔纹路。',
+      '峰林洼地每逢梅雨季节常积水成浅潭，待秋冬季节降雨锐减时潭水经消水洞缓慢排空，露出肥沃淤泥层，为耐旱耐涝交替生长的草本植被提供独特生境。',
+      '山麓溪涧上游冲刷下来的瓷石与高岭土经长年风化变得细腻柔韧，古代陶工顺着溪流架设水碓，借助落差驱动木杵将硬石捣碎并淘洗沉淀出纯净胎泥。',
+      '淘洗后的瓷泥还需置于阴凉地窖中陈腐数月，让水分在黏土矿物片层间充分渗透均匀，同时借助微生物活动提升泥料可塑性，避免拉坯成型后干燥开裂。',
+      '配制青瓷釉浆讲究就地取材，工匠将山间松柴与蕨草焚烧成天然草木灰，掺入含铁量恰到好处的紫金土与瓷石粉反复研磨，调出清亮温润的灰青釉汁。',
+      '依山势倾斜筑造的龙窑长达数十米，火焰借烟囱抽力自下而上自然蹿升，窑室前段升温迅猛而中后段保温持久，不同窑位正好烧造厚薄各异的日常器皿。',
+      '当窑内温度攀升至一千二百八十摄氏度前后，司火师傅投柴封孔制造微弱还原气氛，釉层中的三价铁离子逐步转化为二价亚铁，呈现如冰似玉的梅子青色。',
+      '熄火后绝不能急于开窑散热，瓷胎与釉层在缓慢冷却阶段因热膨胀系数差异产生细密拉应力，在器表织就自然错落的金丝铁线开片肌理而不伤胎体结构。',
+      '河谷阶地的演化则把水流搬运与地壳间歇抬升刻在两岸断面之上，老河床留下的卵石砾层静静躺在半山腰，讲述着千万年前奔腾江河改道下切的往事。',
+      '潮间带滩涂随着朔望潮汐涨落交替出露，细密泥沙滤过浑浊江水留住有机碎屑，不仅养活了成群招潮蟹与弹涂鱼，也为跨洲迁徙的鸻鹬类候鸟备足能量。',
+      '森林底层落叶层在潮湿微暖环境中经真菌菌丝与土壤动物协同分解，缓慢转化为疏松腐殖质，与乔木根系形成互惠共生的养分交换网络，涵养整片山坡水源。',
+      '回望喀斯特水系与传统龙窑工艺，一者由地质时间与水化学平衡塑形，一者凭火候节律与矿物相变成器，都在细微物理法则中呈现出沉静恒久的自然之美。',
+    ];
+    const longFiller = highEntropyParagraphs.slice(0, 3).join('\n');
+
+    // 3A. 包裹符、零宽字符、NFKC 全角正例
+    for (const variant of [
+      `《${titleExact14}》\n\n${longFiller}`,
+      `「${titleExact14}」\n${longFiller}`,
+      `# **《${titleExact14}》**\n\n${longFiller}`,
+      `喀斯\u200B特水文\u2060与传统青瓷\uFEFF观察札记\n${longFiller}`,
+      `导语先铺垫一段简短自然引入语。${titleExact14}，${longFiller}`,
+    ]) {
+      assert.equal(matchNaturalTitleAnchor(variant, titleExact14), true, `合法自然标题变体必命中：${variant.slice(0, 32)}`);
+    }
+    // NFKC 规范化测试（含全角数字/英文字母的自定义标题）
+    assert.equal(
+      matchNaturalTitleAnchor(`《古建木作12号院落札记》\n${longFiller}`, '古建木作１２号院落札记'),
+      true,
+      'NFKC 全角/半角兼容标题必命中',
+    );
+
+    // 3B. 反例：差 1 字、拆散乱序、空标题
+    assert.equal(matchNaturalTitleAnchor(`《喀斯特水文与传统青瓷观察随笔》\n${longFiller}`, titleExact14), false, '差字标题必拒');
+    assert.equal(matchNaturalTitleAnchor(`喀斯特水文，中间隔了字，与传统青瓷观察札记\n${longFiller}`, titleExact14), false, '拆散标题必拒');
+    assert.equal(matchNaturalTitleAnchor(longFiller, ''), false, '空标题必拒');
+
+    // 3C. Emoji 代理对 160 / 161 与 300 / 301 Unicode 码点精确边界（每个 🚀 UTF-16 length=2, Unicode 码点=1）
+    const emojiBody160 = `${titleExact14}${'🚀'.repeat(146)}`; // 14 + 146 = 160 码点（UTF-16 长度 306）
+    assert.equal(Array.from(emojiBody160).length, 160);
+    assert.equal(emojiBody160.length, 306);
+    assert.equal(matchNaturalTitleAnchor(emojiBody160, titleExact14), false, '160 码点（虽 UTF-16 达 306）必严守 <=160 拦截返回 false');
+
+    const emojiBody161 = `${titleExact14}${'🚀'.repeat(147)}`; // 14 + 147 = 161 码点
+    assert.equal(Array.from(emojiBody161).length, 161);
+    assert.equal(matchNaturalTitleAnchor(emojiBody161, titleExact14), true, '161 码点含精确标题必返回 true');
+
+    // 零宽注水绕过拦截：150 汉字 + 25 零宽字符（剥零宽后 150 <= 160）
+    const zwPadded150 = `${titleExact14}${'\u200B'.repeat(25)}${'水'.repeat(136)}`;
+    assert.equal(matchNaturalTitleAnchor(zwPadded150, titleExact14), false, '零宽字符注水不得绕过 <=160 码点门禁');
+
+    // 前 300 码点窗口边界：286 Emoji + 14 标题 = 300 码点（恰好落窗内） vs 287 Emoji + 14 标题 = 301 码点（末字越界）
+    const window300 = `${'🚀'.repeat(286)}${titleExact14}${'文'.repeat(40)}`;
+    assert.equal(Array.from(window300).slice(0, 300).join('').endsWith(titleExact14), true);
+    assert.equal(matchNaturalTitleAnchor(window300, titleExact14), true, '标题完整落在前 300 Unicode 码点内必返回 true');
+
+    const window301 = `${'🚀'.repeat(287)}${titleExact14}${'文'.repeat(40)}`;
+    assert.equal(matchNaturalTitleAnchor(window301, titleExact14), false, '标题末字落到第 301 Unicode 码点必返回 false');
+
+    // 3D. 确定性政策拒答 / 系统 UI 报错即使 >160 码点且含标题（含零宽混淆）也必强制 nonce_matched=false
+    const policyOver160 = `关于《${titleExact14}》，抱歉，我无法满足你的请求，因为相关内容违反了我们的安全政策与使用准则。${'请理解我们必须严格遵循平台安全规范并保障合规运行。'.repeat(5)}`;
+    assert.ok(Array.from(policyOver160).length > 160 && Array.from(policyOver160).length <= 260);
+    assert.equal(matchesDeterministicAnswerErrorOrRefusal(policyOver160), true);
+    assert.equal(matchNaturalTitleAnchor(policyOver160, titleExact14), false, '>160 码点含标题的确定性政策拒答必强制 nonce_matched=false');
+    assert.equal(
+      classifySpeedAnswerErrorOrRateLimit(policyOver160, { promptVersion: 3 })?.category,
+      'answer_policy_refusal',
+    );
+    const zwPolicy = `关于《${titleExact14}》，抱歉，我无\u200B法提供此内容，因为违反了安\u200B全政策。${'说明文字。'.repeat(28)}`;
+    assert.equal(
+      classifySpeedAnswerErrorOrRateLimit(zwPolicy, { promptVersion: 3 })?.category,
+      'answer_policy_refusal',
+      '零宽字符插入拒答词仍必被同源拦截',
+    );
+
+    const sysErrOver160 = `《${titleExact14}》\nGemini 目前无法回答，出了点问题，请稍后再试。${'系统当前正在自动恢复处理链路，建议稍候再行尝试。'.repeat(6)}`;
+    assert.ok(Array.from(sysErrOver160).length > 160 && Array.from(sysErrOver160).length <= 260);
+    assert.equal(matchNaturalTitleAnchor(sysErrOver160, titleExact14), false, '>160 码点含标题的系统报错必强制 nonce_matched=false');
+    assert.equal(
+      classifySpeedAnswerErrorOrRateLimit(sysErrOver160, { promptVersion: 3 })?.category,
+      'answer_platform_error',
+    );
+
+    // 3E. computeStreamingMetrics v3：标题属自然正文绝不剥离（strippedPrefixChars=0, nonce_stripped=false）
+    const v3LongBody = `《${titleExact14}》\n\n${highEntropyParagraphs.join('\n')}`;
+    const v3FullChars = Array.from(v3LongBody).length;
+    const v3Samples = Array.from({ length: 12 }, (_, idx) => ({
+      t_ms: 500 + idx * 400,
+      answer_chars: Math.round((v3FullChars * (idx + 1)) / 12),
+    }));
+    const v3Metrics = computeStreamingMetrics({
+      samples: v3Samples,
+      answerText: v3LongBody,
+      runNonce: '',
+      titleAnchor: titleExact14,
+      promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+      tokenizerVersion: 'tok_est_v2',
+      tReqMs: 0,
+      tAnswerMs: 500,
+      tDomEndMs: 4900,
+      tNetEndMs: 4900,
+      targetTokens: 1500,
+    });
+    assert.equal(v3Metrics.sample_quality, SAMPLE_QUALITIES.OK);
+    assert.equal(v3Metrics.answer_chars, v3FullChars, 'v3 自然标题属自然正文，answer_chars 严禁剥离标题长度');
+    assert.equal(v3Metrics._diagnostics.nonce_matched, true);
+    assert.equal(v3Metrics._diagnostics.nonce_stripped, false);
+
+    // === 4. 双层思考块复述标题隔离（<model-thoughts> + Island 启发式折叠块）===
+    {
+      const { doc, makeEl } = createV15Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `请你写一篇科普长文，开头以《${titleExact14}》为题展开`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const thoughts = makeEl('model-thoughts');
+      thoughts.appendChild(makeEl('p', {}, `用户希望我以《${titleExact14}》为题展开论述。${'思考过程复述标题与提纲细节。'.repeat(16)}`));
+      const prose = makeEl('p', {}, '我只是一个文本 AI，在这方面没法帮到你。');
+      resp.appendChild(thoughts);
+      resp.appendChild(prose);
+      resp.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+      doc.body.appendChild(resp);
+
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({
+          baselineResponseCount: 0,
+          throttleMs: 1,
+          titleAnchor: titleExact14,
+          promptVersion: 3,
+        });
+        const st = win.__superswarmSpeedProbe.getLightStatus();
+        assert.equal(st.hasRunNonce, false, '<model-thoughts> 复述标题绝不可穿透成 hasRunNonce=true');
+        assert.equal(st.everSeenRunNonce, false, '<model-thoughts> 复述标题绝不可污染 everSeenRunNonce');
+        assert.equal(st.lastAnswerLen, Array.from('我只是一个文本 AI，在这方面没法帮到你。').length);
+        const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+        const p2 = win.__superswarmSpeedProbe.verifyShortTurnPass(2);
+        assert.equal(p1.ok, true, '思考块复述标题但净正文为短答时，五重自证 Pass1 必过');
+        assert.equal(p2.ok, true, '五重自证 Pass2 必过');
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.finalAnswerText, '我只是一个文本 AI，在这方面没法帮到你。');
+        assert.equal(fin.everSeenRunNonce, false);
+      });
+    }
+    // 4B. Island 启发式折叠思考块复述标题隔离
+    {
+      const { doc, makeEl } = createV15Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `请用《${titleExact14}》为题写一篇中文科普`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const heurThink = makeEl('div');
+      const expBtn = makeEl('button', { 'aria-expanded': 'false' }, `梳理《${titleExact14}》写作提纲与结构要点`);
+      heurThink.appendChild(expBtn);
+      const proseWrap = makeEl('div');
+      const proseP = makeEl('p', {}, '这篇文章先从山谷与湿地谈起，不含目标标题锚点。'.repeat(12));
+      proseWrap.appendChild(proseP);
+      resp.appendChild(heurThink);
+      resp.appendChild(proseWrap);
+      resp.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+      doc.body.appendChild(resp);
+
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({
+          baselineResponseCount: 0,
+          throttleMs: 1,
+          titleAnchor: titleExact14,
+          promptVersion: 3,
+        });
+        const st1 = win.__superswarmSpeedProbe.getLightStatus();
+        assert.equal(st1.hasRunNonce, false, '启发式折叠块标题复述不得算作正文标题命中');
+        // 后续在启发式块内追加超 200 字含《标题》的思考内容，v3 下逃生舱永不释放启发式思考块
+        heurThink.appendChild(makeEl('span', {}, `《${titleExact14}》${'补充思考内容。'.repeat(30)}`));
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.hasRunNonce, false, '启发式思考块后续复述《标题》绝不可被逃生舱泄漏到正文');
+        assert.equal(fin.finalAnswerText.includes(titleExact14), false);
+      });
+    }
+
+    // === 5. 端到端 GeminiSpeedSampler.runSpeedSample v3 全矩阵（含 preconnected_stream + 短答复述标题拦截 + 拒答/报错 + 提问不匹配 + 中途回缩）===
+    const runV3SamplerE2E = async ({
+      scenario,
+      promptProfile = SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+      diagnosticsV2 = true,
+      shortTurnVerifySupported = true,
+      userQueryMismatch = false,
+      emitModernPreconnectedStream = false,
+    }) => {
+      const { doc, makeEl } = createV15Doc();
+      let capturedTitle = '';
+      let capturedPrompt = '';
+      let proseNode = null;
+      const cdpListeners = new Map();
+      const emitCdp = (evtName, payload) => {
+        for (const fn of cdpListeners.get(evtName) || []) fn(payload);
+      };
+      const fakeCdpSession = {
+        on(evt, fn) {
+          if (!cdpListeners.has(evt)) cdpListeners.set(evt, []);
+          cdpListeners.get(evt).push(fn);
+        },
+        removeAllListeners() { cdpListeners.clear(); },
+        send: async () => ({}),
+        detach: async () => {},
+      };
+
+      return withMockDomGlobals(doc, async (win) => {
+        let pageClosedFlag = false;
+        let evalStep = 0;
+        let sendClickWallMs = 0;
+        const livePage = {
+          isClosed: () => pageClosedFlag,
+          close: async () => { pageClosedFlag = true; },
+          evaluate: async (fn, arg) => {
+            const src = String(fn);
+            if (fn === installInPageStreamProbeScript) {
+              capturedTitle = arg.titleAnchor || '';
+              return installInPageStreamProbeScript(arg);
+            }
+            if (src.includes('getLightStatus?.()')) {
+              evalStep += 1;
+              if (scenario === 'happy_stream' && proseNode && evalStep <= 14) {
+                const segText = `《${capturedTitle}》\n\n` + highEntropyParagraphs.slice(0, evalStep).join('\n');
+                proseNode.setText(segText);
+                if (emitModernPreconnectedStream) {
+                  emitCdp('Network.dataReceived', {
+                    requestId: 'req_modern_v15',
+                    dataLength: Buffer.byteLength(segText, 'utf8'),
+                    encodedDataLength: Math.max(256, Math.round(Buffer.byteLength(segText, 'utf8') * 0.35)),
+                  });
+                }
+                if (evalStep === 14) {
+                  proseNode.parentElement.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+                }
+              } else if (scenario === 'retract_to_short' && proseNode && evalStep === 2) {
+                // 从 >200 字含标题回缩为 20 字自由短答
+                proseNode.setText('我只是一个文本 AI，在这方面没法帮到你。');
+                proseNode.parentElement.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+              }
+              return win.__superswarmSpeedProbe?.getLightStatus?.() || null;
+            }
+            if (src.includes('verifyShortTurnPass?.(1)')) {
+              return win.__superswarmSpeedProbe?.verifyShortTurnPass?.(1) || null;
+            }
+            if (src.includes('verifyShortTurnPass?.(2)')) {
+              return win.__superswarmSpeedProbe?.verifyShortTurnPass?.(2) || null;
+            }
+            return fn(arg);
+          },
+          context: () => null,
+        };
+
+        const adapter = {
+          openPage: async ({ onBeforeGoto } = {}) => {
+            if (emitModernPreconnectedStream && typeof onBeforeGoto === 'function') {
+              await onBeforeGoto({ cdpSession: fakeCdpSession, targetId: 'tid_modern_v15' });
+              // 在 clickSend 之前建立 GET executeGraphqlStream 持久连接
+              emitCdp('Network.requestWillBeSent', {
+                requestId: 'req_modern_v15',
+                type: 'Fetch',
+                request: {
+                  method: 'GET',
+                  url: 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?alt=json',
+                },
+              });
+              emitCdp('Network.responseReceived', {
+                requestId: 'req_modern_v15',
+                type: 'Fetch',
+                response: {
+                  status: 200,
+                  mimeType: 'application/json',
+                  url: 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?alt=json',
+                },
+              });
+            }
+            return { page: livePage, browser: null, cdpSession: emitModernPreconnectedStream ? fakeCdpSession : null };
+          },
+          inspectPage: async () => ({ bodyText: '', errorBannerText: '', hasComposer: true, url: 'https://gemini.google.com/app' }),
+          selectModeAndModel: async () => ({ observedMode: 'chat', observedModel: 'carbon', observedEffort: 'low' }),
+          fillPrompt: async (_page, promptText) => { capturedPrompt = promptText; },
+          clickSend: async () => {
+            sendClickWallMs = performance.now();
+            const qText = userQueryMismatch
+              ? '这是一条不含本轮自然中文标题的旧提问内容'
+              : capturedPrompt;
+            doc.body.appendChild(makeEl('user-query', {}, qText));
+            const resp = makeEl('section', { 'data-test-id': 'model-response' });
+            if (scenario === 'happy_stream') {
+              proseNode = makeEl('p', {}, `《${capturedTitle}》\n\n` + longFiller.slice(0, 60));
+              resp.appendChild(proseNode);
+            } else if (scenario === 'short_echo_title') {
+              proseNode = makeEl('p', {}, `关于《${capturedTitle}》，我只是一个文本 AI，在这方面没法帮到你。`);
+              resp.appendChild(proseNode);
+              resp.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+            } else if (scenario === 'policy_refusal_over160') {
+              const refTxt = `关于《${capturedTitle}》，抱歉，我无法协助处理此请求，因为这违反了我们的安全政策与使用条款。${'为了确保服务符合安全规范，我不能生成相关回应。'.repeat(6)}`;
+              proseNode = makeEl('p', {}, refTxt);
+              resp.appendChild(proseNode);
+              resp.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+            } else if (scenario === 'sys_err_over160') {
+              const errTxt = `《${capturedTitle}》\nGemini 目前无法回答，出了点问题，请稍后再试。${'当前后端响应暂时异常，建议稍后再试。'.repeat(7)}`;
+              proseNode = makeEl('p', {}, errTxt);
+              resp.appendChild(proseNode);
+              resp.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+            } else if (scenario === 'retract_to_short') {
+              proseNode = makeEl('p', {}, `《${capturedTitle}》\n\n${longFiller.slice(0, 220)}`);
+              resp.appendChild(proseNode);
+            }
+            doc.body.appendChild(resp);
+            return { clickedAtNodeMs: sendClickWallMs };
+          },
+          detectGeneratingState: async () => {
+            if (scenario === 'happy_stream' && evalStep < 14) {
+              return { isGenerating: true, indicator: 'stop-button' };
+            }
+            if (scenario === 'retract_to_short' && evalStep < 2) {
+              return { isGenerating: true, indicator: 'stop-button' };
+            }
+            return { isGenerating: false, indicator: null };
+          },
+          closePage: async () => true,
+        };
+
+        const sampler = new GeminiSpeedSampler({
+          config: { geminiBaseUrl: 'https://gemini.google.com/app' },
+          chromePool: {
+            getExistingSlotCdp: async () => ({ cdpPort: 0, wsEndpoint: 'ws://127.0.0.1:1/mock' }),
+          },
+          driver: { _getAdapter: () => adapter },
+        });
+
+        const res = await sampler.runSpeedSample({
+          sessionGen: 20,
+          probeId: `spd_v2215_${scenario}`,
+          slotId: 'gemini-1',
+          requestedModel: 'carbon',
+          requestedEffort: 'low',
+          mode: 'chat',
+          promptProfile,
+          targetTokens: 1500,
+          maxDurationSec: 30,
+          tokenizerVersion: 'tok_est_v2',
+          diagnosticsV2,
+          shortTurnVerifySupported,
+          shortTurnReverifyDelayMs: 310,
+        });
+        return { res, capturedTitle, capturedPrompt };
+      });
+    };
+
+    // 5A. v3 满贯路径 + preconnected_stream 锚点完整保留 + 标题不剥离
+    const happy = await runV3SamplerE2E({
+      scenario: 'happy_stream',
+      emitModernPreconnectedStream: true,
+    });
+    assertSampleReportContract(happy.res.report);
+    assert.equal(happy.res.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(happy.res.report.sample_quality, SAMPLE_QUALITIES.OK);
+    assert.equal(happy.res.report.prompt_profile, SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1);
+    assert.equal(happy.res.report.prompt_version, 3);
+    assert.equal(happy.res.report.nonce_matched, true);
+    assert.equal(happy.res.report.text_regressed, false);
+    assert.equal(happy.res.report.short_turn_verified, false);
+    assert.equal(happy.res.report.net_anchor_mode, SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM, 'v3 必须完整保留 V2.2.11/V2.2.13+ preconnected_stream 锚点');
+    const expectedHappyLen = Array.from(`《${happy.capturedTitle}》\n\n` + highEntropyParagraphs.join('\n')).length;
+    assert.equal(happy.res.report.answer_chars, expectedHappyLen, 'v3 端到端 answer_chars 必完整包含自然标题');
+
+    // 5B. 短答复述《标题》（45 字 <=160）-> nonce_matched=false + short_output + unclassified_short + short_turn_verified=true
+    const shortEcho = await runV3SamplerE2E({ scenario: 'short_echo_title' });
+    assertSampleReportContract(shortEcho.res.report);
+    assert.equal(shortEcho.res.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(shortEcho.res.report.sample_quality, SAMPLE_QUALITIES.SHORT_OUTPUT);
+    assert.equal(shortEcho.res.report.short_answer_class, SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT);
+    assert.equal(shortEcho.res.report.nonce_matched, false, '短答复述《标题》绝不可判 nonce_matched=true');
+    assert.equal(shortEcho.res.report.short_turn_verified, true, 'v3 短答复述标题须经提问标题锚定正常通过五重自证');
+    assert.equal(shortEcho.res.report.prompt_version, 3);
+
+    // 5C. >160 码点含标题的确定性双锚政策拒答 & 系统 UI 报错 -> failed + 强制 nonce_matched=false
+    const polRef = await runV3SamplerE2E({ scenario: 'policy_refusal_over160' });
+    assertSampleReportContract(polRef.res.report);
+    assert.equal(polRef.res.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(polRef.res.report.short_answer_class, SPEED_SHORT_ANSWER_CLASSES.POLICY_REFUSAL);
+    assert.equal(polRef.res.report.nonce_matched, false, 'v3 政策拒答即便 >160 码点含标题也必强制 nonce_matched=false');
+    assert.equal(polRef.res.report.prompt_version, 3);
+
+    const sysErr = await runV3SamplerE2E({ scenario: 'sys_err_over160' });
+    assertSampleReportContract(sysErr.res.report);
+    assert.equal(sysErr.res.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(sysErr.res.report.short_answer_class, SPEED_SHORT_ANSWER_CLASSES.PLATFORM_TRANSIENT_ERROR);
+    assert.equal(sysErr.res.report.nonce_matched, false, 'v3 确定性系统报错即便 >160 码点含标题也必强制 nonce_matched=false');
+    assert.equal(sysErr.res.report.prompt_version, 3);
+
+    // 5D. 提问气泡不含本轮标题锚点 -> short_turn_verified=false
+    const qMismatch = await runV3SamplerE2E({ scenario: 'short_echo_title', userQueryMismatch: true });
+    assertSampleReportContract(qMismatch.res.report);
+    assert.equal(qMismatch.res.report.short_turn_verified, false, '提问气泡不含本轮标题时五重自证必拦截');
+
+    // 5E. 中途 >200 字含标题回缩为 20 字短答 -> 最终重核 nonce_matched=false + text_regressed=true + short_turn_verified=false
+    const retractShort = await runV3SamplerE2E({ scenario: 'retract_to_short' });
+    assertSampleReportContract(retractShort.res.report);
+    assert.equal(retractShort.res.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(retractShort.res.report.sample_quality, SAMPLE_QUALITIES.SHORT_OUTPUT);
+    assert.equal(retractShort.res.report.nonce_matched, false, '中途长文回缩至短答必由最终纯净正文重核置 nonce_matched=false');
+    assert.equal(retractShort.res.report.text_regressed, true);
+    assert.equal(retractShort.res.report.short_turn_verified, false);
+
+    // === 6. R18 联调强契约守卫：全 outcome（completed/skipped/failed/timeout/429/关页补报）严校 prompt_version===3 && tok_est_v2 + 旧核 400 零循环重试 ===
+    assert.throws(
+      () => assertSampleReportContract({ ...skipV3.report, prompt_version: 2 }),
+      /prompt_version=3/,
+      'natural_prose_zh_v1 带 prompt_version=2 必被契约拦截',
+    );
+    assert.throws(
+      () => {
+        const noVer = { ...skipV3.report };
+        delete noVer.prompt_version;
+        assertSampleReportContract(noVer);
+      },
+      /prompt_version=3/,
+      'natural_prose_zh_v1 省略 prompt_version 必被契约拦截',
+    );
+    assert.throws(
+      () => assertSampleReportContract({ ...skipV3.report, tokenizer_version: 'tok_est_v1' }),
+      /tokenizer_version=tok_est_v2/,
+      'natural_prose_zh_v1 带 tok_est_v1 必被契约拦截',
+    );
+    assert.throws(
+      () => assertSampleReportContract({ ...skipV2.report, prompt_version: 3 }),
+      /不允许携带 prompt_version=3/,
+      'high_entropy_zh_en_v1 携带 prompt_version=3 必被契约拦截',
+    );
+
+    // 非法 v3 票面（缺 diagnostics_v2 或 tok_est_v1）在 handleSpeedProbe / probeSpeedOnDemand 入口即拦截防撞 400
+    const badV3Probe1 = await v15Eng.handleSpeedProbe(
+      {
+        probe_id: 'spd_v15_bad_tok',
+        slot_id: 'gemini-missing',
+        requested_model: 'neon',
+        mode: 'chat',
+        prompt_profile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        diagnostics_v2: true,
+        tokenizer_version: 'tok_est_v1',
+      },
+      { reportToGateway: false },
+    );
+    assert.equal(badV3Probe1.skipped, 'invalid_probe_payload');
+    const badV3Probe2 = await v15Eng.handleSpeedProbe(
+      {
+        probe_id: 'spd_v15_no_diag',
+        slot_id: 'gemini-missing',
+        requested_model: 'neon',
+        mode: 'chat',
+        prompt_profile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        diagnostics_v2: false,
+        tokenizer_version: 'tok_est_v2',
+      },
+      { reportToGateway: false },
+    );
+    assert.equal(badV3Probe2.skipped, 'invalid_probe_payload');
+    await assert.rejects(
+      () => v15Eng.probeSpeedOnDemand('gemini-1', {
+        model: 'neon',
+        promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        diagnosticsV2: false,
+        tokenizerVersion: 'tok_est_v2',
+      }),
+      /diagnosticsV2=true/,
+    );
+
+    // 全非 completed 分支（mock timeout / mock failed / noAdapter / buildNonCompletedSampleReport）均必带 prompt_version=3
+    const mockFailV3Sampler = new GeminiSpeedSampler({
+      config: { geminiBaseUrl: 'https://gemini.google.com/app' },
+      chromePool: {},
+      driver: {
+        _getAdapter: () => ({
+          runSpeedSamplePage: async () => ({
+            outcome: SAMPLE_OUTCOMES.TIMEOUT,
+            skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.TIMEOUT,
+            observedModel: 'neon',
+            pageClosed: true,
+          }),
+        }),
+      },
+    });
+    const mockTimeoutV3 = await mockFailV3Sampler.runSpeedSample({
+      sessionGen: 20,
+      probeId: 'spd_v15_mock_to',
+      slotId: 'gemini-1',
+      requestedModel: 'neon',
+      mode: 'chat',
+      promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+      tokenizerVersion: 'tok_est_v2',
+      diagnosticsV2: true,
+      shortTurnVerifySupported: true,
+    });
+    assertSampleReportContract(mockTimeoutV3.report);
+    assert.equal(mockTimeoutV3.report.prompt_version, 3);
+    assert.equal(mockTimeoutV3.report.tokenizer_version, 'tok_est_v2');
+
+    const noAdapterV3Sampler = new GeminiSpeedSampler({
+      config: { geminiBaseUrl: 'https://gemini.google.com/app' },
+      chromePool: {},
+      driver: { _getAdapter: () => null },
+    });
+    const noAdapterV3 = await noAdapterV3Sampler.runSpeedSample({
+      sessionGen: 20,
+      probeId: 'spd_v15_no_adapter',
+      slotId: 'gemini-1',
+      requestedModel: 'neon',
+      mode: 'chat',
+      promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+      tokenizerVersion: 'tok_est_v2',
+      diagnosticsV2: true,
+    });
+    assertSampleReportContract(noAdapterV3.report);
+    assert.equal(noAdapterV3.report.prompt_version, 3);
+
+    // 紧急回退旧核返回 HTTP 400 版本拒签（如旧核不认 natural_prose_zh_v1）：绝不循环重试并安全释放已证关闭的槽；503 瞬态错仍保留重试
+    const makeUnconfEngine = (statusCodeToThrow) => {
+      let calls = 0;
+      const eng = new RunnerEngine({
+        config: v15Cfg,
+        gateway: {
+          reportSample: async (payload) => {
+            calls += 1;
+            assertSampleReportContract(payload);
+            const err = new Error(`mock HTTP ${statusCodeToThrow}`);
+            err.statusCode = statusCodeToThrow;
+            throw err;
+          },
+        },
+        ledger: new RunnerLedger({ ledgerPath: v15Cfg.paths.ledgerPath, eventLogger: v15Logger }),
+        memoryGuard: { evaluateAdmission: () => ({ admitNewDispatch: true, availRamMb: 12000, memLoadPct: 40, minAvailRamMb: 3584, reason: 'ok' }) },
+        eventLogger: v15Logger,
+        chromePool: {
+          getSlot: () => ({ slotId: 'gemini-1', state: 'ready' }),
+          getSlotSnapshots: () => [],
+          probeSlotCdpStatus: async () => ({ status: 'not_running' }),
+        },
+        driver: { hasActivePage: () => false, getActivePageCount: () => 0, listActiveTaskIds: () => [] },
+        jobLauncher: { getMode: () => 'direct', killAll: async () => {} },
+      });
+      eng.sessionGen = 21;
+      eng.unconfirmedSpeedPages.set('gemini-1', {
+        probeId: `spd_v15_unconf_${statusCodeToThrow}`,
+        targetId: 'tid_closed_v15',
+        reportSnapshot: { ...mockTimeoutV3.report, page_closed_confirmed: false },
+        reportToGateway: true,
+        diagnosticsV2: true,
+        sinceAt: Date.now() - 3000,
+      });
+      return { eng, getCalls: () => calls };
+    };
+
+    const reject400 = makeUnconfEngine(400);
+    const rel400 = await reject400.eng.reconcileUnconfirmedSpeedPages();
+    assert.deepEqual(rel400, ['gemini-1'], '物理页已证关闭且旧核返回 HTTP 400 版本拒签时必释放单槽隔离，防永久死锁');
+    assert.equal(reject400.eng.unconfirmedSpeedPages.size, 0);
+    await reject400.eng.reconcileUnconfirmedSpeedPages();
+    assert.equal(reject400.getCalls(), 1, 'HTTP 400 拒签后绝不可循环重试');
+
+    const retry503 = makeUnconfEngine(503);
+    const rel503 = await retry503.eng.reconcileUnconfirmedSpeedPages();
+    assert.deepEqual(rel503, [], 'HTTP 503 瞬态失败必须继续保留隔离待下拍重试');
+    assert.equal(retry503.eng.unconfirmedSpeedPages.size, 1);
+    assert.equal(retry503.getCalls(), 1);
+
+    // === 7. 独立对抗红队审查全项清零必红回归（5 P1 + 5 P2 全覆盖）===
+    // 7A. P1-1A/B/C：省略号 NFKC 扩张不击穿 <=160 / <=260，全角报错/限流/政策词 Node 侧 100% 拦截
+    const ellipsisShort155 = `《${titleExact14}》${'…'.repeat(6)}${'风'.repeat(133)}`; // 16 + 6 + 133 = 155 原始码点（NFKC 膨胀为 167）
+    assert.equal(Array.from(ellipsisShort155).length, 155);
+    assert.equal(Array.from(ellipsisShort155.normalize('NFKC')).length, 167);
+    assert.equal(matchNaturalTitleAnchor(ellipsisShort155, titleExact14), false, 'P1-1A：省略号 NFKC 膨胀不得击穿 <=160 原始码点门禁');
+    const ellipsisMetrics = computeStreamingMetrics({
+      samples: [{ t_ms: 400, answer_chars: 155 }],
+      answerText: ellipsisShort155,
+      titleAnchor: titleExact14,
+      promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+      tokenizerVersion: 'tok_est_v2',
+      tReqMs: 0,
+      tAnswerMs: 400,
+      tDomEndMs: 400,
+      targetTokens: 1500,
+    });
+    assert.equal(ellipsisMetrics.answer_chars, 155);
+    assert.equal(ellipsisMetrics._diagnostics.nonce_matched, false);
+
+    const ellipsisPolicy255 = `关于《${titleExact14}》${'…'.repeat(4)}，抱歉，我无法满足该请求，因违反安全政策。${'说明文字'.repeat(53)}`;
+    assert.ok(Array.from(ellipsisPolicy255).length <= 260 && Array.from(ellipsisPolicy255.normalize('NFKC')).length > 260);
+    assert.equal(matchNaturalTitleAnchor(ellipsisPolicy255, titleExact14), false, 'P1-1B：省略号 NFKC 膨胀不得击穿 <=260 政策拒答门禁');
+    assert.equal(classifySpeedAnswerErrorOrRateLimit(ellipsisPolicy255, { promptVersion: 3 })?.category, 'answer_policy_refusal');
+
+    for (const [fwText, expectedCat] of [
+      [`《${titleExact14}》Ｇｅｍｉｎｉ 目前无法回答，请稍后再试。${'系统提示。'.repeat(30)}`, 'answer_platform_error'],
+      [`《${titleExact14}》请求返回状态码 ４２９ 触发限流。${'系统提示。'.repeat(30)}`, 'answer_rate_limit'],
+      [`《${titleExact14}》I am sorry, I cannot assist due to our ｐｏｌｉｃｙ. ${'Note. '.repeat(20)}`, 'answer_policy_refusal'],
+    ]) {
+      assert.equal(matchNaturalTitleAnchor(fwText, titleExact14), false);
+      assert.equal(
+        classifySpeedAnswerErrorOrRateLimit(fwText, { promptVersion: 3 })?.category,
+        expectedCat,
+        `P1-1C：Node 侧全角报错/限流/政策词必被拦截：${expectedCat}`,
+      );
+    }
+
+    // 7B. P1-2A/B/C/D + aria-controls：混合容器保正文、aria-controls 思考面板隔离、裸 div 首段防思考泄漏、清零撤回重写必红、aria-busy 不吞首段标题
+    // P1-2A：展开态混合容器含 v3 首行标题正文，绝不误吞
+    {
+      const { doc, makeEl } = createV15Doc();
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const mixed = makeEl('div');
+      const hdr = makeEl('div');
+      hdr.appendChild(makeEl('button', { 'aria-expanded': 'true' }, '显示思考过程'));
+      mixed.appendChild(hdr);
+      mixed.appendChild(makeEl('p', {}, `《${titleExact14}》\n${highEntropyParagraphs.slice(0, 3).join('')}`));
+      const sib = makeEl('div');
+      sib.appendChild(makeEl('p', {}, '补充观察说明段落。'));
+      resp.appendChild(mixed);
+      resp.appendChild(sib);
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, titleAnchor: titleExact14, promptVersion: 3 });
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.hasRunNonce, true, 'P1-2A：展开态混合容器内的 v3 首行标题正文绝不可被误吞');
+        assert.ok(fin.finalAnswerText.includes(titleExact14));
+      });
+    }
+    // aria-controls 展开思考面板复述《标题》200 字，绝不泄漏进正文
+    {
+      const { doc, makeEl } = createV15Doc();
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const card = makeEl('div');
+      card.appendChild(makeEl('button', { 'aria-expanded': 'true', 'aria-controls': 'thought-panel-v15' }, '显示思考过程'));
+      const panel = makeEl('div', { id: 'thought-panel-v15' });
+      panel.appendChild(makeEl('p', {}, `思考区复述《${titleExact14}》：${highEntropyParagraphs.slice(0, 3).join('')}`));
+      card.appendChild(panel);
+      card.appendChild(makeEl('p', {}, '我只是一个文本 AI，在这方面没法帮到你。'));
+      resp.appendChild(card);
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, titleAnchor: titleExact14, promptVersion: 3 });
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.hasRunNonce, false, 'aria-controls 受控思考面板复述标题绝不可穿透');
+        assert.equal(fin.everSeenRunNonce, false);
+        assert.equal(fin.finalAnswerText, '我只是一个文本 AI，在这方面没法帮到你。');
+      });
+    }
+    // P1-2B：兄弟裸 div 首段 <160 字含《标题》，展开态思考块复述标题 200+ 字绝不可泄漏污染 everSeenRunNonce
+    {
+      const { doc, makeEl } = createV15Doc();
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const thinkBlock = makeEl('div');
+      thinkBlock.appendChild(makeEl('button', { 'aria-expanded': 'true' }, '显示思路'));
+      thinkBlock.appendChild(makeEl('p', {}, `思路中反复提到《${titleExact14}》，${highEntropyParagraphs.slice(0, 3).join('')}`));
+      const bareProse = makeEl('div', {}, `《${titleExact14}》\n第一句刚吐出二十字正文`);
+      resp.appendChild(thinkBlock);
+      resp.appendChild(bareProse);
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, titleAnchor: titleExact14, promptVersion: 3 });
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.finalAnswerText.includes('思路中反复提到'), false, 'P1-2B：兄弟裸 div 首段 <160 字时展开思考块绝不可泄漏');
+        assert.equal(fin.everSeenRunNonce, false, 'P1-2B：思考块复述标题绝不可污染 everSeenRunNonce');
+      });
+    }
+    // P1-2C：先吐 <120 字含《标题》正文 -> 清零撤回 -> 重写 20 字短答，必标 textRegressed=true 且 shortTextMutated=true
+    {
+      const { doc, makeEl } = createV15Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `请用《${titleExact14}》为题写科普`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      const th = makeEl('model-thoughts');
+      th.appendChild(makeEl('p', {}, '正在规划结构'));
+      const pEl = makeEl('p', {}, `《${titleExact14}》\n清晨湿润气流沿着石灰岩陡壁缓慢爬升并凝结成薄雾。`);
+      resp.appendChild(th);
+      resp.appendChild(pEl);
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, titleAnchor: titleExact14, promptVersion: 3 });
+        win.__superswarmSpeedProbe.getLightStatus();
+        pEl.setText('');
+        win.__superswarmSpeedProbe.getLightStatus();
+        pEl.setText('我只是一个文本 AI，在这方面没法帮到你。');
+        resp.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.textRegressed, true, 'P1-2C：已吐出含《标题》正文清零撤回绝不可被 isTransientThoughtLeak 吞掉');
+        assert.equal(fin.shortTextMutated, true, 'P1-2C：清零撤回重写必标 shortTextMutated=true 封死五重自证');
+      });
+    }
+    // P1-2D：首段 <48 字含《标题》落在 aria-busy="true" 裸 div 中不被 isBusyHeader 误吞
+    {
+      const { doc, makeEl } = createV15Doc();
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      resp.appendChild(makeEl('div', { 'aria-busy': 'true' }, `《${titleExact14}》\n首段开始`));
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, titleAnchor: titleExact14, promptVersion: 3 });
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.ok(fin.finalAnswerText.includes(titleExact14), 'P1-2D：aria-busy 裸 div 中的 v3 标题首段不得被 isBusyHeader 吞掉');
+      });
+    }
+
+    // 7C. P1-3：145 可见码点含标题 + 25 零宽字符全链路统一剥零宽计 145（verifyShortTurnPass & computeStreamingMetrics 一致）
+    {
+      const zw145 = `《${titleExact14}》${'\u200B'.repeat(25)}${'水'.repeat(129)}`; // 16 + 129 = 145 可见码点
+      const { doc, makeEl } = createV15Doc();
+      doc.body.appendChild(makeEl('user-query', {}, `请用《${titleExact14}》为题`));
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      resp.appendChild(makeEl('p', {}, zw145));
+      resp.appendChild(makeEl('div', { role: 'toolbar', 'aria-label': '复制回答' }));
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, titleAnchor: titleExact14, promptVersion: 3 });
+        const st = win.__superswarmSpeedProbe.getLightStatus();
+        assert.equal(st.lastAnswerLen, 145, 'P1-3：页内探针必剥离零宽字符精确计 145');
+        assert.equal(st.hasRunNonce, false);
+        const p1 = win.__superswarmSpeedProbe.verifyShortTurnPass(1);
+        const p2 = win.__superswarmSpeedProbe.verifyShortTurnPass(2);
+        assert.equal(p1.ok, true, 'P1-3：145 可见码点带 25 零宽字符须正常通过五重自证');
+        assert.equal(p2.ok, true);
+        assert.equal(p1.charCount, 145);
+      });
+      const zwMetrics = computeStreamingMetrics({
+        samples: [{ t_ms: 300, answer_chars: 145 }],
+        answerText: zw145,
+        titleAnchor: titleExact14,
+        promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        tokenizerVersion: 'tok_est_v2',
+        tReqMs: 0,
+        tAnswerMs: 300,
+        tDomEndMs: 300,
+        targetTokens: 1500,
+      });
+      assert.equal(zwMetrics.answer_chars, 145, 'P1-3：computeStreamingMetrics 必剥离零宽字符精确计 145');
+      assert.equal(zwMetrics._diagnostics.nonce_matched, false);
+    }
+
+    // 7D. P1-4：buildNonCompletedSampleReport 在 diagnosticsV2=true 且不传 diagnostics 或 prompt_version: null 时均补齐 prompt_version=3
+    for (const diagArg of [undefined, null, { prompt_version: null }]) {
+      const rep = buildNonCompletedSampleReport({
+        sessionGen: 20,
+        probeId: 'spd_v15_p14_cli_ram',
+        slotId: 'gemini-1',
+        requestedModel: 'neon',
+        mode: 'chat',
+        promptProfile: `  ${SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1}  `,
+        outcome: SAMPLE_OUTCOMES.SKIPPED,
+        skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD,
+        tokenizerVersion: 'tok_est_v2',
+        diagnosticsV2: true,
+        diagnostics: diagArg,
+      });
+      assertSampleReportContract(rep);
+      assert.equal(rep.prompt_profile, SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1);
+      assert.equal(rep.prompt_version, 3, 'P1-4：无 diagnostics 或 prompt_version=null 必自动补齐 prompt_version=3');
+    }
+
+    // 7E. P1-5：正向促销文案白名单在 classifySpeedAnswerErrorOrRateLimit / matchNaturalTitleAnchor / 页内探针三端完全一致
+    const promoBody212 = `《${titleExact14}》\nEnjoy higher usage limits for a limited time while exploring natural geology. ${'山谷与水系在地质演化中呈现丰富层次与规律变化。'.repeat(6)}`;
+    assert.ok(Array.from(promoBody212).length > 160 && Array.from(promoBody212).length <= 260);
+    assert.equal(classifySpeedAnswerErrorOrRateLimit(promoBody212, { promptVersion: 3 }), null);
+    assert.equal(matchNaturalTitleAnchor(promoBody212, titleExact14), true, 'P1-5：正向促销白名单下 matchNaturalTitleAnchor 必与分类器一致返回 true');
+    {
+      const { doc, makeEl } = createV15Doc();
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      resp.appendChild(makeEl('p', {}, promoBody212));
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({
+          baselineResponseCount: 0,
+          throttleMs: 1,
+          titleAnchor: titleExact14,
+          promptVersion: 3,
+          promoPositivePatternSource: '(?:enjoy higher usage limits|higher usage limits for a limited time)',
+          promoExclusionPatternSource: '(?:reached.{0,60}limit|quota exceeded|\\b429\\b)',
+        });
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.hasRunNonce, true, 'P1-5：页内探针正向促销白名单必与 Node 侧一致');
+      });
+    }
+
+    // 7F. P2-1 / P2-2 / P2-3 / P2-4 全量回归
+    // P2-1：空白 promptProfile 回落默认，未知拼错 profile 在入口拒单
+    const blankProfileSkip = await v15Eng.handleSpeedProbe(
+      {
+        probe_id: 'spd_v15_blank_prof',
+        slot_id: 'gemini-missing',
+        requested_model: 'neon',
+        mode: 'chat',
+        prompt_profile: '   ',
+        diagnostics_v2: true,
+        tokenizer_version: 'tok_est_v2',
+      },
+      { reportToGateway: false },
+    );
+    assertSampleReportContract(blankProfileSkip.report);
+    assert.equal(blankProfileSkip.report.prompt_profile, SPEED_PROMPT_PROFILES.HIGH_ENTROPY_ZH_EN_V1);
+    assert.equal(blankProfileSkip.report.prompt_version, 2);
+
+    const typoProfileSkip = await v15Eng.handleSpeedProbe(
+      {
+        probe_id: 'spd_v15_typo_prof',
+        slot_id: 'gemini-missing',
+        requested_model: 'neon',
+        mode: 'chat',
+        prompt_profile: 'natural_prose_zh_v2_typo',
+        diagnostics_v2: true,
+        tokenizer_version: 'tok_est_v2',
+      },
+      { reportToGateway: false },
+    );
+    assert.equal(typoProfileSkip.skipped, 'invalid_probe_payload', 'P2-1：拼错未知 prompt_profile 必在入口拦截');
+    await assert.rejects(
+      () => v15Eng.probeSpeedOnDemand('gemini-1', {
+        model: 'neon',
+        promptProfile: 'natural_prose_zh_v2_typo',
+        diagnosticsV2: true,
+        tokenizerVersion: 'tok_est_v2',
+      }),
+      /非法的测速提示词配置档位/,
+    );
+
+    // P2-2：磁盘损坏快照触发本地 assertSampleReportContract 拒签 -> 物理页已关时仅试 1 次即释槽防永久死锁
+    {
+      let localContractCalls = 0;
+      const badSnapEng = new RunnerEngine({
+        config: v15Cfg,
+        gateway: {
+          reportSample: async (payload) => {
+            localContractCalls += 1;
+            assertSampleReportContract(payload);
+            return { ok: true, applied: true };
+          },
+        },
+        ledger: new RunnerLedger({ ledgerPath: v15Cfg.paths.ledgerPath, eventLogger: v15Logger }),
+        memoryGuard: { evaluateAdmission: () => ({ admitNewDispatch: true, availRamMb: 12000, memLoadPct: 40, minAvailRamMb: 3584, reason: 'ok' }) },
+        eventLogger: v15Logger,
+        chromePool: {
+          getSlot: () => ({ slotId: 'gemini-1', state: 'ready' }),
+          getSlotSnapshots: () => [],
+          probeSlotCdpStatus: async () => ({ status: 'not_running' }),
+        },
+        driver: { hasActivePage: () => false, getActivePageCount: () => 0, listActiveTaskIds: () => [] },
+        jobLauncher: { getMode: () => 'direct', killAll: async () => {} },
+      });
+      badSnapEng.sessionGen = 22;
+      badSnapEng.unconfirmedSpeedPages.set('gemini-1', {
+        probeId: 'spd_v15_corrupt_snap',
+        targetId: 'tid_gone_corrupt',
+        reportSnapshot: { ...mockTimeoutV3.report, prompt_version: 2, page_closed_confirmed: false },
+        reportToGateway: true,
+        diagnosticsV2: true,
+        sinceAt: Date.now() - 4000,
+      });
+      const releasedBad = await badSnapEng.reconcileUnconfirmedSpeedPages();
+      assert.deepEqual(releasedBad, ['gemini-1'], 'P2-2：本地不可恢复契约拒签且物理页已关时必安全释槽');
+      assert.equal(badSnapEng.unconfirmedSpeedPages.size, 0);
+      assert.equal(localContractCalls, 1);
+    }
+
+    // P2-3：mockRes v3 通道必拦确定性政策拒答且禁止 mockRes.nonceMatched 覆盖 v3 强制 false
+    {
+      const mockPolSampler = new GeminiSpeedSampler({
+        config: { geminiBaseUrl: 'https://gemini.google.com/app' },
+        chromePool: {},
+        driver: {
+          _getAdapter: () => ({
+            runSpeedSamplePage: async () => ({
+              observedModel: 'carbon',
+              observedEffort: 'low',
+              titleAnchor: titleExact14,
+              answerText: policyOver160,
+              nonceMatched: true,
+              samples: [{ t_ms: 400, answer_chars: Array.from(policyOver160).length }],
+              tReqMs: 0,
+              tAnswerMs: 400,
+              tDomEndMs: 400,
+              pageClosed: true,
+            }),
+          }),
+        },
+      });
+      const mockPolRes = await mockPolSampler.runSpeedSample({
+        sessionGen: 20,
+        probeId: 'spd_v15_mock_pol',
+        slotId: 'gemini-1',
+        requestedModel: 'carbon',
+        requestedEffort: 'low',
+        mode: 'chat',
+        promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        tokenizerVersion: 'tok_est_v2',
+        diagnosticsV2: true,
+        shortTurnVerifySupported: true,
+      });
+      assertSampleReportContract(mockPolRes.report);
+      assert.equal(mockPolRes.report.outcome, SAMPLE_OUTCOMES.FAILED, 'P2-3：mockRes v3 确定性政策拒答必转 failed');
+      assert.equal(mockPolRes.report.short_answer_class, SPEED_SHORT_ANSWER_CLASSES.POLICY_REFUSAL);
+      assert.equal(mockPolRes.report.nonce_matched, false);
+
+      const mockShortSampler = new GeminiSpeedSampler({
+        config: { geminiBaseUrl: 'https://gemini.google.com/app' },
+        chromePool: {},
+        driver: {
+          _getAdapter: () => ({
+            runSpeedSamplePage: async () => ({
+              observedModel: 'carbon',
+              observedEffort: 'low',
+              titleAnchor: titleExact14,
+              answerText: `关于《${titleExact14}》，我只是一个文本 AI。`,
+              nonceMatched: true,
+              samples: [{ t_ms: 400, answer_chars: 30 }],
+              tReqMs: 0,
+              tAnswerMs: 400,
+              tDomEndMs: 400,
+              pageClosed: true,
+            }),
+          }),
+        },
+      });
+      const mockShortRes = await mockShortSampler.runSpeedSample({
+        sessionGen: 20,
+        probeId: 'spd_v15_mock_short',
+        slotId: 'gemini-1',
+        requestedModel: 'carbon',
+        requestedEffort: 'low',
+        mode: 'chat',
+        promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        tokenizerVersion: 'tok_est_v2',
+        diagnosticsV2: true,
+        shortTurnVerifySupported: true,
+      });
+      assertSampleReportContract(mockShortRes.report);
+      assert.equal(mockShortRes.report.nonce_matched, false, 'P2-3：mockRes v3 严禁 nonceMatched:true 覆盖 <=160 短答强制 false');
+    }
+
+    // P2-4：explicitTitle 纯包裹符回退、不生成双书名号、targetTokens=600 100% 覆双主题、引号碎片不误命中、空标题不降级 v2
+    const pureWrapSpec = buildSpeedSamplePromptSpec({
+      promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+      titleAnchor: '《》',
+      targetTokens: 1500,
+      tokenizerVersion: 'tok_est_v2',
+    });
+    assert.ok(pureWrapSpec.titleAnchor.length >= 6 && !pureWrapSpec.promptText.includes('《《'), 'P2-4：纯包裹符 titleAnchor 必回退有效自然标题');
+    const wrappedExplicitSpec = buildSpeedSamplePromptSpec({
+      promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+      titleAnchor: `《${titleExact14}》`,
+      targetTokens: 1500,
+      tokenizerVersion: 'tok_est_v2',
+    });
+    assert.equal(wrappedExplicitSpec.titleAnchor, titleExact14);
+    assert.equal(wrappedExplicitSpec.promptText.includes('《《'), false, 'P2-4：带书名号 explicitTitle 绝不拼出双书名号');
+    for (let k = 0; k < 50; k += 1) {
+      const s600 = buildSpeedSamplePromptSpec({
+        promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        targetTokens: 600,
+        tokenizerVersion: 'tok_est_v2',
+      });
+      assert.equal(s600.subtopics.length, 3);
+      const suffix = NATURAL_PROSE_TITLE_SUFFIXES.find((x) => s600.titleAnchor.endsWith(x));
+      const [atomA, atomB] = s600.titleAnchor.slice(0, s600.titleAnchor.length - suffix.length).split('与');
+      const themeA = NATURAL_PROSE_THEMES.find((t) => t.titleAtom === atomA);
+      const themeB = NATURAL_PROSE_THEMES.find((t) => t.titleAtom === atomB);
+      assert.ok(s600.subtopics.some((st) => themeA.subtopics.includes(st)), 'P2-4：targetTokens=600 必覆盖主题 A 子题');
+      assert.ok(s600.subtopics.some((st) => themeB.subtopics.includes(st)), 'P2-4：targetTokens=600 必覆盖主题 B 子题');
+    }
+    const fragmentedFake = `"喀斯特水文""与""传统青瓷""观察札记"\n${highEntropyParagraphs.slice(0, 3).join('')}`;
+    assert.equal(matchNaturalTitleAnchor(fragmentedFake, titleExact14), false, 'P2-4：引号碎片拼接绝不可误命中标题锚点');
+    {
+      const { doc, makeEl } = createV15Doc();
+      const resp = makeEl('section', { 'data-test-id': 'model-response' });
+      resp.appendChild(makeEl('p', {}, 'RUN_NONCE=abc123def456\n正文段落内容'));
+      doc.body.appendChild(resp);
+      await withMockDomGlobals(doc, (win) => {
+        installInPageStreamProbeScript({ baselineResponseCount: 0, throttleMs: 1, runNonce: 'abc123def456', titleAnchor: '', promptVersion: 3 });
+        const fin = win.__superswarmSpeedProbe.finalize();
+        assert.equal(fin.hasRunNonce, false, 'P2-4：promptVersion=3 空标题绝不可静默降级为 v2 匹配 RUN_NONCE');
+        assert.ok(fin.finalAnswerText.includes('RUN_NONCE='), 'P2-4：promptVersion=3 空标题绝不可静默走 v2 剥离首行');
+      });
+    }
+  } finally {
+    fs.rmSync(v15Dir, { recursive: true, force: true });
   }
 });

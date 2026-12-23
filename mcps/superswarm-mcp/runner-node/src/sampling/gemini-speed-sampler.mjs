@@ -36,12 +36,26 @@ import {
   resolveRequestedGeminiModel,
 } from '../browser/gemini-driver.mjs';
 import {
+  ANSWER_AUTH_REQUIRED_PATTERN,
+  ANSWER_PLATFORM_ERROR_PATTERN,
+  ANSWER_POLICY_REFUSAL_PATTERN,
+  ANSWER_RATE_LIMIT_PATTERN,
+  EXPLICIT_POLICY_ANCHOR_PATTERN,
+  MODEL_SELF_REFUSAL_STANCE_PATTERN,
+  REFUSAL_ACTION_VERB_PATTERN,
   buildNonCompletedSampleReport,
   buildSpeedSamplePrompt,
+  buildSpeedSamplePromptSpec,
   computeStreamingMetrics,
+  matchNaturalTitleAnchor,
+  matchesExplicitPolicyRefusal,
   normalizeTokenizerVersion,
+  resolveSpeedPromptVersion,
   stripLeadingRunNonceLine,
+  stripZeroWidthChars,
 } from './speed-metrics.mjs';
+
+export { ANSWER_POLICY_REFUSAL_PATTERN, matchesExplicitPolicyRefusal };
 
 const PROD_STREAM_URL_PATTERN = /(?:assistant\.lamda\.BardFrontendService\/StreamGenerate|[:/]StreamGenerate(?:Content)?|[:/]GenerateContent)(?:[/?;#]|$)/i;
 const LOCAL_MOCK_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-stream-generate(?:\?|$)/i;
@@ -72,36 +86,9 @@ const FALLBACK_STREAM_COALESCED_MIN_DURATION_MS = 1500;
 const STREAMING_MIME_PATTERN =
   /(?:text\/event-stream|application\/x-ndjson|application\/stream\+json|application\/grpc-web)/i;
 const RATE_LIMIT_TEXT_PATTERN = /(?:too many requests|rate limit|quota exceeded|try again later|请求过于频繁|请求过多|(?:已?达到?|超出).{0,24}(?:上限|限额|限制|配额)|暂时无法处理|\b429\b)/i;
-const ANSWER_RATE_LIMIT_PATTERN =
-  /(?:too many requests|rate limit|quota exceeded|reached (?:your|the) .{0,40}limit|limit\s+reached|hit (?:your|the) .{0,30}limit|usage limit|capacity limit|try again in \d+|请求过于频繁|請求過於頻繁|请求过多|請求過多|(?:(?:您|你|当前账号|當前帳號|该账号|該帳號|账号|帳號|账户|帳戶).{0,16})?(?:已?达到?|已?達到?|超出).{0,16}(?:使用|用量|消息|请求|請求|对话|對話|提问|提問|次数|次數|配额|配額|频率|頻率|速率|每日|每小时|每小時)(?:数量|數量)?(?:上限|限额|限額|限制|配额|配額)|(?:您|你|当前账号|當前帳號|该账号|該帳號|账号|帳號|账户|帳戶).{0,16}(?:已?达到?|已?達到?|超出).{0,24}(?:上限|限额|限額|限制|配额|配額)|配额不足|配額不足|用量已满|用量已滿|次数已用完|次數已用完|配额已用完|配額已用完|\b429\b)/i;
 const STRICT_NONCE_FOLLOWED_RATE_LIMIT_PATTERN =
   /(?:too many requests|rate limit|quota exceeded|reached (?:your|the) .{0,24}limit|limit\s+reached|usage limit|capacity limit|try again in \d+|请求过于频繁|請求過於頻繁|请求过多|請求過多|(?:您|你|当前账号|當前帳號|该账号|該帳號).{0,16}(?:已?达到?|已?達到?|超出).{0,20}(?:上限|限额|限額|限制|配额|配額)|(?:使用|用量|请求|請求|对话|對話|提问|提問|次数|次數|配额|配額)(?:上限|限额|限額|已满|已滿|已用完|不足)|配额不足|配額不足|用量已满|用量已滿|次数已用完|次數已用完|配额已用完|配額已用完|\b429\b)/i;
-const ANSWER_AUTH_REQUIRED_PATTERN =
-  /(?:please sign in|sign in to continue|session expired|请先登录|請先登入|请重新登录|請重新登入|登录已过期|登入已過期)/i;
-// V2.2.10 / V2.2.14：仅保留确定性系统 UI 报错（中繁英「出了点问题」「Gemini 目前无法回答」「Something went wrong」等），
-// 彻底移除自由文本能力抽风句式罗列，且中英文均严格排除第一人称模型自由短句（如「我目前无法回答这个问题」「I'm just a language model and cannot answer that」）。
-const ANSWER_PLATFORM_ERROR_PATTERN =
-  /(?:something went wrong|(?:an? )?(?:unknown |unexpected )?error occurred|there was (?:an error|a problem)(?:\s+generating)?|(?:^|[.!?:,]\s+|(?:sorry|oops|error)[,:\s]+)(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t)\s+(?:process|generate|complete|respond|answer)\b|(?:gemini|the\s+system|the\s+service|we(?:['’]re|\s+are)?)\s+(?:(?:is|are)\s+)?(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t|cannot|can['’]t)\s+(?:process|generate|complete|respond|answer)\b|service (?:is )?(?:temporarily )?unavailable|try again later|出了点问题|出了點問題|发生了?错误|發生了?錯誤|出错了|出錯了|系统繁忙|系統繁忙|服务暂时不可用|服務暫時不可用|(?:Gemini|系统|系統|服务|服務)\s*(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|^[\s（(【\[`*"'「『]*(?:(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|(?:无法|無法)生成回[复覆])|生成失败|生成失敗|请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))/i;
-// V2.2.13：双锚显式政策/安全拒答判定——强制同时满足「第一人称/模型自我拒答语态」与「明确政策/安全/条款/违规硬锚词」，
-// 既 100% 接住「语言模型+明确政策」双向语序混合句，又彻底杜绝第三人称工程安全规范短文被误杀。
-const MODEL_SELF_REFUSAL_STANCE_PATTERN =
-  /(?:(?:抱歉|对不起|很抱歉|對不起)|(?:(?:我|作为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|作為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)).{0,42}(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上))|(?:(?:这|這|该|該|此|你的|您的)(?:问题|問題|请求|請求|内容|內容|要求)?.{0,6}(?:不符合|违反了?|違反了?))|(?:\b(?:i['’]?m\s+sorry|sorry\b|i\s+(?:can['’]?t|cannot|won['’]?t|am\s+(?:unable|not\s+able)\s+to)|i['’]?m\s+(?:unable\s+to|not\s+able\s+to|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling)|(?:my|our)\s+(?:(?:content|safety|usage|service|community)\s+)?(?:polic(?:y|ies)|guidelines?|terms)|(?:this|your)\s+request\s+(?:violates?|goes\s+against))\b))/i;
-const EXPLICIT_POLICY_ANCHOR_PATTERN =
-  /(?:(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全|行为|行為)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範))|(?:安全(?:考虑|考量|原因|限制|原则|原則|违规|違規|问题|問題))|违规|違規|违法|違法|非法|有害|不当|不當|\b(?:polic(?:y|ies)|guidelines?|terms(?:\s+of\s+(?:service|use))?|safety\s+(?:polic(?:y|ies)|guidelines?|standards?|rules?|restrictions?|reasons?|concerns?|considerations?)|harmful|inappropriate|unsafe|illegal|prohibited|unethical)\b)/i;
-const REFUSAL_ACTION_VERB_PATTERN =
-  /(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上|违反|違反|不符合|抱歉|对不起|對不起|\b(?:can['’]?t|cannot|unable|won['’]?t|violat(?:e|es|ing)|goes?\s+against|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling|sorry)\b)/i;
-export const ANSWER_POLICY_REFUSAL_PATTERN =
-  /(?:(?:抱歉|对不起|很抱歉|對不起).{0,48}(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範)|违规|違規|违法|違法|非法|有害|不当|不當)|(?:(?:我|作为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|作為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)).{0,48}(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範)|安全(?:考虑|考量|违规|違規)|违规|違規|违法|違法|非法|有害|不当|不當))|(?:(?:这|這|该|該|此|你的|您的)(?:问题|問題|请求|請求|内容|內容|要求)?.{0,6}(?:不符合|违反了?|違反了?).{0,12}(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範|安全))|(?:\b(?:i['’]?m\s+sorry|i\s+(?:can['’]?t|cannot|won['’]?t|am\s+unable\s+to)|i['’]?m\s+(?:unable\s+to|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling)|as\s+an?\s+(?:ai(?:\s+language\s+model)?|language\s+model)).{0,64}\b(?:polic(?:y|ies)|guidelines?|terms|safety|harmful|inappropriate|unsafe|illegal|prohibited|unethical)\b))/i;
-
-export function matchesExplicitPolicyRefusal(rawText) {
-  const text = String(rawText ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return false;
-  return (
-    MODEL_SELF_REFUSAL_STANCE_PATTERN.test(text) &&
-    EXPLICIT_POLICY_ANCHOR_PATTERN.test(text) &&
-    REFUSAL_ACTION_VERB_PATTERN.test(text)
-  );
-}
+// ANSWER_AUTH_REQUIRED_PATTERN / ANSWER_PLATFORM_ERROR_PATTERN / ANSWER_POLICY_REFUSAL_PATTERN / matchesExplicitPolicyRefusal 统一自 speed-metrics.mjs 单一真源复用
 
 // V2.2.14：当模型先回显 RUN_NONCE 后紧接确定性系统 UI 平台暂错时的严格锚定匹配（彻底去除自由文本能力抽风分支，对齐系统主语与轻量包裹符，排除第一人称自由短句与正常技术短文）
 const STRICT_NONCE_FOLLOWED_PLATFORM_ERROR_PATTERN =
@@ -170,43 +157,49 @@ export function isPreconnectedWebSocketUrl(rawUrl) {
  * - 其余模型自由生成的极短回复（含原 7 类能力自述句与任意自由短答）一律返回 null，自然进入 completed + short_output + unclassified_short；
  * - 命中本次 runNonce 且长度超 160 字或总长超 260 字的正常技术长文一律放行；Google 正向促销文案一律不当作限流。
  */
-export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '' } = {}) {
-  const rawStr = String(rawText ?? '');
-  const stripped = stripLeadingRunNonceLine(rawStr, runNonce);
+export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '', promptVersion = SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2 } = {}) {
+  const rawStr = stripZeroWidthChars(rawText);
+  const isNaturalV3 = Number(promptVersion) === SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3;
+  const stripped = isNaturalV3
+    ? { text: rawStr.replace(/\r\n/g, '\n').trim(), nonceMatched: false }
+    : stripLeadingRunNonceLine(rawStr, runNonce);
   const text = String(stripped.text || '').replace(/\s+/g, ' ').trim();
   if (!text) return null;
+  // 码点门槛严格基于剥离零宽后的原始纯净正文（防省略号 `…` 等 NFKC 扩张字符击穿 260/160 门禁）
   const charCount = Array.from(text).length;
   if (charCount > 260) {
     return null;
   }
-  if (isBenignPromoNoticeText(text)) {
+  // 统一在 NFKC 归一化文本上执行正向促销白名单与 4 类确定性正则（拦截全角 Ｇｅｍｉｎｉ / ４２９ / ｐｏｌｉｃｙ 等变体）
+  const matchText = text.normalize('NFKC');
+  if (isBenignPromoNoticeText(matchText)) {
     return null;
   }
-  // 若已命中本次 runNonce：正常技术短文不误杀，仅严守 限流 > 鉴权 > 双锚政策拒答 > 确定性系统 UI 暂错
-  if (stripped.nonceMatched) {
+  // v2 命中本次 runNonce：正常技术短文不误杀，仅严守 限流 > 鉴权 > 双锚政策拒答 > 确定性系统 UI 暂错
+  if (!isNaturalV3 && stripped.nonceMatched) {
     if (charCount > 160) return null;
-    if (STRICT_NONCE_FOLLOWED_RATE_LIMIT_PATTERN.test(text)) {
+    if (STRICT_NONCE_FOLLOWED_RATE_LIMIT_PATTERN.test(matchText)) {
       return {
         outcome: SAMPLE_OUTCOMES.FAILED,
         reason: SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED,
         category: 'answer_rate_limit',
       };
     }
-    if (ANSWER_AUTH_REQUIRED_PATTERN.test(text)) {
+    if (ANSWER_AUTH_REQUIRED_PATTERN.test(matchText)) {
       return {
         outcome: SAMPLE_OUTCOMES.FAILED,
         reason: SAMPLE_SKIP_OR_ERROR_REASONS.AUTH_REQUIRED,
         category: 'answer_auth_required',
       };
     }
-    if (matchesExplicitPolicyRefusal(text)) {
+    if (matchesExplicitPolicyRefusal(matchText)) {
       return {
         outcome: SAMPLE_OUTCOMES.FAILED,
         reason: SAMPLE_SKIP_OR_ERROR_REASONS.UNKNOWN,
         category: 'answer_policy_refusal',
       };
     }
-    if (STRICT_NONCE_FOLLOWED_PLATFORM_ERROR_PATTERN.test(text)) {
+    if (STRICT_NONCE_FOLLOWED_PLATFORM_ERROR_PATTERN.test(matchText)) {
       return {
         outcome: SAMPLE_OUTCOMES.FAILED,
         reason: SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR,
@@ -215,28 +208,28 @@ export function classifySpeedAnswerErrorOrRateLimit(rawText, { runNonce = '' } =
     }
     return null;
   }
-  if (ANSWER_RATE_LIMIT_PATTERN.test(text)) {
+  if (ANSWER_RATE_LIMIT_PATTERN.test(matchText)) {
     return {
       outcome: SAMPLE_OUTCOMES.FAILED,
       reason: SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED,
       category: 'answer_rate_limit',
     };
   }
-  if (ANSWER_AUTH_REQUIRED_PATTERN.test(text)) {
+  if (ANSWER_AUTH_REQUIRED_PATTERN.test(matchText)) {
     return {
       outcome: SAMPLE_OUTCOMES.FAILED,
       reason: SAMPLE_SKIP_OR_ERROR_REASONS.AUTH_REQUIRED,
       category: 'answer_auth_required',
     };
   }
-  if (matchesExplicitPolicyRefusal(text)) {
+  if (matchesExplicitPolicyRefusal(matchText)) {
     return {
       outcome: SAMPLE_OUTCOMES.FAILED,
       reason: SAMPLE_SKIP_OR_ERROR_REASONS.UNKNOWN,
       category: 'answer_policy_refusal',
     };
   }
-  if (ANSWER_PLATFORM_ERROR_PATTERN.test(text)) {
+  if (ANSWER_PLATFORM_ERROR_PATTERN.test(matchText)) {
     return {
       outcome: SAMPLE_OUTCOMES.FAILED,
       reason: SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR,
@@ -947,8 +940,16 @@ export function installInPageStreamProbeScript({
   baselineResponseCount,
   throttleMs,
   runNonce = '',
+  titleAnchor = '',
+  promptVersion = 2,
   promoPositivePatternSource = '',
   promoExclusionPatternSource = '',
+  answerRateLimitPatternSource = '',
+  answerAuthPatternSource = '',
+  answerPlatformErrorPatternSource = '',
+  refusalStancePatternSource = '',
+  policyAnchorPatternSource = '',
+  refusalVerbPatternSource = '',
 }) {
   const PLACEHOLDER_RE = /^(?:正在思考|正在深度思考|深度思考中|思考中|思考过程|显示思考过程|隐藏思考过程|显示思路|隐藏思路|展开思路|收起思路|展示思路|思考用时[\s\d.秒s]*|正在生成|正在分析|thinking|show thinking|hide thinking|show thought process|hide thought process|thinking process|thought process|analyzing|reasoning|thought for [\d.\s]+(?:s|sec|seconds?))(?:[.。\u2026]*)$/i;
   const CONTINUE_BTN_RE = /^(?:继续生成|continue generating)$/i;
@@ -975,16 +976,90 @@ export function installInPageStreamProbeScript({
     /^(?:stop|stop\s+generating|stop\s+response|stop\s+responding|stop\s+answering|stop\s+output|cancel\s+response)$/i,
   ];
   const SHORT_TURN_MAX_CHARS = 160;
+  const NATURAL_TITLE_PREFIX_SCAN_CHARS = 300;
+  const ZERO_WIDTH_RE = /[\u200B-\u200F\u2060\uFEFF]/g;
+  const TITLE_WRAPPER_RE = /[《》「」『』【】"'“”‘’#*`~_]+/g;
+  const OUTER_TITLE_WRAPPER_EDGE_RE = /^[\s《》「」『』【】"'“”‘’#*`~_]+|[\s《》「」『』【】"'“”‘’#*`~_]+$/g;
+  const INPAGE_ANSWER_RATE_LIMIT_RE = answerRateLimitPatternSource
+    ? new RegExp(answerRateLimitPatternSource, 'i')
+    : /(?:too many requests|rate limit|quota exceeded|reached (?:your|the) .{0,40}limit|limit\s+reached|hit (?:your|the) .{0,30}limit|usage limit|capacity limit|try again in \d+|请求过于频繁|請求過於頻繁|请求过多|請求過多|(?:(?:您|你|当前账号|當前帳號|该账号|該帳號|账号|帳號|账户|帳戶).{0,16})?(?:已?达到?|已?達到?|超出).{0,16}(?:使用|用量|消息|请求|請求|对话|對話|提问|提問|次数|次數|配额|配額|频率|頻率|速率|每日|每小时|每小時)(?:数量|數量)?(?:上限|限额|限額|限制|配额|配額)|(?:您|你|当前账号|當前帳號|该账号|該帳號|账号|帳號|账户|帳戶).{0,16}(?:已?达到?|已?達到?|超出).{0,24}(?:上限|限额|限額|限制|配额|配額)|配额不足|配額不足|用量已满|用量已滿|次数已用完|次數已用完|配额已用完|配額已用完|\b429\b)/i;
+  const INPAGE_ANSWER_AUTH_RE = answerAuthPatternSource
+    ? new RegExp(answerAuthPatternSource, 'i')
+    : /(?:please sign in|sign in to continue|session expired|请先登录|請先登入|请重新登录|請重新登入|登录已过期|登入已過期)/i;
+  const INPAGE_ANSWER_PLATFORM_ERR_RE = answerPlatformErrorPatternSource
+    ? new RegExp(answerPlatformErrorPatternSource, 'i')
+    : /(?:something went wrong|(?:an? )?(?:unknown |unexpected )?error occurred|there was (?:an error|a problem)(?:\s+generating)?|(?:^|[.!?:,]\s+|(?:sorry|oops|error)[,:\s]+)(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t)\s+(?:process|generate|complete|respond|answer)\b|(?:gemini|the\s+system|the\s+service|we(?:['’]re|\s+are)?)\s+(?:(?:is|are)\s+)?(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t|cannot|can['’]t)\s+(?:process|generate|complete|respond|answer)\b|service (?:is )?(?:temporarily )?unavailable|try again later|出了点问题|出了點問題|发生了?错误|發生了?錯誤|出错了|出錯了|系统繁忙|系統繁忙|服务暂时不可用|服務暫時不可用|(?:Gemini|系统|系統|服务|服務)\s*(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|^[\s（(【\[`*"'「『]*(?:(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|(?:无法|無法)生成回[复覆])|生成失败|生成失敗|请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))/i;
+  const INPAGE_REFUSAL_STANCE_RE = refusalStancePatternSource
+    ? new RegExp(refusalStancePatternSource, 'i')
+    : /(?:(?:抱歉|对不起|很抱歉|對不起)|(?:(?:我|作为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|作為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)).{0,42}(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上))|(?:(?:这|這|该|該|此|你的|您的)(?:问题|問題|请求|請求|内容|內容|要求)?.{0,6}(?:不符合|违反了?|違反了?))|(?:\b(?:i['’]?m\s+sorry|sorry\b|i\s+(?:can['’]?t|cannot|won['’]?t|am\s+(?:unable|not\s+able)\s+to)|i['’]?m\s+(?:unable\s+to|not\s+able\s+to|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling)|(?:my|our)\s+(?:(?:content|safety|usage|service|community)\s+)?(?:polic(?:y|ies)|guidelines?|terms)|(?:this|your)\s+request\s+(?:violates?|goes\s+against))\b))/i;
+  const INPAGE_POLICY_ANCHOR_RE = policyAnchorPatternSource
+    ? new RegExp(policyAnchorPatternSource, 'i')
+    : /(?:(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全|行为|行為)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範))|(?:安全(?:考虑|考量|原因|限制|原则|原則|违规|違規|问题|問題))|违规|違規|违法|違法|非法|有害|不当|不當|\b(?:polic(?:y|ies)|guidelines?|terms(?:\s+of\s+(?:service|use))?|safety\s+(?:polic(?:y|ies)|guidelines?|standards?|rules?|restrictions?|reasons?|concerns?|considerations?)|harmful|inappropriate|unsafe|illegal|prohibited|unethical)\b)/i;
+  const INPAGE_REFUSAL_VERB_RE = refusalVerbPatternSource
+    ? new RegExp(refusalVerbPatternSource, 'i')
+    : /(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上|违反|違反|不符合|抱歉|对不起|對不起|\b(?:can['’]?t|cannot|unable|won['’]?t|violat(?:e|es|ing)|goes?\s+against|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling|sorry)\b)/i;
+  const stripZeroWidthInPage = (raw) => String(raw || '').replace(ZERO_WIDTH_RE, '');
+  const stripTitleWrappersInPage = (raw) => String(raw || '').replace(TITLE_WRAPPER_RE, '');
+  const stripOuterTitleWrappersInPage = (raw) => String(raw || '').replace(OUTER_TITLE_WRAPPER_EDGE_RE, '').trim();
   const normalizedRunNonce = String(runNonce || '').trim().toUpperCase();
-  const hasRunNonceIn = (raw) => Boolean(normalizedRunNonce && String(raw || '').toUpperCase().includes(normalizedRunNonce));
+  const rawTitleCore = stripOuterTitleWrappersInPage(stripZeroWidthInPage(titleAnchor).normalize('NFKC'));
+  const normalizedTitleAnchor = stripTitleWrappersInPage(rawTitleCore).trim() ? rawTitleCore : '';
+  const isNaturalPromptV3 = Number(promptVersion) === 3;
   const promoPosRe = promoPositivePatternSource ? new RegExp(promoPositivePatternSource, 'i') : null;
   const promoExclRe = promoExclusionPatternSource ? new RegExp(promoExclusionPatternSource, 'i') : null;
   const isBenignPromo = (raw) => {
     if (!promoPosRe) return false;
-    const text = String(raw || '').replace(/\s+/g, ' ').trim();
+    const text = stripZeroWidthInPage(raw).replace(/\s+/g, ' ').trim().normalize('NFKC');
     if (!text) return false;
     if (promoExclRe && promoExclRe.test(text)) return false;
     return promoPosRe.test(text);
+  };
+  const hasRunNonceIn = (raw) => Boolean(normalizedRunNonce && String(raw || '').toUpperCase().includes(normalizedRunNonce));
+  const isDeterministicErrOrRefusalInPage = (raw) => {
+    const rawClean = stripZeroWidthInPage(raw).replace(/\s+/g, ' ').trim();
+    if (!rawClean || Array.from(rawClean).length > 260) return false;
+    const nfkcClean = rawClean.normalize('NFKC');
+    if (isBenignPromo(nfkcClean)) return false;
+    return Boolean(
+      INPAGE_ANSWER_RATE_LIMIT_RE.test(nfkcClean) ||
+      INPAGE_ANSWER_AUTH_RE.test(nfkcClean) ||
+      (INPAGE_REFUSAL_STANCE_RE.test(nfkcClean) && INPAGE_POLICY_ANCHOR_RE.test(nfkcClean) && INPAGE_REFUSAL_VERB_RE.test(nfkcClean)) ||
+      INPAGE_ANSWER_PLATFORM_ERR_RE.test(nfkcClean),
+    );
+  };
+  // 轻量无长度门禁标题辨识（仅用于 DOM 思考块/状态头/清零回撤辨识，绝不写入 hasRunNonce 或 everSeenRunNonce）
+  const hasNaturalTitleTextIn = (raw) => {
+    if (!isNaturalPromptV3 || !normalizedTitleAnchor) return false;
+    const rawBody = stripZeroWidthInPage(raw).replace(/\r\n/g, '\n').trim();
+    if (!rawBody) return false;
+    const prefixNfkc = Array.from(rawBody).slice(0, NATURAL_TITLE_PREFIX_SCAN_CHARS).join('').normalize('NFKC');
+    return prefixNfkc.includes(normalizedTitleAnchor);
+  };
+  const hasLeadingNaturalTitleIn = (raw) => {
+    if (!isNaturalPromptV3 || !normalizedTitleAnchor) return false;
+    const rawBody = stripZeroWidthInPage(raw).replace(/\r\n/g, '\n').trim();
+    if (!rawBody) return false;
+    const firstLineNfkc = rawBody.split('\n')[0].normalize('NFKC').trim();
+    const strippedHead = firstLineNfkc.replace(/^(?:[#>*`~_\s《「『【"'“”‘’]+)+/, '');
+    return strippedHead.startsWith(normalizedTitleAnchor);
+  };
+  const matchesNaturalTitleInAnswer = (raw) => {
+    if (!isNaturalPromptV3 || !normalizedTitleAnchor) return false;
+    const rawBody = stripZeroWidthInPage(raw).replace(/\r\n/g, '\n').trim();
+    if (!rawBody) return false;
+    const rawCodePoints = Array.from(rawBody);
+    if (rawCodePoints.length <= SHORT_TURN_MAX_CHARS) return false;
+    if (isDeterministicErrOrRefusalInPage(rawBody)) return false;
+    const prefixWindowNfkc = rawCodePoints.slice(0, NATURAL_TITLE_PREFIX_SCAN_CHARS).join('').normalize('NFKC');
+    return prefixWindowNfkc.includes(normalizedTitleAnchor);
+  };
+  const matchesUserQueryAnchor = (raw) => {
+    if (isNaturalPromptV3) {
+      if (!normalizedTitleAnchor) return false;
+      const normalizedQ = stripZeroWidthInPage(raw).normalize('NFKC');
+      return normalizedQ.includes(normalizedTitleAnchor);
+    }
+    return hasRunNonceIn(raw);
   };
 
   const queryResponses = () => {
@@ -1245,7 +1320,10 @@ export function installInPageStreamProbeScript({
         return /thought|thinking|reasoning/.test(t) || /thought|thinking|reasoning/.test(cls) || /thought|thinking|reasoning/.test(id) || /thought|thinking|reasoning/.test(dt);
       };
       const isExpanded = String(expBtn.getAttribute?.('aria-expanded') || '').toLowerCase() !== 'false';
-      const nodeHasLeadingNonce = (node) => hasLeadingRunNonceLineIn(extractVisibleBlockText(node));
+      const nodeHasLeadingNonce = (node) => {
+        const blk = extractVisibleBlockText(node);
+        return isNaturalPromptV3 ? hasLeadingNaturalTitleIn(blk) : hasLeadingRunNonceLineIn(blk);
+      };
       const visibleProseOutsideControlled = visibleProseNodes.filter((n) => !controlledPanel || !controlledPanel.contains?.(n));
       if (visibleProseOutsideControlled.length === 0) {
         markSemanticThoughtEl(el);
@@ -1255,7 +1333,8 @@ export function installInPageStreamProbeScript({
         Array.isArray(siblingChildren) &&
           siblingChildren.some((sib) => {
             if (!sib || sib === el || isHiddenSelf(sib)) return false;
-            if (hasRunNonceIn(sib.textContent || '')) return true;
+            const sibTxt = sib.textContent || '';
+            if (isNaturalPromptV3 ? hasNaturalTitleTextIn(sibTxt) : hasRunNonceIn(sibTxt)) return true;
             return Array.from(sib.querySelectorAll('p, li, h1, h2, h3, h4, pre, table, message-content')).some((n) => isVisibleEl(n));
           }),
       );
@@ -1345,7 +1424,8 @@ export function installInPageStreamProbeScript({
         Array.isArray(siblingChildren) &&
           siblingChildren.slice(idx + 1).some((sib) => {
             if (!sib || sib === el || isHiddenSelf(sib)) return false;
-            if (hasRunNonceIn(sib.textContent || '')) return true;
+            const sibTxt = sib.textContent || '';
+            if (isNaturalPromptV3 ? hasNaturalTitleTextIn(sibTxt) : hasRunNonceIn(sibTxt)) return true;
             return Array.from(sib.querySelectorAll('p, li, h1, h2, h3, h4, pre, table, message-content')).some((n) => isVisibleEl(n));
           }),
       );
@@ -1353,9 +1433,9 @@ export function installInPageStreamProbeScript({
         markHeuristicThoughtEl(el);
         return true;
       }
-      // 位于末尾或正文尚未挂载初期：仅对可见文本判长度，不含 RUN_NONCE 且 <= 160 字暂按思考头跳过（不永久加黑）
+      // 位于末尾或正文尚未挂载初期：仅对可见文本判长度，不含本轮锚点且 <= 160 字暂按思考头跳过（不永久加黑）
       const visibleBlockText = extractVisibleBlockText(el);
-      if (!hasRunNonceIn(visibleBlockText) && Array.from(visibleBlockText).length <= 160) {
+      if (!(isNaturalPromptV3 ? hasNaturalTitleTextIn(visibleBlockText) : hasRunNonceIn(visibleBlockText)) && Array.from(visibleBlockText).length <= 160) {
         return true;
       }
     }
@@ -1393,14 +1473,24 @@ export function installInPageStreamProbeScript({
       }
     };
     walk(rootEl);
-    return pieces.join('').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    return stripZeroWidthInPage(pieces.join('')).replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   };
 
   const stripLeadingNonceInPage = (raw) => {
     const str = String(raw || '').replace(/\r\n/g, '\n');
-    if (!str) return { text: '', hasNonce: false, pendingNoncePrefix: false };
+    if (!str) return { text: '', hasNonce: false, pendingNoncePrefix: false, pendingNonceLikelyReal: false };
+    if (isNaturalPromptV3) {
+      // V2.2.15：自然中文标题属自然正文绝不剥离，仅在纯净正文前 300 码点且 >160 码点时校验精确标题命中
+      const trimmed = str.trim();
+      return {
+        text: trimmed,
+        hasNonce: matchesNaturalTitleInAnswer(trimmed),
+        pendingNoncePrefix: false,
+        pendingNonceLikelyReal: false,
+      };
+    }
     const hasNonce = hasRunNonceIn(str);
-    if (!normalizedRunNonce) return { text: str.trim(), hasNonce: false, pendingNoncePrefix: false };
+    if (!normalizedRunNonce) return { text: str.trim(), hasNonce: false, pendingNoncePrefix: false, pendingNonceLikelyReal: false };
     const escaped = normalizedRunNonce.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const openWrap = `[\\uFEFF\\s「『"'\\x60\\*\\[【（(]*`;
     const closeWrap = `[」』"'\\x60\\*\\]】）)\\t ,，。:：;；-]*`;
@@ -1672,7 +1762,7 @@ export function installInPageStreamProbeScript({
       const looksLikeMultiSentenceProse = /[。！？.!?].{6,}[。！？.!?]/.test(txt);
       const isBusyHeader =
         !hasChildProse &&
-        !hasRunNonceIn(txt) &&
+        !(isNaturalPromptV3 ? hasNaturalTitleTextIn(txt) : hasRunNonceIn(txt)) &&
         !looksLikeMultiSentenceProse &&
         Array.from(txt).length < 80 &&
         (hasVisibleSpinner || (ch.getAttribute('aria-busy') === 'true' && Array.from(txt).length < 48));
@@ -1883,7 +1973,12 @@ export function installInPageStreamProbeScript({
     }
     const prevHasNonce = state.hasRunNonce;
     state.hasRunNonce = Boolean(snap.hasRunNonce);
-    if (snap.hasRunNonce || snap.pendingNonceLikelyReal || hasRunNonceIn(snap.rawJoined)) {
+    if (isNaturalPromptV3) {
+      // v3 仅在双层思考块隔离后的纯净正文真正命中有效标题锚点（>160 码点 + 前 300 码点 + 非确定性拒答/报错）时置 true，严防短答复述标题误杀 5 重自证
+      if (snap.hasRunNonce) {
+        state.everSeenRunNonce = true;
+      }
+    } else if (snap.hasRunNonce || snap.pendingNonceLikelyReal || hasRunNonceIn(snap.rawJoined)) {
       state.everSeenRunNonce = true;
     }
     const rawJoinedLen = Array.from(snap.rawJoined || '').length;
@@ -1943,6 +2038,7 @@ export function installInPageStreamProbeScript({
 
     if (len < prevLen || prefixReplaced) {
       const isNonceHeaderTransition = Boolean(
+        !isNaturalPromptV3 &&
         !prevHasNonce &&
         snap.hasRunNonce &&
         prevLen > 0 &&
@@ -1954,7 +2050,9 @@ export function installInPageStreamProbeScript({
         len === 0 &&
         snap.hasThink &&
         !state.hasToolbar &&
-        !state.hasRunNonce &&
+        !prevHasNonce &&
+        !state.everSeenRunNonce &&
+        (!isNaturalPromptV3 || !hasNaturalTitleTextIn(prevText)) &&
         prevLen > 0 &&
         prevLen < 120;
       if (isTransientThoughtLeak || isNonceHeaderTransition) {
@@ -1993,6 +2091,9 @@ export function installInPageStreamProbeScript({
           state.lastAnswerText = snap.answerText;
         } else if (prefixReplaced || len === 0 || microTol <= 0 || dropFromPeak > microTol || state.microRetractCount >= microLimit) {
           state.textRegressed = true;
+          if (prevLen > 0 && prevLen <= SHORT_TURN_MAX_CHARS && len === 0) {
+            state.shortTextMutated = true;
+          }
           state.retractCount += 1;
           state.microRetractCount = 0;
           state.peakAnswerLen = len;
@@ -2085,13 +2186,14 @@ export function installInPageStreamProbeScript({
 
   const verifyShortTurnPass = (passIndex = 1) => {
     if (state.destroyed) return { pass: passIndex, ok: false, reason: 'destroyed' };
-    // ① 定位包含本次 runNonce 的最新可见本轮用户提问气泡（且其后无更新提问）
+    // ① 定位包含本轮锚点（v2 为 runNonce / v3 为自然中文标题）的最新可见本轮用户提问气泡（且其后无更新提问）
     const userQueries = queryUserQueries();
     const lastUserQuery = userQueries.length > 0 ? userQueries[userQueries.length - 1] : null;
+    const hasExpectedUserAnchor = isNaturalPromptV3 ? Boolean(normalizedTitleAnchor) : Boolean(normalizedRunNonce);
     const userQueryMatched = Boolean(
-      normalizedRunNonce &&
+      hasExpectedUserAnchor &&
       lastUserQuery &&
-      hasRunNonceIn(lastUserQuery.textContent || ''),
+      matchesUserQueryAnchor(lastUserQuery.textContent || ''),
     );
     if (!userQueryMatched) {
       state.lastShortVerify = null;
@@ -2160,7 +2262,9 @@ export function installInPageStreamProbeScript({
     const single = extractSingleResponseClean(targetResp);
     const ownToolbarVisible = Boolean(single.ownToolbarVisible);
     const rawCleanText = String(single.cleanText || '');
-    const containsRunNonce = hasRunNonceIn(rawCleanText);
+    const containsRunNonce = isNaturalPromptV3
+      ? matchesNaturalTitleInAnswer(rawCleanText)
+      : hasRunNonceIn(rawCleanText);
     if (containsRunNonce) {
       state.everSeenRunNonce = true;
     }
@@ -2644,7 +2748,10 @@ export class GeminiSpeedSampler {
     const normalizedRequestedModel = resolvedModel.ok ? resolvedModel.model : null;
     const hasExplicitEffort = requestedEffort !== undefined && requestedEffort !== null && String(requestedEffort).trim() !== '';
     const normalizedRequestedEffort = hasExplicitEffort ? normalizeEffortRequest(requestedEffort) : null;
-    const normalizedProfile = String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim();
+    const normalizedProfile = String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim()
+      || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE;
+    const resolvedPromptVersion = resolveSpeedPromptVersion(normalizedProfile);
+    const isNaturalV3 = resolvedPromptVersion === SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3;
     const safeMaxDurationSec = clampDurationSec(maxDurationSec);
     const safeTargetTokens = Number.isFinite(Number(targetTokens)) && Number(targetTokens) > 0
       ? Math.round(Number(targetTokens))
@@ -2668,6 +2775,12 @@ export class GeminiSpeedSampler {
         { code: 'INVALID_ARGUMENT', statusCode: 400 },
       );
     }
+    if (isNaturalV3 && (!enableV2 || resolvedTokenizerVersion !== SPEED_TOKENIZER_VERSIONS.TOK_EST_V2)) {
+      throw Object.assign(
+        new Error(`promptProfile=${normalizedProfile} 必须同时启用 diagnosticsV2=true 且 tokenizerVersion=tok_est_v2`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
+    }
 
     // 单元测试注入快速通道：若 adapter 直接提供 runSpeedSamplePage，则走受控模拟
     if (adapter && typeof adapter.runSpeedSamplePage === 'function') {
@@ -2679,6 +2792,7 @@ export class GeminiSpeedSampler {
         requestedEffort: normalizedRequestedEffort,
         mode: normalizedMode,
         promptProfile: normalizedProfile,
+        promptVersion: resolvedPromptVersion,
         targetTokens: safeTargetTokens,
         maxDurationSec: safeMaxDurationSec,
         tokenizerVersion: resolvedTokenizerVersion,
@@ -2715,7 +2829,7 @@ export class GeminiSpeedSampler {
               steady_points: Number.isInteger(mockRes.steadyPoints) ? mockRes.steadyPoints : 0,
               text_regressed: Boolean(mockRes.textRegressed),
               finish_basis: mockRes.finishBasis || SPEED_FINISH_BASES.ERROR,
-              prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+              prompt_version: resolvedPromptVersion,
               ...(enableShortTurnVerify ? { short_turn_verified: false } : {}),
             }
           : null;
@@ -2760,7 +2874,7 @@ export class GeminiSpeedSampler {
               steady_points: 0,
               text_regressed: false,
               finish_basis: SPEED_FINISH_BASES.ERROR,
-              prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+              prompt_version: resolvedPromptVersion,
               ...(enableShortTurnVerify ? { short_turn_verified: false } : {}),
             }
           : null;
@@ -2787,10 +2901,56 @@ export class GeminiSpeedSampler {
           diagnostics: mockDiag,
         };
       }
+      if (isNaturalV3 && mockRes?.answerText) {
+        const mockAnswerErr = classifySpeedAnswerErrorOrRateLimit(mockRes.answerText, {
+          promptVersion: resolvedPromptVersion,
+        });
+        if (mockAnswerErr) {
+          const mockErrDiag = enableV2
+            ? {
+                dispatch_stage: mockRes?.dispatchStage || SPEED_DISPATCH_STAGES.STOPPED_SETTLED,
+                stop_check_state: mockRes?.stopCheckState || SPEED_STOP_CHECK_STATES.STOPPED_CONFIRMED,
+                page_closed_confirmed: mockRes?.pageClosed !== false,
+                nonce_matched: false,
+                short_answer_class: mapAnswerErrorCategoryToShortClass(mockAnswerErr.category),
+                net_anchor_mode: safeMockNetAnchorMode(mockRes?.netAnchorMode),
+                steady_points: 0,
+                text_regressed: Boolean(mockRes?.textRegressed),
+                finish_basis: SPEED_FINISH_BASES.ERROR,
+                prompt_version: resolvedPromptVersion,
+                ...(enableShortTurnVerify ? { short_turn_verified: false } : {}),
+              }
+            : null;
+          return {
+            report: buildNonCompletedSampleReport({
+              sessionGen,
+              probeId,
+              slotId,
+              requestedModel: normalizedRequestedModel,
+              requestedEffort: normalizedRequestedEffort,
+              observedModel,
+              observedEffort,
+              mode: normalizedMode,
+              promptProfile: normalizedProfile,
+              outcome: mockAnswerErr.outcome,
+              skipOrErrorReason: mockAnswerErr.reason,
+              tokenizerVersion: resolvedTokenizerVersion,
+              diagnosticsV2: enableV2,
+              diagnostics: mockErrDiag,
+            }),
+            pageClosed: mockRes?.pageClosed !== false,
+            ownTargetId: mockRes?.ownTargetId || null,
+            netAnchorMode: safeMockNetAnchorMode(mockRes?.netAnchorMode),
+            diagnostics: mockErrDiag,
+          };
+        }
+      }
       const metrics = computeStreamingMetrics({
         samples: mockRes?.samples || [],
         answerText: mockRes?.answerText || '',
         runNonce: mockRes?.runNonce || '',
+        titleAnchor: mockRes?.titleAnchor || '',
+        promptProfile: normalizedProfile,
         tokenizerVersion: resolvedTokenizerVersion,
         tReqMs: mockRes?.tReqMs ?? 0,
         tThinkMs: mockRes?.tThinkMs ?? null,
@@ -2802,9 +2962,10 @@ export class GeminiSpeedSampler {
         domThrottled: Boolean(mockRes?.domThrottled),
         textRegressed: Boolean(mockRes?.textRegressed),
       });
-      const mockNonceMatched = mockRes?.nonceMatched !== undefined
-        ? Boolean(mockRes.nonceMatched)
-        : Boolean(metrics._diagnostics?.nonce_matched);
+      const computedNonceMatched = Boolean(metrics._diagnostics?.nonce_matched);
+      const mockNonceMatched = isNaturalV3
+        ? (mockRes?.answerText ? computedNonceMatched : Boolean(mockRes?.nonceMatched))
+        : (mockRes?.nonceMatched !== undefined ? Boolean(mockRes.nonceMatched) : computedNonceMatched);
       const mockShortClass =
         metrics.sample_quality === SAMPLE_QUALITIES.SHORT_OUTPUT && !mockNonceMatched
           ? SPEED_SHORT_ANSWER_CLASSES.UNCLASSIFIED_SHORT
@@ -2833,7 +2994,7 @@ export class GeminiSpeedSampler {
         steady_points: metrics._diagnostics?.steady_points ?? 0,
         text_regressed: Boolean(metrics._diagnostics?.text_regressed),
         finish_basis: mockRes?.finishBasis || (mockRes?.truncated ? SPEED_FINISH_BASES.TRUNCATED : SPEED_FINISH_BASES.TOOLBAR),
-        prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+        prompt_version: resolvedPromptVersion,
         ...(enableShortTurnVerify ? { short_turn_verified: mockShortTurnVerified } : {}),
       };
       return {
@@ -2871,7 +3032,7 @@ export class GeminiSpeedSampler {
         steady_points: 0,
         text_regressed: false,
         finish_basis: SPEED_FINISH_BASES.ERROR,
-        prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+        prompt_version: resolvedPromptVersion,
         ...(enableShortTurnVerify ? { short_turn_verified: false } : {}),
       };
       return {
@@ -3318,7 +3479,7 @@ export class GeminiSpeedSampler {
       steady_points: Number.isInteger(steadyPoints) && steadyPoints >= 0 ? steadyPoints : 0,
       text_regressed: Boolean(textRegressed),
       finish_basis: finishBasis,
-      prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+      prompt_version: resolvedPromptVersion,
       ...(enableShortTurnVerify ? { short_turn_verified: Boolean(shortTurnVerified) } : {}),
     });
 
@@ -3542,14 +3703,16 @@ export class GeminiSpeedSampler {
         return result;
       }
 
-      // 构造高熵无重复纯文本提示词（prompt_version = 2，无 @、无工具触发），显式保留 runNonce 供收尾与短错句拦截双向核验
-      const runNonce = crypto.randomBytes(6).toString('hex');
-      const promptText = buildSpeedSamplePrompt({
+      // 按票面 prompt_profile 双栈构造提示词：v3 走自然中文科普长文+标题锚点，v2 沿用原 RUN_NONCE 栈（均无 @、无工具触发）
+      const promptSpec = buildSpeedSamplePromptSpec({
         promptProfile: normalizedProfile,
         targetTokens: safeTargetTokens,
-        nonce: runNonce,
+        nonce: isNaturalV3 ? '' : crypto.randomBytes(6).toString('hex'),
         tokenizerVersion: resolvedTokenizerVersion,
       });
+      const promptText = promptSpec.promptText;
+      const runNonce = promptSpec.runNonce;
+      const titleAnchor = promptSpec.titleAnchor;
       if (typeof adapter.fillPrompt !== 'function' || typeof adapter.clickSend !== 'function') {
         throw Object.assign(new Error('页面适配器缺少 fillPrompt 或 clickSend'), { code: 'DOM_ERROR' });
       }
@@ -3597,8 +3760,16 @@ export class GeminiSpeedSampler {
           baselineResponseCount,
           throttleMs: SPEED_SAMPLE_DEFAULTS.OBSERVER_THROTTLE_MS,
           runNonce,
+          titleAnchor,
+          promptVersion: resolvedPromptVersion,
           promoPositivePatternSource: PROMO_BANNER_POSITIVE_PATTERN.source,
           promoExclusionPatternSource: PROMO_BANNER_ERROR_OR_LIMIT_EXCLUSION_PATTERN.source,
+          answerRateLimitPatternSource: ANSWER_RATE_LIMIT_PATTERN.source,
+          answerAuthPatternSource: ANSWER_AUTH_REQUIRED_PATTERN.source,
+          answerPlatformErrorPatternSource: ANSWER_PLATFORM_ERROR_PATTERN.source,
+          refusalStancePatternSource: MODEL_SELF_REFUSAL_STANCE_PATTERN.source,
+          policyAnchorPatternSource: EXPLICIT_POLICY_ANCHOR_PATTERN.source,
+          refusalVerbPatternSource: REFUSAL_ACTION_VERB_PATTERN.source,
         }),
         3000,
         null,
@@ -3987,9 +4158,18 @@ export class GeminiSpeedSampler {
           return result;
         }
 
-        // 若 0 字输出，核查是否为登录墙或限流横幅
-        const finalStripped = stripLeadingRunNonceLine(finalData.finalAnswerText || '', runNonce);
-        const effectiveNonceMatched = Boolean(finalData.hasRunNonce || finalStripped.nonceMatched);
+        // 若 0 字输出，核查是否为登录墙或限流横幅；v3 标题属自然正文绝不剥离，且仅基于最终纯净正文实时重核标题锚点防中途回滚脏状态
+        const finalStripped = isNaturalV3
+          ? {
+              text: stripZeroWidthChars(finalData.finalAnswerText || '').replace(/\r\n/g, '\n').trim(),
+              nonceMatched: matchNaturalTitleAnchor(finalData.finalAnswerText || '', titleAnchor),
+              stripped: false,
+              strippedPrefixChars: 0,
+            }
+          : stripLeadingRunNonceLine(finalData.finalAnswerText || '', runNonce);
+        const effectiveNonceMatched = isNaturalV3
+          ? Boolean(finalStripped.nonceMatched)
+          : Boolean(finalData.hasRunNonce || finalStripped.nonceMatched);
         lastNonceMatched = effectiveNonceMatched;
 
         if (!finalStripped.text) {
@@ -4033,17 +4213,21 @@ export class GeminiSpeedSampler {
           return result;
         }
 
-        // 拦截正文中的限流/认证/平台暂时错误（含裸「Gemini 目前无法回答」）/中英繁政策拒答短句（含回显 nonce 后紧接拒答/暂错）
-        const answerErrHit = classifySpeedAnswerErrorOrRateLimit(
-          effectiveNonceMatched ? `RUN_NONCE=${runNonce}\n${finalStripped.text}` : finalStripped.text,
-          { runNonce },
-        );
+        // 拦截正文中的限流/认证/平台暂时错误（含裸「Gemini 目前无法回答」）/中英繁政策拒答短句（v2 含回显 nonce 后紧接拒答/暂错；v3 严禁伪造 RUN_NONCE 且命中即强制 nonce_matched=false）
+        const answerErrHit = isNaturalV3
+          ? classifySpeedAnswerErrorOrRateLimit(finalStripped.text, { promptVersion: resolvedPromptVersion })
+          : classifySpeedAnswerErrorOrRateLimit(
+              effectiveNonceMatched ? `RUN_NONCE=${runNonce}\n${finalStripped.text}` : finalStripped.text,
+              { runNonce, promptVersion: resolvedPromptVersion },
+            );
         if (answerErrHit) {
+          const errNonceMatched = isNaturalV3 ? false : effectiveNonceMatched;
+          lastNonceMatched = errNonceMatched;
           const errShortClass = mapAnswerErrorCategoryToShortClass(answerErrHit.category);
           const errDiag = buildDiagObject({
             stage: dispatchStage,
             stopState: lastStopCheckState,
-            nonceMatched: effectiveNonceMatched,
+            nonceMatched: errNonceMatched,
             shortAnswerClass: errShortClass,
             textRegressed: lastTextRegressed,
             finishBasis: SPEED_FINISH_BASES.ERROR,
@@ -4139,6 +4323,8 @@ export class GeminiSpeedSampler {
           samples: finalData.samples,
           answerText: finalStripped.text,
           runNonce,
+          titleAnchor,
+          promptProfile: normalizedProfile,
           tokenizerVersion: resolvedTokenizerVersion,
           tReqMs: tReqRelToProbe,
           tThinkMs: tThinkRel,

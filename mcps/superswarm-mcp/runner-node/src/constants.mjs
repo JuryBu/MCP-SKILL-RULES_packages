@@ -284,6 +284,18 @@ export const SPEED_TOKENIZER_VERSIONS = Object.freeze({
   TOK_EST_V2: 'tok_est_v2',
 });
 
+/**
+ * V2.2.15 测速提示词配置档位白名单（按票面 prompt_profile 双栈零重启切换：v3 自然中文科普栈 / v2 原 RUN_NONCE 栈）。
+ */
+export const SPEED_PROMPT_PROFILES = Object.freeze({
+  HIGH_ENTROPY_ZH_EN_V1: 'high_entropy_zh_en_v1',
+  NATURAL_PROSE_ZH_V1: 'natural_prose_zh_v1',
+});
+
+export const LEGACY_SPEED_PROMPT_PROFILES = Object.freeze([
+  'high_entropy_zh_v1',
+]);
+
 export const SPEED_FINISH_BASES = Object.freeze({
   TOOLBAR: 'toolbar',
   STOP_AND_STABLE: 'stop_and_stable',
@@ -299,8 +311,11 @@ export const SPEED_SAMPLE_DEFAULTS = Object.freeze({
   TOKENIZER_VERSION: SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
   TOKENIZER_VERSION_V2: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
   PROMPT_VERSION_V2: 2,
+  PROMPT_VERSION_V3: 3,
   MIN_AVAIL_RAM_MB: 4608, // 4.5 GiB：比常规业务红线更保守，绝不与业务抢内存
-  DEFAULT_PROMPT_PROFILE: 'high_entropy_zh_en_v1',
+  DEFAULT_PROMPT_PROFILE: SPEED_PROMPT_PROFILES.HIGH_ENTROPY_ZH_EN_V1,
+  NATURAL_PROSE_PROMPT_PROFILE: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+  NATURAL_TITLE_PREFIX_SCAN_CHARS: 300, // v3 自然中文标题锚点前 300 Unicode 码点校验窗口
   DEFAULT_TARGET_TOKENS: 3500,
   MIN_TARGET_TOKENS: 600,
   MAX_TARGET_TOKENS: 7000,

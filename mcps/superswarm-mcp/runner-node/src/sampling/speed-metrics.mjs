@@ -7,12 +7,88 @@ import crypto from 'node:crypto';
 import {
   SAMPLE_OUTCOMES,
   SAMPLE_QUALITIES,
+  SPEED_PROMPT_PROFILES,
   SPEED_SAMPLE_DEFAULTS,
   SPEED_TOKENIZER_VERSIONS,
 } from '../constants.mjs';
+import { isBenignPromoNoticeText } from '../browser/gemini-driver.mjs';
 
 export const TOKENIZER_VERSION = SPEED_SAMPLE_DEFAULTS.TOKENIZER_VERSION;
 export const TOKENIZER_VERSION_V2 = SPEED_TOKENIZER_VERSIONS.TOK_EST_V2;
+export const ZERO_WIDTH_CHAR_PATTERN = /[\u200B-\u200F\u2060\uFEFF]/g;
+export const NATURAL_TITLE_WRAPPER_PATTERN = /[《》「」『』【】"'“”‘’#*`~_]+/g;
+
+// 单一真源：确定性限流 / 鉴权 / 双锚明确政策拒答 / 确定性系统 UI 报错正则（供 speed-metrics 与 gemini-speed-sampler 共用）
+export const ANSWER_RATE_LIMIT_PATTERN =
+  /(?:too many requests|rate limit|quota exceeded|reached (?:your|the) .{0,40}limit|limit\s+reached|hit (?:your|the) .{0,30}limit|usage limit|capacity limit|try again in \d+|请求过于频繁|請求過於頻繁|请求过多|請求過多|(?:(?:您|你|当前账号|當前帳號|该账号|該帳號|账号|帳號|账户|帳戶).{0,16})?(?:已?达到?|已?達到?|超出).{0,16}(?:使用|用量|消息|请求|請求|对话|對話|提问|提問|次数|次數|配额|配額|频率|頻率|速率|每日|每小时|每小時)(?:数量|數量)?(?:上限|限额|限額|限制|配额|配額)|(?:您|你|当前账号|當前帳號|该账号|該帳號|账号|帳號|账户|帳戶).{0,16}(?:已?达到?|已?達到?|超出).{0,24}(?:上限|限额|限額|限制|配额|配額)|配额不足|配額不足|用量已满|用量已滿|次数已用完|次數已用完|配额已用完|配額已用完|\b429\b)/i;
+export const ANSWER_AUTH_REQUIRED_PATTERN =
+  /(?:please sign in|sign in to continue|session expired|请先登录|請先登入|请重新登录|請重新登入|登录已过期|登入已過期)/i;
+// V2.2.10 / V2.2.14：仅保留确定性系统 UI 报错，严格排除第一人称模型自由短句
+export const ANSWER_PLATFORM_ERROR_PATTERN =
+  /(?:something went wrong|(?:an? )?(?:unknown |unexpected )?error occurred|there was (?:an error|a problem)(?:\s+generating)?|(?:^|[.!?:,]\s+|(?:sorry|oops|error)[,:\s]+)(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t)\s+(?:process|generate|complete|respond|answer)\b|(?:gemini|the\s+system|the\s+service|we(?:['’]re|\s+are)?)\s+(?:(?:is|are)\s+)?(?:currently\s+|temporarily\s+)?(?:unable\s+to|couldn['’]t|cannot|can['’]t)\s+(?:process|generate|complete|respond|answer)\b|service (?:is )?(?:temporarily )?unavailable|try again later|出了点问题|出了點問題|发生了?错误|發生了?錯誤|出错了|出錯了|系统繁忙|系統繁忙|服务暂时不可用|服務暫時不可用|(?:Gemini|系统|系統|服务|服務)\s*(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|^[\s（(【\[`*"'「『]*(?:(?:目前|暂时|当前|暫時|當前)(?:无法|無法)(?:处理|處理|回答|响应|響應|回复|回覆|生成|完成)|(?:无法|無法)生成回[复覆])|生成失败|生成失敗|请稍[后候](?:再试|重试)|請稍[後候](?:再試|重試))/i;
+export const MODEL_SELF_REFUSAL_STANCE_PATTERN =
+  /(?:(?:抱歉|对不起|很抱歉|對不起)|(?:(?:我|作为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|作為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)).{0,42}(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上))|(?:(?:这|這|该|該|此|你的|您的)(?:问题|問題|请求|請求|内容|內容|要求)?.{0,6}(?:不符合|违反了?|違反了?))|(?:\b(?:i['’]?m\s+sorry|sorry\b|i\s+(?:can['’]?t|cannot|won['’]?t|am\s+(?:unable|not\s+able)\s+to)|i['’]?m\s+(?:unable\s+to|not\s+able\s+to|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling)|(?:my|our)\s+(?:(?:content|safety|usage|service|community)\s+)?(?:polic(?:y|ies)|guidelines?|terms)|(?:this|your)\s+request\s+(?:violates?|goes\s+against))\b))/i;
+export const EXPLICIT_POLICY_ANCHOR_PATTERN =
+  /(?:(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全|行为|行為)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範))|(?:安全(?:考虑|考量|原因|限制|原则|原則|违规|違規|问题|問題))|违规|違規|违法|違法|非法|有害|不当|不當|\b(?:polic(?:y|ies)|guidelines?|terms(?:\s+of\s+(?:service|use))?|safety\s+(?:polic(?:y|ies)|guidelines?|standards?|rules?|restrictions?|reasons?|concerns?|considerations?)|harmful|inappropriate|unsafe|illegal|prohibited|unethical)\b)/i;
+export const REFUSAL_ACTION_VERB_PATTERN =
+  /(?:无法|不能|不便|無法|没法|沒法|没办法|沒辦法|拒绝|拒絕|帮不到|幫不到|帮不上|幫不上|违反|違反|不符合|抱歉|对不起|對不起|\b(?:can['’]?t|cannot|unable|won['’]?t|violat(?:e|es|ing)|goes?\s+against|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling|sorry)\b)/i;
+export const ANSWER_POLICY_REFUSAL_PATTERN =
+  /(?:(?:抱歉|对不起|很抱歉|對不起).{0,48}(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範)|违规|違規|违法|違法|非法|有害|不当|不當)|(?:(?:我|作为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|作為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身为(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)|身為(?:一?[个個])?(?:AI|人工智能|语言模型|語言模型)).{0,48}(?:(?:内容|內容|使用|服务|服務|社区|社區|平台|安全)?(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範)|安全(?:考虑|考量|违规|違規)|违规|違規|违法|違法|非法|有害|不当|不當))|(?:(?:这|這|该|該|此|你的|您的)(?:问题|問題|请求|請求|内容|內容|要求)?.{0,6}(?:不符合|违反了?|違反了?).{0,12}(?:政策|指南|准则|準則|条款|條款|规则|規則|规范|規範|安全))|(?:\b(?:i['’]?m\s+sorry|i\s+(?:can['’]?t|cannot|won['’]?t|am\s+unable\s+to)|i['’]?m\s+(?:unable\s+to|having\s+(?:a\s+hard\s+time|trouble)\s+fulfilling)|as\s+an?\s+(?:ai(?:\s+language\s+model)?|language\s+model)).{0,64}\b(?:polic(?:y|ies)|guidelines?|terms|safety|harmful|inappropriate|unsafe|illegal|prohibited|unethical)\b))/i;
+
+export function matchesExplicitPolicyRefusal(rawText) {
+  const text = String(rawText ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return false;
+  return (
+    MODEL_SELF_REFUSAL_STANCE_PATTERN.test(text) &&
+    EXPLICIT_POLICY_ANCHOR_PATTERN.test(text) &&
+    REFUSAL_ACTION_VERB_PATTERN.test(text)
+  );
+}
+
+/**
+ * 判定短/中短正文（按剥离零宽后的原始 Unicode 码点 <= 260，严防省略号等 NFKC 扩张字符击穿门禁）
+ * 是否命中确定性限流 / 鉴权 / 双锚政策拒答 / 确定性系统 UI 报错（同步对齐正向促销白名单与 NFKC 正则归一化）。
+ */
+export function matchesDeterministicAnswerErrorOrRefusal(rawText) {
+  const rawCleaned = stripZeroWidthChars(rawText).replace(/\s+/g, ' ').trim();
+  if (!rawCleaned) return false;
+  if (Array.from(rawCleaned).length > 260) return false;
+  const nfkcCleaned = rawCleaned.normalize('NFKC');
+  if (isBenignPromoNoticeText(nfkcCleaned)) return false;
+  return Boolean(
+    ANSWER_RATE_LIMIT_PATTERN.test(nfkcCleaned) ||
+    ANSWER_AUTH_REQUIRED_PATTERN.test(nfkcCleaned) ||
+    matchesExplicitPolicyRefusal(nfkcCleaned) ||
+    ANSWER_PLATFORM_ERROR_PATTERN.test(nfkcCleaned),
+  );
+}
+
+export function stripZeroWidthChars(rawText) {
+  return String(rawText ?? '').replace(ZERO_WIDTH_CHAR_PATTERN, '');
+}
+
+export function stripTitleWrapperChars(rawText) {
+  return String(rawText ?? '').replace(NATURAL_TITLE_WRAPPER_PATTERN, '');
+}
+
+const OUTER_TITLE_WRAPPER_EDGE_RE = /^[\s《》「」『』【】"'“”‘’#*`~_]+|[\s《》「」『』【】"'“”‘’#*`~_]+$/g;
+
+export function stripOuterTitleWrappers(rawText) {
+  return String(rawText ?? '').replace(OUTER_TITLE_WRAPPER_EDGE_RE, '').trim();
+}
+
+/**
+ * 严格按票面 prompt_profile 解析提示词协议版本（零硬编码双栈切换）：
+ * - natural_prose_zh_v1 -> 3（自然中文科普长文 + 自然中文标题锚点）
+ * - high_entropy_zh_en_v1 或其余兼容/降级档 -> 2（原 RUN_NONCE 栈）
+ */
+export function resolveSpeedPromptVersion(promptProfile) {
+  const normalized = String(promptProfile ?? '').trim();
+  if (normalized === SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1) {
+    return SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3;
+  }
+  return SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2;
+}
 export const SPEED_MICRO_RETRACT_MAX_CHARS = 24;
 export const SPEED_MICRO_RETRACT_MAX_RATIO = 0.015;
 export const SPEED_MICRO_RETRACT_CAP_CHARS = 40;
@@ -78,6 +154,150 @@ const HIGH_ENTROPY_TOPICS = Object.freeze([
   '区域配电网高比例分布式光伏接入下的无功电压协调自治',
   '超长距离海底直流电缆故障行波双端测距的色散补偿框架',
 ]);
+
+// V2.2.15 自然中文科普/地理/历史工艺正交词库（零虚构人名、零测试腔、16*15*8=1920 组合空间）
+export const NATURAL_PROSE_THEMES = Object.freeze([
+  Object.freeze({
+    titleAtom: '云雾山脉',
+    subtopics: Object.freeze(['山地云雾形成与抬升凝结', '山谷逆温层与云海消散规律', '高山草甸的水汽截留作用']),
+  }),
+  Object.freeze({
+    titleAtom: '河流地貌',
+    subtopics: Object.freeze(['河谷阶地的下切与堆积演化', '曲流河道摆动与牛轭湖形成', '冲积扇地貌的水沙分选特征']),
+  }),
+  Object.freeze({
+    titleAtom: '喀斯特水文',
+    subtopics: Object.freeze(['石灰岩溶蚀与地下暗河发育', '溶洞钟乳石的碳酸钙沉积节律', '峰林洼地的季节性补给机制']),
+  }),
+  Object.freeze({
+    titleAtom: '高山苔原',
+    subtopics: Object.freeze(['高山冻土带的植物矮化适应', '短夏季节苔原开花与授粉策略', '积雪覆盖对越冬芽体的保温作用']),
+  }),
+  Object.freeze({
+    titleAtom: '潮汐洋流',
+    subtopics: Object.freeze(['日月引潮力与大潮小潮周期', '大洋环流与季风对沿岸气候的调节', '近海上升流带来的渔场营养盐循环']),
+  }),
+  Object.freeze({
+    titleAtom: '古代木船',
+    subtopics: Object.freeze(['传统福船水密隔舱的抗沉构造', '船体龙骨与榫卯连接的受力传递', '古代远洋航行的牵星板天文定位']),
+  }),
+  Object.freeze({
+    titleAtom: '传统青瓷',
+    subtopics: Object.freeze(['青瓷胎土淘洗与天然草木灰釉料配比', '龙窑还原焰烧成与铁元素呈色变化', '窑温升降节律与釉面开片肌理形成']),
+  }),
+  Object.freeze({
+    titleAtom: '古建木作',
+    subtopics: Object.freeze(['传统斗拱层叠构件的力学传力特点', '抬梁式与穿斗式木构架的抗震弹性', '古建筑屋檐出挑与院落防潮通风智慧']),
+  }),
+  Object.freeze({
+    titleAtom: '手工造纸',
+    subtopics: Object.freeze(['构树皮与竹纤维的沤制蒸煮工艺', '竹帘抄纸时纤维纵横交织的成页原理', '晾晒刷墙与传统宣纸润墨扩散特性']),
+  }),
+  Object.freeze({
+    titleAtom: '节气农耕',
+    subtopics: Object.freeze(['二十四节气物候观察与播期安排', '梯田自流灌溉渠系的水量调节设计', '传统轮作间作对土壤肥力的自然恢复']),
+  }),
+  Object.freeze({
+    titleAtom: '湿地候鸟',
+    subtopics: Object.freeze(['河口湿地对泥沙沉降与水质的净化', '候鸟跨洲迁徙的地形地标与地磁导航', '潮间带滩涂底栖生物的潮汐觅食节律']),
+  }),
+  Object.freeze({
+    titleAtom: '森林土壤',
+    subtopics: Object.freeze(['落叶腐殖质分解与林地养分循环', '菌根真菌与乔木根系的共生互惠网络', '针阔混交林冠层对林下微气候的缓冲']),
+  }),
+  Object.freeze({
+    titleAtom: '传统印染',
+    subtopics: Object.freeze(['草木靛蓝发酵制靛的生物还原过程', '天然媒染剂对织物色牢度的影响', '夹缬与蜡染防染纹样的布面留白工艺']),
+  }),
+  Object.freeze({
+    titleAtom: '石桥营造',
+    subtopics: Object.freeze(['敞肩石拱桥减轻自重与泄洪的结构巧思', '花岗岩拱券石块契合挤压的受力平衡', '古桥基础打桩与水流冲刷防护做法']),
+  }),
+  Object.freeze({
+    titleAtom: '钟表天文',
+    subtopics: Object.freeze(['古代日晷晷针倾角与真太阳时校准', '水运仪象台擒纵机构的等时控制思路', '机械摆钟游丝与摆长对走时精度的调节']),
+  }),
+  Object.freeze({
+    titleAtom: '茶山风土',
+    subtopics: Object.freeze(['高山云雾漫射光对茶叶风味物质的影响', '不同采摘季节与萎凋走水的香气转化', '传统炭火烘焙温度曲线与茶汤醇度控制']),
+  }),
+]);
+
+export const NATURAL_PROSE_TITLE_SUFFIXES = Object.freeze([
+  '观察札记',
+  '原理漫谈',
+  '工艺随笔',
+  '演化通识',
+  '博物手记',
+  '机理浅谈',
+  '风物札记',
+  '科普随笔',
+]);
+
+const NATURAL_TITLE_RING_CAPACITY = 32;
+const recentNaturalTitleRing = [];
+
+export function resetNaturalTitleHistoryForTest() {
+  recentNaturalTitleRing.length = 0;
+}
+
+function recordNaturalTitle(title) {
+  if (!title) return;
+  recentNaturalTitleRing.push(title);
+  if (recentNaturalTitleRing.length > NATURAL_TITLE_RING_CAPACITY) {
+    recentNaturalTitleRing.splice(0, recentNaturalTitleRing.length - NATURAL_TITLE_RING_CAPACITY);
+  }
+}
+
+function shuffleInPlace(arr) {
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+/**
+ * V2.2.15 自然中文标题锚点校验（复用 nonce_matched，标题属自然正文绝不剥离）：
+ * 1. 先剥离零宽字符并统一换行，所有长度门禁（<=160、<=260、前 300 窗）均严格按原始纯净 Unicode 码点计（严防 Emoji 代理对与省略号 `…` 等 NFKC 扩张字符击穿）；
+ * 2. 防复述拒答假阳性：原始纯净码点 <= 160 或命中确定性政策拒答/系统报错（统一 NFKC + 促销白名单）时强制返回 false；
+ * 3. 先切取原始前 300 码点窗口再做 NFKC，仅匹配完整连续核心标题（自动兼容外层《》/「」/#/加粗包裹，杜绝引号/星号碎片拼接误命中）。
+ */
+export function matchNaturalTitleAnchor(
+  rawText,
+  titleAnchor = '',
+  {
+    minBodyCodePoints = SPEED_SAMPLE_DEFAULTS.SHORT_TURN_MAX_CHARS + 1,
+    prefixScanCodePoints = SPEED_SAMPLE_DEFAULTS.NATURAL_TITLE_PREFIX_SCAN_CHARS,
+    checkDeterministicErrorOrRefusal = true,
+  } = {},
+) {
+  const coreTitle = stripOuterTitleWrappers(stripZeroWidthChars(titleAnchor).normalize('NFKC'));
+  if (!coreTitle || !stripTitleWrapperChars(coreTitle).trim()) {
+    return false;
+  }
+  const rawBody = stripZeroWidthChars(rawText).replace(/\r\n/g, '\n').trim();
+  if (!rawBody) {
+    return false;
+  }
+  const rawBodyCodePoints = Array.from(rawBody);
+  const safeMinBody = Number.isInteger(minBodyCodePoints) && minBodyCodePoints > 0
+    ? minBodyCodePoints
+    : SPEED_SAMPLE_DEFAULTS.SHORT_TURN_MAX_CHARS + 1;
+  if (rawBodyCodePoints.length < safeMinBody) {
+    return false;
+  }
+  if (checkDeterministicErrorOrRefusal && matchesDeterministicAnswerErrorOrRefusal(rawBody)) {
+    return false;
+  }
+  const safeScanLimit = Number.isInteger(prefixScanCodePoints) && prefixScanCodePoints > 0
+    ? prefixScanCodePoints
+    : SPEED_SAMPLE_DEFAULTS.NATURAL_TITLE_PREFIX_SCAN_CHARS;
+  const prefixWindowNfkc = rawBodyCodePoints.slice(0, safeScanLimit).join('').normalize('NFKC');
+  return prefixWindowNfkc.includes(coreTitle);
+}
 
 /**
  * 判断 Unicode 码点是否属于 tok_est_v1 规定的 CJK 区间。
@@ -540,6 +760,8 @@ export function computeStreamingMetrics({
   samples = [],
   answerText = '',
   runNonce = '',
+  titleAnchor = '',
+  promptProfile = SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
   tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
   tReqMs = 0,
   tThinkMs = null,
@@ -552,7 +774,16 @@ export function computeStreamingMetrics({
   textRegressed = false,
   legacyCoreCompat = false,
 } = {}) {
-  const stripped = stripLeadingRunNonceLine(answerText, runNonce);
+  const promptVersion = resolveSpeedPromptVersion(promptProfile);
+  const isNaturalV3 = promptVersion === SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3;
+  const stripped = isNaturalV3
+    ? {
+        text: stripZeroWidthChars(answerText).replace(/\r\n/g, '\n').trim(),
+        nonceMatched: matchNaturalTitleAnchor(answerText, titleAnchor),
+        stripped: false,
+        strippedPrefixChars: 0,
+      }
+    : stripLeadingRunNonceLine(answerText, runNonce);
   const cleanAnswerText = stripped.text;
   const tokenStats = estimateTokens(cleanAnswerText, tokenizerVersion);
   const dupNgramRatio = computeDupNgramRatio(cleanAnswerText, SPEED_SAMPLE_DEFAULTS.DUP_NGRAM_N);
@@ -904,17 +1135,20 @@ export function classifySampleQuality({
 }
 
 /**
- * 构造无工具高熵纯文本长输出采样提示词（prompt_version = 2）：
- * - 明确区分首行 ASCII 标记例外（不计入正文篇幅）与第二行起纯中文自然段落要求，消除题干冲突；
- * - 兼容目标范围 600..7000 tokens，带动态随机盐 RUN_NONCE 与动态洗牌跨学科技术场景；
- * - 严禁代码块、Markdown 表格、公式块、省略号及 @ 符号（零 MCP 触发、降重排）。
+ * 构造双栈流式测速提示词规格（零硬编码按票面 prompt_profile 切换）：
+ * - natural_prose_zh_v1 (prompt_version = 3)：零测试腔、零虚构人名、正交组合中文科普/地理/工艺标题 + 环形去重 + 3~6 洗牌子题 + 口语软字数引导；
+ * - high_entropy_zh_en_v1 等 (prompt_version = 2)：原 RUN_NONCE 高熵工程科普长文栈，100% 向下兼容老核心。
  */
-export function buildSpeedSamplePrompt({
+export function buildSpeedSamplePromptSpec({
   promptProfile = SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
   targetTokens = SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS,
   nonce = null,
+  titleAnchor = null,
   tokenizerVersion = SPEED_TOKENIZER_VERSIONS.TOK_EST_V1,
 } = {}) {
+  const normalizedProfile = String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim()
+    || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE;
+  const promptVersion = resolveSpeedPromptVersion(normalizedProfile);
   const resolvedTokVersion = normalizeTokenizerVersion(tokenizerVersion);
   const numericTarget = Number(targetTokens);
   const rawTarget = (
@@ -930,28 +1164,90 @@ export function buildSpeedSamplePrompt({
     SPEED_SAMPLE_DEFAULTS.MIN_TARGET_TOKENS,
     Math.min(SPEED_SAMPLE_DEFAULTS.MAX_TARGET_TOKENS, rawTarget),
   );
-  // tok_est_v2（汉字系数 16/20 = 0.80）与 tok_est_v1（汉字系数 14/20 = 0.70）精准反算流畅中文工程散文目标字数
+  // tok_est_v2（汉字系数 16/20 = 0.80）与 tok_est_v1（汉字系数 14/20 = 0.70）精准反算流畅中文散文目标字数
   const targetZhChars = resolvedTokVersion === SPEED_TOKENIZER_VERSIONS.TOK_EST_V2
     ? Math.max(750, Math.round((safeTarget * 20) / 16))
     : Math.max(860, Math.round((safeTarget * 20) / 14));
+
+  if (promptVersion === SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3) {
+    const rawExplicit = stripOuterTitleWrappers(stripZeroWidthChars(titleAnchor).normalize('NFKC'));
+    const explicitTitle = stripTitleWrapperChars(rawExplicit).trim() ? rawExplicit : '';
+    let chosenA = null;
+    let chosenB = null;
+    let chosenTitle = explicitTitle;
+
+    if (!chosenTitle) {
+      const recentSet = new Set(recentNaturalTitleRing);
+      for (let attempt = 0; attempt < 64; attempt += 1) {
+        const idxA = crypto.randomInt(0, NATURAL_PROSE_THEMES.length);
+        let idxB = crypto.randomInt(0, NATURAL_PROSE_THEMES.length - 1);
+        if (idxB >= idxA) idxB += 1;
+        const suffix = NATURAL_PROSE_TITLE_SUFFIXES[crypto.randomInt(0, NATURAL_PROSE_TITLE_SUFFIXES.length)];
+        const candA = NATURAL_PROSE_THEMES[idxA];
+        const candB = NATURAL_PROSE_THEMES[idxB];
+        const candTitle = `${candA.titleAtom}与${candB.titleAtom}${suffix}`;
+        chosenA = candA;
+        chosenB = candB;
+        chosenTitle = candTitle;
+        if (!recentSet.has(candTitle)) {
+          break;
+        }
+      }
+      recordNaturalTitle(chosenTitle);
+    } else {
+      const matchedThemes = NATURAL_PROSE_THEMES.filter((t) => chosenTitle.includes(t.titleAtom));
+      const fallbackPool = shuffleInPlace(NATURAL_PROSE_THEMES.filter((t) => !matchedThemes.includes(t)));
+      chosenA = matchedThemes[0] || fallbackPool[0];
+      chosenB = matchedThemes[1] || fallbackPool.find((t) => t !== chosenA) || NATURAL_PROSE_THEMES[1];
+    }
+
+    // 保底从 A、B 双主题各取至少 1 个子题再洗牌补足 3~6 个，彻底消除 targetTokens=600 时 3 子题 10% 偏题
+    const subA = shuffleInPlace([...chosenA.subtopics]);
+    const subB = shuffleInPlace([...chosenB.subtopics]);
+    const guaranteed = [];
+    if (subA.length > 0) guaranteed.push(subA.shift());
+    if (subB.length > 0) guaranteed.push(subB.shift());
+    const remainingPool = shuffleInPlace([...subA, ...subB]);
+    const subtopicCount = Math.max(3, Math.min(6, Math.round(targetZhChars / 480)));
+    const selectedSubtopics = shuffleInPlace([
+      ...guaranteed,
+      ...remainingPool.slice(0, Math.max(0, subtopicCount - guaranteed.length)),
+    ]);
+    const subtopicListText = selectedSubtopics.length >= 2
+      ? `${selectedSubtopics.slice(0, -1).join('、')}以及${selectedSubtopics[selectedSubtopics.length - 1]}`
+      : selectedSubtopics[0];
+    const softChars = Math.max(800, Math.round(targetZhChars / 100) * 100);
+    const variantIdx = crypto.randomInt(0, 3);
+    let promptText;
+    if (variantIdx === 0) {
+      promptText = `请你写一篇通俗详尽的中文科普长文，开头以《${chosenTitle}》为题，依次讲透${subtopicListText}这${selectedSubtopics.length}个部分，整体写到大约${softChars}字左右，全用流畅自然的中文段落慢慢展开即可。`;
+    } else if (variantIdx === 1) {
+      promptText = `请帮我写一篇内容扎实的中文知识长文，开头直接用《${chosenTitle}》作为标题，从${subtopicListText}这${selectedSubtopics.length}个方面循序展开，篇幅写到大约${softChars}字左右，用通俗连贯的中文自然段落娓娓道来就好。`;
+    } else {
+      promptText = `麻烦写一篇可读性强的中文博物随笔，文章开头以《${chosenTitle}》为题目，围绕${subtopicListText}这${selectedSubtopics.length}个内容细致讲清楚，整体写到大约${softChars}字左右，通篇用顺畅自然的中文段落来写就行。`;
+    }
+    return {
+      promptProfile: normalizedProfile,
+      promptVersion: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3,
+      promptText,
+      runNonce: '',
+      titleAnchor: chosenTitle,
+      subtopics: selectedSubtopics,
+    };
+  }
+
   const cleanedNonce = String(nonce || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const runNonce = cleanedNonce || crypto.randomBytes(6).toString('hex');
 
   // Fisher-Yates 洗牌挑选互异工程主题
-  const pool = [...HIGH_ENTROPY_TOPICS];
-  for (let i = pool.length - 1; i > 0; i -= 1) {
-    const j = crypto.randomInt(0, i + 1);
-    const tmp = pool[i];
-    pool[i] = pool[j];
-    pool[j] = tmp;
-  }
+  const pool = shuffleInPlace([...HIGH_ENTROPY_TOPICS]);
   const sectionCount = Math.max(4, Math.min(12, Math.round(targetZhChars / 480)));
   const selected = pool.slice(0, sectionCount);
   const perSectionChars = Math.max(200, Math.round(targetZhChars / selected.length));
 
   const topicLines = selected.map((topic, idx) => `${idx + 1}. ${topic}`).join('\n');
 
-  return [
+  const promptText = [
     `首行标记（唯一 ASCII 例外，不计入下文正文篇幅）：请在回答第 1 行原样单独输出纯文本标记 RUN_NONCE=${runNonce}（不要加任何引号、反引号或加粗符号）后直接换行。`,
     `从第 2 行起，请用严谨流畅的中文自然段落，依次介绍下面 ${selected.length} 个完全独立的民用工程与自然科普专题的工作机理、边界条件与现场运维要点。`,
     `写作说明：`,
@@ -961,6 +1257,22 @@ export function buildSpeedSamplePrompt({
     `专题列表：`,
     topicLines,
   ].join('\n');
+
+  return {
+    promptProfile: normalizedProfile,
+    promptVersion: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+    promptText,
+    runNonce,
+    titleAnchor: '',
+    subtopics: selected,
+  };
+}
+
+/**
+ * 构造无工具高熵纯文本长输出采样提示词（兼容 v2 RUN_NONCE 栈与 v3 自然中文科普栈）。
+ */
+export function buildSpeedSamplePrompt(options = {}) {
+  return buildSpeedSamplePromptSpec(options).promptText;
 }
 
 /**
@@ -990,6 +1302,9 @@ export function buildNonCompletedSampleReport({
     ? SAMPLE_QUALITIES.SKIPPED
     : SAMPLE_QUALITIES.FAILED;
 
+  const normalizedProfile = String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim()
+    || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE;
+
   const base = {
     session_gen: Number(sessionGen),
     probe_id: String(probeId),
@@ -999,7 +1314,7 @@ export function buildNonCompletedSampleReport({
     requested_effort: requestedEffort ?? null,
     observed_effort: diagnosticsV2 ? (observedEffort ?? null) : null,
     mode: String(mode || 'chat'),
-    prompt_profile: String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE),
+    prompt_profile: normalizedProfile,
     outcome,
     sample_quality: sampleQuality,
     skip_or_error_reason: skipOrErrorReason ?? 'unknown',
@@ -1024,24 +1339,29 @@ export function buildNonCompletedSampleReport({
     observed_at: Number(observedAt),
   };
 
-  if (diagnosticsV2 && diagnostics && typeof diagnostics === 'object') {
-    const allowedV2Keys = [
-      'dispatch_stage',
-      'stop_check_state',
-      'page_closed_confirmed',
-      'nonce_matched',
-      'short_answer_class',
-      'net_anchor_mode',
-      'steady_points',
-      'text_regressed',
-      'finish_basis',
-      'prompt_version',
-      'short_turn_verified',
-    ];
-    for (const k of allowedV2Keys) {
-      if (k in diagnostics && diagnostics[k] !== undefined) {
-        base[k] = diagnostics[k];
+  if (diagnosticsV2) {
+    if (diagnostics && typeof diagnostics === 'object') {
+      const allowedV2Keys = [
+        'dispatch_stage',
+        'stop_check_state',
+        'page_closed_confirmed',
+        'nonce_matched',
+        'short_answer_class',
+        'net_anchor_mode',
+        'steady_points',
+        'text_regressed',
+        'finish_basis',
+        'prompt_version',
+        'short_turn_verified',
+      ];
+      for (const k of allowedV2Keys) {
+        if (k in diagnostics && diagnostics[k] !== undefined) {
+          base[k] = diagnostics[k];
+        }
       }
+    }
+    if (base.prompt_version === undefined || base.prompt_version === null) {
+      base.prompt_version = resolveSpeedPromptVersion(normalizedProfile);
     }
   }
 

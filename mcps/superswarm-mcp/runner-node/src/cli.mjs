@@ -17,8 +17,10 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
 import {
   GEMINI_MODELS,
+  LEGACY_SPEED_PROMPT_PROFILES,
   SAMPLE_OUTCOMES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
+  SPEED_PROMPT_PROFILES,
   SPEED_SAMPLE_DEFAULTS,
   SPEED_TOKENIZER_VERSIONS,
 } from './constants.mjs';
@@ -35,7 +37,7 @@ import {
   resolveRequestedGeminiModel,
 } from './browser/gemini-driver.mjs';
 import { GeminiSpeedSampler } from './sampling/gemini-speed-sampler.mjs';
-import { buildNonCompletedSampleReport } from './sampling/speed-metrics.mjs';
+import { buildNonCompletedSampleReport, resolveSpeedPromptVersion } from './sampling/speed-metrics.mjs';
 import { LocalBridgeServer } from './control/local-bridge.mjs';
 import { RunnerEngine } from './engine/runner-engine.mjs';
 
@@ -244,6 +246,24 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
     throw new Error(`非法的估算器版本 --tokenizer-version ${rawTokVer || '(空)'}（仅支持 tok_est_v1 / tok_est_v2）`);
   }
   const enableDiagnosticsV2 = Boolean(flags['diagnostics-v2']);
+  const hasPromptProfileFlag = Object.prototype.hasOwnProperty.call(flags, 'prompt-profile');
+  const rawPromptProfile = hasPromptProfileFlag
+    ? (flags['prompt-profile'] === true ? '' : String(flags['prompt-profile']).trim())
+    : '';
+  const resolvedPromptProfile = rawPromptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE;
+  const allowedCliPromptProfiles = new Set([
+    ...Object.values(SPEED_PROMPT_PROFILES),
+    ...LEGACY_SPEED_PROMPT_PROFILES,
+  ]);
+  if (hasPromptProfileFlag && rawPromptProfile && !allowedCliPromptProfiles.has(resolvedPromptProfile)) {
+    throw new Error(`非法的提示词配置档位 --prompt-profile ${rawPromptProfile}（仅支持 ${Object.values(SPEED_PROMPT_PROFILES).join(' / ')}）`);
+  }
+  if (
+    resolveSpeedPromptVersion(resolvedPromptProfile) === SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3 &&
+    (!enableDiagnosticsV2 || resolvedTokVer !== SPEED_TOKENIZER_VERSIONS.TOK_EST_V2)
+  ) {
+    throw new Error(`--prompt-profile ${resolvedPromptProfile} 必须同时传 --diagnostics-v2 与 --tokenizer-version tok_est_v2`);
+  }
   const allowLaunch = flags['no-launch'] ? false : true;
   const qs = new URLSearchParams();
   qs.set('model', resolvedModel.model);
@@ -251,7 +271,7 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
   if (resolvedEffort) qs.set('effort', resolvedEffort);
   if (parsedTargetTokens !== undefined) qs.set('targetTokens', String(parsedTargetTokens));
   if (parsedMaxDurationSec !== undefined) qs.set('maxDurationSec', String(parsedMaxDurationSec));
-  if (flags['prompt-profile'] && flags['prompt-profile'] !== true) qs.set('promptProfile', String(flags['prompt-profile']));
+  if (rawPromptProfile) qs.set('promptProfile', resolvedPromptProfile);
   if (hasTokFlag) qs.set('tokenizerVersion', resolvedTokVer);
   if (enableDiagnosticsV2) qs.set('diagnosticsV2', 'true');
   qs.set('allowLaunch', allowLaunch ? 'true' : 'false');
@@ -326,8 +346,8 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
       slotId: targetSlotId,
       requestedModel: resolvedModel.model,
       requestedEffort: resolvedEffort,
-      mode: flags['mode'] || 'chat',
-      promptProfile: (flags['prompt-profile'] && flags['prompt-profile'] !== true) ? flags['prompt-profile'] : SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
+      mode: resolvedMode,
+      promptProfile: resolvedPromptProfile,
       outcome: SAMPLE_OUTCOMES.SKIPPED,
       skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD,
       tokenizerVersion: resolvedTokVer,
@@ -350,8 +370,8 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
       slotId: targetSlotId,
       requestedModel: resolvedModel.model,
       requestedEffort: resolvedEffort,
-      mode: flags['mode'] || 'chat',
-      promptProfile: (flags['prompt-profile'] && flags['prompt-profile'] !== true) ? flags['prompt-profile'] : undefined,
+      mode: resolvedMode,
+      promptProfile: resolvedPromptProfile,
       targetTokens: parsedTargetTokens,
       maxDurationSec: parsedMaxDurationSec,
       tokenizerVersion: resolvedTokVer,

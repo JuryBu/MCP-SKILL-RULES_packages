@@ -21,6 +21,7 @@ import {
   ERROR_CODES,
   GEMINI_MODELS,
   GEMINI_MODES,
+  LEGACY_SPEED_PROMPT_PROFILES,
   MACHINE_ROLES,
   PROGRESS_PHASES,
   RECONCILE_ACTIONS,
@@ -30,6 +31,7 @@ import {
   SPEED_DISPATCH_STAGES,
   SPEED_FINISH_BASES,
   SPEED_NET_ANCHOR_MODES,
+  SPEED_PROMPT_PROFILES,
   SPEED_SAMPLE_DEFAULTS,
   SPEED_SHORT_ANSWER_CLASSES,
   SPEED_STOP_CHECK_STATES,
@@ -45,7 +47,10 @@ import {
   resolveRequestedGeminiModel,
 } from '../browser/gemini-driver.mjs';
 import { GeminiSpeedSampler } from '../sampling/gemini-speed-sampler.mjs';
-import { buildNonCompletedSampleReport } from '../sampling/speed-metrics.mjs';
+import {
+  buildNonCompletedSampleReport,
+  resolveSpeedPromptVersion,
+} from '../sampling/speed-metrics.mjs';
 import { sanitizeStringValue } from '../storage/event-logger.mjs';
 import { TERMINAL_STATUSES } from '../storage/runner-ledger.mjs';
 
@@ -307,6 +312,7 @@ export class RunnerEngine {
       gemini_chat_effort: true,
       gemini_speed_v2: true,
       gemini_short_turn_verify: true,
+      gemini_natural_prompt_v3: true,
     };
   }
 
@@ -472,18 +478,33 @@ export class RunnerEngine {
           };
           const confirmRes = await this.reportSampleSafe(confirmReport);
           if (!confirmRes?.reported) {
-            this.eventLogger?.emit('speed_sample_close_confirm_retry_deferred', {
+            const isPermanentReject = confirmRes?.statusCode === 400 || confirmRes?.errorCode === 'LOCAL_CONTRACT_REJECTED';
+            if (isPermanentReject) {
+              // 紧急回退旧核返回 HTTP 400 版本拒签或本地损坏快照契约拒签：绝不循环重试，且物理页已实证关闭，安全解除隔离
+              this.eventLogger?.emit('speed_sample_close_confirm_rejected_400', {
+                slot_id: slotId,
+                probe_id: entry?.probeId || '',
+                prompt_profile: confirmReport?.prompt_profile || null,
+                status_code: confirmRes?.statusCode ?? null,
+                error_code: confirmRes?.errorCode || null,
+                error: confirmRes?.error || 'contract_rejected',
+              }, 'warn');
+            } else {
+              this.eventLogger?.emit('speed_sample_close_confirm_retry_deferred', {
+                slot_id: slotId,
+                probe_id: entry?.probeId || '',
+                status_code: confirmRes?.statusCode ?? null,
+                error: confirmRes?.error || 'not_reported',
+              }, 'warn');
+              continue;
+            }
+          } else {
+            this.eventLogger?.emit('speed_sample_close_confirm_reported', {
               slot_id: slotId,
               probe_id: entry?.probeId || '',
-              error: confirmRes?.error || 'not_reported',
-            }, 'warn');
-            continue;
+              applied: Boolean(confirmRes.applied),
+            }, 'info');
           }
-          this.eventLogger?.emit('speed_sample_close_confirm_reported', {
-            slot_id: slotId,
-            probe_id: entry?.probeId || '',
-            applied: Boolean(confirmRes.applied),
-          }, 'info');
         } else if (needsV2CloseConfirm && this.sessionGen <= 0) {
           // 尚未完成注册取得有效 session_gen 前暂缓释放，等注册拿到有效 gen 后重发确认补报再解冻
           continue;
@@ -2038,15 +2059,23 @@ export class RunnerEngine {
       }
       return { reported: true, applied, response: resp };
     } catch (err) {
+      const statusCode = err?.statusCode ?? null;
+      const errorCode = extractGatewayErrorCode(err) || null;
       this.eventLogger?.emit('sample_report_failed', {
         probe_id: report?.probe_id || '',
         slot_id: report?.slot_id || '',
         outcome: report?.outcome || '',
-        status_code: err?.statusCode ?? null,
-        error_code: extractGatewayErrorCode(err) || null,
+        status_code: statusCode,
+        error_code: errorCode,
         error: err?.message || 'unknown',
       }, 'warn');
-      return { reported: false, applied: false, error: err?.message || 'unknown' };
+      return {
+        reported: false,
+        applied: false,
+        statusCode,
+        errorCode,
+        error: err?.message || 'unknown',
+      };
     }
   }
 
@@ -2107,7 +2136,15 @@ export class RunnerEngine {
     const hasRawEffort = rawRequestedEffort !== null;
     const requestedEffort = hasRawEffort ? normalizeEffortRequest(rawRequestedEffort) : null;
     const mode = String(probe?.mode || GEMINI_MODES.CHAT).trim().toLowerCase() || GEMINI_MODES.CHAT;
-    const promptProfile = String(probe?.prompt_profile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim();
+    const rawPromptProfile = probe?.prompt_profile !== undefined && probe?.prompt_profile !== null
+      ? String(probe.prompt_profile).trim()
+      : '';
+    const promptProfile = rawPromptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE;
+    const allowedPromptProfiles = new Set([
+      ...Object.values(SPEED_PROMPT_PROFILES),
+      ...LEGACY_SPEED_PROMPT_PROFILES,
+    ]);
+    const isAllowedPromptProfile = allowedPromptProfiles.has(promptProfile);
     const targetTokens = probe?.target_tokens ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS;
     const maxDurationSec = probe?.max_duration_sec ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC;
     // V2.2.10 向后兼容能力开关：仅核心在 speed_probes[] 显式下发 diagnostics_v2 === true 时开启 10 个可选诊断键
@@ -2124,12 +2161,19 @@ export class RunnerEngine {
     if (!probeId || !slotId) {
       return { probed: false, skipped: 'invalid_probe_payload', report: null };
     }
-    if (!requestedModel || mode !== GEMINI_MODES.CHAT || (hasRawEffort && !requestedEffort) || !tokenizerVersion) {
+    const resolvedPromptVersion = resolveSpeedPromptVersion(promptProfile);
+    const invalidV3Contract =
+      resolvedPromptVersion === SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3 &&
+      (!diagnosticsV2 || tokenizerVersion !== SPEED_TOKENIZER_VERSIONS.TOK_EST_V2);
+    if (!requestedModel || mode !== GEMINI_MODES.CHAT || (hasRawEffort && !requestedEffort) || !tokenizerVersion || !isAllowedPromptProfile || invalidV3Contract) {
       this.eventLogger?.emit('speed_sample_invalid_payload', {
         probe_id: probeId,
         slot_id: slotId,
         requested_model: rawRequestedModel,
         requested_effort: hasRawEffort ? String(rawRequestedEffort) : null,
+        prompt_profile: promptProfile,
+        prompt_version: resolvedPromptVersion,
+        diagnostics_v2: diagnosticsV2,
         tokenizer_version: rawTokVersion,
         deprecated_model: Boolean(resolvedModel.deprecated),
         mode,
@@ -2152,7 +2196,7 @@ export class RunnerEngine {
             steady_points: 0,
             text_regressed: false,
             finish_basis: SPEED_FINISH_BASES.ERROR,
-            prompt_version: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V2,
+            prompt_version: resolveSpeedPromptVersion(promptProfile),
             ...(shortTurnVerifySupported ? { short_turn_verified: false } : {}),
           }
         : null;
@@ -2179,6 +2223,8 @@ export class RunnerEngine {
         slot_id: slotId,
         requested_model: requestedModel,
         requested_effort: requestedEffort,
+        prompt_profile: promptProfile,
+        prompt_version: resolveSpeedPromptVersion(promptProfile),
         tokenizer_version: tokenizerVersion,
         reason: skipReason,
         reported: Boolean(reportRes.reported),
@@ -2348,6 +2394,8 @@ export class RunnerEngine {
         max_chunk_jump_ratio: report.max_chunk_jump_ratio,
         dup_ngram_ratio: report.dup_ngram_ratio,
         tokenizer_version: report.tokenizer_version,
+        prompt_profile: report.prompt_profile,
+        prompt_version: diag?.prompt_version ?? null,
         est_tokens: report.est_tokens,
         net_anchor_mode: sampleRes.netAnchorMode || diag?.net_anchor_mode || 'none',
         page_closed: pageCloseConfirmed,
@@ -2450,6 +2498,27 @@ export class RunnerEngine {
         { code: 'INVALID_ARGUMENT', statusCode: 400 },
       );
     }
+    const normalizedOnDemandProfile = String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim()
+      || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE;
+    const allowedOnDemandProfiles = new Set([
+      ...Object.values(SPEED_PROMPT_PROFILES),
+      ...LEGACY_SPEED_PROMPT_PROFILES,
+    ]);
+    if (!allowedOnDemandProfiles.has(normalizedOnDemandProfile)) {
+      throw Object.assign(
+        new Error(`非法的测速提示词配置档位 promptProfile=${normalizedOnDemandProfile}（仅支持 ${Object.values(SPEED_PROMPT_PROFILES).join(' / ')}）`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
+    }
+    if (
+      resolveSpeedPromptVersion(normalizedOnDemandProfile) === SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3 &&
+      (!diagnosticsV2 || rawTokVer !== SPEED_TOKENIZER_VERSIONS.TOK_EST_V2)
+    ) {
+      throw Object.assign(
+        new Error(`promptProfile=${normalizedOnDemandProfile} 必须同时开启 diagnosticsV2=true 且 tokenizerVersion=tok_est_v2`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
+    }
 
     const probeId = `local_spd_${crypto.randomBytes(6).toString('hex')}`;
     const res = await this.trackBackgroundWork(
@@ -2460,10 +2529,10 @@ export class RunnerEngine {
           requested_model: resolvedModel.model,
           ...(normEffort ? { requested_effort: normEffort } : {}),
           mode: normMode,
-          prompt_profile: promptProfile,
+          prompt_profile: normalizedOnDemandProfile,
           target_tokens: targetTokens,
           max_duration_sec: maxDurationSec,
-          tokenizer_version: tokenizerVersion,
+          tokenizer_version: rawTokVer,
           diagnostics_v2: Boolean(diagnosticsV2),
           ...(shortTurnVerifySupported ? { short_turn_verify_supported: true } : {}),
           expires_at: Date.now() + 60000,
