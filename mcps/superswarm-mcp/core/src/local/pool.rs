@@ -20,7 +20,7 @@ pub(super) const DOT_EFFORTS: [&str; 7] = [
 ];
 const DOT_LEGACY_EFFORTS: [&str; 6] = ["low", "medium", "high", "max", "persistent", "ultra"];
 const DOT_62_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
-pub(super) const GEMINI_MODES: [&str; 2] = ["chat", "task"];
+pub(super) const GEMINI_MODES: [&str; 1] = ["task"];
 pub(super) const INGRESS_MAX: usize = 8;
 const INGRESS_FRESH_MS: u64 = 120_000;
 
@@ -1284,7 +1284,7 @@ pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Res
             stats["modes"] = json!(if provider == "gemini_web" { &GEMINI_MODES[..] } else { &[] });
             stats["efforts"] = json!(if provider == "dot" { &DOT_LEGACY_EFFORTS[..] } else { &[] });
             if provider == "gemini_web" {
-                stats["mode_efforts"] = json!({"chat": gemini::EFFORTS, "task": []});
+                stats["mode_efforts"] = json!({"task": []});
             }
             if provider == "dot" {
                 stats["model_efforts"] = json!({

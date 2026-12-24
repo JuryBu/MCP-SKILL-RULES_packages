@@ -33,7 +33,12 @@ fn description(code: &str) -> (&'static str, &'static str, bool) {
         ),
         "EFFORT_UNSUPPORTED_FOR_PROVIDER" => (
             "Gemini task 不支持思考档位",
-            "请去掉 effort；仅 chat 支持 low、medium、high。",
+            "请去掉 effort；Gemini 业务派单仅支持 task 模式，无需传 effort。",
+            false,
+        ),
+        "MODE_UNSUPPORTED_FOR_PROVIDER" => (
+            "当前平台或入口不支持所选对话模式",
+            "Dot 无需传 mode；Gemini 业务派单仅支持 mode=\"task\"（可省略）且不传 effort，chat 模式已全面禁用。",
             false,
         ),
         "RUNNER_PINNED_OFFLINE" | "CHAT_URL_MISSING" => (
@@ -138,6 +143,16 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
             "请明确指定 helium，并用 pool_status 确认账号已启用。",
             false,
         ),
+        (false, "MODE_UNSUPPORTED_FOR_PROVIDER") if detail.contains("gemini_defaults.mode") => (
+            "本机私有配置 [gemini_defaults].mode=\"chat\" 已全面禁用",
+            "请显式传入 mode=\"task\"，或将本机配置文件中 [gemini_defaults].mode 改为 \"task\" 并去掉 effort。",
+            false,
+        ),
+        (false, "MODE_UNSUPPORTED_FOR_PROVIDER") if detail.contains("chat") => (
+            "Gemini 业务派单已全面禁用 mode=\"chat\"",
+            "请改用 mode=\"task\"（或省略 mode）并去掉 effort；支持 subagent_count=1～10 并发且认领后秒级早关页。",
+            false,
+        ),
         (false, "EFFORT_UNSUPPORTED_FOR_MODEL") => (
             "此模型不支持所选思考档位",
             "6.2 Astra 和 6.2 Sol 可用 low/medium/high/xhigh/max/ultra，请改用 ultra 或省略 effort 沿用默认档位；其他 Dot 型号看 pool_status 的 efforts。",
@@ -223,11 +238,14 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
         ("INVALID_ARGUMENT", "expected_base_sha256") => {
             "仅新建文件时可省略 expected_base_sha256 或传 null。修改已有文件请先读回并核对原文，再传原文件的 64 位十六进制 SHA-256。"
         }
+        ("INVALID_ARGUMENT", "mode") if !remote => {
+            "Gemini 业务派单仅支持小写 mode=\"task\"（可省略）；Dot 无需传 mode。"
+        }
         ("INVALID_ARGUMENT", "subagent_count") if !remote => {
-            "Gemini task 可省略或建议 1～10 路，chat 仅支持 1；Dot 按账号的可用容量派单。"
+            "Gemini task 可省略或建议 1～10 路（仅占一席）；Dot 按账号的可用容量派单。"
         }
         ("INVALID_ARGUMENT", "effort") if !remote => {
-            "请用小写。Dot 看 pool_status 的 model_efforts；Gemini 仅 chat 可用 low/medium/high，task 不传 effort。"
+            "请用小写。Dot 看 pool_status 的 model_efforts；Gemini 仅支持 task 模式，请勿传 effort。"
         }
         _ => suggested,
     };

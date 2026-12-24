@@ -141,7 +141,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "单发或批量。auto 默认 Dot，仅传 mode 用 Gemini。Gemini 默认 carbon/task，task 禁 effort，subagent_count 建议 1～10 占一席；chat 限 1，effort 可选 low/medium/high。Gemini 看图用 attachments（≤10张），不用 workspace_read_image；动态读图用 dot。默认租期 task 1800s，其余 900s；软截止仅建议。读写缺省沿 allowed_globs，仅设一侧则禁另一侧；ro 禁写。",
+            "单发或批量。auto 默认 Dot，仅传 mode 用 Gemini。Gemini 仅支持 task 模式（默认 carbon/task，禁传 effort，已全面禁用 chat），subagent_count 建议 1～10 占一席。Gemini 看图用 attachments（≤10张），不用 workspace_read_image；动态读图用 dot。默认租期 task 1800s，其余 900s；软截止仅建议。读写缺省沿 allowed_globs，仅设一侧则禁另一侧；ro 禁写。",
             spawn,
             false,
             false

@@ -271,7 +271,7 @@ $SUPERSWARM_DATA_ROOT/
 2. **`swarm_spawn`**：支持单任务或批量 `workers[]`（1..16）并发派发：
    - `name`（如 `swarm-1`，省略自动顺编）、`provider`（`dot` | `gemini_web` | `auto`）、`model`（按动态目录别名解析）；
    - `effort?`：仅 `dot` 有效（`low/medium/high/max/persistent/ultra`）；若对 `gemini_web` 传入 `effort`，直接返回 `isError: false` 业务错 `EFFORT_UNSUPPORTED_FOR_PROVIDER`；
-   - `mode?`：仅 `gemini_web` 有效（`chat` | `task`，涉及工具/文件默认 `task`）；
+   - `mode?`：仅 `gemini_web` 有效，V2.2.18 起对外业务派单全面锁定 `task`（可省略，`chat` 已禁用并拒为 `MODE_UNSUPPORTED_FOR_PROVIDER`）；
    - `subagent_count?`：`dot` 同号分组并发子代理数（默认 1）；
    - `prompt`、`attachments[]`、`workspace?: { root_path, access: "ro"|"rw", allowed_globs? }`；
    - **原生支持多思路交叉找反例**：`attach_artifacts_from_tasks: [{ task_id, artifact_ids? }]`，使用**同卷只读硬链接（hardlink）、跨卷降级复制**（严禁 symlink）将上轮产物引入本轮 `inbox/`；

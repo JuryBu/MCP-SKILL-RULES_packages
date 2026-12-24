@@ -216,6 +216,11 @@ impl<'arg> SpawnRequest<'arg> {
             gemini::RETIRED_HINT
         );
         let effort = optional_text(args, "effort", 16)?;
+        if mode.is_some_and(|value| value.trim().eq_ignore_ascii_case("chat")) {
+            bail!(
+                "MODE_UNSUPPORTED_FOR_PROVIDER mode=\"chat\" 已全面下线，Gemini 业务派单仅支持 mode=\"task\"（不传 effort）"
+            );
+        }
         ensure!(
             mode.is_none_or(|mode| GEMINI_MODES.contains(&mode)),
             "INVALID_ARGUMENT mode 不支持"
@@ -271,6 +276,11 @@ impl<'arg> SpawnRequest<'arg> {
             Some(mode) => mode,
             None => optional_text(defaults, "mode", 16)?.unwrap_or("task"),
         };
+        if mode.trim().eq_ignore_ascii_case("chat") {
+            bail!(
+                "MODE_UNSUPPORTED_FOR_PROVIDER gemini_defaults.mode=\"chat\" 已全面下线，仅支持 task"
+            );
+        }
         ensure!(
             GEMINI_MODES.contains(&mode),
             "INVALID_ARGUMENT gemini_defaults.mode 不支持"
@@ -299,25 +309,14 @@ impl<'arg> SpawnRequest<'arg> {
                 && (self.mode.is_some() || (explicit_gemini && !shared_alias)));
         let gemini_mode = if requires_gemini {
             let mode = self.effective_gemini_mode(gemini_defaults)?;
-            if mode == "chat" {
-                ensure!(
-                    self.effort.is_none_or(gemini::effort),
-                    "INVALID_ARGUMENT effort 仅允许 low、medium、high"
-                );
-                ensure!(
-                    self.count() == 1,
-                    "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER subagent_count 在 Gemini chat 只接受 1"
-                );
-            } else {
-                ensure!(
-                    self.effort.is_none(),
-                    "EFFORT_UNSUPPORTED_FOR_PROVIDER 仅 Gemini chat 支持 low、medium、high"
-                );
-                ensure!(
-                    self.count() <= GEMINI_MAX_SUBAGENTS,
-                    "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER subagent_count 在 Gemini task 不得超过 {GEMINI_MAX_SUBAGENTS}"
-                );
-            }
+            ensure!(
+                self.effort.is_none(),
+                "EFFORT_UNSUPPORTED_FOR_PROVIDER Gemini 仅支持 task 模式，不支持传 effort"
+            );
+            ensure!(
+                self.count() <= GEMINI_MAX_SUBAGENTS,
+                "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER subagent_count 在 Gemini task 不得超过 {GEMINI_MAX_SUBAGENTS}"
+            );
             Some(mode)
         } else if shared_alias && self.effort.is_none() && self.count() == 1 {
             self.effective_gemini_mode(gemini_defaults).ok()

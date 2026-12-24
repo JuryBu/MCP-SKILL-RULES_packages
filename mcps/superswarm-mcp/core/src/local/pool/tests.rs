@@ -172,15 +172,20 @@ async fn a_gemini_alias_does_not_fall_through_to_a_wildcard_dot_slot() -> Result
         state["providers"]["gemini_web"]["models"],
         json!(["carbon", "helium", "neon"])
     );
-    let mut args = json!({"provider":"auto","model":"quick","effort":"high","prompt":"检查"});
+    let args = json!({"provider":"auto","model":"quick","effort":"high","prompt":"检查"});
     error_code(
         call(&app, "swarm_spawn", &args).await,
         "EFFORT_UNSUPPORTED_FOR_PROVIDER",
     );
     assert!(app.read(|tx| tx.scan("task:"))?.is_empty());
     Arc::make_mut(&mut app.config)["gemini_defaults"] = json!({"mode":"chat"});
-    args["workers"] = json!([{}]);
-    let result = call(&app, "swarm_spawn", &args).await?;
+    error_code(
+        call(&app, "swarm_spawn", &json!({"provider":"auto","model":"quick","prompt":"检查","workers":[{}]})).await,
+        "MODE_UNSUPPORTED_FOR_PROVIDER",
+    );
+    assert!(app.read(|tx| tx.scan("task:"))?.is_empty());
+    Arc::make_mut(&mut app.config)["gemini_defaults"] = json!({"mode":"task"});
+    let result = call(&app, "swarm_spawn", &json!({"provider":"auto","model":"quick","prompt":"检查","workers":[{}]})).await?;
     assert_eq!(result["tasks"][0]["provider"], "gemini_web");
     Ok(())
 }
@@ -261,7 +266,7 @@ async fn gemini_admission_requires_allowlist_and_registered_capabilities() -> Re
     );
     error_code(
         call(&app, "swarm_spawn", &explicit_chat).await,
-        "RUNNER_CAPABILITY_MISSING",
+        "MODE_UNSUPPORTED_FOR_PROVIDER",
     );
     assert!(app.read(|tx| tx.scan("task:"))?.is_empty());
 
@@ -289,7 +294,7 @@ async fn gemini_admission_requires_allowlist_and_registered_capabilities() -> Re
     set_capabilities(false, false)?;
     error_code(
         call(&app, "swarm_spawn", &explicit_chat).await,
-        "RUNNER_CAPABILITY_MISSING",
+        "MODE_UNSUPPORTED_FOR_PROVIDER",
     );
     set_capabilities(true, true)?;
     assert_eq!(
@@ -300,15 +305,16 @@ async fn gemini_admission_requires_allowlist_and_registered_capabilities() -> Re
         })
     );
     error_code(
-        call(&app, "swarm_spawn", &explicit_chat).await,
+        call(&app, "swarm_spawn", &helium).await,
         "NO_FREE_SLOTS",
     );
     let provider = &status["providers"]["gemini_web"];
     assert_eq!(provider["models"], json!(["carbon", "helium", "neon"]));
+    assert_eq!(provider["modes"], json!(["task"]));
     assert_eq!(provider["efforts"], json!([]));
     assert_eq!(
         provider["mode_efforts"],
-        json!({"chat": ["low", "medium", "high"], "task": []})
+        json!({"task": []})
     );
     let account = app.read(|tx| tx.require(&account_key))?;
     assert_eq!(account["scopes"], json!(["work"]));

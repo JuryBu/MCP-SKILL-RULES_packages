@@ -127,27 +127,33 @@ async fn gemini_without_private_defaults_uses_carbon_and_task() -> Result<()> {
     ready_gemini_slot(&app).await?;
     for (mut args, expected_model, expected_mode) in [
         (json!({"provider": "gemini_web"}), "carbon", "task"),
-        (json!({"mode": "chat"}), "carbon", "chat"),
+        (json!({"mode": "task"}), "carbon", "task"),
         (json!({"model": "4_neon"}), "neon", "task"),
         (
-            json!({"model": " 4-CaRbOn ", "mode": "chat"}),
+            json!({"model": " 4-CaRbOn ", "mode": "task"}),
             "carbon",
-            "chat",
+            "task",
         ),
     ] {
         args["prompt"] = json!(PROMPT);
         let receipt = call(&app, "swarm_spawn", &args).await?;
         assert_gemini_runtime(&app, &receipt, expected_model, expected_mode)?;
     }
-    code(
-        call(
-            &app,
-            "swarm_spawn",
-            &json!({"provider": "dot", "mode": "chat", "prompt": PROMPT}),
-        )
-        .await,
-        "MODE_UNSUPPORTED_FOR_PROVIDER",
-    );
+    for mut rejected in [
+        json!({"provider": "dot", "mode": "task"}),
+        json!({"provider": "dot", "mode": "chat"}),
+        json!({"mode": "chat"}),
+        json!({"mode": "CHAT"}),
+        json!({"mode": " Chat "}),
+        json!({"provider": "gemini_web", "mode": "chat"}),
+        json!({"model": " 4-CaRbOn ", "mode": "chat"}),
+    ] {
+        rejected["prompt"] = json!(PROMPT);
+        code(
+            call(&app, "swarm_spawn", &rejected).await,
+            "MODE_UNSUPPORTED_FOR_PROVIDER",
+        );
+    }
     Ok(())
 }
 
@@ -159,7 +165,7 @@ async fn gemini_private_toml_defaults_fill_only_omissions_and_leave_auto_dot() -
         logical_ingress_urls = ["https://gateway.example.com"]
         [gemini_defaults]
         model = "4_neon"
-        mode = "chat"
+        mode = "task"
         [dot_defaults]
         model = "dot-test-model"
         effort = "persistent"
@@ -170,8 +176,8 @@ async fn gemini_private_toml_defaults_fill_only_omissions_and_leave_auto_dot() -
     dot(&app, "test-dot-defaults", 1, 1).await?;
 
     for (mut args, expected_model, expected_mode) in [
-        (json!({"provider": "gemini_web"}), "neon", "chat"),
-        (json!({"model": "carbon"}), "carbon", "chat"),
+        (json!({"provider": "gemini_web"}), "neon", "task"),
+        (json!({"model": "carbon"}), "carbon", "task"),
         (
             json!({"provider": "gemini_web", "model": "4_carbon", "mode": "task"}),
             "carbon",
@@ -206,7 +212,7 @@ async fn gemini_partial_private_defaults_fall_back_per_field() -> Result<()> {
     for (defaults, expected_model, expected_mode) in [
         (json!({"model": "4_neon"}), "neon", "task"),
         (json!({"model": "neon"}), "neon", "task"),
-        (json!({"mode": "chat"}), "carbon", "chat"),
+        (json!({"mode": "task"}), "carbon", "task"),
     ] {
         let directory = tempfile::tempdir()?;
         let app = App::open(
@@ -225,6 +231,24 @@ async fn gemini_partial_private_defaults_fall_back_per_field() -> Result<()> {
         .await?;
         assert_gemini_runtime(&app, &receipt, expected_model, expected_mode)?;
     }
+    let directory = tempfile::tempdir()?;
+    let chat_default_app = App::open(
+        directory.path(),
+        json!({
+            "logical_ingress_urls": ["https://gateway.example.com"],
+            "gemini_defaults": {"mode": "chat"},
+        }),
+    )?;
+    ready_gemini_slot(&chat_default_app).await?;
+    code(
+        call(
+            &chat_default_app,
+            "swarm_spawn",
+            &json!({"provider": "gemini_web", "prompt": PROMPT}),
+        )
+        .await,
+        "MODE_UNSUPPORTED_FOR_PROVIDER",
+    );
     Ok(())
 }
 
@@ -306,7 +330,7 @@ async fn gemini_parallelism_validates_the_effective_mode_and_alias_before_admiss
         directory.path(),
         json!({
             "logical_ingress_urls": ["https://gateway.example.com"],
-            "gemini_defaults": {"mode": "chat"},
+            "gemini_defaults": {"mode": "task"},
             "dot_defaults": {"model": MODEL, "effort": "persistent"},
             "model_aliases": {
                 "dot": {"shared": MODEL},
@@ -360,28 +384,12 @@ async fn gemini_parallelism_validates_the_effective_mode_and_alias_before_admiss
     assert_eq!(dot_row["subagent_count"], 2);
     assert!(dot_row.get("gemini_parallelism").is_none());
 
-    let chat = call(
-        &app,
-        "swarm_spawn",
-        &json!({"provider": "gemini_web", "subagent_count": 1, "prompt": PROMPT}),
-    )
-    .await?;
-    assert_gemini_runtime(&app, &chat, "carbon", "chat")?;
-
     let before = app.read(|tx| Ok(tx.scan("task:")?.len()))?;
     let valid = json!({"model": "web-review", "mode": "task", "subagent_count": 2});
     for (mut args, expected_code) in [
         (
-            json!({"model": "web-review", "subagent_count": 2}),
-            "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER",
-        ),
-        (
-            json!({"model": "4_carbon", "subagent_count": 2}),
-            "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER",
-        ),
-        (
             json!({"model": "shared", "mode": "chat", "subagent_count": 2}),
-            "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER",
+            "MODE_UNSUPPORTED_FOR_PROVIDER",
         ),
         (
             json!({"model": "web-review", "mode": "task", "subagent_count": 11}),
@@ -407,12 +415,11 @@ async fn gemini_parallelism_validates_the_effective_mode_and_alias_before_admiss
         args["prompt"] = json!(PROMPT);
         let error = call(&app, "swarm_spawn", &args)
             .await
-            .expect_err("非法建议数不可派出");
+            .expect_err("非法模式和建议数不可派出");
         assert_eq!(
             error.to_string().split_whitespace().next(),
             Some(expected_code)
         );
-        assert!(error.to_string().contains("subagent_count"));
     }
     code(
         call(
