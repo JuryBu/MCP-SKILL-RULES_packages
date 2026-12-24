@@ -220,6 +220,20 @@ const timer = setInterval(() => {
     assert_eq!(dup_json["started"], false);
     assert_eq!(dup_json["pid"].as_u64(), running_pid);
 
+    // Wait until the first supervisor has actually observed readiness (`"started":true`) before
+    // signalling fake-core exit; otherwise a fast `--check` + dup `--start` can close the port
+    // during the supervisor's 50ms readiness poll and legitimately trigger `--readiness-abort`.
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < ready_deadline {
+        if fs::read_to_string(&diag_log)
+            .map(|text| text.contains("\"started\":true"))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
     // 4) Trigger fake core exit(42) -> supervisor propagates exit 42 & logs --child-exit with stderr_tail
     fs::write(&stop_flag, b"stop").unwrap();
     let sup_out = supervisor.wait_with_output().expect("wait supervisor");

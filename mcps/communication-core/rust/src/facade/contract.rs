@@ -490,6 +490,8 @@ fn business_guide(code: &str) -> Option<(&'static str, &'static str)> {
         "provider_unavailable" => ("本机未启用或不支持该事件来源。", CHECK_INPUT),
         "file_locked" => ("目标事件文件正被占用，本次未推进读取位置。", "稍等后重试或等待下次轮询自动重读。"),
         "file_read_failed" => ("无法读取事件文件，请检查路径是否存在及文件权限。", CHECK_INPUT),
+        "file_json_incomplete" => ("事件 JSON 文件尚未写完整或格式有误，已保留原读取位置。", "稍等写完后由下次轮询自动重读。"),
+        "file_too_large" => ("事件 JSON 文件超过 16 MiB 流式校验上限，已跳过读取并进入退避。", "请缩小目标 JSON 文件，或改用 format=\"modified\" 监听变更。"),
         "file_changed" => ("读取事件文件时内容被改写，已保留原读取位置。", "稍等下次轮询自动重读。"),
         "message_not_recipient" => ("当前对话不是该消息的接收方，无法提交处理确认。", CHECK_CALLER),
         "channel_not_enabled" => ("本机尚未启用该外部消息渠道。", CHECK_ORIGINAL),
@@ -1472,5 +1474,23 @@ mod tests {
         assert!(projected_text.contains("文件命中敏感凭据保护规则"));
         assert!(projected_text.contains("forbidden:sensitive_path_blocked"));
         assert!(projected_text.contains("请改选非敏感路径后再订阅"));
+
+        // 4) Plan 19 local_file json transient / oversized error codes project as soft business Markdown
+        for code in ["file_json_incomplete", "file_too_large"] {
+            let err_payload = json!({
+                "isError": true,
+                "structuredContent": {
+                    "error": {
+                        "code": code,
+                        "message": "detail"
+                    }
+                },
+                "content": []
+            });
+            let out = project(err_payload, Some(&caller()));
+            assert_eq!(out["isError"], false, "expected soft markdown for {code}");
+            assert_eq!(out["structuredContent"]["ok"], false);
+            assert_eq!(out["structuredContent"]["error"]["code"], code);
+        }
     }
 }

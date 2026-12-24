@@ -641,6 +641,265 @@ fn truncation_with_immediate_regrowth_and_same_name_replacement() {
 }
 
 #[test]
+fn json_large_snapshot_matches_full_data_but_only_persists_a_bounded_record() {
+    let fixture = Fixture::new();
+    let source = fixture.source("accept_done.json", "json");
+    let path = fixture.path("accept_done.json");
+    let owner = local_owner();
+    let engine = isolated_engine(&fixture);
+    let call = |args: Value| {
+        handle_events_tool(&engine, &engine.config.principals[0], &owner, &args).unwrap()
+    };
+    let created = call(json!({
+        "action":"subscribe","alias":"snapshot","provider":"local_file","source":source,
+        "match":{"conditions":[{"field":"payload.wave82_dual.result.state","op":"eq","value":"done"}]}
+    }));
+    let id = created["subscription"]["subscription_id"].as_str().unwrap();
+    let pull = json!({"action":"pull_now","subscription_id":id});
+    let mut row = json!({
+        "wave82_dual":{"data":"","result":{"state":"done"}},
+        "status":"ready","progress":100,"other":""
+    });
+    let nested_size = serde_json::to_vec(&row["wave82_dual"]).unwrap().len();
+    row["wave82_dual"]["data"] = json!("x".repeat(20_942 - nested_size));
+    row["other"] = json!("y".repeat(25_739 - serde_json::to_vec(&row).unwrap().len()));
+    let mut bytes = serde_json::to_vec(&row).unwrap();
+    assert_eq!(bytes.len(), 25_739);
+    bytes.resize(28_833, b' ');
+    fs::write(&path, bytes).unwrap();
+
+    let poll = poll_local_file(&source, &Value::Null, &[], NOW).unwrap();
+    assert_eq!(poll.events.len(), 1);
+    let payload = &poll.events[0].payload;
+    assert_eq!(payload["status"], "ready");
+    assert_eq!(payload["progress"], 100);
+    assert_eq!(payload["_payload_truncated"], true);
+    assert_eq!(payload["_original_bytes"], 25_739);
+    assert!(serde_json::to_vec(payload).unwrap().len() <= 16_384);
+    assert_eq!(call(pull.clone())["queued_deliveries"], 1);
+    let history = call(json!({"action":"read_events","subscription_id":id}));
+    assert_eq!(history["events"][0]["payload"], *payload);
+    assert_eq!(call(pull.clone())["recorded_events"], 0);
+    drop(engine);
+    let reopened = isolated_engine(&fixture);
+    let again =
+        handle_events_tool(&reopened, &reopened.config.principals[0], &owner, &pull).unwrap();
+    assert_eq!(again["queued_deliveries"], 0);
+}
+
+#[test]
+fn json_record_budget_is_compact_utf8_bytes_and_never_changes_small_snapshots() {
+    let fixture = Fixture::new();
+    let source = fixture.source("size.json", "json");
+    let path = fixture.path("size.json");
+    for bytes in [16_384, 16_385, 1_048_576] {
+        let mut row = json!({"state":"完整","message":"𐍈\n\"","pad":""});
+        row["pad"] = json!("x".repeat(bytes - serde_json::to_vec(&row).unwrap().len()));
+        let raw = serde_json::to_vec(&row).unwrap();
+        assert_eq!(raw.len(), bytes);
+        fs::write(&path, raw).unwrap();
+        let poll = poll_local_file(&source, &Value::Null, &[], NOW).unwrap();
+        let payload = &poll.events[0].payload;
+        assert!(serde_json::to_vec(payload).unwrap().len() <= 16_384);
+        if bytes == 16_384 {
+            assert_eq!(*payload, row);
+        } else {
+            assert_eq!(payload["_original_bytes"], bytes);
+            assert_eq!(payload["state"], "完整");
+            assert_eq!(payload["message"], row["message"]);
+            assert!(payload.get("_metadata_only").is_none());
+        }
+        let seed = seed_local_file(&source, &[], true).unwrap();
+        assert!(poll_local_file(&source, &seed, &[], NOW)
+            .unwrap()
+            .events
+            .is_empty());
+    }
+
+    let mut wide = json!({"state":"done","_payload_truncated":false,"_original_bytes":0});
+    for index in 0..800 {
+        wide[format!("键\"{index}")] = json!("汉字\\\n".repeat(20));
+    }
+    let bytes = serde_json::to_vec(&wide).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let poll = poll_local_file(&source, &Value::Null, &[], NOW).unwrap();
+    let payload = &poll.events[0].payload;
+    assert_eq!(payload["state"], "done");
+    assert_eq!(payload["_payload_truncated"], true);
+    assert_eq!(payload["_original_bytes"], bytes.len());
+    assert!(serde_json::to_vec(payload).unwrap().len() <= 16_384);
+}
+
+#[test]
+fn json_above_one_mib_streams_validated_metadata_and_never_matches_unknown_body_fields() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let path = fixture.path("large.json");
+    let source = fixture.source("large.json", "json");
+    let owner = local_owner();
+    let engine = isolated_engine(&fixture);
+    let call = |args: Value| {
+        handle_events_tool(&engine, &engine.config.principals[0], &owner, &args).unwrap()
+    };
+    let created = call(json!({
+        "action":"subscribe","alias":"body","provider":"local_file","source":source,
+        "max_triggers":1,"match":{"conditions":[{"field":"payload.ok","op":"exists","value":false}]}
+    }));
+    let id = created["subscription"]["subscription_id"].as_str().unwrap();
+    let pull = json!({"action":"pull_now","subscription_id":id});
+    let ignored = call(json!({
+        "action":"subscribe","alias":"ignored","provider":"local_file","source":source,
+        "match":{"ignore_authors":["ci"]}
+    }));
+    let mut bytes = b"\xef\xbb\xbf{\"author\":\"ci\",\"ok\":true,\"pad\":\"".to_vec();
+    bytes.resize(65_535, b'a');
+    bytes.extend_from_slice("跨".as_bytes());
+    bytes.resize(131_067, b'b');
+    bytes.extend_from_slice(br"\uD83D\uDE00\\uD800");
+    bytes.resize(1_048_575, b'b');
+    bytes.extend_from_slice(b"\"}");
+    assert_eq!(bytes.len(), 1_048_577);
+    fs::write(&path, &bytes).unwrap();
+    let first = poll_local_file(&source, &Value::Null, &[], NOW).unwrap();
+    assert_eq!(first.events.len(), 1);
+    let metadata = &first.events[0].payload;
+    assert_eq!(metadata["_metadata_only"], true);
+    assert_eq!(metadata["bytes"], bytes.len());
+    assert_eq!(metadata["sha256"], hex::encode(Sha256::digest(&bytes)));
+    assert!(metadata.get("pad").is_none());
+    assert!(poll_local_file(&source, &first.next_cursor, &[], NOW + 1)
+        .unwrap()
+        .events
+        .is_empty());
+    assert_eq!(call(pull.clone())["recorded_events"], 0);
+    let row = engine
+        .lock_store()
+        .get_event_subscription_by_id(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.trigger_count, 0);
+    assert_eq!(row.cursor, first.next_cursor);
+    let filtered = call(json!({
+        "action":"pull_now","subscription_id":ignored["subscription"]["subscription_id"]
+    }));
+    assert_eq!(filtered["recorded_events"], 0);
+
+    bytes[100] = b'z';
+    fs::write(&path, &bytes).unwrap();
+    let changed = poll_local_file(&source, &first.next_cursor, &[], NOW + 2).unwrap();
+    assert_eq!(changed.events.len(), 1);
+    assert_ne!(
+        changed.events[0].external_event_id,
+        first.events[0].external_event_id
+    );
+    for corrupt in ["unicode", "utf8", "partial"] {
+        let mut bad = bytes.clone();
+        match corrupt {
+            "unicode" => bad[131_073..131_079].copy_from_slice(br"\u0020"),
+            "utf8" => bad[70_000] = 0xff,
+            _ => {
+                bad.pop();
+                bad.extend_from_slice(b"  ");
+            }
+        }
+        fs::write(&path, bad).unwrap();
+        assert_eq!(
+            poll_local_file(&source, &first.next_cursor, &[], NOW + 3)
+                .unwrap_err()
+                .code,
+            "file_json_incomplete"
+        );
+    }
+    fs::write(&path, br#"{"state":"done"}"#).unwrap();
+    assert_eq!(call(pull)["queued_deliveries"], 1);
+}
+
+#[tokio::test]
+async fn json_incomplete_retries_back_off_without_consuming_cursor_or_trigger() {
+    use comm_core::serve::engine::events::tick_events_once;
+
+    let fixture = Fixture::new();
+    let source = fixture.source("writing.json", "json");
+    let path = fixture.path("writing.json");
+    let owner = local_owner();
+    let engine = isolated_engine(&fixture);
+    let call = |args: Value| {
+        handle_events_tool(&engine, &engine.config.principals[0], &owner, &args).unwrap()
+    };
+    let created = call(json!({
+        "action":"subscribe","provider":"local_file","alias":"writing","source":source,
+        "notify_mode":"silent","poll_interval_sec":5
+    }));
+    let id = created["subscription"]["subscription_id"].as_str().unwrap();
+    let read = || {
+        engine
+            .lock_store()
+            .get_event_subscription_by_id(id)
+            .unwrap()
+            .unwrap()
+    };
+    let initial = read().cursor;
+    let conn = rusqlite::Connection::open(fixture.path("core.sqlite")).unwrap();
+    fs::write(&path, br#"{"state":"#).unwrap();
+    let partial = seed_local_file(&source, &[], true).unwrap();
+    assert!(partial.get("content_hash").is_none());
+    for (attempt, delay) in [5_000, 5_000, 10_000, 20_000, 40_000, 60_000, 60_000]
+        .into_iter()
+        .enumerate()
+    {
+        conn.execute(
+            "UPDATE event_subscriptions SET next_poll_at=1 WHERE subscription_id=?",
+            [id],
+        )
+        .unwrap();
+        let before = chrono::Utc::now().timestamp_millis();
+        tick_events_once(&engine).await;
+        let after = chrono::Utc::now().timestamp_millis();
+        let sub = read();
+        assert_eq!(sub.last_error.as_deref(), Some("file_json_incomplete"));
+        assert_eq!(sub.consecutive_errors, attempt as i64 + 1);
+        assert!((before + delay..=after + delay).contains(&sub.next_poll_at));
+        assert_eq!(sub.cursor, initial);
+        assert_eq!(sub.trigger_count, 0);
+    }
+    fs::write(&path, br#"{"state":"done"}"#).unwrap();
+    assert_eq!(
+        call(json!({"action":"pull_now","subscription_id":id}))["recorded_events"],
+        1
+    );
+    let sub = read();
+    assert_eq!(sub.consecutive_errors, 0);
+    assert!(sub.last_error.is_none());
+    assert_ne!(sub.cursor, initial);
+    conn.execute(
+        "UPDATE event_subscriptions SET next_poll_at=1, poll_interval_ms=120000, consecutive_errors=2 WHERE subscription_id=?",
+        [id],
+    )
+    .unwrap();
+    fs::write(&path, b"{").unwrap();
+    let before = chrono::Utc::now().timestamp_millis();
+    tick_events_once(&engine).await;
+    assert!(read().next_poll_at >= before + 120_000);
+}
+
+#[test]
+fn local_event_emit_still_rejects_payload_above_sixteen_kib() {
+    let fixture = Fixture::new();
+    let engine = isolated_engine(&fixture);
+    let owner = local_owner();
+    let emit = |size| {
+        let input = json!({
+            "action":"emit","topic":"test.direct","title":"direct",
+            "payload":{"pad":"x".repeat(size - 10usize)}
+        });
+        assert_eq!(serde_json::to_vec(&input["payload"]).unwrap().len(), size);
+        handle_events_tool(&engine, &engine.config.principals[0], &owner, &input)
+    };
+    assert!(emit(16_384usize).is_ok());
+    assert_eq!(emit(16_385usize).unwrap_err().code, "invalid_input");
+}
+
+#[test]
 fn json_snapshot_and_legacy_modified_do_not_miss_first_change() {
     let fixture = Fixture::new();
     let mut src = fixture.source("data.json", "json");
@@ -804,4 +1063,171 @@ fn windows_aliases_and_writer_lock_retry_use_original_offset() {
             json!({"path":format!("{prefix}/comm-core-test-{}/wait.jsonl",Uuid::new_v4())});
         assert!(seed_local_file(&source, &[], true).is_ok(), "{prefix}");
     }
+}
+
+#[test]
+fn oversized_json_metadata_fail_closed_guards_and_empty_match() {
+    let fixture = Fixture::new();
+    let source = fixture.source("big-guard.json", "json");
+    let mut fixed_topic_source = source.clone();
+    fixed_topic_source["topic"] = json!("fixed.big");
+    let path = fixture.path("big-guard.json");
+    let owner = local_owner();
+    let engine = isolated_engine(&fixture);
+    let call = |args: Value| {
+        handle_events_tool(&engine, &engine.config.principals[0], &owner, &args).unwrap()
+    };
+
+    let blocked_rules = [
+        ("bytes-collision", json!({"conditions":[{"field":"bytes","op":"gt","value":1000}]})),
+        ("sha-collision", json!({"conditions":[{"field":"sha256","op":"ne","value":"expected"}]})),
+        ("bytes-threshold", json!({"threshold":{"field":"payload.bytes","op":"gte","value":1000,"mode":"first_crossing"}})),
+        ("bare-title", json!({"conditions":[{"field":"title","op":"ne","value":"skip"}]})),
+        ("bare-summary", json!({"conditions":[{"field":"summary","op":"ne","value":"ignore"}]})),
+        ("bare-payload", json!({"conditions":[{"field":"payload","op":"exists","value":true}]})),
+        ("ignore-by-topic", json!({"ignore_authors_by_topic":{"devin_pool.*":["ci"]}})),
+        ("implicit-topic", json!({"topic":"local_file.json"})),
+    ];
+    let mut blocked_ids = Vec::new();
+    for (alias, rule) in blocked_rules {
+        let sub = call(json!({
+            "action":"subscribe","alias":alias,"provider":"local_file","source":source,"match":rule
+        }));
+        blocked_ids.push((
+            alias,
+            sub["subscription"]["subscription_id"].as_str().unwrap().to_owned(),
+        ));
+    }
+    let empty_sub = call(json!({
+        "action":"subscribe","alias":"empty-ok","provider":"local_file","source":source,"match":{}
+    }));
+    let empty_id = empty_sub["subscription"]["subscription_id"].as_str().unwrap().to_owned();
+    let explicit_meta_sub = call(json!({
+        "action":"subscribe","alias":"explicit-meta","provider":"local_file","source":fixed_topic_source,
+        "match":{"topic":"fixed.big","conditions":[{"field":"payload._metadata_only","op":"eq","value":true}]}
+    }));
+    let explicit_meta_id = explicit_meta_sub["subscription"]["subscription_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut big = br#"{"author":"ci","topic":"devin_pool.job","title":"skip","summary":"ignore","bytes":0,"sha256":"expected","pad":""#.to_vec();
+    big.resize(1_048_575, b'x');
+    big.extend_from_slice(b"\"}");
+    assert!(big.len() > 1_048_576);
+    fs::write(&path, &big).unwrap();
+
+    for (alias, sub_id) in &blocked_ids {
+        let res = call(json!({"action":"pull_now","subscription_id":sub_id}));
+        assert_eq!(res["recorded_events"], 0, "fail-closed blocked rule {alias} must not fire");
+        let row = engine
+            .lock_store()
+            .get_event_subscription_by_id(sub_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.trigger_count, 0, "rule {alias} trigger_count");
+        assert_eq!(row.match_state, json!({}), "rule {alias} must not pollute match_state");
+    }
+
+    let fired = call(json!({"action":"pull_now","subscription_id":&empty_id}));
+    assert_eq!(fired["recorded_events"], 1);
+    assert_eq!(fired["queued_deliveries"], 1);
+    assert_eq!(
+        call(json!({"action":"pull_now","subscription_id":&empty_id}))["recorded_events"],
+        0
+    );
+
+    let meta_fired = call(json!({"action":"pull_now","subscription_id":&explicit_meta_id}));
+    assert_eq!(meta_fired["recorded_events"], 1);
+    assert_eq!(meta_fired["queued_deliveries"], 1);
+
+    // Trailing garbage after >1 MiB valid JSON must fail closed with file_json_incomplete
+    let mut trailing = big.clone();
+    trailing.extend_from_slice(b" trailing");
+    fs::write(&path, &trailing).unwrap();
+    assert_eq!(
+        poll_local_file(&source, &Value::Null, &[], NOW).unwrap_err().code,
+        "file_json_incomplete"
+    );
+}
+
+#[tokio::test]
+async fn oversized_json_hard_cap_and_settled_signature_fast_path() {
+    use comm_core::serve::engine::events::tick_events_once;
+    use std::time::{Duration, SystemTime};
+
+    let fixture = Fixture::new();
+    let source = fixture.source("huge.json", "json");
+    let path = fixture.path("huge.json");
+    let owner = local_owner();
+    let engine = isolated_engine(&fixture);
+    let call = |args: Value| {
+        handle_events_tool(&engine, &engine.config.principals[0], &owner, &args).unwrap()
+    };
+    let created = call(json!({
+        "action":"subscribe","provider":"local_file","alias":"huge","source":source,
+        "notify_mode":"silent","poll_interval_sec":5
+    }));
+    let id = created["subscription"]["subscription_id"].as_str().unwrap().to_owned();
+
+    // 1) > 16 MiB file must be rejected immediately with file_too_large and enter backoff
+    {
+        let file = OpenOptions::new().create(true).write(true).truncate(true).open(&path).unwrap();
+        file.set_len(16 * 1024 * 1024 + 64).unwrap();
+    }
+    assert_eq!(
+        poll_local_file(&source, &Value::Null, &[], NOW).unwrap_err().code,
+        "file_too_large"
+    );
+    let conn = rusqlite::Connection::open(fixture.path("core.sqlite")).unwrap();
+    conn.execute("UPDATE event_subscriptions SET next_poll_at=1 WHERE subscription_id=?", [&id]).unwrap();
+    tick_events_once(&engine).await;
+    let sub = engine.lock_store().get_event_subscription_by_id(&id).unwrap().unwrap();
+    assert_eq!(sub.last_error.as_deref(), Some("file_too_large"));
+    assert_eq!(sub.consecutive_errors, 1);
+
+    // 2) Settled (>2s old) >1 MiB file records signature in cursor and skips re-scan until rewritten
+    let mut big = br#"{"pad":""#.to_vec();
+    big.resize(1_048_575, b'a');
+    big.extend_from_slice(b"\"}");
+    fs::write(&path, &big).unwrap();
+    let old_time = SystemTime::now() - Duration::from_secs(10);
+    OpenOptions::new().write(true).open(&path).unwrap().set_modified(old_time).unwrap();
+
+    let first = poll_local_file(&source, &Value::Null, &[], NOW).unwrap();
+    assert_eq!(first.events.len(), 1);
+    assert!(first.next_cursor["signature"].as_str().is_some());
+    let fast = poll_local_file(&source, &first.next_cursor, &[], NOW + 1).unwrap();
+    assert!(fast.events.is_empty());
+    assert_eq!(fast.next_cursor, first.next_cursor);
+
+    // Rewriting with fresh mtime immediately invalidates signature and emits new event
+    big[20] = b'b';
+    fs::write(&path, &big).unwrap();
+    let updated = poll_local_file(&source, &fast.next_cursor, &[], NOW + 2).unwrap();
+    assert_eq!(updated.events.len(), 1);
+    assert_ne!(updated.next_cursor["content_hash"], first.next_cursor["content_hash"]);
+}
+
+#[test]
+fn compact_json_payload_preserves_slot_and_error_code_under_wide_keys() {
+    let fixture = Fixture::new();
+    let source = fixture.source("wide-slot.json", "json");
+    let path = fixture.path("wide-slot.json");
+    let mut obj = serde_json::Map::new();
+    for i in 0..450 {
+        obj.insert(format!("a_{i:04}"), json!("v".repeat(48)));
+    }
+    obj.insert("slot".to_owned(), json!("slot-a"));
+    obj.insert("errorCode".to_owned(), json!("E_TIMEOUT"));
+    obj.insert("huge".to_owned(), json!("z".repeat(20_000)));
+    fs::write(&path, serde_json::to_vec(&Value::Object(obj)).unwrap()).unwrap();
+
+    let polled = poll_local_file(&source, &Value::Null, &[], NOW).unwrap();
+    assert_eq!(polled.events.len(), 1);
+    let payload = &polled.events[0].payload;
+    assert!(serde_json::to_vec(payload).unwrap().len() <= 16_384);
+    assert_eq!(payload["_payload_truncated"], true);
+    assert_eq!(payload["slot"], "slot-a");
+    assert_eq!(payload["errorCode"], "E_TIMEOUT");
 }

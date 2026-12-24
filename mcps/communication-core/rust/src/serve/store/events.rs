@@ -13,6 +13,7 @@ const MAX_PENDING: i64 = 256;
 const MAX_CLAIM: i64 = 64;
 const MAX_NEW_BATCH: i64 = 12;
 const MAX_JSON_BYTES: usize = 16_384;
+pub(crate) const MAX_EVENT_PAYLOAD_BYTES: usize = MAX_JSON_BYTES;
 const MAX_CURSOR_BYTES: usize = 65_536;
 const DEFAULT_TTL_MS: i64 = 86_400_000;
 const DEFAULT_DIGEST_MS: i64 = 900_000;
@@ -1100,6 +1101,8 @@ fn safe_event_error<'code>(error: Option<&'code str>, fallback: &'code str) -> &
             | "relay_rate_limited"
             | "file_locked"
             | "file_read_failed"
+            | "file_json_incomplete"
+            | "file_too_large"
             | "file_changed"
             | "expired"),
         ) => code,
@@ -1217,7 +1220,7 @@ impl<'input> NormalizedEvent<'input> {
         let payload_json = if event.payload.is_null() {
             "{}".into()
         } else {
-            encode(&event.payload, MAX_JSON_BYTES, "event payload")?
+            encode(&event.payload, MAX_EVENT_PAYLOAD_BYTES, "event payload")?
         };
         Ok(Self {
             id,

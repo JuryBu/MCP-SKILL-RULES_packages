@@ -1,22 +1,24 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::auth::{
     expand_local_path_shortcuts, has_control_chars, is_remote_or_network_drive,
     is_reparse_or_symlink_meta, is_sensitive_path, sha256_hex,
 };
 use super::errors::EngineError;
-use crate::serve::store::{EventInput, EventTime};
+use crate::serve::store::{EventInput, EventTime, MAX_EVENT_PAYLOAD_BYTES as MAX_PAYLOAD};
 
 const MAX_READ: usize = 512 * 1024;
 const MAX_LINE: usize = 32 * 1024;
-const MAX_JSON: usize = 256 * 1024;
-const MAX_PAYLOAD: usize = 16 * 1024;
+const MAX_JSON: usize = 1024 * 1024;
+const MAX_OVERSIZED_JSON: u64 = 16 * 1024 * 1024;
+const OVERSIZED_STATIC_SIGNATURE_MIN_AGE_NS: u128 = 2_000_000_000;
 const MAX_EVENTS: usize = 200;
 const MAX_DIRECTORY: usize = 2000;
 const ANCHOR: usize = 128;
@@ -558,7 +560,7 @@ fn json_event(
     }) {
         event.summary = format!("状态：{status}");
     }
-    (serde_json::to_vec(&event.payload).ok()?.len() <= MAX_PAYLOAD).then_some(event)
+    Some(event)
 }
 
 fn line_event(
@@ -573,7 +575,8 @@ fn line_event(
         .trim_start_matches('\u{feff}');
     let id = format!("{}:g{epoch}:{start}", source.format);
     if source.format == "jsonl" {
-        return json_event(source, serde_json::from_str(text).ok()?, id, now_ms);
+        let event = json_event(source, serde_json::from_str(text).ok()?, id, now_ms)?;
+        return (serde_json::to_vec(&event.payload).ok()?.len() <= MAX_PAYLOAD).then_some(event);
     }
     let payload = json!({"line":text, "text":text.trim(), "offset":start, "generation":epoch, "path":source.path});
     if serde_json::to_vec(&payload).ok()?.len() > MAX_PAYLOAD {
@@ -654,33 +657,291 @@ fn read_lines(
     Ok(result)
 }
 
+pub(super) enum JsonMatchPayload {
+    Stored,
+    Full(Value),
+    MetadataOnly,
+}
+
+fn compact_json_payload(payload: &Value, bytes: usize) -> Result<Value, EngineError> {
+    const PRIORITY: &[&str] = &[
+        "state",
+        "status",
+        "done",
+        "ok",
+        "success",
+        "progress",
+        "result",
+        "exit_code",
+        "exitCode",
+        "slot",
+        "errorCode",
+        "runId",
+        "run_id",
+        "job_id",
+        "jobId",
+        "event_id",
+        "eventId",
+        "id",
+        "topic",
+    ];
+    let fields = payload.as_object().ok_or_else(incomplete_json)?;
+    let mut shape = serde_json::Map::new();
+    for (name, value) in fields {
+        if shape.len() == 16 {
+            break;
+        }
+        if !valid_label(name, 96) {
+            continue;
+        }
+        let info = match value {
+            Value::Object(map) => json!({"type":"object","keys":map.len()}),
+            Value::Array(items) => json!({"type":"array","items":items.len()}),
+            Value::String(text) if text.len() > 512 => json!({"type":"string","bytes":text.len()}),
+            _ => continue,
+        };
+        shape.insert(name.clone(), info);
+    }
+    let mut summary = json!({
+        "_payload_truncated": true,
+        "_original_bytes": bytes,
+        "_field_count": fields.len(),
+        "_structure": shape
+    });
+    let encoded_len = |value: &Value| {
+        serde_json::to_vec(value)
+            .map(|data| data.len())
+            .map_err(|_| incomplete_json())
+    };
+    let mut remaining = MAX_PAYLOAD.saturating_sub(encoded_len(&summary)?);
+    for name in PRIORITY
+        .iter()
+        .copied()
+        .chain(fields.keys().map(String::as_str))
+    {
+        if remaining < 5 {
+            break;
+        }
+        if !valid_label(name, 128) || summary.get(name).is_some() {
+            continue;
+        }
+        let Some(value) = fields.get(name) else {
+            continue;
+        };
+        if value.is_object() || value.is_array() || value.as_str().is_some_and(|v| v.len() > 512) {
+            continue;
+        }
+        let cost = encoded_len(&json!(name))? + encoded_len(value)? + 2;
+        if cost <= remaining && cost <= 1024 {
+            summary[name] = value.clone();
+            remaining -= cost;
+        }
+    }
+    Ok(summary)
+}
+
+fn incomplete_json() -> EngineError {
+    EngineError::new(
+        "file_json_incomplete",
+        "JSON 尚未写完整或格式有误，保留原读取位置，写完后将重新检查",
+    )
+}
+
+fn json_too_large() -> EngineError {
+    EngineError::new(
+        "file_too_large",
+        "JSON 文件超过 16 MiB 流式校验上限，已跳过读取并进入退避；请缩小文件或改用 format=\"modified\"",
+    )
+}
+
+struct SnapshotStream<'file> {
+    input: io::Take<&'file mut File>,
+    digest: Sha256,
+    utf8: Vec<u8>,
+}
+
+fn validated_unicode_prefix(bytes: &[u8]) -> io::Result<usize> {
+    let mut rest = bytes;
+    while let Some(offset) = rest.iter().position(|byte| *byte == b'\\') {
+        rest = &rest[offset..];
+        if rest.len() < 2 || (rest[1] == b'u' && rest.len() < 6) {
+            return Ok(bytes.len() - rest.len());
+        }
+        if !rest.starts_with(br"\u") {
+            rest = &rest[2..];
+            continue;
+        }
+        let surrogate = |escape: &[u8]| {
+            escape.starts_with(br"\u") && matches!(escape[2], b'd' | b'D')
+        };
+        if surrogate(rest) && matches!(rest[3], b'8' | b'9' | b'a' | b'A' | b'b' | b'B') {
+            if rest.len() < 12 {
+                return Ok(bytes.len() - rest.len());
+            }
+            if !surrogate(&rest[6..]) || !matches!(rest[9], b'c'..=b'f' | b'C'..=b'F') {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            rest = &rest[12..];
+        } else if surrogate(rest) && matches!(rest[3], b'c'..=b'f' | b'C'..=b'F') {
+            return Err(io::ErrorKind::InvalidData.into());
+        } else {
+            rest = &rest[6..];
+        }
+    }
+    Ok(bytes.len())
+}
+
+impl Read for SnapshotStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.read(buf)?;
+        let chunk = &buf[..count];
+        self.utf8.extend_from_slice(chunk);
+        let valid = match std::str::from_utf8(&self.utf8) {
+            Ok(_) => self.utf8.len(),
+            Err(err) if err.error_len().is_none() => err.valid_up_to(),
+            Err(_) => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let consumed = validated_unicode_prefix(&self.utf8[..valid])?;
+        self.utf8.drain(..consumed);
+        if count == 0 && !self.utf8.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.digest.update(chunk);
+        Ok(count)
+    }
+}
+
+fn oversized_json_hash(opened: &mut Opened) -> Result<String, EngineError> {
+    opened.file.seek(SeekFrom::Start(0)).map_err(io_failure)?;
+    let mut stream = SnapshotStream {
+        input: (&mut opened.file).take(opened.size),
+        digest: Sha256::new(),
+        utf8: Vec::new(),
+    };
+    let mut header = [0u8; 3];
+    let mut header_len = 0usize;
+    while header_len < header.len() {
+        let count = stream.read(&mut header[header_len..]).map_err(|err| {
+            if err.kind() == io::ErrorKind::InvalidData {
+                incomplete_json()
+            } else {
+                io_failure(err)
+            }
+        })?;
+        if count == 0 {
+            break;
+        }
+        header_len += count;
+    }
+    let prefix: &[u8] = if header_len == 3 && header == *b"\xef\xbb\xbf" {
+        &[]
+    } else {
+        &header[..header_len]
+    };
+    let reader = BufReader::with_capacity(64 * 1024, io::Cursor::new(prefix).chain(&mut stream));
+    serde_json::from_reader::<_, serde::de::IgnoredAny>(reader).map_err(|err| {
+        match err.io_error_kind() {
+            None | Some(io::ErrorKind::InvalidData) => incomplete_json(),
+            Some(kind) => io_failure(kind.into()),
+        }
+    })?;
+    if stream.input.limit() != 0 {
+        return Err(incomplete_json());
+    }
+    Ok(hex::encode(stream.digest.finalize()))
+}
+
 fn read_json(
     source: &Source<'_>,
     opened: &mut Opened,
     cursor: &Value,
     now_ms: i64,
     seed: bool,
+    matching: &mut JsonMatchPayload,
 ) -> Result<LocalFilePoll, EngineError> {
-    if opened.size > MAX_JSON as u64 {
-        return Err(invalid("JSON 文件超过 256 KiB，请改为逐行写入 JSONL"));
+    let mut raw = Vec::new();
+    let oversized = opened.size > MAX_JSON as u64;
+    if oversized && opened.size > MAX_OVERSIZED_JSON {
+        return Err(json_too_large());
     }
-    let size = opened.size as usize;
-    let raw = opened.read_at(0, size)?;
-    let hash = sha256_hex(&raw);
+    let signature = oversized.then(|| opened.signature());
+    if let Some(sig) = signature.as_deref() {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let settled = now_ns.saturating_sub(opened.mtime_ns) >= OVERSIZED_STATIC_SIGNATURE_MIN_AGE_NS;
+        if !seed
+            && settled
+            && cursor["signature"].as_str() == Some(sig)
+            && cursor["content_hash"].is_string()
+        {
+            return Ok(LocalFilePoll {
+                next_cursor: cursor.clone(),
+                ..Default::default()
+            });
+        }
+    }
+    let hash = if oversized {
+        oversized_json_hash(opened)?
+    } else {
+        raw = opened.read_at(0, opened.size as usize)?;
+        sha256_hex(&raw)
+    };
+    let after = opened.file.metadata().map_err(io_failure)?;
+    let modified = after
+        .modified()
+        .map_err(io_failure)?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    if after.len() != opened.size || modified != opened.mtime_ns {
+        return Err(EngineError::new(
+            "file_changed",
+            "读取时文件已改写，保留原读取位置",
+        ));
+    }
     let old = cursor["content_hash"] == hash;
     let epoch = generation(cursor).saturating_add(u64::from(!old));
+    let next_cursor = match signature {
+        Some(sig) => json!({"generation":epoch,"content_hash":hash,"signature":sig}),
+        None => json!({"generation":epoch,"content_hash":hash}),
+    };
     let mut result = LocalFilePoll {
-        next_cursor: json!({"generation":epoch,"content_hash":hash}),
+        next_cursor,
         ..Default::default()
     };
-    if seed || old || raw.is_empty() {
+    if old || (seed && oversized) {
+        return Ok(result);
+    }
+    let id = format!("json:g{epoch}:{}", &hash[..16]);
+    if oversized {
+        let mut event = plain_event(
+            id,
+            source.topic(),
+            json!({"_metadata_only":true,"_payload_truncated":true,"_original_bytes":opened.size,
+                "bytes":opened.size,"sha256":hash}),
+            now_ms,
+        );
+        event.summary = "JSON 文件超过 1 MiB，仅记录大小与内容摘要，未解析业务字段".to_owned();
+        *matching = JsonMatchPayload::MetadataOnly;
+        result.events.push(event);
         return Ok(result);
     }
     let row = serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
-        .map_err(|_| invalid("JSON 尚未写完整或格式有误，保留原读取位置"))?;
-    let id = format!("json:g{epoch}:{}", &hash[..16]);
-    let event = json_event(source, row, id, now_ms)
-        .ok_or_else(|| invalid("JSON 事件无效或内容超过 16 KiB，请精简字段"))?;
+        .map_err(|_| incomplete_json())?;
+    if seed {
+        return Ok(result);
+    }
+    let mut event = json_event(source, row, id, now_ms)
+        .ok_or_else(|| invalid("JSON 事件标识无效，请检查事件格式"))?;
+    let bytes = serde_json::to_vec(&event.payload)
+        .map_err(|_| incomplete_json())?
+        .len();
+    if bytes > MAX_PAYLOAD {
+        let summary = compact_json_payload(&event.payload, bytes)?;
+        *matching = JsonMatchPayload::Full(std::mem::replace(&mut event.payload, summary));
+    }
     result.events.push(event);
     Ok(result)
 }
@@ -828,7 +1089,20 @@ fn initial_cursor(
     }
     match source.format {
         "jsonl" | "text_lines" => seed_lines(&mut opened),
-        "json" => Ok(read_json(source, &mut opened, &Value::Null, 0, true)?.next_cursor),
+        "json" => match read_json(
+            source,
+            &mut opened,
+            &Value::Null,
+            0,
+            true,
+            &mut JsonMatchPayload::Stored,
+        ) {
+            Ok(baseline) => Ok(baseline.next_cursor),
+            Err(err) if matches!(err.code.as_str(), "file_json_incomplete" | "file_changed") => {
+                Ok(json!({"generation":0}))
+            }
+            Err(err) => Err(err),
+        },
         "dir_new_files" => {
             Ok(
                 read_directory(
@@ -874,6 +1148,27 @@ pub fn poll_local_file_with_options(
     now_ms: i64,
     limit: usize,
 ) -> Result<LocalFilePoll, EngineError> {
+    poll_local_file_for_matching(
+        source,
+        cursor,
+        allowed_roots,
+        blocked_roots,
+        now_ms,
+        limit,
+        &mut JsonMatchPayload::Stored,
+    )
+}
+
+pub(super) fn poll_local_file_for_matching(
+    source: &Value,
+    cursor: &Value,
+    allowed_roots: &[PathBuf],
+    blocked_roots: &[PathBuf],
+    now_ms: i64,
+    limit: usize,
+    matching: &mut JsonMatchPayload,
+) -> Result<LocalFilePoll, EngineError> {
+    *matching = JsonMatchPayload::Stored;
     let source = Source::parse(source)?;
     if limit == 0 {
         return Ok(LocalFilePoll {
@@ -941,7 +1236,7 @@ pub fn poll_local_file_with_options(
     };
     match source.format {
         "jsonl" | "text_lines" => read_lines(&source, opened, cursor, now_ms, limit),
-        "json" => read_json(&source, opened, cursor, now_ms, false),
+        "json" => read_json(&source, opened, cursor, now_ms, false, matching),
         "dir_new_files" => {
             read_directory(
                 &source,

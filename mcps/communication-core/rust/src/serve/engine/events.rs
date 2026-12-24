@@ -25,7 +25,7 @@ use crate::serve::engine::event_matcher::{
     EventMatchInput,
 };
 use crate::serve::engine::local_file_provider::{
-    poll_local_file_with_options, seed_local_file_with_blocked,
+    poll_local_file_for_matching, seed_local_file_with_blocked, JsonMatchPayload,
 };
 use crate::serve::engine::messaging::handle_send_message_with_guard;
 use crate::serve::engine::CoreEngine;
@@ -1793,6 +1793,45 @@ pub fn handle_events_tool(
 const LOCAL_FILE_MAX_PENDING_DELIVERIES: usize = 256;
 const LOCAL_FILE_DEFAULT_EVENT_PAGE: usize = 64;
 
+fn metadata_can_satisfy(rule: &Value, source: &Value) -> bool {
+    let excludes = |list: &Value| list.as_array().is_some_and(|names| !names.is_empty());
+    if rule.get("ignore_authors").is_some_and(excludes)
+        || rule["ignore_authors_by_topic"]
+            .as_object()
+            .is_some_and(|rules| rules.values().any(excludes))
+    {
+        return false;
+    }
+    let has_explicit_topic = source
+        .get("topic")
+        .and_then(Value::as_str)
+        .is_some_and(|topic| !topic.trim().is_empty());
+    if rule.get("topic").is_some_and(|v| !v.is_null()) && !has_explicit_topic {
+        return false;
+    }
+    let known_meta = |field: &str| {
+        matches!(
+            field.strip_prefix("payload.").unwrap_or(field),
+            "_metadata_only" | "_payload_truncated" | "_original_bytes"
+        )
+    };
+    let conditions = rule.get("conditions").and_then(Value::as_array);
+    let threshold = rule.get("threshold");
+    conditions
+        .into_iter()
+        .flatten()
+        .filter_map(|condition| condition.get("field"))
+        .chain(threshold.and_then(|value| value.get("field")))
+        .chain(threshold.and_then(|value| value.get("run_key_field")))
+        .all(|field| field.as_str().is_some_and(known_meta))
+}
+
+fn local_file_error_delay_ms(interval_ms: i64, previous_errors: i64) -> i64 {
+    let base = interval_ms.max(2_000);
+    let exponent = previous_errors.saturating_sub(1).clamp(0, 5);
+    base.saturating_mul(1 << exponent).min(base.max(60_000))
+}
+
 fn poll_local_file_subscription(
     engine: &CoreEngine,
     subscription_id: &str,
@@ -1862,13 +1901,15 @@ fn poll_local_file_subscription(
 
     // 3) All file I/O runs strictly OUTSIDE the SQLite store lock (and blocks core private subdirs).
     let blocked_roots = local_file_blocked_roots(&engine.state_dir);
-    let poll = poll_local_file_with_options(
+    let mut json_match = JsonMatchPayload::Stored;
+    let poll = poll_local_file_for_matching(
         &sub.source,
         &sub.cursor,
         &ev_cfg.allowed_file_roots,
         &blocked_roots,
         now_ms,
         event_limit,
+        &mut json_match,
     )?;
     // 4) Pre-deduplicate against both persisted `event_records` and intra-page replays BEFORE
     //    evaluating match rules / counting against `max_triggers`, so replayed IDs neither mutate
@@ -1902,7 +1943,17 @@ fn poll_local_file_subscription(
         if remaining_cap.is_some_and(|rem| matched_events.len() >= rem) {
             break;
         }
-        let mut input = EventMatchInput::new(&ev.topic, &ev.payload);
+        let payload = match &json_match {
+            JsonMatchPayload::Stored => &ev.payload,
+            JsonMatchPayload::Full(full) => full,
+            JsonMatchPayload::MetadataOnly => {
+                if !metadata_can_satisfy(&sub.match_filter, &sub.source) {
+                    continue;
+                }
+                &ev.payload
+            }
+        };
+        let mut input = EventMatchInput::new(&ev.topic, payload);
         input.title = Some(&ev.title);
         input.summary = Some(&ev.summary);
         input.external_event_id = Some(&ev.external_event_id);
@@ -2454,20 +2505,32 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                 .await
                 .unwrap_or_else(|_| Err(EngineError::new("provider_poll_failed", "本地文件轮询任务异常中断")));
                 if let Err(err) = poll_res {
-                    let next_poll = now_ms + sub.poll_interval_ms.max(2_000);
-                    let sub_id = sub.subscription_id.clone();
-                    let err_code = err.code.clone();
                     engine
                         .with_store(move |store| {
-                            if let Ok(Some(fresh)) = store.get_event_subscription_by_id(&sub_id) {
-                                let _ = store.mark_event_poll_failure(
-                                    &sub_id,
-                                    fresh.revision,
-                                    Some(next_poll),
-                                    Some(&err_code),
-                                    now_ms,
-                                );
+                            let Ok(Some(fresh)) =
+                                store.get_event_subscription_by_id(&sub.subscription_id)
+                            else {
+                                return;
+                            };
+                            if fresh.revision != sub.revision
+                                || fresh.next_poll_at != sub.next_poll_at
+                                || fresh.last_poll_at != sub.last_poll_at
+                                || fresh.consecutive_errors != sub.consecutive_errors
+                            {
+                                return;
                             }
+                            let delay = local_file_error_delay_ms(
+                                fresh.poll_interval_ms,
+                                fresh.consecutive_errors,
+                            );
+                            let failed_at = Utc::now().timestamp_millis();
+                            let _ = store.mark_event_poll_failure(
+                                &fresh.subscription_id,
+                                fresh.revision,
+                                Some(failed_at.saturating_add(delay)),
+                                Some(&err.code),
+                                failed_at,
+                            );
                         })
                         .await;
                 }

@@ -277,6 +277,8 @@ fn default_next_step(code: &str) -> &'static str {
         "contact_group_not_direct_target" => "请先用 communication_contacts(action=\"list\", group=\"...\") 展开选择具体对话。",
         "forbidden" => "核对 caller 身份与目标授权范围后再试。",
         "processing_conflict" | "invalid_state" | "delivery_mismatch" => "先调用 communication_get_message 核对当前消息与投递状态。",
+        "file_locked" | "file_changed" | "file_json_incomplete" => "等待文件写入完成后由下次轮询自动重读，无需重建订阅。",
+        "file_too_large" => "请缩小目标 JSON 文件体积，或改用 format=\"modified\" 监听变更。",
         _ => "核对参数与原消息状态后再决定下一步，避免盲目换键重发。",
     }
 }
