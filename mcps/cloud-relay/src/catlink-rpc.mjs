@@ -223,6 +223,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "ADB_RELAY_UNAVAILABLE" ||
     code === "GATEWAY_CLOSED" ||
     code === "ALL_CLOUD_NODES_FAILED" ||
+    code === "CORE_UNAVAILABLE" ||
     code === "REQUEST_TIMEOUT" ||
     code === "CONNECTION_CLOSED"
   ) {

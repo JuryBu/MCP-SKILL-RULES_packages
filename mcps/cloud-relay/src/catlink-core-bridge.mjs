@@ -6,6 +6,8 @@ import { extractWorkspaceLabel } from "./catlink-metadata-bridge.mjs";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_DIRECTORY_CACHE_MS = 5_000;
+const DEFAULT_RESTART_RETRY_BUDGET_MS = 22_000;
+const DEFAULT_RESTART_RETRY_DELAYS_MS = Object.freeze([300, 600, 1_000, 1_500, 2_000]);
 const MAX_CORE_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB bounded read
 const SOURCE_RANK = Object.freeze({ shared_contact: 3, recent_live: 2, binding: 1 });
 
@@ -85,8 +87,39 @@ function parseCoreToolResult(rpcResponse) {
   return { raw_text: textPart };
 }
 
+const PRE_CONNECT_REFUSED_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function isPreConnectRefusedError(err, depth = 0) {
+  if (!err || depth > 4) return false;
+  const code = String(err.code ?? "");
+  if (
+    PRE_CONNECT_REFUSED_CODES.has(code) ||
+    code === "ENOENT" ||
+    code === "CORE_BRIDGE_ENDPOINT_INVALID"
+  ) {
+    return true;
+  }
+  if (err instanceof SyntaxError && depth === 0) {
+    return true;
+  }
+  if (Array.isArray(err.errors) && err.errors.length > 0) {
+    return err.errors.every((sub) => isPreConnectRefusedError(sub, depth + 1));
+  }
+  if (err.cause) {
+    return isPreConnectRefusedError(err.cause, depth + 1);
+  }
+  const msg = String(err.message ?? "");
+  return /ECONNREFUSED/i.test(msg);
+}
+
 function shouldReloadEndpointOnError(err) {
   if (!err) return false;
+  if (isPreConnectRefusedError(err)) return true;
   const code = err.code ?? err.cause?.code ?? "";
   if (
     code === "ECONNREFUSED" ||
@@ -163,6 +196,9 @@ export class CommunicationCoreBridge {
   #localMachineId;
   #timeoutMs;
   #directoryCacheMs;
+  #restartRetryBudgetMs;
+  #restartRetryDelaysMs;
+  #closeController = new AbortController();
   #cachedDirectory = null;
   #cachedDirectoryAt = 0;
   #cachedDirGen = 0;
@@ -190,6 +226,8 @@ export class CommunicationCoreBridge {
     maxRemoteMachines = 16,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     directoryCacheMs = DEFAULT_DIRECTORY_CACHE_MS,
+    restartRetryBudgetMs = DEFAULT_RESTART_RETRY_BUDGET_MS,
+    restartRetryDelaysMs = DEFAULT_RESTART_RETRY_DELAYS_MS,
   }) {
     if (!endpointUrl && !endpointFile) {
       throw createRelayError("CORE_BRIDGE_CONFIG_INVALID", "Either endpointUrl or endpointFile is required");
@@ -217,6 +255,11 @@ export class CommunicationCoreBridge {
     this.#maxRemoteMachines = Math.max(1, Math.min(64, Number(maxRemoteMachines) || 16));
     this.#timeoutMs = Math.max(1000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
     this.#directoryCacheMs = Math.max(0, Number(directoryCacheMs) || DEFAULT_DIRECTORY_CACHE_MS);
+    this.#restartRetryBudgetMs = Math.max(0, Number(restartRetryBudgetMs ?? DEFAULT_RESTART_RETRY_BUDGET_MS) || 0);
+    const parsedDelays = Array.isArray(restartRetryDelaysMs)
+      ? restartRetryDelaysMs.map((d) => Math.max(10, Number(d) || 0)).filter((d) => Number.isFinite(d) && d > 0)
+      : [];
+    this.#restartRetryDelaysMs = parsedDelays.length > 0 ? parsedDelays : [...DEFAULT_RESTART_RETRY_DELAYS_MS];
   }
 
   get caller() {
@@ -225,6 +268,9 @@ export class CommunicationCoreBridge {
 
   close() {
     this.#closed = true;
+    try {
+      this.#closeController.abort();
+    } catch {}
     for (const ac of [...this.#activeControllers]) {
       try {
         ac.abort();
@@ -294,7 +340,34 @@ export class CommunicationCoreBridge {
     }
   }
 
-  async callTool(toolName, args = {}, { timeoutMs = this.#timeoutMs, signal = null } = {}) {
+  #sleepAbortable(ms, signal = null) {
+    const delayMs = Math.max(1, Math.floor(Number(ms) || 0));
+    if (this.#closed || signal?.aborted || this.#closeController.signal.aborted) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#closeController.signal.removeEventListener("abort", onAbort);
+        signal?.removeEventListener?.("abort", onAbort);
+        resolve(ok);
+      };
+      const onAbort = () => done(false);
+      const timer = setTimeout(() => done(true), delayMs);
+      timer.unref?.();
+      this.#closeController.signal.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+    });
+  }
+
+  async callTool(
+    toolName,
+    args = {},
+    { timeoutMs = this.#timeoutMs, signal = null, restartRetryBudgetMs = 0 } = {}
+  ) {
     const id = this.#reqSeq++;
     const body = JSON.stringify({
       jsonrpc: "2.0",
@@ -309,11 +382,91 @@ export class CommunicationCoreBridge {
       },
     });
 
-    const url = await this.resolveEndpointUrl({ forceReload: false });
+    const retryBudgetMs =
+      this.#endpointFile && Number(restartRetryBudgetMs) > 0 ? Math.floor(Number(restartRetryBudgetMs)) : 0;
+    const deadlineMs = retryBudgetMs > 0 ? Date.now() + retryBudgetMs : 0;
+
+    let currentUrl = null;
+    let lastErr = null;
     try {
-      return await this.#postRpcOnce(url, body, timeoutMs, signal);
+      currentUrl = await this.resolveEndpointUrl({ forceReload: false });
+      return await this.#postRpcOnce(currentUrl, body, timeoutMs, signal);
     } catch (err) {
-      if (this.#endpointFile && shouldReloadEndpointOnError(err) && !signal?.aborted) {
+      lastErr = err;
+      if (!this.#endpointFile || signal?.aborted || this.#closed) {
+        throw err;
+      }
+
+      // Bounded restart backoff ONLY for deterministic pre-connect refusal (ECONNREFUSED / endpoint file swap)
+      // — NEVER retries post-send socket drops / timeouts across multiple attempts, preserving zero-duplicate safety.
+      if (retryBudgetMs > 0 && isPreConnectRefusedError(err)) {
+        let attempt = 0;
+        while (!this.#closed && !signal?.aborted) {
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) break;
+
+          let nextUrl = null;
+          let reloadErr = null;
+          try {
+            nextUrl = await this.resolveEndpointUrl({ forceReload: true });
+          } catch (rErr) {
+            reloadErr = rErr;
+            if (!isPreConnectRefusedError(rErr)) throw rErr;
+          }
+
+          const switchedPort = Boolean(!reloadErr && nextUrl && currentUrl && nextUrl !== currentUrl);
+          if (!switchedPort) {
+            const delayIdx = Math.min(attempt, this.#restartRetryDelaysMs.length - 1);
+            const waitMs = Math.min(this.#restartRetryDelaysMs[delayIdx], remainingMs);
+            attempt += 1;
+            const woke = await this.#sleepAbortable(waitMs, signal);
+            if (!woke || this.#closed || signal?.aborted) {
+              throw createRelayError("CORE_BRIDGE_CLOSED", "CommunicationCoreBridge closed during restart retry");
+            }
+            try {
+              nextUrl = await this.resolveEndpointUrl({ forceReload: true });
+              reloadErr = null;
+            } catch (rErr) {
+              reloadErr = rErr;
+              lastErr = rErr;
+              if (!isPreConnectRefusedError(rErr)) throw rErr;
+              continue;
+            }
+          }
+
+          currentUrl = nextUrl;
+          const postRemaining = deadlineMs - Date.now();
+          if (postRemaining <= 0) break;
+          const attemptTimeout = Math.max(1_000, Math.min(timeoutMs, postRemaining + 1_000));
+          try {
+            return await this.#postRpcOnce(currentUrl, body, attemptTimeout, signal);
+          } catch (retryErr) {
+            lastErr = retryErr;
+            if (!isPreConnectRefusedError(retryErr)) {
+              // Once TCP connected and core returned an HTTP/socket/business error, stop retrying immediately.
+              throw retryErr;
+            }
+            if (switchedPort) {
+              // The newly published port wasn't accepting yet -> advance into backoff on the next iteration
+              const delayIdx = Math.min(attempt, this.#restartRetryDelaysMs.length - 1);
+              const waitMs = Math.min(this.#restartRetryDelaysMs[delayIdx], Math.max(0, deadlineMs - Date.now()));
+              attempt += 1;
+              if (waitMs <= 0) break;
+              const woke = await this.#sleepAbortable(waitMs, signal);
+              if (!woke || this.#closed || signal?.aborted) {
+                throw createRelayError("CORE_BRIDGE_CLOSED", "CommunicationCoreBridge closed during restart retry");
+              }
+            }
+          }
+        }
+        throw createRelayError(
+          "CORE_UNAVAILABLE",
+          `communication-core unavailable after ${retryBudgetMs}ms restart wait (${lastErr?.message ?? "connection refused"})`,
+          { cause: lastErr }
+        );
+      }
+
+      if (shouldReloadEndpointOnError(err)) {
         const refreshedUrl = await this.resolveEndpointUrl({ forceReload: true });
         return await this.#postRpcOnce(refreshedUrl, body, timeoutMs, signal);
       }
@@ -711,6 +864,7 @@ export class CommunicationCoreBridge {
     originKind = "human_message",
     channel = "catlink",
     sourceRef = "owner-catlink",
+    restartRetryBudgetMs = null,
   }) {
     const chainKey = `${target?.machine_id || this.#localMachineId}:${target?.host ?? ""}:${target?.conversation_id ?? ""}`;
     const prev = this.#sendChains.get(chainKey) ?? Promise.resolve();
@@ -748,7 +902,13 @@ export class CommunicationCoreBridge {
           ...(remoteRefs.length > 0 ? { attachment_refs: remoteRefs } : {}),
           ...(inReplyTo ? { in_reply_to: inReplyTo } : {}),
         };
-        return await this.callTool("communication_send_message", args);
+        const effectiveRetryBudget =
+          restartRetryBudgetMs === null || restartRetryBudgetMs === undefined
+            ? this.#restartRetryBudgetMs
+            : Math.max(0, Number(restartRetryBudgetMs) || 0);
+        return await this.callTool("communication_send_message", args, {
+          restartRetryBudgetMs: effectiveRetryBudget,
+        });
       });
 
     const tail = run.then(() => {}, () => {});
@@ -834,15 +994,35 @@ export class CommunicationCoreBridge {
     };
   }
 
-  async postBoardMessage({ machineId = this.#localMachineId, boardId, body, mentions = [], files = [], clientPostId = null }) {
-    return await this.callTool("communication_board", {
-      action: "post",
-      board: { machine_id: machineId, board_id: boardId },
-      body,
-      ...(Array.isArray(mentions) && mentions.length > 0 ? { mentions } : {}),
-      ...(Array.isArray(files) && files.length > 0 ? { files } : {}),
-      ...(clientPostId ? { client_post_id: clientPostId } : {}),
-    });
+  async postBoardMessage({
+    machineId = this.#localMachineId,
+    boardId,
+    body,
+    mentions = [],
+    files = [],
+    clientPostId = null,
+    restartRetryBudgetMs = null,
+  }) {
+    const stableClientPostId =
+      typeof clientPostId === "string" && clientPostId.trim()
+        ? clientPostId.trim()
+        : `catlink_board_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
+    const effectiveRetryBudget =
+      restartRetryBudgetMs === null || restartRetryBudgetMs === undefined
+        ? this.#restartRetryBudgetMs
+        : Math.max(0, Number(restartRetryBudgetMs) || 0);
+    return await this.callTool(
+      "communication_board",
+      {
+        action: "post",
+        board: { machine_id: machineId, board_id: boardId },
+        body,
+        ...(Array.isArray(mentions) && mentions.length > 0 ? { mentions } : {}),
+        ...(Array.isArray(files) && files.length > 0 ? { files } : {}),
+        client_post_id: stableClientPostId,
+      },
+      { restartRetryBudgetMs: effectiveRetryBudget }
+    );
   }
 
   async createBoard({ title, members = [], settings = null }) {

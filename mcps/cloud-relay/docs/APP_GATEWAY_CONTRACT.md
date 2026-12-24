@@ -519,3 +519,17 @@
 - **双轨 48h 持久化与同源可靠性加固**：
   - `catlink_profile_sync`（`sync_proof_v2` 严格仅含 `custom_stickers` 保证 100% 兼容 `v3.1.4`，可选 `entity_aliases` 走 `sync_proof_v3`）与 `catlink_avatar_sync`（云端按 `4` 条分块适配 `v3` `256 KiB` 帧上限，WS 按 `8` 条分块，RangeSync 隔离拉取 `msg_prof_*` 批大小 `1`、`msg_avatar_*` 批大小 `4`）均采用双轨发送（`P_owner` `SYSTEM_CONTROL` 实时推手机 + `L_catlink_owner_sync` 48h `HUMAN_OWNER` `ephemeral` 帧经 RangeSync 兜底离线 PC 换班，消费落盘后标 `ignored_ephemeral_ids` 永不污染聊天流）。
   - `reconcileFromPeer` 放宽至 15s 超时、正确透传 `allowed_empty_categories`、补齐独立头像 `manifest` 差量拉补与同戳确定性决胜（`delete > active`，高 `sha256` 胜出，入站同步含 `+128` 并发收敛软缓冲），失败按 `10s -> 30s -> 90s` 有界退避重试；5G `catlink_rpc` 入站超 `2 MiB`（支持外层 `meta.req_id` 及首尾扫描 + 独立去重限流）改为显式回发 `413 RPC_REQUEST_TOO_LARGE`；跨机缩略图广播上限对齐至 `128 KiB`。
+
+---
+
+## 16. v3.1.6 增量扩展规范（交流核心热重启发包前退避重试与 `meta.failed_stage` 精准标红）
+
+- **交流核心热重启换端口无感抗空窗（`CommunicationCoreBridge`）**：
+  - 仅在配置动态端点文件且确认为**发包前连接被拒**（`ECONNREFUSED` / `ENOTFOUND` / `EHOSTUNREACH` / `UND_ERR_CONNECT_TIMEOUT` 或端点文件原子替换瞬态 `ENOENT`/截断 JSON，含 Node `AggregateError` 递归判定）时，对携带幂等键的 `sendToConversation`（原 `dedupe_key`）与 `postBoardMessage`（稳定 `client_post_id`）启用有界退避轮询新端点文件（本地/LAN 默认预算 `22s`，5G `remote_rpc` 预算 `11s` 防撞手机 15s RPC 超时；已切新端口时 0ms 直发，未换端口时按 `300ms -> 600ms -> 1000ms -> 1500ms -> 2000ms` 退避，并在 `close()` 时立即中止）。
+  - **严守发包后零盲重发边界**：一旦 TCP 已连上并出现 `ECONNRESET` / `UND_ERR_SOCKET` / HTTP 业务错或超时，立刻中止退避原样抛错；退避预算耗尽统一返回 `HTTP 503 CORE_UNAVAILABLE`。
+  - `CatLinkDeliveryTracker` 同步放宽热追踪期面对核心重启 `ECONNREFUSED` 的瞬态容忍次数（`10` 次），避免在途追踪消息被提前降级。
+- **失败阶段诚实标红（`state_tracks.meta.failed_stage`）**：
+  - 所有落入 `stage=5, result="failed"` 的状态轨迹统一附带精确 `meta.failed_stage`（前向兼容旧端）：
+    - `3`（`CORE_INGESTED`）：消息未成功入账交流核心（并附 `meta.error_code`）；
+    - `4`（`HOST_DELIVERED`）：交流核心已入账但投递至目标宿主对话前失败（如 `failed_before_send` / `unsupported` / `expired`，并附 `meta.delivery_status`）；
+    - `5`（`PROCESSED`）：已送达目标对话后对方显式报告处理失败或送达后追踪超时。

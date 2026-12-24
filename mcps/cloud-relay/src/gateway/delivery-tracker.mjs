@@ -140,7 +140,7 @@ export class CatLinkDeliveryTracker {
     return Boolean(existing && isTerminalTrackerStatus(existing.status));
   }
 
-  #reportTrack({ msgId, targetEntity, stage, ackSeq, result = null, note = null, coreMessageId }) {
+  #reportTrack({ msgId, targetEntity, stage, ackSeq, result = null, note = null, coreMessageId, extraMeta = null }) {
     if (this.#pool.ringStore?.isClosed) {
       return { updated: false, tombstoned: false, current: null, sentNodeId: null, sentNodeIds: [] };
     }
@@ -149,6 +149,7 @@ export class CatLinkDeliveryTracker {
     const stateMeta = {
       ...(coreMessageId ? { core_message_id: coreMessageId } : {}),
       ...(isConv ? { conversation_entity: targetEntity } : {}),
+      ...(extraMeta && typeof extraMeta === "object" ? extraMeta : {}),
     };
     return this.#pool.reportStateTrack({
       msgId,
@@ -190,6 +191,7 @@ export class CatLinkDeliveryTracker {
       ownState && ownState.stage === DELIVERY_STAGES.PROCESSED && (ownState.result === "done" || ownState.result === "failed");
     const prevAck = Math.max(Number(rec.processing_ack_seq ?? 0), Number(ownState?.ack_seq ?? 0));
     const finalAckSeq = Math.max(prevAck + 100, 100);
+    const reachedStage4 = Boolean(rec.sent_stage4) || Number(ownState?.stage ?? 0) >= DELIVERY_STAGES.HOST_DELIVERED;
     if (!alreadyTerminalState) {
       this.#reportTrack({
         msgId: rec.msg_id,
@@ -199,6 +201,9 @@ export class CatLinkDeliveryTracker {
         result: "failed",
         note,
         coreMessageId: rec.core_message_id,
+        extraMeta: {
+          failed_stage: reachedStage4 ? DELIVERY_STAGES.PROCESSED : DELIVERY_STAGES.HOST_DELIVERED,
+        },
       });
     }
     this.#safeRingStoreCall(() =>
@@ -222,12 +227,21 @@ export class CatLinkDeliveryTracker {
 
   #completePersistedRecord(
     rec,
-    { result = "done", note = null, phase = "idle", text = "", emitPresence = false, suppressIdle = false } = {}
+    {
+      result = "done",
+      note = null,
+      phase = "idle",
+      text = "",
+      emitPresence = false,
+      suppressIdle = false,
+      failedStage = null,
+      deliveryStatus = null,
+    } = {}
   ) {
     if (this.#closed) return;
     const hot = this.#activeHotByMsgId.get(rec.msg_id);
     if (hot) {
-      hot.complete({ result, note, phase, text, suppressIdle, emitPresence });
+      hot.complete({ result, note, phase, text, suppressIdle, emitPresence, failedStage, deliveryStatus });
       return;
     }
     if (this.#isPersistedTerminal(rec.msg_id)) return;
@@ -247,6 +261,18 @@ export class CatLinkDeliveryTracker {
     }
 
     const finalAckSeq = Math.max(prevAck + 100, 100);
+    const extraMeta =
+      result === "failed"
+        ? {
+            failed_stage:
+              Number.isInteger(failedStage)
+                ? failedStage
+                : alreadyStage4
+                  ? DELIVERY_STAGES.PROCESSED
+                  : DELIVERY_STAGES.HOST_DELIVERED,
+            ...(deliveryStatus ? { delivery_status: deliveryStatus } : {}),
+          }
+        : null;
     this.#reportTrack({
       msgId: rec.msg_id,
       targetEntity: rec.target_entity,
@@ -255,6 +281,7 @@ export class CatLinkDeliveryTracker {
       result,
       note,
       coreMessageId: rec.core_message_id,
+      extraMeta,
     });
 
     this.#safeRingStoreCall(() =>
@@ -522,6 +549,8 @@ export class CatLinkDeliveryTracker {
       text = "",
       suppressIdle = false,
       emitPresence = true,
+      failedStage = null,
+      deliveryStatus = null,
     } = {}) => {
       if (finished) return;
       finished = true;
@@ -530,6 +559,18 @@ export class CatLinkDeliveryTracker {
       const latestOwnAck = Number(this.#getOwnState(msgId)?.ack_seq ?? 0);
       const finalAckSeq = Math.max(processingAckSeq, latestOwnAck) + 100;
       processingAckSeq = finalAckSeq;
+      const extraMeta =
+        result === "failed"
+          ? {
+              failed_stage:
+                Number.isInteger(failedStage)
+                  ? failedStage
+                  : sentStage4
+                    ? DELIVERY_STAGES.PROCESSED
+                    : DELIVERY_STAGES.HOST_DELIVERED,
+              ...(deliveryStatus ? { delivery_status: deliveryStatus } : {}),
+            }
+          : null;
       this.#reportTrack({
         msgId,
         targetEntity,
@@ -538,6 +579,7 @@ export class CatLinkDeliveryTracker {
         result,
         note,
         coreMessageId,
+        extraMeta,
       });
       this.#safeRingStoreCall(() =>
         this.#pool.ringStore.completeDeliveryTracker(msgId, {
@@ -653,6 +695,8 @@ export class CatLinkDeliveryTracker {
                     : st === "unsupported"
                       ? "目标当前不支持此投递方式"
                       : "投递超时未送达",
+                failedStage: DELIVERY_STAGES.HOST_DELIVERED,
+                deliveryStatus: st,
               });
               return true;
             } else if (st === "unknown") {
@@ -705,6 +749,7 @@ export class CatLinkDeliveryTracker {
                 note: note || "处理失败",
                 phase: "idle",
                 text: note || "处理失败",
+                failedStage: DELIVERY_STAGES.PROCESSED,
               });
               return true;
             }
@@ -733,8 +778,14 @@ export class CatLinkDeliveryTracker {
           } catch (err) {
             if (isStale()) return;
             transientErrorStreak += 1;
-            if (transientErrorStreak >= 3) throw err;
-            await sleepAbortable(Math.min(3_000, 600 * transientErrorStreak));
+            const errCode = String(err?.code ?? err?.cause?.code ?? "");
+            const isRestartRefused =
+              errCode === "ECONNREFUSED" ||
+              errCode === "CORE_UNAVAILABLE" ||
+              /ECONNREFUSED|fetch failed/i.test(String(err?.message ?? ""));
+            const maxTransient = isRestartRefused ? 10 : 3;
+            if (transientErrorStreak >= maxTransient) throw err;
+            await sleepAbortable(Math.min(2_500, 600 * transientErrorStreak));
             continue;
           }
           if (isStale() || this.#isPersistedTerminal(msgId)) return;
@@ -827,11 +878,19 @@ export class CatLinkDeliveryTracker {
                     note: msgSnap?.message?.processing_note ?? null,
                     phase: finalProc === "done" ? "done_no_reply" : "idle",
                     text: finalProc === "done" ? msgSnap?.message?.processing_note || "已阅并处理完成" : "处理失败",
+                    ...(finalProc === "failed" ? { failedStage: DELIVERY_STAGES.PROCESSED } : {}),
                   });
                   return;
                 }
                 if (TERMINAL_FAILED_DELIVERIES.has(snapDelivery)) {
-                  complete({ result: "failed", note: snapDelivery, phase: "idle", text: "投递失败" });
+                  complete({
+                    result: "failed",
+                    note: snapDelivery,
+                    phase: "idle",
+                    text: "投递失败",
+                    failedStage: DELIVERY_STAGES.HOST_DELIVERED,
+                    deliveryStatus: snapDelivery,
+                  });
                   return;
                 }
                 if (!idleHintEmitted) {
@@ -862,11 +921,19 @@ export class CatLinkDeliveryTracker {
               note: finalSnap?.message?.processing_note ?? null,
               phase: finalProc === "done" ? "done_no_reply" : "idle",
               text: finalProc === "done" ? finalSnap?.message?.processing_note || "已阅并处理完成" : "处理失败",
+              ...(finalProc === "failed" ? { failedStage: DELIVERY_STAGES.PROCESSED } : {}),
             });
             return;
           }
           if (TERMINAL_FAILED_DELIVERIES.has(snapDelivery)) {
-            complete({ result: "failed", note: snapDelivery, phase: "idle", text: "投递失败" });
+            complete({
+              result: "failed",
+              note: snapDelivery,
+              phase: "idle",
+              text: "投递失败",
+              failedStage: DELIVERY_STAGES.HOST_DELIVERED,
+              deliveryStatus: snapDelivery,
+            });
             return;
           }
         }
@@ -972,6 +1039,7 @@ export class CatLinkDeliveryTracker {
           phase: proc === "done" ? "done_no_reply" : "idle",
           text: proc === "done" ? procNote || "已阅并处理完成" : procNote || "处理失败",
           emitPresence: false,
+          ...(proc === "failed" ? { failedStage: DELIVERY_STAGES.PROCESSED } : {}),
         });
         return "completed";
       }
@@ -983,6 +1051,8 @@ export class CatLinkDeliveryTracker {
           phase: "idle",
           text: "投递失败",
           emitPresence: false,
+          failedStage: DELIVERY_STAGES.HOST_DELIVERED,
+          deliveryStatus,
         });
         return "completed";
       }

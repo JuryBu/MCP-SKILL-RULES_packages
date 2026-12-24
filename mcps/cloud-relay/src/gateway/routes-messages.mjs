@@ -480,6 +480,7 @@ export async function handleMessageAndBoardRoutes({
           ? `${rawBody}${rawBody ? "\n\n" : ""}${ctxResolved.promptBlock}${extraNotes}`
           : `${rawBody}${extraNotes}`;
         let res;
+        const boardRetryBudgetMs = source === "remote_rpc" ? 11_000 : undefined;
         try {
           res = await coreBridge.postBoardMessage({
             machineId,
@@ -488,6 +489,7 @@ export async function handleMessageAndBoardRoutes({
             mentions: normalizedMentions,
             files: stageResult.stagedFiles.map((f) => ({ path: f.filePath, name: f.name })),
             clientPostId: payload.client_post_id ?? null,
+            restartRetryBudgetMs: boardRetryBudgetMs,
           });
         } catch (err) {
           const msg = `${err?.code ?? ""} ${err?.message ?? ""}`.toLowerCase();
@@ -518,6 +520,7 @@ export async function handleMessageAndBoardRoutes({
               mentions: normalizedMentions,
               files: stageResult.stagedFiles.map((f) => ({ path: f.filePath, name: f.name })),
               clientPostId: payload.client_post_id ?? null,
+              restartRetryBudgetMs: boardRetryBudgetMs,
             });
           } else {
             throw err;
@@ -1496,6 +1499,7 @@ export async function handleMessageAndBoardRoutes({
           }
           const mirrorStateEntities = mirrorConvOnOwnerChannel ? [CATLINK_PEER_SYNC_ENTITY] : null;
           const convStateMeta = targetEntity.startsWith("conv:") ? { conversation_entity: targetEntity } : {};
+          const sendRetryBudgetMs = source === "remote_rpc" ? 11_000 : undefined;
           try {
             coreReceipt = await coreBridge.sendToConversation({
               target: coreTarget,
@@ -1503,8 +1507,11 @@ export async function handleMessageAndBoardRoutes({
               attachments: coreStage.stagedFiles,
               inReplyTo: payload.core_in_reply_to ?? null,
               dedupeKey: sent.dedupe_key,
+              restartRetryBudgetMs: sendRetryBudgetMs,
             });
           } catch (sendErr) {
+            const errorCode =
+              typeof sendErr?.code === "string" && sendErr.code ? sendErr.code : "CORE_SEND_FAILED";
             pool.reportStateTrack({
               msgId: sent.msg_id,
               targetEntity,
@@ -1514,7 +1521,11 @@ export async function handleMessageAndBoardRoutes({
               ackSeq: 100,
               result: "failed",
               note: sendErr?.message ?? "发送失败",
-              meta: convStateMeta,
+              meta: {
+                ...convStateMeta,
+                failed_stage: DELIVERY_STAGES.CORE_INGESTED,
+                error_code: errorCode,
+              },
               fanoutAllNodes: true,
               mirrorEntities: mirrorStateEntities,
             });
@@ -1548,7 +1559,12 @@ export async function handleMessageAndBoardRoutes({
               ackSeq: 100,
               result: "failed",
               note: coreReceipt?.delivery?.error?.message || deliveryStatus,
-              meta: { ...convStateMeta, core_message_id: coreMessageId },
+              meta: {
+                ...convStateMeta,
+                core_message_id: coreMessageId,
+                failed_stage: DELIVERY_STAGES.HOST_DELIVERED,
+                delivery_status: deliveryStatus,
+              },
               fanoutAllNodes: true,
               mirrorEntities: mirrorStateEntities,
             });
