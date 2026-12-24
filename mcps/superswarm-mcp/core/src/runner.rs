@@ -23,7 +23,10 @@ pub(crate) mod quota;
 mod speed;
 #[cfg(test)]
 pub(crate) use speed::sample_slot_available;
-pub(crate) use speed::{SAMPLE_RAM_MB, owner_may_hold_sample_page, sample_slot_available_for};
+pub(crate) use speed::{
+    DEFAULT_SAMPLE_DURATION_SEC, SAMPLE_RAM_MB, SAMPLE_REPORT_MARGIN_SEC,
+    owner_may_hold_sample_page, sample_slot_available_for,
+};
 #[cfg(test)]
 mod tests;
 
@@ -266,6 +269,8 @@ struct Runner {
     gemini_chat_effort: bool,
     #[serde(default)]
     gemini_speed_v2: bool,
+    #[serde(default)]
+    gemini_task_speed_v1: bool,
     #[serde(default)]
     gemini_short_turn_verify: bool,
     #[serde(default)]

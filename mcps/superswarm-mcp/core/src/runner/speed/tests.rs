@@ -65,7 +65,7 @@ impl Fixture {
                 PENDING,
                 &json!({
                     "probe_id": PROBE, "sample_id": PROBE, "slot_id": SLOT, "requested_model": "4_carbon",
-                    "mode": "chat", "prompt_profile": "high_entropy_zh_en_v1", "target_tokens": 3500,
+                    "mode": "task", "prompt_profile": "high_entropy_zh_en_v1", "target_tokens": 3500,
                     "max_duration_sec": 180, "expires_at": at + 210_000, "created_at": at,
                     "sample_group_id": "grp_fixture", "sample_kind": "gemini_cdp_stream",
                     "purpose": "speed_sample", "sample_role": "single", "provider":"gemini_web"
@@ -85,6 +85,12 @@ impl Fixture {
     }
 
     fn register_with(&self, boot_id: &str, at: u64, capabilities: Option<Value>) -> Result<u64> {
+        let mut capabilities = capabilities.unwrap_or_else(|| json!({}));
+        capabilities["gemini_task_speed_v1"] = json!(true);
+        self.register_raw(boot_id, at, Some(capabilities))
+    }
+
+    fn register_raw(&self, boot_id: &str, at: u64, capabilities: Option<Value>) -> Result<u64> {
         let mut request = json!({
             "runner_id": RUNNER, "machine_role": "training", "boot_instance_id": boot_id,
             "protocol_version": "0.2", "max_browser_pages": self.policy.max_pages,
@@ -192,7 +198,7 @@ impl Fixture {
 fn example() -> Value {
     json!({
         "session_gen": 1, "probe_id": PROBE, "slot_id": SLOT, "requested_model": "4_carbon",
-        "observed_model": "4_carbon", "mode": "chat", "prompt_profile": "high_entropy_zh_en_v1",
+        "observed_model": "4_carbon", "mode": "task", "prompt_profile": "high_entropy_zh_en_v1",
         "outcome": "completed", "sample_quality": "ok", "skip_or_error_reason": null,
         "t_req_to_think_ms": 1420, "t_req_to_answer_ms": 8350, "t_10_90_ms": 48200,
         "t_total_ms": 62100, "render_lag_ms": 340, "first_chunk_chars": 42, "chunk_count": 118,
@@ -284,7 +290,7 @@ fn report_requires_every_key_once_even_when_nullable() -> Result<()> {
     for (key, value) in [
         ("extra_text", json!("not allowed")),
         ("observed_model", json!("free_form")),
-        ("mode", json!("task")),
+        ("mode", json!("unsupported")),
         ("prompt_profile", json!("other")),
         ("tokenizer_version", json!("tok_est_v3")),
         ("sample_quality", json!("healthy")),
@@ -396,7 +402,7 @@ fn dispatch_translates_only_for_the_receiving_runner_and_preserves_pending() -> 
             Some("high"),
             false,
             true,
-            Some("4_carbon"),
+            None,
         ),
         (
             "carbon",
@@ -408,12 +414,13 @@ fn dispatch_translates_only_for_the_receiving_runner_and_preserves_pending() -> 
         ),
         ("helium", json!(["helium"]), None, false, true, None),
         ("helium", json!(["4_hydrogen"]), None, true, true, None),
+        ("helium", json!(["helium"]), Some("low"), true, true, None),
         (
             "helium",
             json!(["helium"]),
-            Some("low"),
+            None,
             true,
-            true,
+            false,
             Some("helium"),
         ),
         (
@@ -442,7 +449,8 @@ fn dispatch_translates_only_for_the_receiving_runner_and_preserves_pending() -> 
             let probe = &heartbeat["speed_probes"][0];
             assert_eq!(probe["requested_model"], wire_model);
             assert_eq!(probe["requested_effort"], json!(effort));
-            assert_eq!(probe.get("requested_effort").is_some(), effort.is_some());
+            assert_eq!(probe.get("requested_effort"), Some(&Value::Null));
+            assert_eq!(probe["mode"], "task");
             assert_eq!(pending["dispatched_at"], START + 1);
         } else {
             assert!(
@@ -456,8 +464,9 @@ fn dispatch_translates_only_for_the_receiving_runner_and_preserves_pending() -> 
 }
 
 #[test]
-fn nullable_report_effort_requires_known_values_and_completed_observation() -> Result<()> {
+fn historical_chat_nullable_effort_preserves_observations() -> Result<()> {
     let mut report = example();
+    report["mode"] = json!("chat");
     for field in ["requested_effort", "observed_effort"] {
         for invalid in [json!("HIGH"), json!(""), json!(3)] {
             report[field] = invalid;
@@ -484,47 +493,123 @@ fn nullable_report_effort_requires_known_values_and_completed_observation() -> R
 }
 
 #[test]
-fn stored_probe_controls_effort_quality_without_rewriting_model_labels() -> Result<()> {
-    for (effort, observed, echo_request, expected) in [
-        (Some("high"), Some("high"), true, "ok"),
-        (Some("high"), Some("high"), false, "ok"),
-        (Some("high"), Some("medium"), true, "runtime_mismatch"),
-        (Some("high"), None, false, "failed"),
-        (None, Some("low"), true, "ok"),
-        (None, None, false, "ok"),
+fn task_reports_never_accept_effort_or_close_a_different_mode() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.beat(1, 1, START + 1, SAMPLE_RAM_MB, 0, "ready")?;
+    let mut report = example();
+    for field in ["requested_effort", "observed_effort"] {
+        for value in [json!("low"), json!("high"), json!("")] {
+            report[field] = value;
+            assert!(decode(&report).is_err());
+        }
+        report[field] = Value::Null;
+    }
+    report["mode"] = json!("chat");
+    assert!(!fixture.submit(&report, START + 62_100)?);
+    report["mode"] = json!("task");
+    assert!(fixture.submit(&report, START + 62_101)?);
+    assert!(!fixture.submit(&report, START + 62_102)?);
+    let record = fixture
+        .app
+        .read(|tx| tx.require(&format!("sample:{PROBE}")))?;
+    assert_eq!(record["mode"], "task");
+    assert_eq!(record["model"], "4_carbon");
+    assert!(record["observed_effort"].is_null());
+    assert_eq!(record["identity_status"], "verified");
+    Ok(())
+}
+
+#[test]
+fn task_speed_capability_is_explicit_and_rechecked_on_reconnect() -> Result<()> {
+    for flag in [
+        None,
+        Some(json!("true")),
+        Some(json!(false)),
+        Some(json!(1)),
     ] {
         let fixture = Fixture::new(START, 1)?;
-        fixture.prepare_model("4_carbon", json!(["carbon"]), effort)?;
-        let session = fixture.register_with(
-            "capable-boot",
-            START,
-            Some(json!({"gemini_v2_models":true,"gemini_chat_effort":true})),
-        )?;
-        fixture.beat(session, 1, START + 1, 4608, 0, "ready")?;
-        let mut report = example();
-        report["session_gen"] = json!(session);
-        report["requested_model"] = json!("carbon");
-        report["observed_effort"] = json!(observed);
-        report["requested_effort"] = json!("low");
-        assert!(!fixture.submit(&report, START + 62_100)?);
-        if echo_request {
-            report["requested_effort"] = json!(effort);
-        } else {
-            report.as_object_mut().unwrap().remove("requested_effort");
+        let mut caps = json!({"gemini_speed_v2":true,"gemini_natural_prompt_v3":true});
+        if let Some(value) = flag {
+            caps["gemini_task_speed_v1"] = value;
         }
-        assert!(fixture.submit(&report, START + 62_101)?);
-        assert!(!fixture.submit(&report, START + 62_102)?);
-        let record = fixture
+        let session = fixture.register_raw("boot", START + 1, Some(caps))?;
+        let state = fixture
             .app
-            .read(|tx| tx.require(&format!("sample:{PROBE}")))?;
-        assert_eq!(record["model"], "4_carbon");
-        assert_eq!(record["observed_model"], "4_carbon");
-        assert_eq!(record["mode"], "chat");
-        assert_eq!(record["requested_effort"], json!(effort));
-        assert_eq!(record["observed_effort"], json!(observed));
-        assert_eq!(record["sample_quality"], expected);
+            .read(|tx| tx.require(&format!("runner:{RUNNER}")))?;
+        assert_eq!(state["gemini_task_speed_v1"], false);
+        let reply = fixture.beat(session, 1, START + 2, SAMPLE_RAM_MB, 0, "ready")?;
+        assert!(reply.get("speed_probes").is_none());
+        let next = fixture.register(START + 3)?;
+        let reply = fixture.beat(next, 1, START + 4, SAMPLE_RAM_MB, 0, "ready")?;
+        assert_eq!(reply["speed_probes"][0]["mode"], "task");
+        assert!(
+            fixture
+                .beat(next, 2, START + 5, SAMPLE_RAM_MB, 0, "ready")?
+                .get("speed_probes")
+                .is_none()
+        );
     }
     Ok(())
+}
+
+#[test]
+fn pre_upgrade_chat_cannot_dispatch_or_record_but_close_can_release_the_original_slot() -> Result<()>
+{
+    let fixture = Fixture::new(START, 1)?;
+    fixture.app.write(|tx| {
+        let mut old = tx.require(PENDING)?;
+        old["mode"] = json!("chat");
+        tx.put(PENDING, &old)
+    })?;
+    let reply = fixture.beat(1, 1, START + 1, SAMPLE_RAM_MB, 0, "ready")?;
+    assert!(reply.get("speed_probes").is_none());
+    fixture.app.write(|tx| {
+        let mut old = tx.require(PENDING)?;
+        old["runner_id"] = json!(RUNNER);
+        old["dispatched_at"] = json!(START + 2);
+        old["session_gen"] = json!(1);
+        tx.put(PENDING, &old)
+    })?;
+    let mut receipt = example();
+    receipt["mode"] = json!("chat");
+    assert!(!fixture.submit(&receipt, START + 62_100)?);
+    assert!(fixture.app.read(|tx| tx.get(PENDING))?.is_some());
+    receipt["page_closed_confirmed"] = json!(true);
+    assert!(!fixture.submit(&receipt, START + 62_101)?);
+    fixture.app.read(|tx| {
+        assert!(tx.get(PENDING)?.is_none());
+        assert!(tx.scan("sample:")?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn expired_chat_accepts_only_the_original_close_receipt_and_never_creates_a_sample() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.app.write(|tx| {
+        let mut old = tx.require(PENDING)?;
+        old["mode"] = json!("chat");
+        old["dispatched_at"] = json!(START + 1);
+        old["runner_id"] = json!(RUNNER);
+        old["session_gen"] = json!(1);
+        tx.put(PENDING, &old)
+    })?;
+    fixture.beat(1, 1, EXPIRES - 1, SAMPLE_RAM_MB, 1, "busy")?;
+    fixture.expire(EXPIRES)?;
+    let mut receipt = example();
+    receipt["page_closed_confirmed"] = json!(true);
+    assert!(!fixture.submit(&receipt, EXPIRES + 1)?);
+    receipt["mode"] = json!("chat");
+    receipt["slot_id"] = json!(OTHER);
+    assert!(!fixture.submit(&receipt, EXPIRES + 2)?);
+    assert!(fixture.app.read(|tx| tx.get(PENDING))?.is_some());
+    receipt["slot_id"] = json!(SLOT);
+    assert!(!fixture.submit(&receipt, EXPIRES + 3)?);
+    fixture.app.read(|tx| {
+        assert!(tx.get(PENDING)?.is_none());
+        assert!(tx.scan("sample:")?.is_empty());
+        Ok(())
+    })
 }
 
 #[test]
@@ -558,7 +643,7 @@ fn historical_hydrogen_receipt_needs_the_original_pending_and_keeps_its_label() 
 #[test]
 fn explicit_probe_can_cool_once_from_late_rate_limit_without_observed_effort() -> Result<()> {
     let fixture = Fixture::new(START, 1)?;
-    fixture.prepare_model("neon", json!(["4_neon"]), Some("medium"))?;
+    fixture.prepare_model("neon", json!(["4_neon"]), None)?;
     let session = fixture.register_with(
         "capable-boot",
         START,
@@ -579,7 +664,7 @@ fn explicit_probe_can_cool_once_from_late_rate_limit_without_observed_effort() -
         assert!(tx.scan("speed:late:")?.is_empty());
         let record = tx.require(&format!("sample:{PROBE}"))?;
         assert_eq!(record["outcome"], "timeout");
-        assert_eq!(record["requested_effort"], "medium");
+        assert!(record["requested_effort"].is_null());
         assert!(record["observed_effort"].is_null());
         assert_eq!(tx.scan("sample:")?.len(), 1);
         assert_eq!(
@@ -681,7 +766,7 @@ fn dispatch_defers_for_business_and_never_replays_across_sessions() -> Result<()
     assert_eq!(
         probes,
         json!([{
-            "probe_id": PROBE, "slot_id": SLOT, "requested_model": "4_carbon", "mode": "chat",
+            "probe_id": PROBE, "slot_id": SLOT, "requested_model": "4_carbon", "mode": "task", "requested_effort": null,
             "prompt_profile": "high_entropy_zh_en_v1", "target_tokens": 3500,
             "max_duration_sec": 180, "expires_at": START + 210_000, "diagnostics_v2": true,
             "short_turn_verify_supported": true
@@ -786,7 +871,12 @@ fn close_quarantine_has_a_deadline_even_if_busy_or_from_a_legacy_ledger() -> Res
         assert!(fixture.app.read(|tx| reservation(tx))?.is_none());
         assert!(!fixture.submit(&report, until + 1)?);
         assert_eq!(fixture.app.read(|tx| tx.scan("sample:"))?.len(), 1);
-        assert!(fixture.app.read(|tx| tx.get("speed:retryable"))?.is_none());
+        assert!(
+            fixture
+                .app
+                .read(|tx| tx.scan("speed:retryable"))?
+                .is_empty()
+        );
     }
     Ok(())
 }

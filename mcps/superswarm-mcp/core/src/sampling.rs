@@ -19,6 +19,12 @@ mod tests;
 #[cfg(test)]
 mod wire_tests;
 
+fn gemini_default(config: &Value) -> &str {
+    config["gemini_defaults"]["model"]
+        .as_str()
+        .unwrap_or("carbon")
+}
+
 pub(crate) fn is_sample(task: &Value) -> bool {
     task["purpose"] == "speed_sample"
 }
@@ -107,6 +113,9 @@ pub(crate) fn finish_gemini(
         is_sample(pending) && pending["sample_id"] == pending["probe_id"],
         "SAMPLE_INVALID"
     );
+    if pending["mode"] == "chat" {
+        return tx.del("speed:pending");
+    }
     let mut record = metrics.clone();
     record["provider"] = json!("gemini_web");
     record["model"] = pending["requested_model"].clone();

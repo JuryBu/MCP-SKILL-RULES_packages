@@ -1,6 +1,6 @@
 use super::super::records::{
-    Load, TOKENIZER_V2, dot_effort, identity_status, public_dot_label, public_model, timestamp,
-    tokenizer,
+    GEMINI_STREAM, Load, TOKENIZER_V2, dot_effort, identity_status, public_dot_label, public_model,
+    timestamp, tokenizer,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -64,6 +64,8 @@ pub(super) struct Group {
     model: String,
     pub(super) sample_kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     concurrent_tasks: Option<u64>,
     n: u64,
     total: u64,
@@ -88,7 +90,7 @@ pub(super) struct Group {
     latest_at: u64,
     last_observed_at: Option<u64>,
     last_valid_at: Option<u64>,
-    load_status: &'static str,
+    pub(super) load_status: &'static str,
     load_changed: bool,
     load_unknown: bool,
     first_concurrent_tasks: Option<u64>,
@@ -110,11 +112,12 @@ pub(super) struct Selection {
 }
 
 impl Group {
-    fn priority(&self) -> (bool, bool, bool, u64, bool) {
+    fn priority(&self) -> (bool, bool, bool, bool, u64, bool) {
         (
             self.calibration_eligible,
             self.median_tps.is_some(),
             self.tokenizer_version == TOKENIZER_V2,
+            self.load_status == "stable_loaded",
             self.last_baseline_at
                 .or(self.last_valid_at)
                 .or(self.last_observed_at)
@@ -175,9 +178,10 @@ pub(super) fn quality(value: &Value) -> Option<&'static str> {
 fn read_group(row: &Value, model: String, expected_effort: Option<&str>) -> Option<Group> {
     let load = Load::observed(row);
     let load_changed = load.changed() || row["quality_flag"] == "load_changed";
-    let sample_kind = match row["sample_kind"].as_str() {
-        Some("dot_progress_diff") => "dot_progress_diff",
-        Some("dot_result_long") => "dot_result_long",
+    let sample_kind = match (row["provider"].as_str()?, row["sample_kind"].as_str()?) {
+        ("dot", "dot_progress_diff") => "dot_progress_diff",
+        ("dot", "dot_result_long") => "dot_result_long",
+        ("gemini_web", GEMINI_STREAM) if row["mode"] == "task" => GEMINI_STREAM,
         _ => return None,
     };
     let n = row["n"].as_u64()?;
@@ -201,7 +205,19 @@ fn read_group(row: &Value, model: String, expected_effort: Option<&str>) -> Opti
             )
             && row["interval_crosses_zero"] != true
     });
-    let effort = dot_effort(&row["effort"]);
+    let task = sample_kind == GEMINI_STREAM;
+    let effort = if task {
+        None
+    } else {
+        dot_effort(&row["effort"])
+    };
+    let actual_model = row["actual_model"].as_str().and_then(|actual| {
+        if task {
+            public_model("gemini_web", actual)
+        } else {
+            public_dot_label(actual)
+        }
+    });
     let last_valid_at = timestamp(&row["last_valid_at"]);
     let prompt_version = row["prompt_version"].as_u64();
     let target_tokens = row["target_tokens"].as_u64().filter(|target| *target > 0);
@@ -220,11 +236,26 @@ fn read_group(row: &Value, model: String, expected_effort: Option<&str>) -> Opti
         && median_tps.is_some()
         && last_baseline_at.is_some()
         && baseline_median_tps.is_some();
-    let calibration_eligible =
-        baseline_eligible && expected_effort.is_some() && effort == expected_effort;
+    let calibration_eligible = if task {
+        let valid_load = baseline_eligible
+            || (!load.unknown && (load_changed || load.status() == "stable_loaded"));
+        valid_load
+            && actual_model.as_ref() == Some(&model)
+            && identity_status(row) == Some("verified")
+            && tokenizer_version == TOKENIZER_V2
+            && prompt_version == Some(3)
+            && row["effort"].is_null()
+            && row["requested_effort"].is_null()
+            && row["failure_denominator"].as_u64().unwrap_or_default() > 0
+            && median_tps.is_some()
+            && last_valid_at.is_some()
+    } else {
+        baseline_eligible && expected_effort.is_some() && effort == expected_effort
+    };
     Some(Group {
         model,
         sample_kind,
+        mode: task.then_some("task"),
         concurrent_tasks: load.concurrent_tasks,
         n,
         total,
@@ -237,7 +268,7 @@ fn read_group(row: &Value, model: String, expected_effort: Option<&str>) -> Opti
         last_baseline_at: last_baseline_at.filter(|_| baseline_eligible),
         effort,
         requested_effort: dot_effort(&row["requested_effort"]),
-        actual_model: row["actual_model"].as_str().and_then(public_dot_label),
+        actual_model,
         identity_status: identity_status(row),
         tokenizer_version,
         prompt_version,
@@ -271,13 +302,11 @@ fn read_group(row: &Value, model: String, expected_effort: Option<&str>) -> Opti
 pub(super) fn select(config: &Value, provider: &str, samples: &Value) -> Selection {
     let configured = match provider {
         "dot" => configured_dot_model(config),
-        "gemini_web" => config["gemini_defaults"]["model"]
-            .as_str()
-            .and_then(|requested| {
-                crate::local::pool::gemini_target(config, requested)
-                    .ok()
-                    .flatten()
-            }),
+        "gemini_web" => {
+            crate::local::pool::gemini_target(config, super::super::gemini_default(config))
+                .ok()
+                .flatten()
+        }
         _ => None,
     };
     let model_key = configured.and_then(|model| public_model(provider, model));
@@ -295,9 +324,6 @@ pub(super) fn select(config: &Value, provider: &str, samples: &Value) -> Selecti
         load_changed: false,
         layers: Vec::new(),
     };
-    if provider != "dot" {
-        return selection;
-    }
     let effort = dot_effort(&config["dot_defaults"]["effort"]);
     let mut unknown_load = None;
     for row in samples["summary"]
@@ -306,7 +332,13 @@ pub(super) fn select(config: &Value, provider: &str, samples: &Value) -> Selecti
         .flatten()
         .filter(|row| row["provider"] == provider)
     {
-        let Some(model) = row["model"].as_str().and_then(public_dot_label) else {
+        let Some(model) = row["model"].as_str().and_then(|raw| {
+            if provider == "gemini_web" {
+                public_model(provider, raw)
+            } else {
+                public_dot_label(raw)
+            }
+        }) else {
             continue;
         };
         let is_default = model_key.as_ref() == Some(&model);
@@ -314,7 +346,9 @@ pub(super) fn select(config: &Value, provider: &str, samples: &Value) -> Selecti
         let Some(group) = read_group(row, model, expected_effort) else {
             continue;
         };
-        selection.layers.push(group.clone());
+        if provider == "dot" {
+            selection.layers.push(group.clone());
+        }
         if !is_default {
             continue;
         }
@@ -324,6 +358,9 @@ pub(super) fn select(config: &Value, provider: &str, samples: &Value) -> Selecti
         let target = match group.load_status {
             "stable_idle" => &mut selection.group,
             "stable_loaded" if group.median_tps.is_some() => &mut selection.loaded_group,
+            "changed" if provider == "gemini_web" && group.calibration_eligible => {
+                &mut selection.loaded_group
+            }
             "unknown" if !group.load_changed => &mut unknown_load,
             _ => continue,
         };

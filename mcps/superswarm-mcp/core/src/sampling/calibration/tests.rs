@@ -337,6 +337,147 @@ fn gemini_default_model_resolves_new_and_legacy_names_without_renaming_hydrogen(
 }
 
 #[test]
+fn task_calibration_uses_matching_model_without_chat_effort_or_history() -> Result<()> {
+    let (_temp, app) = configured_app()?;
+    let insert = |id: &str, model: &str, mode: &str, rate: f64, offset: u64| {
+        app.write(|tx| {
+            let source = json!({"sample_id":id, "sample_group_id":id,
+                "sample_kind":GEMINI_STREAM,"concurrent_tasks":0});
+            let mut record = json!({
+                "provider":"gemini_web","model":model,"observed_model":model,"mode":mode,
+                "outcome":"completed","sample_quality":"ok","terminal_reason":"ok",
+                "prompt_version":3,"tokenizer_version":"tok_est_v2","target_tokens":1500,
+                "group_final":true,"released":true,"identity_status":"verified",
+                "experience_valid":true,"baseline_eligible":true,"steady_est_tps":rate
+            });
+            if mode == "chat" {
+                record["observed_effort"] = json!("high");
+            }
+            crate::sampling::records::insert(tx, &source, record, STAMP + offset)
+        })
+    };
+    let read = || app.read(|tx| view(&app, tx, &crate::sampling::samples(tx, 50)?));
+    insert("smp_prior", "4_carbon", "chat", 900.0, 5)?;
+    insert("smp_other", "helium", "task", 200.0, 4)?;
+    assert!(read()?["providers"]["gemini_web"]["v_cloud"].is_null());
+    let old = app.read(|tx| tx.require("sample:smp_prior"))?;
+    insert("smp_one", "carbon", "task", 30.0, 1)?;
+    insert("smp_two", "carbon", "task", 60.0, 2)?;
+    let data = read()?;
+    let gemini = &data["providers"]["gemini_web"];
+    near(&gemini["v_cloud"], 45.0);
+    assert_eq!(gemini["sample"]["mode"], "task");
+    assert_eq!(gemini["sample"]["n"], 2);
+    assert!(gemini["sample"]["effort"].is_null());
+    assert_eq!(gemini["task_samples"].as_array().unwrap().len(), 2);
+    assert!(
+        gemini["task_samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["mode"] == "task"
+                && row["effort"].is_null()
+                && row["requested_effort"].is_null())
+    );
+    let attempts = gemini["latest_attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 3);
+    let task = attempts
+        .iter()
+        .find(|item| item["model"] == "carbon" && item["mode"] == "task")
+        .unwrap();
+    near(&task["last_valid_tps"], 60.0);
+    assert!(task["last_valid_effort"].is_null());
+    assert_eq!(gemini["chat_samples"].as_array().unwrap().len(), 1);
+    assert_eq!(gemini["chat_samples"][0]["effort"], "high");
+    near(&gemini["chat_samples"][0]["median_tps"], 900.0);
+    assert_eq!(app.read(|tx| tx.require("sample:smp_prior"))?, old);
+    Ok(())
+}
+
+#[test]
+fn task_calibration_can_use_verified_cloud_concurrency_but_keeps_idle_first() -> Result<()> {
+    let (_temp, app) = configured_app()?;
+    save(&app, &calibration_profile())?;
+    app.write(|tx| add_usage(tx, "g_task_cal", "gemini_web", "completed", Some(20.0)))?;
+    let mut web = row("gemini_web", GEMINI_STREAM, "carbon", STAMP, Some(55.0));
+    web["mode"] = json!("task");
+    web["actual_model"] = json!("carbon");
+    web["identity_status"] = json!("verified");
+    web["prompt_version"] = json!(3);
+    web["tokenizer_version"] = json!("tok_est_v2");
+    web["failure_denominator"] = json!(1);
+    web["last_valid_at"] = json!(STAMP);
+    web["concurrent_tasks"] = json!(3);
+    for (changed, expected) in [(false, "stable_loaded"), (true, "changed")] {
+        web["load_changed"] = json!(changed);
+        let data = app.read(|tx| view(&app, tx, &json!({"summary":[web]})))?;
+        let detail = &data["providers"]["gemini_web"];
+        near(&detail["v_cloud"], 55.0);
+        assert_eq!(detail["v_cloud_load_status"], expected);
+        assert_eq!(detail["loaded_sample"]["baseline_eligible"], false);
+        assert!(detail["loaded_sample"]["baseline_median_tps"].is_null());
+        assert_eq!(detail["scenario_status"]["fixed_work"], "ok");
+        assert_eq!(detail["scenario_status"]["proportional"], "ok");
+        assert!(detail["fixed_work"]["total_est"].as_f64().unwrap() > 0.0);
+        assert!(detail["proportional"]["total_est"].as_f64().unwrap() > 0.0);
+    }
+    // 稳定并发应优先于较新的中途变载样本
+    let mut stable_loaded = web.clone();
+    stable_loaded["load_changed"] = json!(false);
+    stable_loaded["latest_at"] = json!(STAMP - 10);
+    stable_loaded["last_valid_at"] = json!(STAMP - 10);
+    stable_loaded["median_tps"] = json!(61.0);
+    let mut newer_changed = web.clone();
+    newer_changed["load_changed"] = json!(true);
+    newer_changed["latest_at"] = json!(STAMP + 10);
+    newer_changed["last_valid_at"] = json!(STAMP + 10);
+    newer_changed["median_tps"] = json!(55.0);
+    let data = app.read(|tx| view(&app, tx, &json!({"summary":[newer_changed, stable_loaded]})))?;
+    near(&data["providers"]["gemini_web"]["v_cloud"], 61.0);
+    assert_eq!(
+        data["providers"]["gemini_web"]["v_cloud_load_status"],
+        "stable_loaded"
+    );
+    for (key, value) in [
+        ("mode", json!("chat")),
+        ("model", json!("helium")),
+        ("actual_model", json!("helium")),
+        ("identity_status", json!("unconfirmed_receipt")),
+        ("effort", json!("low")),
+        ("requested_effort", json!("low")),
+        ("prompt_version", json!(2)),
+        ("tokenizer_version", json!("tok_est_v1")),
+        ("load_unknown", json!(true)),
+        ("failure_denominator", json!(0)),
+        ("last_valid_at", Value::Null),
+        ("median_tps", Value::Null),
+    ] {
+        let mut invalid = web.clone();
+        invalid[key] = value;
+        let data = app.read(|tx| view(&app, tx, &json!({"summary":[invalid]})))?;
+        assert!(
+            data["providers"]["gemini_web"]["v_cloud"].is_null(),
+            "{key}"
+        );
+    }
+    let mut idle = web.clone();
+    idle["concurrent_tasks"] = json!(0);
+    idle["load_changed"] = json!(false);
+    idle["baseline_n"] = json!(1);
+    idle["last_baseline_at"] = json!(STAMP - 1);
+    idle["baseline_eligible"] = json!(true);
+    idle["baseline_median_tps"] = json!(42.0);
+    idle["median_tps"] = json!(42.0);
+    let data = app.read(|tx| view(&app, tx, &json!({"summary":[web, idle]})))?;
+    near(&data["providers"]["gemini_web"]["v_cloud"], 42.0);
+    assert_eq!(
+        data["providers"]["gemini_web"]["v_cloud_load_status"],
+        "stable_idle"
+    );
+    Ok(())
+}
+
+#[test]
 fn updated_unicode_example_uses_2700_tokens() {
     assert_eq!(crate::sampling::estimate(2100, 4120, 200), 2700);
 }
@@ -370,13 +511,15 @@ fn dot_displays_the_current_quality_codes_and_does_not_use_a_crossing_interval()
 }
 
 #[test]
-fn calibration_requires_an_explicit_model_and_a_verified_matching_idle_cohort() -> Result<()> {
+fn calibration_uses_task_default_and_requires_a_verified_dot_idle_cohort() -> Result<()> {
     let (_temp, app) = configured_app()?;
     let unconfigured = json!({});
     assert_eq!(sample::select(&unconfigured, "dot", &samples()).model, None);
     assert_eq!(
-        sample::select(&unconfigured, "gemini_web", &samples()).model,
-        None
+        sample::select(&unconfigured, "gemini_web", &samples())
+            .model
+            .as_deref(),
+        Some("carbon")
     );
     let mut known = row("dot", "dot_result_long", "GPT-6.3 Astra", STAMP, Some(90.0));
     known["latest_at"] = json!(STAMP + 10);

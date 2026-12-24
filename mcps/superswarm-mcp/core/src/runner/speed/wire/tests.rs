@@ -159,7 +159,7 @@ fn accepts_exact_diagnostic_enums_and_rejects_non_whitelisted_data() -> Result<(
         ("answer_text", json!("not a metric")),
         ("diagnostics_v2", json!(true)),
         ("diagnostics", json!({"dispatch_stage": "before_send"})),
-        ("mode", json!("task")),
+        ("mode", json!("task ")),
         ("prompt_profile", json!("high_entropy_zh_en_v2")),
         ("prompt_version", json!(1)),
         ("prompt_version", json!("2")),
@@ -172,6 +172,22 @@ fn accepts_exact_diagnostic_enums_and_rejects_non_whitelisted_data() -> Result<(
         let mut report = diagnostic_report();
         report[key] = value;
         assert!(decode(&report).is_err(), "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn task_mode_accepts_only_absent_or_null_efforts() -> Result<()> {
+    let mut report = diagnostic_report();
+    report["mode"] = json!("task");
+    assert!(decode(&report)?.mode == Mode::Task);
+    report["requested_effort"] = Value::Null;
+    report["observed_effort"] = Value::Null;
+    assert!(decode(&report)?.mode == Mode::Task);
+    for field in ["requested_effort", "observed_effort"] {
+        report[field] = json!("low");
+        assert!(decode(&report).is_err(), "{field}");
+        report[field] = Value::Null;
     }
     Ok(())
 }

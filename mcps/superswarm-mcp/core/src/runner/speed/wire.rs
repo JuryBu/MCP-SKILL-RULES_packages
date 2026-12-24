@@ -13,6 +13,7 @@ use super::{Probe, probe_id_valid};
 #[serde(rename_all = "snake_case")]
 pub(super) enum Mode {
     Chat,
+    Task,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -230,11 +231,17 @@ impl Report {
                     .observed_model
                     .as_deref()
                     .is_none_or(|model| gemini::historical(model).is_some())
-                && report
-                    .requested_effort
-                    .as_deref()
-                    .is_none_or(gemini::effort)
-                && report.observed_effort.as_deref().is_none_or(gemini::effort)
+                && match report.mode {
+                    Mode::Task =>
+                        report.requested_effort.is_none() && report.observed_effort.is_none(),
+                    Mode::Chat => {
+                        report
+                            .requested_effort
+                            .as_deref()
+                            .is_none_or(gemini::effort)
+                            && report.observed_effort.as_deref().is_none_or(gemini::effort)
+                    }
+                }
                 && report.prompt_version_valid()
                 && (!report.tokenizer_version.is_legacy()
                     || report.net_anchor_mode != Some(NetAnchorMode::PreconnectedStream))

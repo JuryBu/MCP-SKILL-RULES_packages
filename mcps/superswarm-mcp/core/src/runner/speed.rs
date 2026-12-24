@@ -22,9 +22,11 @@ use wire::{Mode, PromptProfile, Report, TokenizerVersion};
 const PENDING: &str = "speed:pending";
 pub(crate) const SAMPLE_RAM_MB: u64 = 4608;
 const MIN_SAMPLE_DURATION_SEC: u64 = 60;
+pub(crate) const DEFAULT_SAMPLE_DURATION_SEC: u64 = 240;
 const LEGACY_MAX_SAMPLE_DURATION_SEC: u64 = 300;
 const MAX_SAMPLE_DURATION_SEC: u64 = 360;
-const SAMPLE_REPORT_MARGIN_MS: u64 = 30_000;
+pub(crate) const SAMPLE_REPORT_MARGIN_SEC: u64 = 60;
+const SAMPLE_REPORT_MARGIN_MS: u64 = SAMPLE_REPORT_MARGIN_SEC * 1000;
 const RATE_LIMIT_SECONDS: u64 = 300;
 
 fn is_false(value: &bool) -> bool {
@@ -36,7 +38,6 @@ pub(super) struct Probe {
     probe_id: String,
     slot_id: String,
     requested_model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     requested_effort: Option<String>,
     mode: Mode,
     prompt_profile: PromptProfile,
@@ -98,7 +99,13 @@ impl Probe {
             && probe_id_valid(&probe.probe_id)
             && ident(&probe.slot_id)
             && gemini::historical(&probe.requested_model).is_some()
-            && probe.requested_effort.as_deref().is_none_or(gemini::effort)
+            && match probe.mode {
+                Mode::Task => probe.requested_effort.is_none(),
+                Mode::Chat => {
+                    pending["dispatched_at"].is_u64()
+                        && probe.requested_effort.as_deref().is_none_or(gemini::effort)
+                }
+            }
             && probe.target_tokens > 0
             && probe.max_duration_sec > 0
             && pending["timed_out"] != true
@@ -281,7 +288,7 @@ pub(crate) fn sample_slot_available(
     model: &str,
     effort: Option<&str>,
 ) -> Result<bool> {
-    sample_slot_available_for(tx, slot_id, count, at, model, effort, 180)
+    sample_slot_available_for(tx, slot_id, count, at, model, effort, DEFAULT_SAMPLE_DURATION_SEC)
 }
 
 pub(crate) fn sample_slot_available_for(
@@ -293,7 +300,7 @@ pub(crate) fn sample_slot_available_for(
     effort: Option<&str>,
     duration_sec: u64,
 ) -> Result<bool> {
-    if !sample_duration_valid(duration_sec) {
+    if effort.is_some() || !sample_duration_valid(duration_sec) {
         return Ok(false);
     }
     let slot = presence::Slot::load(tx, slot_id)?;
@@ -313,7 +320,7 @@ pub(crate) fn sample_slot_available_for(
         || runner.drain
         || (duration_sec > LEGACY_MAX_SAMPLE_DURATION_SEC && !runner.gemini_speed_v2)
         || gemini::wire_model(model, runner.gemini_v2_models).is_none()
-        || (effort.is_some() && !runner.gemini_chat_effort)
+        || !runner.gemini_task_speed_v1
         || !runner
             .slots
             .iter()
@@ -341,6 +348,7 @@ pub(super) fn dispatch(
         .iter()
         .any(|key| !pending[*key].is_null())
         || runner.drain
+        || !runner.gemini_task_speed_v1
         || !runner.admitted(at)
         || runner.avail_ram_mb < SAMPLE_RAM_MB
         || runner.counters.browser_active_pages != 0
@@ -351,7 +359,8 @@ pub(super) fn dispatch(
     let Some(mut probe) = Probe::from_pending(&pending, at) else {
         return Ok(None);
     };
-    if !sample_duration_valid(probe.max_duration_sec)
+    if probe.mode != Mode::Task
+        || !sample_duration_valid(probe.max_duration_sec)
         || (probe.max_duration_sec > LEGACY_MAX_SAMPLE_DURATION_SEC && !runner.gemini_speed_v2)
     {
         return Ok(None);
@@ -360,9 +369,6 @@ pub(super) fn dispatch(
     else {
         return Ok(None);
     };
-    if probe.requested_effort.is_some() && !runner.gemini_chat_effort {
-        return Ok(None);
-    }
     if let Some(budget) = pending["report_budget_ms"].as_u64() {
         let deadline = at.saturating_add(budget.min(sample_reserve_ms(probe.max_duration_sec)));
         probe.expires_at = deadline;
@@ -511,6 +517,20 @@ pub(super) async fn http(
     })?))
 }
 
+fn record_slot_rate_limit(tx: &mut Tx<'_>, slot_id: &str, at: u64) -> Result<()> {
+    let key = format!("acct:{slot_id}");
+    let until = deadline(at, RATE_LIMIT_SECONDS);
+    if let Some(mut account) = tx.get(&key)?
+        && account["provider"] == "gemini_web"
+        && account["principal_id"] == slot_id
+        && account["cooldown_until"].as_u64().unwrap_or_default() < until
+    {
+        lifecycle::record_rate_limit(&mut account, until);
+        tx.put(&key, &account)?;
+    }
+    Ok(())
+}
+
 fn apply(tx: &mut Tx<'_>, credentials: &Credentials, request: &Report, at: u64) -> Result<bool> {
     let paired = credentials.authorize(tx)?;
     let Some(runner) = Runner::load(tx, &credentials.runner_id)? else {
@@ -525,8 +545,9 @@ fn apply(tx: &mut Tx<'_>, credentials: &Credentials, request: &Report, at: u64) 
     }
     ensure!(paired.permits(&request.slot_id), "RUNNER_FORBIDDEN");
     sampling::expire(tx, at)?;
+    let late_key = format!("speed:late:{}", request.probe_id);
     if let Some(held) = tx.get(PENDING)?
-        && held["awaiting_close"] == true
+        && (held["awaiting_close"] == true || (held["mode"] == "chat" && held["timed_out"] == true))
         && held["runner_id"] == credentials.runner_id.as_str()
         && held["probe_id"] == request.probe_id
     {
@@ -535,13 +556,18 @@ fn apply(tx: &mut Tx<'_>, credentials: &Credentials, request: &Report, at: u64) 
             .is_some_and(|generation| runner.same_boot(generation))
         {
             let probe: Probe = serde_json::from_value(held)?;
+            if request.rate_limited() && request.matches_probe(&probe) {
+                record_slot_rate_limit(tx, &probe.slot_id, at)?;
+                if tx.get(&late_key)?.is_some() {
+                    tx.del(&late_key)?;
+                }
+            }
             if request.confirms_close(&probe) {
                 tx.del(PENDING)?;
             }
         }
         return Ok(false);
     }
-    let late_key = format!("speed:late:{}", request.probe_id);
     let (pending, probe, late) = if request.rate_limited()
         && let Some(saved) = tx.get(&late_key)?
     {
@@ -577,20 +603,17 @@ fn apply(tx: &mut Tx<'_>, credentials: &Credentials, request: &Report, at: u64) 
         return Ok(false);
     }
     if request.rate_limited() {
-        let key = format!("acct:{}", probe.slot_id);
-        let until = deadline(at, RATE_LIMIT_SECONDS);
-        if let Some(mut account) = tx.get(&key)?
-            && account["provider"] == "gemini_web"
-            && account["principal_id"] == probe.slot_id.as_str()
-            && account["cooldown_until"].as_u64().unwrap_or_default() < until
-        {
-            lifecycle::record_rate_limit(&mut account, until);
-            tx.put(&key, &account)?;
-        }
+        record_slot_rate_limit(tx, &probe.slot_id, at)?;
         if late {
             tx.del(&late_key)?;
             return Ok(false);
         }
+    }
+    if probe.mode == Mode::Chat {
+        if !late && request.confirms_close(&probe) {
+            tx.del(PENDING)?;
+        }
+        return Ok(false);
     }
     let metrics = request.metrics(probe.target_tokens, probe.requested_effort.as_deref());
     sampling::finish_gemini(tx, &pending, &metrics, at)?;

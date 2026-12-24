@@ -104,10 +104,23 @@ fn provider_view(
         .group
         .as_ref()
         .filter(|group| group.calibration_eligible);
-    let cloud = cloud_group.and_then(|group| group.baseline_median_tps);
+    let cloud_group = cloud_group.or_else(|| {
+        selection
+            .loaded_group
+            .as_ref()
+            .filter(|group| provider == "gemini_web" && group.calibration_eligible)
+    });
+    let cloud = cloud_group.and_then(|group| {
+        if group.load_status == "stable_idle" {
+            group.baseline_median_tps
+        } else {
+            group.median_tps
+        }
+    });
     let cloud_kind = cloud_group.map(|group| group.sample_kind);
     let cloud_tokenizer = cloud_group.map(|group| group.tokenizer_version);
-    let loaded_only = selection.loaded_group.is_some() && !selection.has_other_rate;
+    let loaded_only =
+        provider == "dot" && selection.loaded_group.is_some() && !selection.has_other_rate;
     let seconds = work.seconds();
     let mut data = json!({
         "active_agent_seconds": seconds,
@@ -119,6 +132,7 @@ fn provider_view(
         "sample_layers": selection.layers,
         "load_changed": selection.load_changed,
         "v_cloud": cloud,
+        "v_cloud_load_status": cloud_group.map(|group| group.load_status),
         "v_cloud_sample_kind": cloud_kind,
         "v_cloud_tokenizer_version": cloud_tokenizer,
         "v_local": null,
@@ -270,13 +284,14 @@ fn gemini_layer(row: &Value) -> Option<Value> {
             )
             && positive(*rate)
     });
+    let mode = gemini_sample_mode(row);
     let mut layer = json!({
         "model": model,
         "actual_model": row["actual_model"].as_str().and_then(gemini::historical),
-        "mode": gemini_sample_mode(row),
-        "effort": gemini_effort_bucket(&row["effort"]),
+        "mode": mode,
+        "effort": (mode != "task").then(|| gemini_effort_bucket(&row["effort"])),
         "requested_effort": row["requested_effort"].as_str()
-            .filter(|effort| gemini::EFFORTS.contains(effort)),
+            .filter(|effort| mode == "chat" && gemini::EFFORTS.contains(effort)),
         "identity_status": identity_status(row),
         "sample_kind": GEMINI_STREAM,
         "concurrent_tasks": load.concurrent_tasks,
@@ -356,6 +371,12 @@ pub(crate) fn view(app: &crate::App, tx: &crate::Tx<'_>, samples: &Value) -> Res
                 .flatten()
                 .filter_map(gemini_layer)
                 .collect::<Vec<_>>();
+            detail["task_samples"] = json!(
+                layers
+                    .iter()
+                    .filter(|row| row["mode"] == "task")
+                    .collect::<Vec<_>>()
+            );
             detail["chat_samples"] = json!(
                 layers
                     .iter()

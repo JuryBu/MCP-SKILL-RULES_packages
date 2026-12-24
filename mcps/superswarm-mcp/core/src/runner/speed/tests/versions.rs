@@ -21,7 +21,7 @@ fn version_two_report() -> Value {
 fn short_answer(session: u64) -> Value {
     let mut report = version_two_report();
     report["session_gen"] = json!(session);
-    report["observed_effort"] = json!("low");
+    report["observed_effort"] = Value::Null;
     report["nonce_matched"] = json!(false);
     report["short_answer_class"] = json!("unclassified_short");
     report["sample_quality"] = json!("short_output");
@@ -144,23 +144,15 @@ fn only_explicit_speed_v2_capability_changes_dispatch_wire_version() -> Result<(
 
 #[test]
 fn missing_observations_and_clock_drift_do_not_fake_conflicts() -> Result<()> {
-    for (model, effort, drift, identity, reason) in [
-        (None, Some("high"), 36, "unconfirmed_receipt", "ok"),
-        (Some("carbon"), None, 18, "unconfirmed_receipt", "ok"),
-        (None, None, 36, "unconfirmed_receipt", "ok"),
-        (Some("neon"), None, 36, "mismatch", "model_mismatch"),
-        (None, Some("low"), 36, "mismatch", "runtime_mismatch"),
-        (Some("carbon"), Some("high"), 5000, "verified", "ok"),
-        (
-            Some("carbon"),
-            Some("high"),
-            5001,
-            "verified",
-            "timing_inconsistent",
-        ),
+    for (model, drift, identity, reason) in [
+        (None, 36, "unconfirmed_receipt", "ok"),
+        (Some("carbon"), 18, "verified", "ok"),
+        (Some("neon"), 36, "mismatch", "model_mismatch"),
+        (Some("carbon"), 5000, "verified", "ok"),
+        (Some("carbon"), 5001, "verified", "timing_inconsistent"),
     ] {
         let fixture = Fixture::new(START, 1)?;
-        fixture.prepare_model("4_carbon", json!(["carbon"]), Some("high"))?;
+        fixture.prepare_model("4_carbon", json!(["carbon"]), None)?;
         let session = fixture.register_with(
             "boot",
             START,
@@ -169,9 +161,7 @@ fn missing_observations_and_clock_drift_do_not_fake_conflicts() -> Result<()> {
         fixture.beat(session, 1, START + 1, 4608, 0, "ready")?;
         let mut report = version_two_report();
         report["session_gen"] = json!(session);
-        report["requested_effort"] = json!("high");
         report["observed_model"] = json!(model);
-        report["observed_effort"] = json!(effort);
         assert!(fixture.submit(&report, START + 1 + 62_100 - drift)?);
         let row = fixture
             .app
@@ -336,7 +326,7 @@ fn each_duration_reserves_its_own_closed_business_lease_window() -> Result<()> {
         tx.put(&account_key, &account)?;
         let mut pending = tx.require(PENDING)?;
         pending["max_duration_sec"] = json!(360);
-        pending["report_budget_ms"] = json!(390_000);
+        pending["report_budget_ms"] = json!(420_000);
         tx.put(PENDING, &pending)
     })?;
     let set_lease_end = |end| {
@@ -358,7 +348,7 @@ fn each_duration_reserves_its_own_closed_business_lease_window() -> Result<()> {
             }))?, &fixture.policy, START + seq)
         })
     };
-    set_lease_end(START + 300_000)?;
+    set_lease_end(START + 300_002)?;
     assert!(beat(1)?.get("speed_probes").is_none());
     fixture.app.read(|tx| {
         let at = START + 1;
@@ -373,11 +363,11 @@ fn each_duration_reserves_its_own_closed_business_lease_window() -> Result<()> {
         }
         Ok(())
     })?;
-    set_lease_end(START + 390_002)?;
+    set_lease_end(START + 420_002)?;
     assert!(beat(2)?.get("speed_probes").is_none());
-    set_lease_end(START + 390_004)?;
+    set_lease_end(START + 420_004)?;
     let dispatched = beat(3)?;
-    assert_eq!(dispatched["speed_probes"][0]["expires_at"], START + 390_003);
+    assert_eq!(dispatched["speed_probes"][0]["expires_at"], START + 420_003);
     Ok(())
 }
 
@@ -414,6 +404,8 @@ fn natural_prompt_v3_negotiates_with_capability_and_rejects_mismatched_v2_report
     assert_eq!(runner_state["gemini_natural_prompt_v3"], true);
     let beat = fixture.beat(session, 1, START + 1, SAMPLE_RAM_MB, 0, "ready")?;
     let probe = &beat["speed_probes"][0];
+    assert_eq!(probe["mode"], "task");
+    assert_eq!(probe.get("requested_effort"), Some(&Value::Null));
     assert_eq!(probe["prompt_profile"], "natural_prose_zh_v1");
     assert_eq!(probe["tokenizer_version"], "tok_est_v2");
     assert_eq!(probe["short_turn_verify_supported"], true);
@@ -434,6 +426,10 @@ fn natural_prompt_v3_negotiates_with_capability_and_rejects_mismatched_v2_report
         .read(|tx| tx.require(&format!("sample:{PROBE}")))?;
     assert_eq!(saved["sample_quality"], "ok");
     assert_eq!(saved["prompt_version"], 3);
+    assert_eq!(saved["identity_status"], "verified");
+    assert_eq!(saved["mode"], "task");
+    assert!(saved["requested_effort"].is_null());
+    assert!(saved["observed_effort"].is_null());
     assert_eq!(saved["experience_valid"], true);
 
     // 3. v3 短答 + short_turn_verified=true 仍受 V2.2.14 窄分支单次补测保护
@@ -460,5 +456,56 @@ fn natural_prompt_v3_negotiates_with_capability_and_rejects_mismatched_v2_report
     assert_eq!(short_row["prompt_version"], 3);
     assert_eq!(short_row["retry_eligible"], true);
     assert_eq!(short_row["experience_valid"], false);
+    Ok(())
+}
+
+#[test]
+fn legacy_chat_rate_limited_still_cools_slot_and_clears_late_entry() -> Result<()> {
+    for late_case in [false, true] {
+        let fixture = Fixture::new(START, 1)?;
+        let session = fixture.register_with(
+            "boot",
+            START,
+            Some(json!({"gemini_speed_v2": true, "gemini_task_speed_v1": true})),
+        )?;
+        fixture.app.write(|tx| {
+            let mut pending = tx.require(PENDING)?;
+            pending["mode"] = json!("chat");
+            pending["requested_effort"] = json!("low");
+            pending["runner_id"] = json!(RUNNER);
+            pending["session_gen"] = json!(session);
+            pending["dispatched_at"] = json!(START + 1);
+            pending["expires_at"] = json!(EXPIRES);
+            if late_case {
+                pending["timed_out"] = json!(true);
+                tx.put(&format!("speed:late:{PROBE}"), &pending)?;
+                tx.del(PENDING)?;
+            } else {
+                tx.put(PENDING, &pending)?;
+            }
+            Ok(())
+        })?;
+        let mut report = example();
+        report["session_gen"] = json!(session);
+        report["mode"] = json!("chat");
+        report["requested_effort"] = json!("low");
+        report["observed_effort"] = json!("low");
+        report["outcome"] = json!("failed");
+        report["sample_quality"] = json!("failed");
+        report["skip_or_error_reason"] = json!("rate_limited");
+        report["page_closed_confirmed"] = json!(true);
+        let at = if late_case { EXPIRES + 10 } else { START + 5_000 };
+        assert!(!fixture.submit(&report, at)?);
+        fixture.app.read(|tx| {
+            assert!(tx.get(PENDING)?.is_none());
+            assert!(tx.get(&format!("speed:late:{PROBE}"))?.is_none());
+            assert!(tx.scan("sample:")?.is_empty());
+            assert_eq!(
+                tx.require(&format!("acct:{SLOT}"))?["cooldown_until"],
+                at + 300_000
+            );
+            Ok(())
+        })?;
+    }
     Ok(())
 }

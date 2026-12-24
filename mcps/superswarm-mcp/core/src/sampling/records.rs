@@ -424,7 +424,7 @@ struct Cohort {
     model: String,
     kind: String,
     mode: &'static str,
-    effort: &'static str,
+    effort: Option<&'static str>,
     requested_effort: Option<&'static str>,
     actual_model: Option<String>,
     identity_status: Option<&'static str>,
@@ -441,14 +441,15 @@ impl Cohort {
     fn read(record: &Value, load: Load) -> Option<Self> {
         let provider = record["provider"].as_str()?;
         let model = public_model(provider, record["model"].as_str()?)?;
+        let mode = sample_mode(record);
         let effort = sample_effort(record);
         let kind = sample_kind(record)?;
         Some(Self {
             provider: provider.to_owned(),
             model,
             kind: kind.to_owned(),
-            mode: sample_mode(record),
-            effort,
+            mode,
+            effort: (provider != "gemini_web" || mode != "task").then_some(effort),
             requested_effort: (current(record) || (provider == "dot" && effort == "unknown"))
                 .then(|| requested_effort(record))
                 .flatten(),

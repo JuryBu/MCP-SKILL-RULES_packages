@@ -195,7 +195,8 @@ fn reason(record: &Value, load: Load, quality: &'static str, valid: bool) -> &'s
         return "load_unknown";
     }
     if !matches!(record["prompt_version"].as_u64(), Some(2 | 3))
-        || sample_effort(record) == "unknown"
+        || ((record["provider"] != "gemini_web" || sample_mode(record) != "task")
+            && sample_effort(record) == "unknown")
         || (record["provider"] == "dot" && record["runtime_verified"] != true)
     {
         return "runtime_unverified";

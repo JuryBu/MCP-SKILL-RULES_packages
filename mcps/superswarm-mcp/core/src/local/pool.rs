@@ -133,6 +133,7 @@ impl Runner {
                 "gemini_v2_models": self.state["gemini_v2_models"] == true,
                 "gemini_chat_effort": self.state["gemini_chat_effort"] == true,
                 "gemini_speed_v2": self.state["gemini_speed_v2"] == true,
+                "gemini_task_speed_v1": self.state["gemini_task_speed_v1"] == true,
                 "gemini_short_turn_verify": self.state["gemini_short_turn_verify"] == true,
                 "gemini_natural_prompt_v3": self.state["gemini_natural_prompt_v3"] == true,
             },
@@ -600,11 +601,11 @@ impl<'config> Pool<'config> {
                     continue;
                 }
                 let mut supported = false;
-                for runner in self
-                    .runners
-                    .iter()
-                    .filter(|runner| runner.serves(id) && runner.supports(&model, effort))
-                {
+                for runner in self.runners.iter().filter(|runner| {
+                    runner.state["gemini_task_speed_v1"] == true
+                        && runner.serves(id)
+                        && runner.supports(&model, effort)
+                }) {
                     if runner.state["gemini_speed_v2"] == true {
                         supported = true;
                     } else {
@@ -624,7 +625,8 @@ impl<'config> Pool<'config> {
             if gemini
                 && (!account["models"].is_array()
                     || !self.runners.iter().any(|runner| {
-                        runner.ready(id)
+                        runner.state["gemini_task_speed_v1"] == true
+                            && runner.ready(id)
                             && runner.supports(&model, effort)
                             && (duration_sec <= 300 || runner.state["gemini_speed_v2"] == true)
                             && runner.active_pages() == 0
@@ -679,10 +681,11 @@ impl<'config> Pool<'config> {
                         0
                     };
                     if gemini
-                        && !self
-                            .runners
-                            .iter()
-                            .any(|runner| runner.ready(id) && runner.supports(&model, effort))
+                        && !self.runners.iter().any(|runner| {
+                            runner.state["gemini_task_speed_v1"] == true
+                                && runner.ready(id)
+                                && runner.supports(&model, effort)
+                        })
                     {
                         continue;
                     }

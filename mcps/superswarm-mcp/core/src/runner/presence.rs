@@ -411,6 +411,7 @@ pub(super) fn register(
         gemini_v2_models: request.capabilities["gemini_v2_models"] == true,
         gemini_chat_effort: request.capabilities["gemini_chat_effort"] == true,
         gemini_speed_v2: request.capabilities["gemini_speed_v2"] == true,
+        gemini_task_speed_v1: request.capabilities["gemini_task_speed_v1"] == true,
         gemini_short_turn_verify: request.capabilities["gemini_short_turn_verify"] == true,
         gemini_natural_prompt_v3: request.capabilities["gemini_natural_prompt_v3"] == true,
         session_gen,

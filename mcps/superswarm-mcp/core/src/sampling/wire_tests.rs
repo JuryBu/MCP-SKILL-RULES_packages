@@ -58,7 +58,7 @@ async fn heartbeat(app: &App, session: u64, seq: u64) -> Result<Value> {
     .await
 }
 
-async fn ready_runner(app: &App, models: &[&str], v2: bool, chat_effort: bool) -> Result<u64> {
+async fn ready_runner(app: &App, models: &[&str], v2: bool, task_speed: bool) -> Result<u64> {
     app.write(|tx| {
         tx.put(
             &format!("acct:{SLOT}"),
@@ -79,7 +79,7 @@ async fn ready_runner(app: &App, models: &[&str], v2: bool, chat_effort: bool) -
             "runner_id":RUNNER, "machine_role":"training", "boot_instance_id":"sample-wire-boot",
             "protocol_version":"0.2", "max_browser_pages":1,
             "slots":[{"slot_id":SLOT,"provider":"gemini_web","cdp_port":19230,"state":"ready"}],
-            "capabilities":{"gemini_v2_models":v2,"gemini_chat_effort":chat_effort}
+            "capabilities":{"gemini_v2_models":v2,"gemini_task_speed_v1":task_speed}
         }),
     )
     .await?;
@@ -121,34 +121,31 @@ async fn retired_gemini_models_fail_before_admission_and_http_explains_replaceme
 }
 
 #[tokio::test]
-async fn chat_effort_admission_and_dispatch_share_capabilities_without_replaying() -> Result<()> {
+async fn task_speed_only_rejects_effort_before_admission_and_replay() -> Result<()> {
     let (_directory, app) = test_app()?;
-    let legacy_session = ready_runner(&app, &["4_neon", "helium"], false, false).await?;
-    for body in [
-        json!({"provider":"gemini_web","sample_kind":"gemini_cdp_stream","requested_model":"helium"}),
-        json!({"provider":"gemini_web","sample_kind":"gemini_cdp_stream","requested_model":"neon","requested_effort":"high"}),
-    ] {
-        let (status, response) = trigger(&app, &body, "incompatible").await?;
-        assert!(!status.is_success(), "{response}");
-        assert!(app.read(|tx| tx.get("speed:pending"))?.is_none());
-    }
-    let old_body = json!({
+    let legacy = ready_runner(&app, &["4_neon"], true, false).await?;
+    let mut body = json!({
         "provider":"gemini_web","sample_kind":"gemini_cdp_stream","requested_model":" 4 - NEON "
     });
-    let (status, receipt) = trigger(&app, &old_body, "legacy").await?;
-    assert_eq!(status, StatusCode::OK, "{receipt}");
-    let reply = heartbeat(&app, legacy_session, 2).await?;
-    assert_eq!(reply["speed_probes"][0]["requested_model"], "4_neon");
-    assert!(reply["speed_probes"][0].get("requested_effort").is_none());
+    let (status, _) = trigger(&app, &body, "legacy").await?;
+    assert!(!status.is_success());
+    assert!(app.read(|tx| tx.get("speed:pending"))?.is_none());
+    assert!(heartbeat(&app, legacy, 2).await?["speed_probes"].is_null());
 
-    let (_directory, app) = test_app()?;
-    let current_session = ready_runner(&app, &["4_neon"], true, true).await?;
-    let mut body = old_body;
-    body["requested_effort"] = json!("ultra");
-    let (status, response) = trigger(&app, &body, "explicit").await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(response["error"]["code"], "INVALID_ARGUMENT");
-    body["requested_effort"] = json!("high");
+    let session = ready_runner(&app, &["4_neon"], true, true).await?;
+    let pool = crate::local::pool_status(&app)?;
+    assert_eq!(
+        pool["runners"][0]["capabilities"]["gemini_task_speed_v1"],
+        true
+    );
+    for effort in ["low", "medium", "high", "ultra", ""] {
+        body["requested_effort"] = json!(effort);
+        let (status, response) = trigger(&app, &body, "explicit").await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(response["error"]["code"], "INVALID_ARGUMENT");
+        assert!(app.read(|tx| tx.get("speed:pending"))?.is_none());
+    }
+    body["requested_effort"] = Value::Null;
     let (status, receipt) = trigger(&app, &body, "explicit").await?;
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!(
@@ -158,16 +155,45 @@ async fn chat_effort_admission_and_dispatch_share_capabilities_without_replaying
     let pending = app.read(|tx| tx.require("speed:pending"))?;
     assert_eq!(pending["sample_id"], receipt["sample_id"]);
     assert_eq!(pending["requested_model"], "neon");
-    assert_eq!(pending["requested_effort"], "high");
-    body["requested_effort"] = json!("low");
+    assert_eq!(pending["mode"], "task");
+    assert!(pending["requested_effort"].is_null());
+    body["requested_effort"] = json!("high");
+    assert_eq!(
+        trigger(&app, &body, "explicit").await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    body["requested_effort"] = Value::Null;
+    body["target_tokens"] = json!(2000);
     let (status, response) = trigger(&app, &body, "explicit").await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(response["error"]["code"], "IDEMPOTENCY_CONFLICT");
-    let reply = heartbeat(&app, current_session, 2).await?;
-    assert_eq!(reply["speed_probes"][0]["probe_id"], receipt["sample_id"]);
-    assert_eq!(reply["speed_probes"][0]["requested_model"], "neon");
-    assert_eq!(reply["speed_probes"][0]["requested_effort"], "high");
-    assert!(heartbeat(&app, current_session, 3).await?["speed_probes"].is_null());
+    let reply = heartbeat(&app, session, 2).await?;
+    let probe = &reply["speed_probes"][0];
+    assert_eq!(probe["probe_id"], receipt["sample_id"]);
+    assert_eq!(probe["requested_model"], "neon");
+    assert_eq!(probe["mode"], "task");
+    assert_eq!(probe.get("requested_effort"), Some(&Value::Null));
+    assert!(heartbeat(&app, session, 3).await?["speed_probes"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn implicit_probe_model_matches_task_default_and_calibration() -> Result<()> {
+    for (configured, expected) in [(None, "carbon"), (Some("4_neon"), "neon")] {
+        let (_directory, mut app) = test_app()?;
+        Arc::make_mut(&mut app.config)["gemini_defaults"] = json!({"model":configured});
+        let session = ready_runner(&app, &["neon", "carbon"], true, true).await?;
+        let request = json!({"provider":"gemini_web","sample_kind":"gemini_cdp_stream"});
+        let (status, _) = trigger(&app, &request, "implicit").await?;
+        assert_eq!(status, StatusCode::OK);
+        let reply = heartbeat(&app, session, 2).await?;
+        assert_eq!(reply["speed_probes"][0]["requested_model"], expected);
+        let profile = app.read(|tx| super::calibration::view(&app, tx, &json!({})))?;
+        assert_eq!(
+            profile["providers"]["gemini_web"]["default_model"],
+            expected
+        );
+    }
     Ok(())
 }
 
@@ -182,7 +208,7 @@ async fn another_runner_does_not_supply_capabilities_for_an_owned_slot() -> Resu
         owner["runner_id"] = json!(legacy);
         owner["machine_role"] = json!("dev_fallback");
         owner.as_object_mut().unwrap().remove("gemini_v2_models");
-        owner.as_object_mut().unwrap().remove("gemini_chat_effort");
+        owner.as_object_mut().unwrap().remove("gemini_task_speed_v1");
         tx.put(&format!("runner:{legacy}"), &owner)?;
         tx.put(
             &format!("device:{legacy}"),
@@ -195,7 +221,7 @@ async fn another_runner_does_not_supply_capabilities_for_an_owned_slot() -> Resu
     })?;
     for body in [
         json!({"provider":"gemini_web","sample_kind":"gemini_cdp_stream","requested_model":"helium"}),
-        json!({"provider":"gemini_web","sample_kind":"gemini_cdp_stream","requested_model":"neon","requested_effort":"high"}),
+        json!({"provider":"gemini_web","sample_kind":"gemini_cdp_stream","requested_model":"neon"}),
     ] {
         let (status, response) = trigger(&app, &body, "owned").await?;
         assert!(!status.is_success(), "{response}");
@@ -237,7 +263,7 @@ async fn one_retry_only_for_confirmed_terminal_group_and_same_spec() -> Result<(
     assert_eq!(probe["probe_id"], receipt["sample_id"]);
     let transient = json!({
         "outcome":"failed","sample_quality":"failed","observed_model":"carbon",
-        "observed_effort":"low","skip_or_error_reason":"network_error",
+        "observed_effort":null,"skip_or_error_reason":"network_error",
         "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
         "short_answer_class":"platform_transient_error","page_closed_confirmed":true
     });
@@ -250,7 +276,8 @@ async fn one_retry_only_for_confirmed_terminal_group_and_same_spec() -> Result<(
     })?;
     assert_eq!(first["group_final"], true);
     assert_eq!(first["retry_eligible"], true);
-    assert_eq!(first["observed_effort"], "low");
+    assert!(first["observed_effort"].is_null());
+    assert_eq!(first["mode"], "task");
     body["retry_of_group_id"] = receipt["sample_group_id"].clone();
     body["target_tokens"] = json!(600);
     assert_eq!(
@@ -332,7 +359,7 @@ async fn extended_duration_distinguishes_a_busy_new_runner_from_a_legacy_slot() 
         owner["gemini_speed_v2"] = json!(true);
         tx.put("runner:busy-owner", &owner)
     })?;
-    let mut body = json!({"provider":"gemini_web","requested_model":"carbon","requested_effort":"low","sample_kind":"gemini_cdp_stream","max_duration_sec":360});
+    let mut body = json!({"provider":"gemini_web","requested_model":"carbon","requested_effort":null,"sample_kind":"gemini_cdp_stream","max_duration_sec":360});
     let (status, error) = trigger(&app, &body, "any-busy").await?;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert_eq!(error["error"]["code"], "SAMPLE_BUSY");
@@ -352,7 +379,7 @@ async fn extended_duration_requires_owner_capability_and_binds_retry() -> Result
     let session = ready_runner(&app, &["neon"], true, true).await?;
     let mut body = json!({
         "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
-        "requested_model":"neon","requested_effort":"high","max_duration_sec":360
+        "requested_model":"neon","requested_effort":null,"max_duration_sec":360
     });
     for duration in [0, 59, 361, u64::MAX] {
         body["max_duration_sec"] = json!(duration);
@@ -375,18 +402,19 @@ async fn extended_duration_requires_owner_capability_and_binds_retry() -> Result
     let (status, original) = trigger(&app, &body, "long-first").await?;
     assert_eq!(status, StatusCode::OK, "{original}");
     let pending = app.read(|tx| tx.require("speed:pending"))?;
-    assert_eq!(pending["report_budget_ms"], 390_000);
+    assert_eq!(pending["report_budget_ms"], 420_000);
     let dispatch = heartbeat(&app, session, 2).await?;
     let probe = &dispatch["speed_probes"][0];
     assert_eq!(probe["max_duration_sec"], 360);
     assert_eq!(probe["tokenizer_version"], "tok_est_v2");
-    assert_eq!(probe["requested_effort"], "high");
+    assert_eq!(probe["mode"], "task");
+    assert!(probe["requested_effort"].is_null());
     app.write(|tx| {
         finish_before_cooldown(
             tx,
             &json!({
                 "outcome":"failed","sample_quality":"failed","observed_model":"neon",
-                "observed_effort":"high","skip_or_error_reason":"network_error",
+                "observed_effort":null,"skip_or_error_reason":"network_error",
                 "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
                 "short_answer_class":"platform_transient_error","page_closed_confirmed":true
             }),
@@ -400,6 +428,14 @@ async fn extended_duration_requires_owner_capability_and_binds_retry() -> Result
     );
     body["max_duration_sec"] = json!(360);
     assert_eq!(trigger(&app, &body, "good-retry").await?.0, StatusCode::OK);
+    // 校验省略 max_duration_sec 时默认 240s 与 +60s 报告裕量 (300_000ms)
+    app.write(|tx| tx.del("speed:pending"))?;
+    let default_body = json!({"provider":"gemini_web","requested_model":"neon","requested_effort":null,"sample_kind":"gemini_cdp_stream"});
+    let (st_def, res_def) = trigger(&app, &default_body, "default-dur-240").await?;
+    assert_eq!(st_def, StatusCode::OK, "{res_def}");
+    let pending_def = app.read(|tx| tx.require("speed:pending"))?;
+    assert_eq!(pending_def["max_duration_sec"], 240);
+    assert_eq!(pending_def["report_budget_ms"], 300_000);
     Ok(())
 }
 
@@ -416,7 +452,7 @@ async fn variable_load_is_not_a_retry_reason_or_an_idle_baseline() -> Result<()>
         pending["load_changed"]=json!(true);
         super::finish_gemini(tx,&pending,&json!({
             "outcome":"completed","sample_quality":"ok","observed_model":"carbon",
-            "observed_effort":"low","dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
+            "observed_effort":null,"dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
             "short_answer_class":"none","page_closed_confirmed":true,"nonce_matched":true,"text_regressed":false,
             "finish_basis":"toolbar","prompt_version":2,"steady_est_tps":48.75,"dup_ngram_ratio":0.08
         }),crate::now())
@@ -433,7 +469,7 @@ async fn variable_load_is_not_a_retry_reason_or_an_idle_baseline() -> Result<()>
     assert_eq!(result["retry_eligible"], false);
     assert_eq!(result["terminal_reason"], "ok");
     assert_eq!(result["identity_status"], "verified");
-    assert!(app.read(|tx| tx.get("speed:retryable"))?.is_none());
+    assert!(app.read(|tx| tx.get(super::retry::TICKETS))?.is_none());
     Ok(())
 }
 
@@ -445,10 +481,10 @@ async fn retry_during_cooldown_returns_http_409_with_retry_after_sec() -> Result
     let group_id = "grp_11112222333344445555666677778888";
     app.write(|tx| {
         tx.put(
-            "speed:retryable:v2",
+            super::retry::TICKETS,
             &json!({
                 group_id: {
-                    "provider":"gemini_web","model":"neon","effort":"high",
+                    "provider":"gemini_web","model":"neon","mode":"task",
                     "kind":"gemini_cdp_stream","target":2000,"max_duration_sec":180,
                     "unknown_short":true,"not_before_at":at + 45_000,"expires_at":at + 600_000
                 }
@@ -457,15 +493,24 @@ async fn retry_during_cooldown_returns_http_409_with_retry_after_sec() -> Result
     })?;
     let body = json!({
         "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
-        "requested_model":"neon","requested_effort":"high",
+        "requested_model":"neon","requested_effort":null,
         "target_tokens":2000,"max_duration_sec":180,"retry_of_group_id":group_id
     });
     let (status, reply) = trigger(&app, &body, "cooldown-409-check").await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(reply["error"]["code"], "SAMPLE_RETRY_COOLDOWN");
-    assert!(reply["retry_after_sec"].as_u64().is_some_and(|s| (1..=45).contains(&s)));
+    assert!(
+        reply["retry_after_sec"]
+            .as_u64()
+            .is_some_and(|s| (1..=45).contains(&s))
+    );
     assert!(app.read(|tx| tx.get("speed:pending"))?.is_none());
-    assert!(app.read(|tx| tx.get("speed:retryable:v2"))?.unwrap().get(group_id).is_some());
+    assert!(
+        app.read(|tx| tx.get(super::retry::TICKETS))?
+            .unwrap()
+            .get(group_id)
+            .is_some()
+    );
     Ok(())
 }
 
@@ -499,7 +544,7 @@ async fn gemini_sampling_rotates_lru_and_avoids_recently_failed_slot() -> Result
                 {"slot_id":"gem-2","provider":"gemini_web","cdp_port":19231,"state":"ready"},
                 {"slot_id":"gem-3","provider":"gemini_web","cdp_port":19232,"state":"ready"}
             ],
-            "capabilities":{"gemini_v2_models":true,"gemini_chat_effort":true,"gemini_speed_v2":true,"gemini_short_turn_verify":true}
+            "capabilities":{"gemini_v2_models":true,"gemini_task_speed_v1":true,"gemini_speed_v2":true,"gemini_short_turn_verify":true}
         }),
     )
     .await?;
@@ -522,7 +567,7 @@ async fn gemini_sampling_rotates_lru_and_avoids_recently_failed_slot() -> Result
 
     let req = json!({
         "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
-        "requested_model":"neon","requested_effort":"high","target_tokens":2000
+        "requested_model":"neon","requested_effort":null,"target_tokens":2000
     });
     let mut picked = Vec::new();
     for (idx, expected_slot) in ["gem-1", "gem-2", "gem-3", "gem-1"].into_iter().enumerate() {
@@ -545,7 +590,7 @@ async fn gemini_sampling_rotates_lru_and_avoids_recently_failed_slot() -> Result
                 tx,
                 &p,
                 &json!({
-                    "observed_model":"neon","observed_effort":"high","outcome":"completed",
+                    "observed_model":"neon","observed_effort":null,"outcome":"completed",
                     "sample_quality":"ok","skip_or_error_reason":null,"tokenizer_version":"tok_est_v2",
                     "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
                     "short_answer_class":"none","page_closed_confirmed":true,"nonce_matched":true,
@@ -572,7 +617,7 @@ async fn gemini_sampling_rotates_lru_and_avoids_recently_failed_slot() -> Result
             tx,
             &p,
             &json!({
-                "observed_model":"neon","observed_effort":"high","outcome":"completed",
+                "observed_model":"neon","observed_effort":null,"outcome":"completed",
                 "sample_quality":"short_output","skip_or_error_reason":null,"tokenizer_version":"tok_est_v2",
                 "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
                 "short_answer_class":"unclassified_short","short_turn_verified":true,
@@ -595,7 +640,7 @@ async fn gemini_sampling_rotates_lru_and_avoids_recently_failed_slot() -> Result
     // 显式指定 slot_id="gem-2" 仍严格尊重指定权
     let explicit = json!({
         "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
-        "requested_model":"neon","requested_effort":"high","slot_id":"gem-2","target_tokens":2000
+        "requested_model":"neon","requested_effort":null,"slot_id":"gem-2","target_tokens":2000
     });
     let (st, _) = trigger(&app, &explicit, "rot-explicit-g2").await?;
     assert_eq!(st, StatusCode::OK);
@@ -750,7 +795,7 @@ async fn gemini_cross_model_slot_failure_avoids_poisoned_slot_and_rotates_across
                 {"slot_id":"gem-2","provider":"gemini_web","cdp_port":19231,"state":"ready"},
                 {"slot_id":"gem-3","provider":"gemini_web","cdp_port":19232,"state":"ready"}
             ],
-            "capabilities":{"gemini_v2_models":true,"gemini_chat_effort":true,"gemini_speed_v2":true,"gemini_short_turn_verify":true}
+            "capabilities":{"gemini_v2_models":true,"gemini_task_speed_v1":true,"gemini_speed_v2":true,"gemini_short_turn_verify":true}
         }),
     )
     .await?;
@@ -774,7 +819,7 @@ async fn gemini_cross_model_slot_failure_avoids_poisoned_slot_and_rotates_across
     // 1. neon 在 gem-1 遇 unclassified_short 失败，记录通道级 + 模型级避错
     let neon_req = json!({
         "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
-        "requested_model":"neon","requested_effort":"high","target_tokens":2000
+        "requested_model":"neon","requested_effort":null,"target_tokens":2000
     });
     let (st, _) = trigger(&app, &neon_req, "xm-neon-1").await?;
     assert_eq!(st, StatusCode::OK);
@@ -793,7 +838,7 @@ async fn gemini_cross_model_slot_failure_avoids_poisoned_slot_and_rotates_across
             tx,
             &pending,
             &json!({
-                "observed_model":"neon","observed_effort":"high","outcome":"completed",
+                "observed_model":"neon","observed_effort":null,"outcome":"completed",
                 "sample_quality":"short_output","skip_or_error_reason":null,"tokenizer_version":"tok_est_v2",
                 "dispatch_stage":"stopped_settled","stop_check_state":"stopped_confirmed",
                 "short_answer_class":"unclassified_short","short_turn_verified":true,
@@ -807,7 +852,7 @@ async fn gemini_cross_model_slot_failure_avoids_poisoned_slot_and_rotates_across
     // 2. 紧接着换模型测 carbon：即使 carbon 从未在 gem-1 跑过，也必须避开刚毒化的 gem-1，并在 gem-2 / gem-3 间按通道单调序号轮转！
     let carbon_req = json!({
         "provider":"gemini_web","sample_kind":"gemini_cdp_stream",
-        "requested_model":"carbon","requested_effort":"low","target_tokens":1500
+        "requested_model":"carbon","requested_effort":null,"target_tokens":1500
     });
     for (idx, expected) in ["gem-2", "gem-3"].into_iter().enumerate() {
         let (st, _) = trigger(&app, &carbon_req, &format!("xm-carbon-{idx}")).await?;

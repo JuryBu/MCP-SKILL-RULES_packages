@@ -209,7 +209,7 @@ const sampleKinds = {
   dot_result_long: "子代理生成、主代理转交 · 长短文交付速度",
   gemini_cdp_stream: "页面正文 10%–90% 可见速度"
 };
-const sampleModes = {persistent: "持久会话", chat: "对话", task: "任务"};
+const sampleModes = {persistent: "持久会话", chat: "历史对话", task: "任务"};
 const effortLevels = {low: "低", medium: "中", high: "高"};
 const sampleQuality = {
   ok: "通过", bursty: "分批跳出", render_lagged: "渲染滞后", short_output: "输出过短",
@@ -267,10 +267,12 @@ function sampleEffort(effort, mode) {
   return level == null ? effort : level + "档";
 }
 
-function attemptResult(attempt) {
+function attemptResult(attempt, provider) {
   const {invalid_streak: streak, latest_quality: quality, terminal_reason: reason} = attempt;
   if (attempt.latest?.experience_valid === true) {
-    return attempt.latest.baseline_eligible ? "最近一次有效 · 空载实测" : "最近一次有效 · 仅看渠道体验";
+    if (attempt.latest.baseline_eligible) return "最近一次有效 · 空载实测";
+    if (provider === "gemini_web" && attempt.mode === "task") return "最近一次有效";
+    return "最近一次有效 · 仅看渠道体验";
   }
   const passed = (streak === 0 || (streak == null && quality === "ok")) && (reason == null || reason === "ok");
   if (passed && attempt.latest?.experience_valid !== false) return "最近一次通过";
@@ -310,7 +312,7 @@ function sampleAttempt(provider, attempt) {
     provider === "dot" ? " · " : " · " + (sampleLabel(sampleModes, attempt.mode) ?? "模式未知") + " · ",
     element("small", sampleLabel(sampleKinds, attempt.sample_kind) ?? "取样方法未知", "usage-meta"));
   const latest = element("p", null, "usage-meta");
-  latest.append(element("strong", attemptResult(attempt), attempt.invalid_streak > 0 ? "warn" : ""),
+  latest.append(element("strong", attemptResult(attempt, provider), attempt.invalid_streak > 0 ? "warn" : ""),
     " · " + sampleDate(attempt.latest_at));
   if (attempt.invalid_streak > 0) latest.append(" · 连续 " + number(attempt.invalid_streak, " 次不合格"));
   if (attempt.n != null && attempt.total != null) {
@@ -347,7 +349,8 @@ function sampleLayers(block, provider, layers, expanded) {
   if (!useful.length) return;
   const details = element("details", null, "usage-company");
   details.open = expanded;
-  details.append(element("summary", "按路径、档位和负载查看 " + number(useful.length) + " 组历史中位数"));
+  const fields = provider === "gemini_web" ? "型号、模式和负载" : "路径、档位和负载";
+  details.append(element("summary", "按" + fields + "查看 " + number(useful.length) + " 组历史中位数"));
   for (const group of useful) {
     const row = element("p");
     const path = sampleLabel(sampleKinds, group.sample_kind) ?? "取样方法未知";
@@ -433,9 +436,13 @@ function measuredBlock(provider, data, expanded) {
     }
   }
   if (Array.isArray(data.sample_layers)) {
-    if (provider === "dot" && validSpeed(data.v_cloud)) {
+    if (validSpeed(data.v_cloud)) {
       const path = sampleLabel(sampleKinds, data.v_cloud_sample_kind) ?? "取样方法未知";
-      block.append(element("p", "标定采用 " + model + " · " + path + " · " + sampleSpeed(data.v_cloud), "usage-meta"));
+      const load = data.v_cloud_load_status;
+      const source = load === "stable_loaded" || load === "changed"
+        ? sampleLoad(data.loaded_sample?.concurrent_tasks, load === "changed") + "，非空载基线" : "空载";
+      const mode = provider === "gemini_web" ? " · 任务模式 · " + source : "";
+      block.append(element("p", "标定采用 " + model + mode + " · " + path + " · " + sampleSpeed(data.v_cloud), "usage-meta"));
     }
     sampleLayers(block, provider, data.sample_layers, expanded);
     return block;
@@ -477,14 +484,16 @@ function estimateRow(label, amount, reason, showParts = false) {
   return row;
 }
 
-function estimateReason(service, scenario) {
-  if (scenario !== "unscaled" && service.chat_samples?.length &&
-      service.scenario_status[scenario] === "missing_cloud_sample") {
-    return "仅有对话测速，不用于任务模式";
-  }
-  if (scenario !== "unscaled" && service.n_segments != null && service.v_cloud == null &&
-      service.v_local == null && service.scenario_status[scenario] === "missing_cloud_sample") {
-    return "待取样 · 缺本机速度基线";
+function estimateReason(provider, service, scenario) {
+  if (scenario !== "unscaled" && service.scenario_status[scenario] === "missing_cloud_sample") {
+    if (service.n_segments != null && service.v_cloud == null && service.v_local == null) {
+      return "待取样 · 缺本机速度基线";
+    }
+    if (provider === "gemini_web") {
+      if (service.task_samples?.length) return "缺少默认型号的有效任务模式标定样本";
+      if (service.chat_samples?.length) return "仅有对话测速，不用于任务模式";
+      return "缺少默认型号的有效任务模式标定样本";
+    }
   }
   return estimateReasons[service.scenario_status[scenario]] ?? "无法估算";
 }
@@ -500,7 +509,7 @@ function renderUsage(calibration) {
   for (const provider of providers) {
     measured.append(measuredBlock(provider, calibration.providers[provider], openHistory.has(provider)));
   }
-  estimate.append(element("p", "标定只用型号与档位核对通过、负载稳定的空载样本。Dot 显示交付速度，Gemini 对话测速不用于任务模式。", "usage-meta"));
+  estimate.append(element("p", "Dot 按型号和档位匹配空载样本。Gemini 只用同型号的任务模式测速，优先空载，没有时采用已核实的并发实测。", "usage-meta"));
   gateway.append(
     usageMetric("网关接收", number(calibration.gateway.bytes_in, " 字节")),
     usageMetric("网关发出", number(calibration.gateway.bytes_out, " 字节")),
@@ -538,7 +547,7 @@ function renderUsage(calibration) {
     const group = element("section");
     group.append(element("h4", services[provider]));
     for (const [scenario, label] of Object.entries(estimateNames)) {
-      group.append(estimateRow(label, service[scenario], estimateReason(service, scenario), true));
+      group.append(estimateRow(label, service[scenario], estimateReason(provider, service, scenario), true));
     }
     detail.append(group);
   }

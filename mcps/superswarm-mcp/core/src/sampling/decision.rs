@@ -25,6 +25,16 @@ fn identity(record: &Value) -> IdentityStatus {
         .as_str()
         .zip(record["observed_model"].as_str())
         .map(|(expected, observed)| super::gemini_models_match(expected, observed));
+    if record["mode"] == "task" {
+        return match model_matches {
+            Some(false) => IdentityStatus::Mismatch,
+            _ if !record["requested_effort"].is_null() || !record["observed_effort"].is_null() => {
+                IdentityStatus::Mismatch
+            }
+            Some(true) => IdentityStatus::Verified,
+            None => IdentityStatus::UnconfirmedReceipt,
+        };
+    }
     let effort = record["observed_effort"].as_str();
     if model_matches == Some(false)
         || record["requested_effort"]
@@ -193,7 +203,7 @@ fn gemini_unknown_short_retry(source: &Value, record: &Value) -> bool {
     super::is_sample(source)
         && source["provider"] == "gemini_web"
         && source["sample_kind"] == "gemini_cdp_stream"
-        && source["mode"] == "chat"
+        && source["mode"] == "task"
         && ((source["prompt_profile"] == "high_entropy_zh_en_v1" && record["prompt_version"] == 2)
             || (source["prompt_profile"] == "natural_prose_zh_v1" && record["prompt_version"] == 3))
         && source["target_tokens"]
@@ -237,7 +247,12 @@ pub(super) fn conclude(tx: &mut Tx<'_>, source: &Value, record: &mut Value, at: 
         record["retry_of_group_id"] = source["retry_of_group_id"].clone();
     }
     record["retry_eligible"] = json!(false);
-    if record["provider"] != "gemini_web" || !terminal {
+    if record["provider"] != "gemini_web"
+        || !terminal
+        || source["mode"] != "task"
+        || record["mode"] != "task"
+        || !source["requested_effort"].is_null()
+    {
         return Ok(());
     }
     if record["experience_valid"] == true {

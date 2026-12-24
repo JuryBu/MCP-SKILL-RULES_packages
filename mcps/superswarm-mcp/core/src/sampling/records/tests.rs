@@ -262,12 +262,16 @@ fn gemini_groups_by_observed_effort_and_keeps_raw_history() -> Result<()> {
 
     let groups = data["summary"].as_array().unwrap();
     assert_eq!(groups.len(), 8);
+    let task = groups.iter().find(|row| row["mode"] == "task").unwrap();
+    assert_eq!(task["model"], "carbon");
+    assert!(task["effort"].is_null());
+    assert_eq!(task["n"], 1);
+    assert_eq!(task["median_tps"], 200.0);
     for (model, mode, effort, count, median) in [
         ("carbon", "chat", "unknown", 3, 30.0),
         ("carbon", "chat", "low", 1, 60.0),
         ("carbon", "chat", "medium", 1, 70.0),
         ("carbon", "chat", "high", 2, 90.0),
-        ("carbon", "task", "unknown", 1, 200.0),
         ("neon", "chat", "unknown", 2, 40.0),
         ("4_hydrogen", "chat", "unknown", 1, 7.0),
         ("helium", "chat", "unknown", 1, 17.0),

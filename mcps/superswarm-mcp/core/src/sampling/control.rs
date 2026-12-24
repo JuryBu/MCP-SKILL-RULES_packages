@@ -138,6 +138,9 @@ async fn create(State(app): State<App>, headers: HeaderMap, body: axum::body::By
         return Err(invalid());
     }
     let request: Trigger = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    if request.provider == "gemini_web" && request.requested_effort.is_some() {
+        return Err(invalid());
+    }
     let retry = headers
         .get("idempotency-key")
         .map(|key| {
@@ -184,7 +187,11 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     let direct = kind == "dot_progress_diff";
     let (requested, length) = match (provider, kind) {
         ("gemini_web", "gemini_cdp_stream") => {
-            (request.requested_model.as_deref().unwrap_or("carbon"), 3500)
+            let model = request
+                .requested_model
+                .as_deref()
+                .unwrap_or_else(|| super::gemini_default(&app.config));
+            (model, 3500)
         }
         ("dot", "dot_result_long" | "dot_progress_diff") => (
             request
@@ -204,7 +211,9 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
         "INVALID_ARGUMENT"
     );
     let effort = request.requested_effort.as_deref();
-    let duration_sec = request.max_duration_sec.unwrap_or(180);
+    let duration_sec = request
+        .max_duration_sec
+        .unwrap_or(crate::runner::DEFAULT_SAMPLE_DURATION_SEC);
     ensure!(
         provider != "gemini_web" || !gemini::retired(requested),
         "MODEL_UNAVAILABLE {}",
@@ -213,7 +222,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     ensure!(
         safe_model(requested)
             && request.slot_id.as_deref().is_none_or(ident)
-            && effort.is_none_or(|effort| provider == "dot" || gemini::effort(effort))
+            && (effort.is_none() || provider == "dot")
             && (request.max_duration_sec.is_none() || provider == "gemini_web")
             && (60..=360).contains(&duration_sec)
             && (request.target_bytes.is_none() || (direct && request.target_tokens.is_none())),
@@ -269,9 +278,9 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
         let mut pending = json!({
             "purpose":"speed_sample","sample_id":sample,"probe_id":sample,"sample_group_id":group,
             "sample_kind":kind,"sample_role":"single","created_at":created,"provider":provider,
-            "slot_id":slot,"requested_model":model,"requested_effort":effort,"mode":"chat",
+            "slot_id":slot,"requested_model":model,"requested_effort":null,"mode":"task",
             "prompt_profile":"high_entropy_zh_en_v1","target_tokens":target,
-            "max_duration_sec":duration_sec,"expires_at":created+35_000,"report_budget_ms":(duration_sec+30)*1000
+            "max_duration_sec":duration_sec,"expires_at":created+35_000,"report_budget_ms":(duration_sec+crate::runner::SAMPLE_REPORT_MARGIN_SEC)*1000
         });
         if let Some(parent) = parent {
             super::retry::consume(tx, parent, &pending, created)?;
