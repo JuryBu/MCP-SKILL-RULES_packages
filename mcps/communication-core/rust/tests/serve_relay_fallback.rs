@@ -576,3 +576,51 @@ async fn an_outside_path_never_reaches_either_backend() {
     assert_eq!(primary.bundle_calls.load(Ordering::SeqCst), 0);
     assert_eq!(qq.bundle_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn fallback_router_allows_21_and_32_attachments_and_explains_33_overflow() {
+    let dir = std::env::temp_dir().join(format!(
+        "comm-core-fallback-32-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = Vec::new();
+    for i in 0..33 {
+        let p = dir.join(format!("part_{i:02}.txt"));
+        std::fs::write(&p, format!("payload-{i}")).unwrap();
+        files.push(RelayAttachmentRef {
+            file_path: p,
+            original_name: format!("part_{i:02}.txt"),
+        });
+    }
+
+    let primary = Backend::new(true, None);
+    let qq = Backend::new(true, None);
+    let router = FallbackRelayTransport::new(primary.clone(), Some(qq.clone()));
+    let token = CancellationToken::new();
+
+    // 21 attachments (exact incident count) and 32 attachments (schema maxItems) both route cleanly.
+    for (idx, count) in [21usize, 32usize].into_iter().enumerate() {
+        let mut req = request(&format!("ok-batch-{count}"), "message");
+        req.attachments = files[..count].to_vec();
+        let res = router.send_bundle(&req, &token).await.unwrap();
+        assert_eq!(res.transport_mode, "cloud");
+        assert_eq!(primary.bundle_calls.load(Ordering::SeqCst), idx + 1);
+    }
+
+    // 33 attachments fail before send with explicit attachment count limit reason.
+    let mut req33 = request("overflow-33", "message");
+    req33.attachments = files.clone();
+    let err = router.send_bundle(&req33, &token).await.unwrap_err();
+    assert_eq!(err.code, "relay_invalid_request");
+    assert!(err.known_unsent());
+    assert!(
+        err.message.contains("attachment count 33 exceeds limit (32)"),
+        "unexpected error message: {}",
+        err.message
+    );
+    assert_eq!(primary.bundle_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(qq.bundle_calls.load(Ordering::SeqCst), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

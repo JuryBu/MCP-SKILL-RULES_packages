@@ -1282,18 +1282,46 @@ fn validate_request(request: &RelaySendRequest) -> RelayResult<()> {
     let bounded = |value: &str, max| {
         !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
     };
+    if request.attachments.len() > super::MAX_RELAY_ATTACHMENTS {
+        return Err(RelayError::new(
+            "relay_invalid_request",
+            format!(
+                "relay attachment count {} exceeds limit ({})",
+                request.attachments.len(),
+                super::MAX_RELAY_ATTACHMENTS
+            ),
+        )
+        .before_send());
+    }
+    if request.recipients.len() > 16 {
+        return Err(RelayError::new(
+            "relay_invalid_request",
+            format!(
+                "relay recipient count {} exceeds limit (16)",
+                request.recipients.len()
+            ),
+        )
+        .before_send());
+    }
+    if request.body.len() > 256 * 1024 {
+        return Err(RelayError::new(
+            "relay_invalid_request",
+            format!(
+                "relay body ({} bytes) exceeds 256 KiB limit",
+                request.body.len()
+            ),
+        )
+        .before_send());
+    }
     if !bounded(&request.target_machine, 128)
         || !bounded(&request.op, 64)
         || !bounded(&request.dedupe_key, 512)
         || !bounded(&request.source, 2048)
-        || request.body.len() > 256 * 1024
-        || request.recipients.len() > 16
-        || request.attachments.len() > 16
         || !(request.meta.is_null() || request.meta.is_object())
     {
         return Err(RelayError::new(
             "relay_invalid_request",
-            "relay request is malformed or too large",
+            "relay request metadata or routing field is malformed",
         )
         .before_send());
     }

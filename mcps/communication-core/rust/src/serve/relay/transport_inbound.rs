@@ -324,6 +324,7 @@ impl InboundQueue {
         let reference = BundleReference::parse(
             &payload["bundle_ref"],
             relay.options.limits.max_bundle_bytes,
+            relay.options.limits.max_files,
         )?;
         let expires_at = if let Some(reference) = &reference {
             let retention_ms = if reference.transport.as_deref() == Some("lan_direct")

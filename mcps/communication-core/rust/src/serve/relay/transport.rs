@@ -51,7 +51,7 @@ impl CloudRelayTransportOptions {
                 max_file_bytes: 64 * MIB,
                 max_extracted_bytes: 128 * MIB,
                 max_bundle_bytes: 132 * MIB,
-                max_files: 16,
+                max_files: super::MAX_RELAY_ATTACHMENTS,
                 ..BundleLimits::default()
             },
         }
@@ -267,6 +267,37 @@ impl CloudRelayTransport {
         let _call = self.active_calls.read().await;
         self.check_open(cancel)?;
         let peer = self.peer(&request.target_machine)?;
+        if request.attachments.len() > self.options.limits.max_files {
+            return Err(RelayError::new(
+                "relay_invalid_request",
+                format!(
+                    "cloud relay attachment count {} exceeds limit ({})",
+                    request.attachments.len(),
+                    self.options.limits.max_files
+                ),
+            )
+            .before_send());
+        }
+        if request.recipients.len() > 16 {
+            return Err(RelayError::new(
+                "relay_invalid_request",
+                format!(
+                    "cloud relay recipient count {} exceeds limit (16)",
+                    request.recipients.len()
+                ),
+            )
+            .before_send());
+        }
+        if request.body.len() > 256 * 1024 {
+            return Err(RelayError::new(
+                "relay_invalid_request",
+                format!(
+                    "cloud relay body ({} bytes) exceeds 256 KiB limit",
+                    request.body.len()
+                ),
+            )
+            .before_send());
+        }
         if request.dedupe_key.is_empty()
             || request.dedupe_key.len() > 256
             || request.dedupe_key.chars().any(char::is_control)
@@ -274,14 +305,11 @@ impl CloudRelayTransport {
             || request.source.is_empty()
             || request.source.len() > 2048
             || request.source.chars().any(char::is_control)
-            || request.body.len() > 256 * 1024
-            || request.recipients.len() > 16
-            || request.attachments.len() > self.options.limits.max_files
             || !matches!(request.meta, Value::Null | Value::Object(_))
         {
             return Err(RelayError::new(
                 "relay_invalid_request",
-                "cloud relay request exceeds the permitted message shape",
+                "cloud relay request metadata or routing field is invalid",
             )
             .before_send());
         }

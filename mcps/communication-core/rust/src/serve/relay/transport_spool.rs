@@ -29,7 +29,7 @@ pub(super) struct BundleReference {
 }
 
 impl BundleReference {
-    pub(super) fn parse(raw: &Value, limit: u64) -> RelayResult<Option<Self>> {
+    pub(super) fn parse(raw: &Value, limit: u64, max_files: usize) -> RelayResult<Option<Self>> {
         if raw.is_null() {
             return Ok(None);
         }
@@ -51,7 +51,7 @@ impl BundleReference {
                 reference.transport.as_deref(),
                 None | Some("cloud" | "lan_direct")
             )
-            || reference.original_names.len() > 16
+            || reference.original_names.len() > max_files
         {
             return Err(RelayError::new(
                 "RELAY_BUNDLE_REFERENCE_INVALID",

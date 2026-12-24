@@ -31,6 +31,8 @@ use std::pin::Pin;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+pub const MAX_RELAY_ATTACHMENTS: usize = 32;
+
 pub type RelayResult<T> = Result<T, RelayError>;
 pub type RelayFuture<'call, T> = Pin<Box<dyn Future<Output = RelayResult<T>> + Send + 'call>>;
 

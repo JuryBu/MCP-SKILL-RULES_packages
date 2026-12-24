@@ -454,8 +454,11 @@ pub(crate) async fn handle_send_message_with_guard(
                 .collect()
         })
         .unwrap_or_default();
-    if attachment_refs.len() > 32 {
-        return Err(EngineError::invalid_input("attachment_refs 超过上限 32"));
+    if attachment_refs.len() > crate::serve::relay::MAX_RELAY_ATTACHMENTS {
+        return Err(EngineError::invalid_input(format!(
+            "attachment_refs 超过上限 {}",
+            crate::serve::relay::MAX_RELAY_ATTACHMENTS
+        )));
     }
     let expires_at: Value = match args.get("expires_at") {
         Some(Value::Null)

@@ -468,3 +468,103 @@ async fn a_lost_cloud_ack_can_reconcile_without_adding_a_replayable_envelope() {
     transport.acknowledge(&event).await.unwrap();
     transport.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn relay_transport_accepts_up_to_32_attachments_and_explains_overflow() {
+    use comm_core::serve::relay::{RelayAttachmentRef, RelaySendRequest, MAX_RELAY_ATTACHMENTS};
+
+    assert_eq!(MAX_RELAY_ATTACHMENTS, 32);
+    let scratch = Scratch::new();
+    let options = CloudRelayTransportOptions::new(vec![peer()], scratch.0.join("staging"));
+    assert_eq!(options.limits.max_files, 32);
+
+    // 1) Inbound BundleReference with 32 original_names is accepted into awaiting_attachments; 33 is rejected.
+    let ring = RelayRingStore::open(&scratch.0.join("ring.sqlite"))
+        .unwrap()
+        .into_shared();
+    let cancel = CancellationToken::new();
+    let mut names32 = serde_json::Map::new();
+    for i in 0..32 {
+        names32.insert(format!("{i:02}__f{i}.txt"), json!(format!("f{i}.txt")));
+    }
+    let mut names33 = names32.clone();
+    names33.insert("32__f32.txt".into(), json!("f32.txt"));
+
+    write_envelope(
+        &ring,
+        &envelope(
+            "bundle-32-files",
+            REMOTE,
+            "fixture-remote",
+            LOCAL,
+            "b32",
+            json!({
+                "bundle_id":"fixture-lan-32",
+                "bundle_sha256":"ab".repeat(32),
+                "total_bytes":512,
+                "transport":"lan_direct",
+                "node_id":null,
+                "original_names": Value::Object(names32),
+            }),
+        ),
+    );
+    write_envelope(
+        &ring,
+        &envelope(
+            "bundle-33-files",
+            REMOTE,
+            "fixture-remote",
+            LOCAL,
+            "b33",
+            json!({
+                "bundle_id":"fixture-lan-33",
+                "bundle_sha256":"cd".repeat(32),
+                "total_bytes":512,
+                "transport":"lan_direct",
+                "node_id":null,
+                "original_names": Value::Object(names33),
+            }),
+        ),
+    );
+    let transport = start(&scratch.0, &ring).await;
+    timeout(Duration::from_secs(4), async {
+        while transport.diagnostics()["inbound"]["awaiting_attachments"] != 1 {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        transport.diagnostics()["inbound"]["awaiting_attachments"],
+        1,
+        "exactly the 32-file bundle should be accepted while the 33-file bundle is rejected"
+    );
+
+    // 2) Outbound send_bundle with 33 attachments returns specific limit error before send.
+    let mut req33 = RelaySendRequest {
+        target_machine: "fixture-remote".into(),
+        op: "message".into(),
+        dedupe_key: "overflow-33".into(),
+        source: "antigravity/desktop/source".into(),
+        recipients: vec!["antigravity/desktop/target".into()],
+        body: "overflow check".into(),
+        in_reply_to: None,
+        meta: Value::Null,
+        attachments: Vec::new(),
+    };
+    for i in 0..33 {
+        req33.attachments.push(RelayAttachmentRef {
+            file_path: scratch.0.join(format!("f{i}.txt")),
+            original_name: format!("f{i}.txt"),
+        });
+    }
+    let err = transport.send_bundle(&req33, &cancel).await.unwrap_err();
+    assert_eq!(err.code, "relay_invalid_request");
+    assert!(err.known_unsent());
+    assert!(
+        err.message.contains("attachment count 33 exceeds limit (32)"),
+        "unexpected error message: {}",
+        err.message
+    );
+    transport.close().await.unwrap();
+}
