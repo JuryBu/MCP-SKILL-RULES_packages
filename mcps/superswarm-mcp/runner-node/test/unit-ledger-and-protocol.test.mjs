@@ -87,6 +87,8 @@ import {
   GEMINI_MODERN_STREAM_URL_PATTERN,
   GeminiSpeedSampler,
   classifySpeedAnswerErrorOrRateLimit,
+  coalesceSequentialModernStreams,
+  extractModernStreamPathKey,
   installInPageStreamProbeScript,
   isFallbackStreamCandidateUrl,
   isMatchingStreamUrl,
@@ -109,7 +111,9 @@ import { JobLauncher } from '../src/system/job-launcher.mjs';
 import {
   buildChromeLaunchArgs,
   ChromePool,
+  ensureProfileCleanExitState,
   ensureProfileWindowOnScreen,
+  sanitizeCrashedProfileExitState,
   sanitizeOffscreenWindowPlacement,
 } from '../src/browser/chrome-pool.mjs';
 import {
@@ -148,6 +152,7 @@ import {
   normalizeEffortLabel,
   normalizeEffortRequest,
   normalizeMcpMentionLabel,
+  normalizeModeRequest,
   normalizeModelLabel,
   PageGeneratingBusyError,
   partitionUploadFilesByType,
@@ -3652,7 +3657,7 @@ test('V2.2 渠道 B RunnerEngine 心跳 speed_probes 硬准入、单槽锁、app
     const speedPromptCheck = buildSpeedSamplePrompt({ targetTokens: 1200 });
     assert.ok(!speedPromptCheck.includes('complete_task') && !speedPromptCheck.includes('Canvas'), 'chat 测速探针不得含业务护栏');
 
-    // 场景 D2c：GeminiSpeedSampler 独立入口对 4_hydrogen/非法模型与非 chat 模式须明确拒收抛受控错误，绝不偷换 carbon 或抛 ReferenceError
+    // 场景 D2c：GeminiSpeedSampler 独立入口对 4_hydrogen/非法模型、非法 mode 与 task+effort 须明确拒收抛受控错误，绝不偷换 carbon 或抛 ReferenceError
     await assert.rejects(
       () => engine.speedSampler.runSpeedSample({
         sessionGen: 1,
@@ -3679,6 +3684,17 @@ test('V2.2 渠道 B RunnerEngine 心跳 speed_probes 硬准入、单槽锁、app
         probeId: 'spd_invalid_mode',
         slotId: 'gemini-1',
         requestedModel: '4_carbon',
+        mode: 'bogus_mode',
+      }),
+      (err) => err.code === 'INVALID_ARGUMENT',
+    );
+    await assert.rejects(
+      () => engine.speedSampler.runSpeedSample({
+        sessionGen: 1,
+        probeId: 'spd_task_with_effort',
+        slotId: 'gemini-1',
+        requestedModel: 'helium',
+        requestedEffort: 'low',
         mode: 'task',
       }),
       (err) => err.code === 'INVALID_ARGUMENT',
@@ -6963,7 +6979,7 @@ test('V2.2.4 端到端集成：register 能力协商、双读兼容与 4_hydroge
     const addr = await bridge.start();
     try {
       const resp = await fetch(
-        `http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&effort=high&targetTokens=1200`,
+        `http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&mode=chat&effort=high&targetTokens=1200`,
         { method: 'POST' },
       );
       assert.equal(resp.status, 200);
@@ -6983,26 +6999,32 @@ test('V2.2.4 端到端集成：register 能力协商、双读兼容与 4_hydroge
       assert.equal(bodyH.error, ERROR_CODES.MODEL_UNAVAILABLE);
       assert.match(bodyH.message, /helium/);
 
-      const respBadEff = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&effort=ultra`, { method: 'POST' });
+      const respBadEff = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&mode=chat&effort=ultra`, { method: 'POST' });
       assert.equal(respBadEff.status, 400);
       assert.equal((await respBadEff.json()).ok, false);
 
-      const respBadMode = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&mode=task`, { method: 'POST' });
+      const respTaskEff = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&mode=task&effort=low`, { method: 'POST' });
+      assert.equal(respTaskEff.status, 400);
+      assert.equal((await respTaskEff.json()).ok, false);
+
+      const respBadMode = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=helium&mode=bogus`, { method: 'POST' });
       assert.equal(respBadMode.status, 400);
       assert.equal((await respBadMode.json()).ok, false);
     } finally {
       await bridge.stop();
     }
 
-    // 8. CLI probe-speed 参数校验真实子进程必红（4_hydrogen / 非法 --effort / --effort= / --mode task / 空 --model）
+    // 8. CLI probe-speed 参数校验真实子进程必红（4_hydrogen / 非法 --effort / task+--effort / 非法 --mode / 空 --model）
     const runnerRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
     for (const cliCase of [
       { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', '4_hydrogen'], expect: /helium/ },
       { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model=4_hydrogen'], expect: /helium/ },
       { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', ''], expect: /模型名为空/ },
-      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--effort', 'ultra'], expect: /low \/ medium \/ high/ },
-      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--effort=ultra'], expect: /low \/ medium \/ high/ },
-      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--mode', 'task'], expect: /--mode chat/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--mode', 'chat', '--effort', 'ultra'], expect: /low \/ medium \/ high/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--mode=chat', '--effort=ultra'], expect: /low \/ medium \/ high/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--effort', 'low'], expect: /--mode task 不支持思考等级/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--mode', 'task', '--effort=high'], expect: /--mode task 不支持思考等级/ },
+      { args: ['./src/cli.mjs', 'probe-speed', 'gemini-1', '--model', 'helium', '--mode', 'bogus'], expect: /--mode task/ },
     ]) {
       const proc = spawnSync(process.execPath, cliCase.args, { cwd: runnerRoot, encoding: 'utf8' });
       assert.notEqual(proc.status, 0, `CLI 非法参数 ${cliCase.args.join(' ')} 必须非 0 退出`);
@@ -8831,6 +8853,7 @@ test('V2.2.8 P0-3：carbon 测速 24~27 字报错/限流拦截、children.length
       probeId: 'spd_p03_err_body',
       slotId: 'gemini-1',
       requestedModel: 'carbon',
+      mode: 'chat',
       maxDurationSec: 15,
     });
     assert.equal(probeInstalled, true);
@@ -13755,6 +13778,7 @@ test('V2.2.11 端到端集成：gemini_speed_v2 能力声明、goto 前 CDP 预�
       slotId: 'gemini-1',
       requestedModel: 'carbon',
       requestedEffort: 'high',
+      mode: 'chat',
       maxDurationSec: 360,
       tokenizerVersion: 'tok_est_v2',
       diagnosticsV2: true,
@@ -13765,6 +13789,7 @@ test('V2.2.11 端到端集成：gemini_speed_v2 能力声明、goto 前 CDP 预�
       slotId: 'gemini-1',
       requestedModel: 'carbon',
       requestedEffort: 'high',
+      mode: 'chat',
       maxDurationSec: 500,
       tokenizerVersion: 'tok_est_v2',
       diagnosticsV2: true,
@@ -19872,5 +19897,883 @@ test('V2.2.16 大附件雪崩根修：全机下载并发节流、可重试拒发
     if (prevDataRoot === undefined) delete process.env.SUPERSWARM_DATA_ROOT;
     else process.env.SUPERSWARM_DATA_ROOT = prevDataRoot;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2.19 全栈迁 mode=task 测速（gemini_task_speed_v1）、双架构步骤提纲隔离零回缩、跨 45s 同路径续连流聚合与 Chrome 禁崩溃恢复气泡', async () => {
+  // 1. Chrome 禁崩溃气泡三启动参数 + Default/Preferences 崩溃态原子清除正反例
+  const launchArgs = buildChromeLaunchArgs({
+    profileDir: path.join(os.tmpdir(), 'ss-prof-v2219-bubble'),
+    cdpPort: 19232,
+  });
+  assert.ok(launchArgs.includes('--disable-session-crashed-bubble'), 'Chrome 启动参数必含 --disable-session-crashed-bubble');
+  assert.ok(launchArgs.includes('--hide-crash-restore-bubble'), 'Chrome 启动参数必含 --hide-crash-restore-bubble');
+  assert.ok(launchArgs.includes('--noerrdialogs'), 'Chrome 启动参数必含 --noerrdialogs');
+  assert.equal(launchArgs.some((a) => a.includes('--headless')), false, '严禁出现 --headless');
+
+  const tmpCrashDir = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2219-crash-'));
+  try {
+    const defDir = path.join(tmpCrashDir, 'Default');
+    fs.mkdirSync(defDir, { recursive: true });
+    const prefPath = path.join(defDir, 'Preferences');
+    fs.writeFileSync(
+      prefPath,
+      JSON.stringify({
+        account_info: [{ id: 'keep-me' }],
+        profile: { exit_type: 'Crashed', exited_cleanly: false, name: 'Default' },
+      }),
+      'utf8',
+    );
+    const cleaned = ensureProfileCleanExitState(tmpCrashDir);
+    assert.equal(cleaned.repaired, true, '命中 exit_type=Crashed / exited_cleanly=false 必原子修复');
+    assert.equal(cleaned.previousExitType, 'Crashed');
+    assert.equal(cleaned.previousExitedCleanly, false);
+    const afterPref = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+    assert.equal(afterPref.profile.exit_type, 'Normal');
+    assert.equal(afterPref.profile.exited_cleanly, true);
+    assert.equal(afterPref.profile.name, 'Default', '绝不可破坏同对象其它 profile 字段');
+    assert.deepEqual(afterPref.account_info, [{ id: 'keep-me' }], '绝不可损伤账号登录相关字段');
+    assert.equal(fs.readdirSync(defDir).some((n) => n.includes('.tmp.')), false, '不得残留 .tmp. 临时文件');
+    const idempotent = ensureProfileCleanExitState(tmpCrashDir);
+    assert.equal(idempotent.repaired, false, '已是干净态再次调用必幂等不写盘');
+    assert.equal(idempotent.reason, 'already_clean');
+    assert.equal(sanitizeCrashedProfileExitState({ browser: {} }).changed, false, '缺 profile 字段不误改');
+    fs.writeFileSync(prefPath, '{invalid', 'utf8');
+    assert.equal(ensureProfileCleanExitState(tmpCrashDir).repaired, false, '坏 JSON 静默容错不抛错');
+    assert.equal(ensureProfileCleanExitState(path.join(tmpCrashDir, 'missing')).repaired, false, '缺失目录静默容错');
+    // P2-1 必红反例：空 profileDir 不得触及 CWD/Default/Preferences，且兼容 SessionEnded 与仅 exited_cleanly=false 单字段异常
+    assert.equal(ensureProfileCleanExitState('').reason, 'missing_profile_dir');
+    assert.equal(ensureProfileCleanExitState('   ').reason, 'missing_profile_dir');
+    assert.equal(
+      sanitizeCrashedProfileExitState({ profile: { exit_type: 'SessionEnded', exited_cleanly: true } }).changed,
+      true,
+      'exit_type=SessionEnded 必被修复为 Normal',
+    );
+    assert.equal(
+      sanitizeCrashedProfileExitState({ profile: { exit_type: 'Normal', exited_cleanly: false } }).changed,
+      true,
+      '单字段 exited_cleanly=false 必被修复为 true',
+    );
+  } finally {
+    fs.rmSync(tmpCrashDir, { recursive: true, force: true });
+  }
+
+  // 2. extractModernStreamPathKey 脱敏路径提取 + coalesceSequentialModernStreams / selectPreconnectedStreamAnchor 跨 ~45s 同路径续连流正反例
+  assert.equal(
+    extractModernStreamPathKey('https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?key=SECRET_TOKEN&alt=protojson#frag'),
+    'https://geminiweb-pa.clients6.google.com/v1/executegraphqlstream',
+    '路径键必须剥离 query/token/hash 仅保留 origin+pathname',
+  );
+  assert.equal(
+    extractModernStreamPathKey('https://geminiweb-pa.clients6.google.com/v1/processSession?session=abc'),
+    'https://geminiweb-pa.clients6.google.com/v1/processsession',
+  );
+  // P1-3 必红反例：子路径会话 ID、:verb 与尾斜杠必须被彻底剥离，既防隐私泄露又防续连碎片化
+  assert.equal(
+    extractModernStreamPathKey('https://geminiweb-pa.clients6.google.com/v1/processSession/sess_secret_999/?alt=json'),
+    'https://geminiweb-pa.clients6.google.com/v1/processsession',
+    '生产现代流必须剥离会话子路径与尾斜杠',
+  );
+  assert.equal(
+    extractModernStreamPathKey('https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream:stream/'),
+    'https://geminiweb-pa.clients6.google.com/v1/executegraphqlstream',
+  );
+  assert.equal(
+    extractModernStreamPathKey('http://127.0.0.1:45678/api/mock-modern-stream/?seg=2'),
+    'http://127.0.0.1:45678/api/mock-modern-stream',
+  );
+  assert.equal(
+    extractModernStreamPathKey('https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?foo=1'),
+    null,
+    '非现代流（signaler-pa）不得生成现代续连路径键',
+  );
+
+  // 2A. 复现真机 carbon/task 3 段 executeGraphqlStream 续连（0.26~45.3s + 46.26~92.4s + 92.65~92.93s，tAnswer=42.4s, tDomEnd=90.4s）：
+  //     不合并时主力第 2 段因首帧 46.26s > tAnswer+500ms 被 L531 踢飞归 null；合并后必命中 preconnected_stream 且 render_lag=0！
+  const tClick = 10000;
+  const gqKey = 'https://geminiweb-pa.clients6.google.com/v1/executegraphqlstream';
+  const carbonSeg1 = {
+    isModernStream: true,
+    isLongPoll: false,
+    isWs: false,
+    failed: false,
+    httpStatus: 200,
+    streamPathKey: gqKey,
+    frames: [
+      { tMs: tClick + 1400, bytes: 4880, encodedBytes: 420 },
+      { tMs: tClick + 20000, bytes: 7718, encodedBytes: 509 },
+      { tMs: tClick + 42540, bytes: 9598, encodedBytes: 249 },
+      { tMs: tClick + 43757, bytes: 9964, encodedBytes: 237 },
+      { tMs: tClick + 45325, bytes: 10528, encodedBytes: 228 },
+    ],
+  };
+  const carbonSeg2 = {
+    isModernStream: true,
+    isLongPoll: false,
+    isWs: false,
+    failed: false,
+    httpStatus: 200,
+    streamPathKey: gqKey,
+    frames: Array.from({ length: 24 }, (_, idx) => ({
+      tMs: tClick + 46260 + idx * 1900,
+      bytes: 10800 + idx * 900,
+      encodedBytes: 340,
+    })),
+  };
+  const carbonSeg3 = {
+    isModernStream: true,
+    isLongPoll: false,
+    isWs: false,
+    failed: false,
+    httpStatus: 200,
+    streamPathKey: gqKey,
+    frames: [
+      { tMs: tClick + 91200, bytes: 34928, encodedBytes: 1200 },
+    ],
+  };
+  const carbonAnchor = selectPreconnectedStreamAnchor({
+    preconnectedStreams: [carbonSeg1, carbonSeg2, carbonSeg3],
+    tSendClickNodeMs: tClick,
+    tThinkAbsNodeMs: tClick + 500,
+    tAnswerAbsNodeMs: tClick + 42400,
+    tDomEndAbsNodeMs: tClick + 90400,
+    finalUtf8Bytes: 8005,
+  });
+  assert.ok(carbonAnchor, '3 段 executeGraphqlStream 顺序续连必须合并后命中 preconnected_stream');
+  assert.equal(carbonAnchor.isModernStream, true);
+  assert.equal(carbonAnchor.coalescedSegmentCount, 3);
+  assert.ok(carbonAnchor.tNetEndNodeMs >= tClick + 90400, '合并后网络末帧必落于末段真实收尾时刻（零虚假 lag）');
+  assert.ok(carbonAnchor.answerCoverage >= 0.9, `合并后正文覆盖度必 >= 0.9，实得 ${carbonAnchor.answerCoverage}`);
+
+  // 2B. 复现真机 neon/task 2 段 processSession 续连（1.08~46.05s + 46.58~51.2s）+ signaler-pa 噪声并发：
+  //     合并后必须归为唯一现代通道（淘汰 46.05s 伪滞后），tNetEnd 精准落于 51.1s！
+  const psKey = 'https://geminiweb-pa.clients6.google.com/v1/processsession';
+  const neonSeg1 = {
+    isModernStream: true,
+    isLongPoll: false,
+    isWs: false,
+    failed: false,
+    httpStatus: 200,
+    streamPathKey: psKey,
+    frames: Array.from({ length: 16 }, (_, idx) => ({
+      tMs: tClick + 23500 + idx * 1500,
+      bytes: 12000 + idx * 600,
+      encodedBytes: 400,
+    })),
+  };
+  const neonSeg2 = {
+    isModernStream: true,
+    isLongPoll: false,
+    isWs: false,
+    failed: false,
+    httpStatus: 200,
+    streamPathKey: psKey,
+    frames: [
+      { tMs: tClick + 46674, bytes: 21353, encodedBytes: 1200 },
+      { tMs: tClick + 48094, bytes: 23073, encodedBytes: 808 },
+      { tMs: tClick + 49653, bytes: 24101, encodedBytes: 1157 },
+      { tMs: tClick + 51100, bytes: 28218, encodedBytes: 910 },
+    ],
+  };
+  const signalerNoise = {
+    isModernStream: false,
+    isLongPoll: true,
+    isWs: false,
+    failed: false,
+    httpStatus: 200,
+    frames: [
+      { tMs: tClick + 2100, bytes: 830, encodedBytes: 570 },
+      { tMs: tClick + 42132, bytes: 638, encodedBytes: 830 },
+      { tMs: tClick + 52100, bytes: 1213, encodedBytes: 486 },
+    ],
+  };
+  const neonAnchor = selectPreconnectedStreamAnchor({
+    preconnectedStreams: [neonSeg1, neonSeg2, signalerNoise],
+    tSendClickNodeMs: tClick,
+    tThinkAbsNodeMs: tClick + 1300,
+    tAnswerAbsNodeMs: tClick + 23700,
+    tDomEndAbsNodeMs: tClick + 51200,
+    finalUtf8Bytes: 8331,
+  });
+  assert.ok(neonAnchor, '2 段 processSession 续连 + signaler-pa 伴随必须稳拿唯一现代流锚点');
+  assert.equal(neonAnchor.isModernStream, true);
+  assert.equal(neonAnchor.coalescedSegmentCount, 2);
+  assert.equal(neonAnchor.tNetEndNodeMs, tClick + 51100, '必须取第 2 段真实尾帧 51.1s，彻底消除 46.05s 导致的 5s 假滞后');
+
+  // 2C. 必红反例：真正并发重叠的 2 条同路径现代流（重叠 15s > 1.5s，停笔分歧 5s > 500ms）绝不得误合并，仍判歧义归 null！
+  const overlapA = {
+    isModernStream: true,
+    isLongPoll: false,
+    isWs: false,
+    failed: false,
+    httpStatus: 200,
+    streamPathKey: gqKey,
+    frames: Array.from({ length: 10 }, (_, i) => ({ tMs: tClick + 5000 + i * 2500, bytes: 8000, encodedBytes: 500 })),
+  };
+  const overlapB = {
+    isModernStream: true,
+    isLongPoll: false,
+    isWs: false,
+    failed: false,
+    httpStatus: 200,
+    streamPathKey: gqKey,
+    frames: Array.from({ length: 10 }, (_, i) => ({ tMs: tClick + 5200 + i * 3100, bytes: 8000, encodedBytes: 500 })),
+  };
+  const coalescedOverlap = coalesceSequentialModernStreams([overlapA, overlapB], {
+    windowStartMs: tClick - 50,
+    windowEndMs: tClick + 36000,
+  });
+  assert.equal(coalescedOverlap.length, 2, '长时间并发重叠的 2 条同路径现代流绝不可误合并');
+  const overlapAnchor = selectPreconnectedStreamAnchor({
+    preconnectedStreams: [overlapA, overlapB],
+    tSendClickNodeMs: tClick,
+    tAnswerAbsNodeMs: tClick + 5000,
+    tDomEndAbsNodeMs: tClick + 33500,
+    finalUtf8Bytes: 6000,
+  });
+  assert.equal(overlapAnchor, null, '并发重叠且停笔分歧 > 500ms 的同路径双流必须继续判歧义返回 null');
+
+  // 2D. 必红反例：failed=true 断流段、间隔 > 15s 断档段、不同路径端点绝不误合并
+  const failedSeg = { ...neonSeg1, failed: true };
+  const farGapSeg = {
+    ...neonSeg2,
+    frames: neonSeg2.frames.map((f) => ({ ...f, tMs: f.tMs + 30000 })),
+  };
+  const diffEndpointSeg = { ...neonSeg2, streamPathKey: gqKey };
+  assert.equal(
+    coalesceSequentialModernStreams([failedSeg, neonSeg2], { windowStartMs: tClick - 50, windowEndMs: tClick + 60000 })
+      .filter((s) => s.failed !== true).length,
+    1,
+    'failed=true 残骸绝不可并入健康续连段',
+  );
+  assert.equal(
+    coalesceSequentialModernStreams([neonSeg1, farGapSeg], { windowStartMs: tClick - 50, windowEndMs: tClick + 95000 }).length,
+    2,
+    '间隔 > 15s 的跨档流绝不可误拼为同一次续连',
+  );
+  assert.equal(
+    coalesceSequentialModernStreams([neonSeg1, diffEndpointSeg], { windowStartMs: tClick - 50, windowEndMs: tClick + 60000 }).length,
+    2,
+    '不同端点（processSession vs executeGraphqlStream）绝不可误合并',
+  );
+
+  // 2E. P1-1 & P1-2 独立对抗审查必红回归：
+  //   (a) 同毫秒并发短流绝不误合并；
+  //   (b) 非负续连间隙 (+800ms) 严格优先于负重叠 (-400ms)；
+  //   (c) 停笔后 >2s 元数据同步包绝不并入抹掉真实 render_lag_ms；
+  //   (d) 45s RST_STREAM（failed=true, interruptedAfterData=true）可在 <=5s 内作为前驱并入健康续连段，但绝不可单独胜出或作尾段！
+  const sameMsShortA = {
+    isModernStream: true, isLongPoll: false, isWs: false, failed: false, httpStatus: 200, streamPathKey: gqKey,
+    frames: [
+      { tMs: tClick + 1000, bytes: 3000, encodedBytes: 300 },
+      { tMs: tClick + 2400, bytes: 4000, encodedBytes: 400 },
+    ],
+  };
+  const sameMsShortB = {
+    isModernStream: true, isLongPoll: false, isWs: false, failed: false, httpStatus: 200, streamPathKey: gqKey,
+    frames: [
+      { tMs: tClick + 1000, bytes: 3200, encodedBytes: 320 },
+      { tMs: tClick + 4000, bytes: 5000, encodedBytes: 500 },
+    ],
+  };
+  assert.equal(
+    coalesceSequentialModernStreams([sameMsShortA, sameMsShortB], { windowStartMs: tClick - 50, windowEndMs: tClick + 10000 }).length,
+    2,
+    '同毫秒并发短流绝不可被误合并',
+  );
+
+  const chainPrevClean = {
+    isModernStream: true, isLongPoll: false, isWs: false, failed: false, httpStatus: 200, streamPathKey: gqKey,
+    frames: [
+      { tMs: tClick + 1000, bytes: 5000, encodedBytes: 400 },
+      { tMs: tClick + 20000, bytes: 9000, encodedBytes: 500 },
+    ],
+  };
+  const chainConcurrentOverlap = {
+    isModernStream: true, isLongPoll: false, isWs: false, failed: false, httpStatus: 200, streamPathKey: gqKey,
+    frames: [
+      { tMs: tClick + 2000, bytes: 5000, encodedBytes: 400 },
+      { tMs: tClick + 21200, bytes: 9000, encodedBytes: 500 },
+    ],
+  };
+  const segFollowClean = {
+    isModernStream: true, isLongPoll: false, isWs: false, failed: false, httpStatus: 200, streamPathKey: gqKey,
+    frames: [
+      { tMs: tClick + 20800, bytes: 11000, encodedBytes: 600 },
+      { tMs: tClick + 32000, bytes: 18000, encodedBytes: 800 },
+    ],
+  };
+  const prefCleanRes = coalesceSequentialModernStreams([chainPrevClean, chainConcurrentOverlap, segFollowClean], {
+    windowStartMs: tClick - 50,
+    windowEndMs: tClick + 40000,
+  });
+  const mergedWithPrevClean = prefCleanRes.find((s) => s.coalescedSegmentCount === 2);
+  assert.ok(mergedWithPrevClean, '存在 +800ms 正间隙与 -400ms 负重叠时必须严格衔接正间隙前驱');
+  assert.equal(mergedWithPrevClean.frames[0].tMs, tClick + 1000, '必须并入正间隙前驱链而非负重叠并发链');
+
+  const preDomEndSeg = {
+    isModernStream: true, isLongPoll: false, isWs: false, failed: false, httpStatus: 200, streamPathKey: psKey,
+    frames: Array.from({ length: 8 }, (_, idx) => ({
+      tMs: tClick + 5000 + idx * 1500, // 末帧 tClick + 15500（早于 tDomEnd 5.5s）
+      bytes: 4000 + idx * 500,
+      encodedBytes: 300,
+    })),
+  };
+  const latePostDomSyncSeg = {
+    isModernStream: true, isLongPoll: false, isWs: false, failed: false, httpStatus: 200, streamPathKey: psKey,
+    frames: [{ tMs: tClick + 22500, bytes: 6000, encodedBytes: 400 }], // 晚于 tDomEnd=21000 且与前段相隔 7s > 2s
+  };
+  const postDomCoalesced = coalesceSequentialModernStreams([preDomEndSeg, latePostDomSyncSeg], {
+    windowStartMs: tClick - 50,
+    windowEndMs: tClick + 24000,
+    tDomEndAbsNodeMs: tClick + 21000,
+  });
+  assert.equal(postDomCoalesced.length, 2, '停笔后 >2s 孤立同步流绝不可并入早停流抹掉真实 render_lag_ms');
+
+  const rstInterruptedSeg1 = { ...neonSeg1, failed: true, interruptedAfterData: true };
+  const rstRecoveredAnchor = selectPreconnectedStreamAnchor({
+    preconnectedStreams: [rstInterruptedSeg1, neonSeg2],
+    tSendClickNodeMs: tClick,
+    tThinkAbsNodeMs: tClick + 1300,
+    tAnswerAbsNodeMs: tClick + 23700,
+    tDomEndAbsNodeMs: tClick + 51200,
+    finalUtf8Bytes: 8331,
+  });
+  assert.ok(rstRecoveredAnchor, '45s RST_STREAM(interruptedAfterData=true) 前驱在 <=5s 内续上健康段必聚合命中');
+  assert.equal(rstRecoveredAnchor.coalescedSegmentCount, 2);
+  assert.equal(rstRecoveredAnchor.tNetEndNodeMs, tClick + 51100);
+  const rstStandaloneAnchor = selectPreconnectedStreamAnchor({
+    preconnectedStreams: [rstInterruptedSeg1],
+    tSendClickNodeMs: tClick,
+    tThinkAbsNodeMs: tClick + 1300,
+    tAnswerAbsNodeMs: tClick + 23700,
+    tDomEndAbsNodeMs: tClick + 46200,
+    finalUtf8Bytes: 8331,
+  });
+  assert.equal(rstStandaloneAnchor, null, '未续上健康段的 interruptedAfterData 断流残骸绝不可单独胜出');
+  const rstTailNoMerge = coalesceSequentialModernStreams(
+    [neonSeg1, { ...neonSeg2, failed: true, interruptedAfterData: true }],
+    { windowStartMs: tClick - 50, windowEndMs: tClick + 60000 },
+  );
+  assert.equal(rstTailNoMerge.every((s) => !s.coalescedSegmentCount), true, 'interruptedAfterData 段绝不可作为合成链尾伪装健康');
+
+  // 3. 双架构 task 模式步骤提纲（Island data-testid="spark-thinking-steps" + Angular <spark-thinking-steps> + 退化兜底）末秒折叠零回缩必红回归
+  {
+    const savedDoc = globalThis.document;
+    const savedWin = globalThis.window;
+    const savedPerf = globalThis.performance;
+    const savedMO = globalThis.MutationObserver;
+    const makeDomNode = (tagName, attrs = {}, text = '', children = []) => {
+      const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k.toLowerCase(), String(v)]));
+      const classSet = new Set(String(attrMap.get('class') || '').split(/\s+/).filter(Boolean));
+      const node = {
+        nodeType: 1,
+        tagName: String(tagName).toUpperCase(),
+        parentElement: null,
+        children: [],
+        _text: text,
+        _hidden: false,
+        style: {},
+        classList: { contains: (c) => classSet.has(c) },
+        get className() { return Array.from(classSet).join(' '); },
+        getAttribute: (k) => (attrMap.has(String(k).toLowerCase()) ? attrMap.get(String(k).toLowerCase()) : null),
+        hasAttribute: (k) => attrMap.has(String(k).toLowerCase()),
+        getBoundingClientRect: () => (node._hidden ? { width: 0, height: 0 } : { width: 320, height: 48 }),
+        cloneNode() {
+          return makeDomNode(
+            tagName,
+            Object.fromEntries(attrMap.entries()),
+            node._text,
+            node.children.map((c) => c.cloneNode(true)),
+          );
+        },
+        remove() {
+          if (node.parentElement) {
+            const i = node.parentElement.children.indexOf(node);
+            if (i >= 0) node.parentElement.children.splice(i, 1);
+            node.parentElement = null;
+          }
+        },
+        get firstChild() {
+          if (node.children.length > 0) return node.children[0];
+          if (node._text) return { nodeType: 3, nodeValue: node._text, nextSibling: null };
+          return null;
+        },
+        get nextSibling() {
+          if (!node.parentElement) return null;
+          const idx = node.parentElement.children.indexOf(node);
+          return idx >= 0 && idx + 1 < node.parentElement.children.length ? node.parentElement.children[idx + 1] : null;
+        },
+        get textContent() {
+          if (node.children.length === 0) return node._text;
+          return (node._text || '') + node.children.map((c) => c.textContent).join('');
+        },
+        contains(other) {
+          let cur = other;
+          while (cur) {
+            if (cur === node) return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        },
+        matches(selector) {
+          const parts = String(selector).split(',').map((s) => s.trim()).filter(Boolean);
+          return parts.some((sel) => {
+            let s = sel.replace(/^:scope\s*>\s*/, '');
+            if (s.includes(' ')) return false;
+            const attrRe = /\[([^\]=*~^$|]+)(?:([*^$|~]?=)["']?([^"'\]]*)["']?)?\]/g;
+            let m;
+            while ((m = attrRe.exec(s)) !== null) {
+              const [, aName, op, aVal] = m;
+              const actual = node.getAttribute(aName);
+              if (actual === null) return false;
+              if (op === '=' && actual.toLowerCase() !== String(aVal).toLowerCase()) return false;
+              if (op === '*=' && !actual.toLowerCase().includes(String(aVal).toLowerCase())) return false;
+            }
+            const base = s.replace(/\[[^\]]*\]/g, '').trim();
+            if (!base) return true;
+            if (base.startsWith('.')) return classSet.has(base.slice(1));
+            return node.tagName.toLowerCase() === base.toLowerCase();
+          });
+        },
+        closest(selector) {
+          let cur = node;
+          while (cur && cur.nodeType === 1) {
+            if (cur.matches(selector)) return cur;
+            cur = cur.parentElement;
+          }
+          return null;
+        },
+        querySelectorAll(selector) {
+          const out = [];
+          const sels = String(selector).split(',').map((s) => s.trim()).filter(Boolean);
+          const matchPath = (el, sel) => {
+            if (sel.startsWith(':scope >')) {
+              const segs = sel.replace(/^:scope\s*>\s*/, '').split(/\s*>\s*/);
+              let cur = el;
+              for (let k = segs.length - 1; k >= 0; k -= 1) {
+                if (!cur || !cur.matches(segs[k])) return false;
+                cur = cur.parentElement;
+              }
+              return cur === node;
+            }
+            return el.matches(sel);
+          };
+          const dfs = (cur) => {
+            for (const c of cur.children) {
+              if (sels.some((s) => matchPath(c, s))) out.push(c);
+              dfs(c);
+            }
+          };
+          dfs(node);
+          return out;
+        },
+        querySelector(selector) {
+          return node.querySelectorAll(selector)[0] || null;
+        },
+        _setText(t) { node._text = t; },
+        _setHidden(h) { node._hidden = Boolean(h); },
+        _replaceChildren(next) {
+          node.children = [];
+          for (const c of next) {
+            c.parentElement = node;
+            node.children.push(c);
+          }
+        },
+      };
+      node._replaceChildren(children);
+      return node;
+    };
+
+    try {
+      let fakeNow = 1000;
+      globalThis.performance = { now: () => (fakeNow += 120) };
+      globalThis.MutationObserver = class {
+        observe() {}
+        disconnect() {}
+      };
+      globalThis.window = {
+        getComputedStyle: (el) => (el?._hidden ? { display: 'none', visibility: 'hidden', opacity: '0' } : { display: 'block', visibility: 'visible', opacity: '1' }),
+        setInterval: () => 0,
+        clearInterval: () => {},
+        setTimeout: () => 0,
+        clearTimeout: () => {},
+      };
+
+      const title = '高山苔原与森林土壤机理浅谈';
+      const chunks = Array.from({ length: 12 }, (_, idx) =>
+        `第${idx + 1}段讲述山地垂直带气候与微地形塑造的植被结构及菌根共生网络演化规律，展现自然系统在昼夜温差与强风辐射下保持动态稳定的生态机理。`,
+      );
+
+      // 3A. Island 2026 真机镜像：section[data-test-id="model-response"] > [div[data-testid="spark-thinking-steps"], div(正文)]
+      const islandStatusHead = makeDomNode('div', { role: 'status', 'data-testid': 'chat-turn-thinking' }, '正在深入思考…');
+      const islandStepsContent = makeDomNode('div', { id: '_r_4j_-content' }, '构思高山苔原与森林土壤生态机制科普文章大纲\n整理针阔混交林冠层缓冲机制与菌根共生细节');
+      const islandThinkSteps = makeDomNode('div', { 'data-testid': 'spark-thinking-steps' }, '', [islandStatusHead, islandStepsContent]);
+      const islandProseLeaf = makeDomNode('div', {}, '');
+      const islandProseBox = makeDomNode('div', {}, '', [makeDomNode('div', { 'aria-busy': 'true' }, '', [islandProseLeaf])]);
+      const islandResp = makeDomNode('section', { 'data-test-id': 'model-response' }, '', [islandThinkSteps]);
+      const islandBody = makeDomNode('body', {}, '', [islandResp]);
+      globalThis.document = { body: islandBody, querySelectorAll: (s) => islandBody.querySelectorAll(s), getElementById: () => null };
+      installInPageStreamProbeScript({
+        baselineResponseCount: 0,
+        throttleMs: 1,
+        titleAnchor: title,
+        promptVersion: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3,
+      });
+
+      // 思考期（只有 spark-thinking-steps 单子节点，正文未挂载）：必须不钻穿、0 正文泄漏且精准记录 tThinkRel！
+      const stIslandThink = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      assert.ok(stIslandThink.tThinkRel !== null, 'Island task 思考步骤面板必须准确记下 tThinkRel');
+      assert.equal(stIslandThink.lastAnswerLen, 0, 'Island spark-thinking-steps 提纲文字绝不可泄漏为正文');
+
+      // 流式正文吐出（12 步增长）
+      islandResp._replaceChildren([islandThinkSteps, islandProseBox]);
+      let acc = `《${title}》\n\n`;
+      for (const ch of chunks) {
+        acc += `${ch}\n`;
+        islandProseLeaf._setText(acc);
+        globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      }
+      // 末秒折叠：spark-thinking-steps 切换为带 keyboard_arrow_down 的折叠按钮 + 隐藏 _r_4j_-content + 工具栏出现
+      const collapsedBtn = makeDomNode(
+        'button',
+        { 'data-testid': 'spark-thinking-steps-header', 'aria-expanded': 'false', 'aria-controls': '_r_4j_-content' },
+        '编写了关于高山苔原与森林生态机理的科普文。 keyboard_arrow_down',
+      );
+      islandStepsContent._setHidden(true);
+      islandThinkSteps._replaceChildren([makeDomNode('div', {}, '', [collapsedBtn]), islandStepsContent]);
+      const islandToolbar = makeDomNode('div', { role: 'toolbar' }, '');
+      islandResp._replaceChildren([islandThinkSteps, islandProseBox, islandToolbar]);
+      const finIsland = globalThis.window.__superswarmSpeedProbe.finalize();
+      assert.equal(finIsland.textRegressed, false, 'Island task 步骤提纲末秒折叠绝不可误触 textRegressed');
+      assert.equal(finIsland.retractCount, 0, 'Island task 步骤提纲末秒折叠 retractCount 必须为 0');
+      assert.equal(finIsland.samples.length, chunks.length, `12 步流式采样点必完整保留，实得 ${finIsland.samples.length}`);
+      assert.ok(finIsland.finalAnswerText.startsWith(`《${title}》`), '净正文必以自然中文标题开头，0 步骤提纲污染');
+      assert.equal(finIsland.hasRunNonce, true, 'V3 自然中文标题锚点必命中');
+      assert.ok(finIsland.tThinkRel <= finIsland.tAnswerRel, '必须满足 tThinkRel <= tAnswerRel 单调不变量');
+
+      // 3B. Angular 真机镜像：model-response > div > response-container > div.response-container > div.presented-response-container > div.response-content > [spark-thinking-steps, model-response-content]
+      const angStepsList = makeDomNode('div', { class: 'steps-list' }, '构思石桥营造与手工造纸机制科普文章大纲\n整理古法造纸中构树皮沤制工艺细节');
+      const angCollapsible = makeDomNode('div', { class: 'thinking-collapsible' }, '', [angStepsList]);
+      const angHeader = makeDomNode('div', { class: 'thinking-header', role: 'button', 'aria-expanded': 'true', 'aria-label': '正在深入思考…' }, '正在深入思考…');
+      const angSparkSteps = makeDomNode('spark-thinking-steps', {}, '', [
+        makeDomNode('div', { class: 'spark-thinking-container' }, '', [angHeader, angCollapsible]),
+      ]);
+      const angMsgContent = makeDomNode('message-content', {}, '');
+      const angRespContent = makeDomNode('div', { class: 'response-content' }, '', [
+        angSparkSteps,
+        makeDomNode('model-response-content', {}, '', [angMsgContent]),
+      ]);
+      const angModelResp = makeDomNode('model-response', {}, '', [
+        makeDomNode('div', {}, '', [
+          makeDomNode('response-container', {}, '', [
+            makeDomNode('div', { class: 'response-container' }, '', [
+              makeDomNode('div', { class: 'response-container-header' }, ''),
+              makeDomNode('div', { class: 'presented-response-container' }, '', [angRespContent]),
+              makeDomNode('div', { class: 'response-container-footer' }, ''),
+            ]),
+          ]),
+        ]),
+      ]);
+      const angBody = makeDomNode('body', {}, '', [angModelResp]);
+      globalThis.document = { body: angBody, querySelectorAll: (s) => angBody.querySelectorAll(s), getElementById: () => null };
+      installInPageStreamProbeScript({
+        baselineResponseCount: 0,
+        throttleMs: 1,
+        titleAnchor: title,
+        promptVersion: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3,
+      });
+
+      const stAngThink = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      assert.ok(stAngThink.tThinkRel !== null, 'Angular <spark-thinking-steps> 必须准确记下 tThinkRel');
+      assert.equal(stAngThink.lastAnswerLen, 0, 'Angular <spark-thinking-steps> 提纲文字绝不可泄漏为正文');
+
+      let accAng = `《${title}》\n\n`;
+      for (const ch of chunks) {
+        accAng += `${ch}\n`;
+        angMsgContent._setText(accAng);
+        globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      }
+      // 末秒 Angular 折叠：thinking-collapsible 变隐藏，header 换总结文案
+      angCollapsible._setHidden(true);
+      angHeader._setText('撰写了关于高山苔原与森林生态机理的科普文。');
+      const finAng = globalThis.window.__superswarmSpeedProbe.finalize();
+      assert.equal(finAng.textRegressed, false, 'Angular <spark-thinking-steps> 末秒折叠绝不可误触 textRegressed');
+      assert.equal(finAng.retractCount, 0, 'Angular <spark-thinking-steps> 末秒折叠 retractCount 必须为 0');
+      assert.equal(finAng.samples.length, chunks.length);
+      assert.ok(finAng.finalAnswerText.startsWith(`《${title}》`));
+      assert.equal(finAng.hasRunNonce, true);
+
+      // 3C. P0-2 & P0-3 & P1-5 必红回归：
+      //   (1) Island 短答 <div><div role="status">正在思考…</div><p>短答</p></div> 绝不可被退化兜底误吞，且 tThinkRel 必为 null；
+      //   (2) Island 宽泛外壳 <div data-testid="thinking-response-wrapper"> 绝不可误吞正文或误杀 toolbar；
+      //   (3) Angular 动态总结 [role="button"][aria-expanded]（非显式「思考」词）仍须准确记下 tThinkRel！
+      const shortStatus = makeDomNode('div', { role: 'status' }, '正在思考…');
+      const shortP = makeDomNode('p', {}, '这是模型的简短回答正文。');
+      const shortWrap = makeDomNode('div', {}, '', [shortStatus, shortP]);
+      const shortResp = makeDomNode('section', { 'data-test-id': 'model-response' }, '', [shortWrap]);
+      const shortBody = makeDomNode('body', {}, '', [shortResp]);
+      globalThis.document = { body: shortBody, querySelectorAll: (s) => shortBody.querySelectorAll(s), getElementById: () => null };
+      installInPageStreamProbeScript({
+        baselineResponseCount: 0,
+        throttleMs: 1,
+        titleAnchor: title,
+        promptVersion: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3,
+      });
+      const finShort = globalThis.window.__superswarmSpeedProbe.finalize();
+      assert.equal(finShort.finalAnswerText, '这是模型的简短回答正文。', 'Island 同壳 status+p 短答绝不可被兜底误吞');
+      assert.equal(finShort.tThinkRel, null, '纯 role=status 无显式思考壳不得误置 tThinkRel');
+
+      const genericWrapperP = makeDomNode('p', {}, `《${title}》\n\n${chunks[0]}`);
+      const genericWrapperToolbar = makeDomNode('div', { role: 'toolbar' }, '');
+      const genericWrapper = makeDomNode('div', { 'data-testid': 'thinking-response-wrapper' }, '', [
+        genericWrapperP,
+        genericWrapperToolbar,
+      ]);
+      const genericResp = makeDomNode('section', { 'data-test-id': 'model-response' }, '', [genericWrapper]);
+      const genericBody = makeDomNode('body', {}, '', [genericResp]);
+      globalThis.document = { body: genericBody, querySelectorAll: (s) => genericBody.querySelectorAll(s), getElementById: () => null };
+      installInPageStreamProbeScript({
+        baselineResponseCount: 0,
+        throttleMs: 1,
+        titleAnchor: title,
+        promptVersion: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3,
+      });
+      const stGeneric = globalThis.window.__superswarmSpeedProbe.getLightStatus();
+      assert.equal(stGeneric.hasToolbar, true, 'thinking-response-wrapper 绝不可误杀自身 toolbar');
+      const finGeneric = globalThis.window.__superswarmSpeedProbe.finalize();
+      assert.ok(finGeneric.finalAnswerText.startsWith(`《${title}》`), 'thinking-response-wrapper 绝不可误吞 Island 正文');
+
+      const angDynBtn = makeDomNode(
+        'div',
+        { role: 'button', 'aria-expanded': 'false' },
+        '撰写了关于高山苔原与森林土壤机理的长篇科普内容',
+      );
+      const angDynBox = makeDomNode('div', {}, '', [angDynBtn]);
+      const angDynProse = makeDomNode('div', {}, '', [makeDomNode('p', {}, `《${title}》\n\n${chunks[0]}`)]);
+      const angDynResp = makeDomNode('model-response', {}, '', [angDynBox, angDynProse]);
+      const angDynBody = makeDomNode('body', {}, '', [angDynResp]);
+      globalThis.document = { body: angDynBody, querySelectorAll: (s) => angDynBody.querySelectorAll(s), getElementById: () => null };
+      installInPageStreamProbeScript({
+        baselineResponseCount: 0,
+        throttleMs: 1,
+        titleAnchor: title,
+        promptVersion: SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3,
+      });
+      const finAngDyn = globalThis.window.__superswarmSpeedProbe.finalize();
+      assert.ok(finAngDyn.tThinkRel !== null, 'Angular [role="button"][aria-expanded] 动态长总结必须准确记下 tThinkRel');
+      assert.ok(finAngDyn.finalAnswerText.startsWith(`《${title}》`));
+    } finally {
+      globalThis.document = savedDoc;
+      globalThis.window = savedWin;
+      globalThis.performance = savedPerf;
+      globalThis.MutationObserver = savedMO;
+    }
+  }
+
+  // 4. 全链路 mode="task" 协议契约：capabilities.gemini_task_speed_v1=true、保留旧能力位、默认 mode=task、严禁 task 填 effort（绝不默认填 low）、observed_effort 恒为 null
+  {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v2219-e2e-'));
+    let gw = null;
+    let gwClient = null;
+    try {
+      gw = new MockGatewayServer({ expectedToken: 'test-v2219-token' });
+      const gwAddr = await gw.start();
+      const cfg = loadConfig({
+        dataRoot: tmpRoot,
+        runnerId: 'runner-v2219-e2e',
+        logicalIngressUrls: [gwAddr.baseUrl],
+        allowHttpLocalhost: true,
+        runnerToken: 'test-v2219-token',
+        slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+      });
+      const evLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+      const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+      ledger.load();
+      const jl = new JobLauncher({ eventLogger: evLogger });
+      const pool = new ChromePool({ config: cfg, jobLauncher: jl, eventLogger: evLogger });
+      const mem = { evaluateAdmission: () => ({ availRamMb: 12000, allowNewDispatch: true, pressure: 'normal' }) };
+      gwClient = new GatewayClient({ config: cfg, eventLogger: evLogger });
+      const seenSamplerArgs = [];
+      const driver = {
+        _getAdapter: () => ({
+          runSpeedSamplePage: async (opts) => {
+            seenSamplerArgs.push(opts);
+            // 故意让 mock 尝试返回 observedEffort='low'，验证 task 模式下强制抹平为 null 绝不违规上报
+            return {
+              observedMode: 'task',
+              observedModel: opts.requestedModel,
+              observedEffort: 'low',
+              titleAnchor: '测试自然标题',
+              answerText: `《测试自然标题》\n\n${'山地生态系统在季风与地形抬升共同作用下呈现出清晰的垂直植被带谱变化与微气候调节能力。'.repeat(28)}`,
+              samples: Array.from({ length: 16 }, (_, i) => ({ t_ms: 15000 + i * 800, answer_chars: 80 + i * 75 })),
+              tReqMs: 0,
+              tThinkMs: 400,
+              tAnswerMs: 15000,
+              tDomEndMs: 27000,
+              tNetEndMs: 27000,
+              netAnchorMode: SPEED_NET_ANCHOR_MODES.PRECONNECTED_STREAM,
+              nonceMatched: true,
+              pageClosed: true,
+            };
+          },
+        }),
+        hasActivePage: () => false,
+        getActivePageCount: () => 0,
+        listActiveTaskIds: () => [],
+      };
+      const sampler = new GeminiSpeedSampler({ config: cfg, chromePool: pool, driver, eventLogger: evLogger });
+      const engine = new RunnerEngine({
+        config: cfg,
+        gateway: gwClient,
+        ledger,
+        memoryGuard: mem,
+        chromePool: pool,
+        driver,
+        jobLauncher: jl,
+        eventLogger: evLogger,
+        speedSampler: sampler,
+      });
+
+      const caps = engine.getCapabilities();
+      assert.equal(caps.gemini_task_speed_v1, true, 'register.capabilities 必须声明 gemini_task_speed_v1=true');
+      assert.equal(caps.gemini_speed_v2, true, '必须完整保留 gemini_speed_v2=true');
+      assert.equal(caps.gemini_natural_prompt_v3, true, '必须完整保留 gemini_natural_prompt_v3=true');
+      assert.equal(caps.gemini_short_turn_verify, true, '必须完整保留 gemini_short_turn_verify=true');
+
+      await engine.registerAndReconcile();
+      const reg = gw.runners.get(cfg.runnerId);
+      assert.equal(reg?.capabilities?.gemini_task_speed_v1, true);
+
+      // 4A. 核心下发 mode="task", requested_effort=null + V3 -> 满贯回报 mode="task", requested_effort=null, observed_effort=null
+      const taskRes = await engine.handleSpeedProbe(
+        {
+          probe_id: 'smp_v2219_task_ok',
+          slot_id: 'gemini-1',
+          requested_model: 'neon',
+          requested_effort: null,
+          mode: 'task',
+          prompt_profile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+          target_tokens: 1500,
+          max_duration_sec: 180,
+          tokenizer_version: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
+          diagnostics_v2: true,
+          short_turn_verify_supported: true,
+          expires_at: Date.now() + 60000,
+        },
+        { heartbeatResp: { queued: 0 }, reportToGateway: true },
+      );
+      assert.equal(taskRes.probed, true);
+      assert.equal(taskRes.applied, true);
+      assertSampleReportContract(taskRes.report);
+      assert.equal(taskRes.report.mode, 'task');
+      assert.equal(taskRes.report.requested_effort, null, 'task 测速绝不可默认填 low');
+      assert.equal(taskRes.report.observed_effort, null, 'task 测速回报 observed_effort 必须恒为 null');
+      assert.equal(taskRes.report.prompt_version, 3);
+      assert.equal(seenSamplerArgs[0].mode, 'task');
+      assert.equal(seenSamplerArgs[0].requestedEffort, null);
+
+      // 4B. 省略 mode 时默认走 mode="task"（绝不默认填 chat 或 low）
+      const defaultRes = await engine.probeSpeedOnDemand('gemini-1', {
+        model: 'helium',
+        promptProfile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+        tokenizerVersion: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
+        diagnosticsV2: true,
+      });
+      assert.equal(defaultRes.report.mode, 'task', 'probeSpeedOnDemand 缺省 mode 必须默认为 task');
+      assert.equal(defaultRes.report.requested_effort, null);
+      assert.equal(defaultRes.report.observed_effort, null);
+
+      // 4C. 反例：mode="task" 显式下发任何非空 requested_effort（含 'low'）-> handleSpeedProbe 必拒为 invalid_probe_payload
+      const rejTaskEff = await engine.handleSpeedProbe(
+        {
+          probe_id: 'smp_v2219_task_bad_eff',
+          slot_id: 'gemini-1',
+          requested_model: 'carbon',
+          requested_effort: 'low',
+          mode: 'task',
+          prompt_profile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+          tokenizer_version: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
+          diagnostics_v2: true,
+          expires_at: Date.now() + 60000,
+        },
+        { heartbeatResp: { queued: 0 }, reportToGateway: true },
+      );
+      assert.equal(rejTaskEff.probed, false);
+      assert.equal(rejTaskEff.skipped, 'invalid_probe_payload', 'mode=task 带 effort=low 必被拒收');
+
+      // 4D. 反例：buildNonCompletedSampleReport 在 mode="task" 下即使误传 effort 亦强置 null 且缺省 mode="task"
+      const nonComp = buildNonCompletedSampleReport({
+        sessionGen: 1,
+        probeId: 'smp_v2219_noncomp',
+        slotId: 'gemini-1',
+        requestedModel: 'carbon',
+        requestedEffort: 'low',
+        observedEffort: 'low',
+        outcome: SAMPLE_OUTCOMES.SKIPPED,
+        skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY,
+        tokenizerVersion: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
+        diagnosticsV2: true,
+      });
+      assert.equal(nonComp.mode, 'task');
+      assert.equal(nonComp.requested_effort, null);
+      assert.equal(nonComp.observed_effort, null);
+      assertSampleReportContract(nonComp);
+
+      // 4E. P1-4 严格入参校验必红反例（防宽松子串匹配、空白/非字符串绕过、local-bridge 参数冲突遮蔽）
+      assert.equal(normalizeModeRequest('task'), 'task');
+      assert.equal(normalizeModeRequest('CHAT'), 'chat');
+      for (const badMode of ['bogus_task', 'foo-chat', '', '   ', ['task'], 123, true]) {
+        assert.equal(normalizeModeRequest(badMode), null, `非法 mode=${JSON.stringify(badMode)} 必须被严格拒绝`);
+      }
+      for (const badEff of ['   ', '', [], false, 0]) {
+        const rejBadEff = await engine.handleSpeedProbe(
+          {
+            probe_id: `smp_v2219_bad_eff_${typeof badEff}`,
+            slot_id: 'gemini-1',
+            requested_model: 'carbon',
+            requested_effort: badEff,
+            mode: 'task',
+            prompt_profile: SPEED_PROMPT_PROFILES.NATURAL_PROSE_ZH_V1,
+            tokenizer_version: SPEED_TOKENIZER_VERSIONS.TOK_EST_V2,
+            diagnostics_v2: true,
+            expires_at: Date.now() + 60000,
+          },
+          { heartbeatResp: { queued: 0 }, reportToGateway: true },
+        );
+        assert.equal(rejBadEff.skipped, 'invalid_probe_payload', `mode=task 传入非法 effort=${JSON.stringify(badEff)} 必被拒收`);
+      }
+      await assert.rejects(
+        () => sampler.runSpeedSample({ slotId: 'gemini-1', requestedModel: 'neon', mode: 'bogus_task', diagnosticsV2: true }),
+        (err) => err?.code === 'INVALID_ARGUMENT' && err?.statusCode === 400,
+      );
+      await assert.rejects(
+        () => sampler.runSpeedSample({ slotId: 'gemini-1', requestedModel: 'neon', mode: 'task', requestedEffort: '   ', diagnosticsV2: true }),
+        (err) => err?.code === 'INVALID_ARGUMENT' && err?.statusCode === 400,
+      );
+
+      // local-bridge.mjs：空 effort 与 requestedEffort=low 冲突不得被空白遮蔽绕过，必返 400
+      const bridge = new LocalBridgeServer({
+        port: 0,
+        host: '127.0.0.1',
+        onProbeSpeed: (slot, opts) => engine.probeSpeedOnDemand(slot, opts),
+        eventLogger: evLogger,
+      });
+      await bridge.start();
+      try {
+        const addr = bridge.server.address();
+        const clashResp = await fetch(
+          `http://127.0.0.1:${addr.port}/slots/gemini-1/probe-speed?model=neon&mode=task&effort=%20&requestedEffort=low`,
+          { method: 'POST' },
+        );
+        assert.equal(clashResp.status, 400, 'effort 与 requestedEffort 冲突时 local-bridge 必返 400');
+      } finally {
+        await bridge.stop();
+      }
+    } finally {
+      gwClient?.destroy?.();
+      if (gw) await gw.stop().catch(() => {});
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   }
 });

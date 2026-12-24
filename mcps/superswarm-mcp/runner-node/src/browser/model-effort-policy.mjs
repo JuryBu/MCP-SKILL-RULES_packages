@@ -89,6 +89,17 @@ export function isDeprecatedGeminiModel(raw) {
 }
 
 /**
+ * 严格校验协议入参中的模式枚举（仅接受字符串 'task' / 'chat'，忽略前后空白与大小写，拒绝模糊子串如 'bogus_task'、空串、数组或非字符串）。
+ */
+export function normalizeModeRequest(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === GEMINI_MODES.TASK) return GEMINI_MODES.TASK;
+  if (cleaned === GEMINI_MODES.CHAT) return GEMINI_MODES.CHAT;
+  return null;
+}
+
+/**
  * 将网页中英文模式标签标准化为协议枚举（chat / task）。
  */
 export function normalizeModeLabel(raw) {
@@ -218,11 +229,11 @@ export function resolveRequestedGeminiModel(raw) {
 }
 
 /**
- * 严格校验协议入参中的思考等级枚举（仅接受 low / medium / high，不接受自由文本或中文字）。
+ * 严格校验协议入参中的思考等级枚举（仅接受字符串 low / medium / high，不接受自由文本、数组或非字符串）。
  */
 export function normalizeEffortRequest(raw) {
-  if (raw === null || raw === undefined) return null;
-  const cleaned = String(raw).trim().toLowerCase();
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase();
   if (!cleaned) return null;
   if (VALID_GEMINI_CHAT_EFFORTS.has(cleaned)) {
     return cleaned;

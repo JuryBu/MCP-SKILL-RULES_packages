@@ -694,6 +694,7 @@ export class MockGatewayServer {
       'text_regressed',
       'finish_basis',
       'prompt_version',
+      'short_turn_verified',
     ]);
     const allowedKeys = new Set([
       ...requiredKeys,
@@ -716,6 +717,14 @@ export class MockGatewayServer {
       : new Set(['primary_stream', 'fallback_stream', 'preconnected_stream', 'none']);
     if (body?.net_anchor_mode !== undefined && body?.net_anchor_mode !== null && !allowedNetModes.has(body.net_anchor_mode)) {
       return this.sendJson(res, 400, { ok: false, error: 'invalid_net_anchor_mode' });
+    }
+    if (body?.mode !== 'chat') {
+      if (
+        (body?.requested_effort !== undefined && body?.requested_effort !== null) ||
+        (body?.observed_effort !== undefined && body?.observed_effort !== null)
+      ) {
+        return this.sendJson(res, 400, { ok: false, error: 'effort_forbidden_for_non_chat_mode' });
+      }
     }
     // 复刻 wire.rs 核心 completed / 时间单调性校验（让单测能当场拦截 400 隐患）
     if (body?.outcome === 'completed') {

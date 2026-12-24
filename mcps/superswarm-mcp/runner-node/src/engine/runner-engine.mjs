@@ -45,6 +45,7 @@ import {
   SlotPausedError,
   normalizeEffortRequest,
   normalizeModeLabel,
+  normalizeModeRequest,
   resolveRequestedGeminiModel,
 } from '../browser/gemini-driver.mjs';
 import { GeminiSpeedSampler } from '../sampling/gemini-speed-sampler.mjs';
@@ -372,6 +373,7 @@ export class RunnerEngine {
       gemini_speed_v2: true,
       gemini_short_turn_verify: true,
       gemini_natural_prompt_v3: true,
+      gemini_task_speed_v1: true,
     };
   }
 
@@ -2191,16 +2193,18 @@ export class RunnerEngine {
     const rawRequestedModel = String(probe?.requested_model || GEMINI_MODELS.CARBON).trim();
     const resolvedModel = resolveRequestedGeminiModel(rawRequestedModel);
     const requestedModel = resolvedModel.ok ? resolvedModel.model : null;
-    const rawPrimaryEffort = probe?.requested_effort !== undefined && probe?.requested_effort !== null && String(probe.requested_effort).trim() !== ''
+    const hasRawMode = probe?.mode !== undefined && probe?.mode !== null;
+    const mode = hasRawMode ? (normalizeModeRequest(probe.mode) || '') : GEMINI_MODES.TASK;
+    const isAllowedSpeedMode = mode === GEMINI_MODES.TASK || mode === GEMINI_MODES.CHAT;
+    const hasPrimaryEffort = probe?.requested_effort !== undefined && probe?.requested_effort !== null;
+    const hasFallbackEffort = probe?.effort !== undefined && probe?.effort !== null;
+    const primaryEffortIsEmptyString = hasPrimaryEffort && typeof probe.requested_effort === 'string' && probe.requested_effort.trim() === '';
+    const rawRequestedEffort = (hasPrimaryEffort && !(mode === GEMINI_MODES.CHAT && primaryEffortIsEmptyString && hasFallbackEffort))
       ? probe.requested_effort
-      : null;
-    const rawFallbackEffort = probe?.effort !== undefined && probe?.effort !== null && String(probe.effort).trim() !== ''
-      ? probe.effort
-      : null;
-    const rawRequestedEffort = rawPrimaryEffort ?? rawFallbackEffort;
-    const hasRawEffort = rawRequestedEffort !== null;
+      : (hasFallbackEffort ? probe.effort : null);
+    const hasRawEffort = hasPrimaryEffort || hasFallbackEffort;
     const requestedEffort = hasRawEffort ? normalizeEffortRequest(rawRequestedEffort) : null;
-    const mode = String(probe?.mode || GEMINI_MODES.CHAT).trim().toLowerCase() || GEMINI_MODES.CHAT;
+    const invalidTaskEffort = mode === GEMINI_MODES.TASK && hasRawEffort;
     const rawPromptProfile = probe?.prompt_profile !== undefined && probe?.prompt_profile !== null
       ? String(probe.prompt_profile).trim()
       : '';
@@ -2230,7 +2234,7 @@ export class RunnerEngine {
     const invalidV3Contract =
       resolvedPromptVersion === SPEED_SAMPLE_DEFAULTS.PROMPT_VERSION_V3 &&
       (!diagnosticsV2 || tokenizerVersion !== SPEED_TOKENIZER_VERSIONS.TOK_EST_V2);
-    if (!requestedModel || mode !== GEMINI_MODES.CHAT || (hasRawEffort && !requestedEffort) || !tokenizerVersion || !isAllowedPromptProfile || invalidV3Contract) {
+    if (!requestedModel || !isAllowedSpeedMode || invalidTaskEffort || (hasRawEffort && !requestedEffort) || !tokenizerVersion || !isAllowedPromptProfile || invalidV3Contract) {
       this.eventLogger?.emit('speed_sample_invalid_payload', {
         probe_id: probeId,
         slot_id: slotId,
@@ -2241,7 +2245,7 @@ export class RunnerEngine {
         diagnostics_v2: diagnosticsV2,
         tokenizer_version: rawTokVersion,
         deprecated_model: Boolean(resolvedModel.deprecated),
-        mode,
+        mode: mode || (hasRawMode ? String(probe.mode) : ''),
       }, 'warn');
       return { probed: false, skipped: 'invalid_probe_payload', report: null };
     }
@@ -2286,6 +2290,7 @@ export class RunnerEngine {
       this.eventLogger?.emit('speed_sample_skipped', {
         probe_id: probeId,
         slot_id: slotId,
+        mode,
         requested_model: requestedModel,
         requested_effort: requestedEffort,
         prompt_profile: promptProfile,
@@ -2441,6 +2446,7 @@ export class RunnerEngine {
       this.eventLogger?.emit('speed_sample_completed', {
         probe_id: probeId,
         slot_id: slotId,
+        mode: report.mode,
         requested_model: report.requested_model,
         observed_model: report.observed_model,
         requested_effort: report.requested_effort ?? null,
@@ -2522,7 +2528,7 @@ export class RunnerEngine {
   async probeSpeedOnDemand(slotId, {
     model = GEMINI_MODELS.CARBON,
     effort = null,
-    mode = GEMINI_MODES.CHAT,
+    mode = GEMINI_MODES.TASK,
     promptProfile = SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
     targetTokens = SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS,
     maxDurationSec = SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC,
@@ -2539,15 +2545,22 @@ export class RunnerEngine {
         statusCode: 400,
       });
     }
-    const normMode = normalizeModeLabel(mode);
-    if (normMode !== GEMINI_MODES.CHAT) {
+    const hasExplicitOnDemandMode = mode !== undefined && mode !== null;
+    const normMode = hasExplicitOnDemandMode ? normalizeModeRequest(mode) : GEMINI_MODES.TASK;
+    if (normMode !== GEMINI_MODES.TASK && normMode !== GEMINI_MODES.CHAT) {
       throw Object.assign(
-        new Error(`渠道 B 流式测速仅支持 chat 模式，收到非法 mode=${String(mode)}`),
+        new Error(`渠道 B 流式测速仅支持 task 或 chat 模式，收到非法 mode=${String(mode)}`),
         { code: 'INVALID_ARGUMENT', statusCode: 400 },
       );
     }
-    const hasEffort = effort !== null && effort !== undefined && String(effort).trim() !== '';
+    const hasEffort = effort !== null && effort !== undefined;
     const normEffort = hasEffort ? normalizeEffortRequest(effort) : null;
+    if (normMode === GEMINI_MODES.TASK && hasEffort) {
+      throw Object.assign(
+        new Error(`mode=task 不支持思考等级 effort=${String(effort)}`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
+    }
     if (hasEffort && !normEffort) {
       throw Object.assign(
         new Error(`非法的测速思考等级 effort=${String(effort)}（仅支持 low / medium / high）`),

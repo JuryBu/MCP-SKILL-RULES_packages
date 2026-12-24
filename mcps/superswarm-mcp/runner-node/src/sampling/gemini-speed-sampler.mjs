@@ -32,6 +32,7 @@ import {
   normalizeEffortLabel,
   normalizeEffortRequest,
   normalizeModeLabel,
+  normalizeModeRequest,
   normalizeModelLabel,
   resolveRequestedGeminiModel,
 } from '../browser/gemini-driver.mjs';
@@ -61,9 +62,11 @@ const PROD_STREAM_URL_PATTERN = /(?:assistant\.lamda\.BardFrontendService\/Strea
 const LOCAL_MOCK_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-stream-generate(?:\?|$)/i;
 const LOCAL_MOCK_FALLBACK_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-island-fallback-stream(?:\?|$)/i;
 const LOCAL_MOCK_PRECONNECTED_STREAM_URL_PATTERN = /^(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-preconnected-stream(?:\?|$)/i;
-const LOCAL_MOCK_MODERN_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-modern-stream(?:\?|$)/i;
+const LOCAL_MOCK_MODERN_STREAM_URL_PATTERN = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mock-modern-stream\/?(?:\?|#|$)/i;
 export const GEMINI_MODERN_STREAM_URL_PATTERN =
   /^https:\/\/geminiweb-pa\.clients6\.google\.com\/v\d+(?:alpha|beta\d*)?\/(?:executeGraphqlStream|processSession)(?:[:/?#]|$)/i;
+const GEMINI_MODERN_STREAM_CANONICAL_PREFIX_PATTERN =
+  /^(https:\/\/geminiweb-pa\.clients6\.google\.com\/v\d+(?:alpha|beta\d*)?\/(?:executeGraphqlStream|processSession))(?:[:/?#]|$)/i;
 const GEMINI_FALLBACK_STREAM_HOST_PATTERN =
   /^https:\/\/(?:(?:[a-z0-9-]+\.)?gemini\.google\.com|(?:[a-z0-9-]+\.)?clients6\.google\.com|(?:[a-z0-9-]+\.)?googleapis\.com)\//i;
 const GEMINI_WS_STREAM_HOST_PATTERN =
@@ -116,6 +119,26 @@ export function isModernGeminiStreamUrl(rawUrl) {
   const url = String(rawUrl || '');
   if (LOCAL_MOCK_MODERN_STREAM_URL_PATTERN.test(url)) return true;
   return GEMINI_MODERN_STREAM_URL_PATTERN.test(url);
+}
+
+/**
+ * 提取现代流式通道（executeGraphqlStream / processSession / 本地 mock-modern-stream）的规范化脱敏路径键
+ * （仅保留协议 + 域名 + 规范 RPC 端点，严格剥离任何子路径会话 ID、:verb、尾斜杠、query 与 hash），
+ * 用于安全识别并合并长任务约 45s 自动续连的同路径分段流。
+ */
+export function extractModernStreamPathKey(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!url || !isModernGeminiStreamUrl(url)) return null;
+  const prodMatch = GEMINI_MODERN_STREAM_CANONICAL_PREFIX_PATTERN.exec(url);
+  if (prodMatch) {
+    return prodMatch[1].toLowerCase();
+  }
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin.toLowerCase()}${parsed.pathname.toLowerCase().replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
 }
 
 export function isMatchingStreamUrl(rawUrl) {
@@ -381,9 +404,206 @@ function resolveStreamReceivedByteDelta(streamObj, ev) {
 /**
  * V2.2.11 / V2.2.13+ 现代流式端点（executeGraphqlStream / processSession）与预建持久推送流高置信归属锚定：
  * 1. 仅接受确认持久通道身份（isModernStream / isLongPoll / isWs / 流式 MIME），彻底杜绝普通一次性非长连 XHR 跨点击完成串台；
- * 2. 先截取点击后窗口 [tSendClickNodeMs - 50, tDomEndAbsNodeMs + 2000ms] 内 > 64 B 有效载荷帧并剥离停笔后 > tDomEnd 且与上一帧真实间隔 > 500ms 的孤立尾元数据帧（绝不硬删尾 73B 帧），再计算体量比、末帧时刻与评分；
- * 3. 对已通过精确现代流路由（GET executeGraphqlStream/processSession）、2xx、有效正文期 >=2 个有时间跨度独立内容点、覆盖度 (>=0.25) 与下界 (>=0.35) 的 isModernStream 取消未压缩 8x 上界（适配 O(N^2) 累积快照 GraphQL JSON 流，且严禁把 8x 门移给单帧峰值）；非现代流严格维持 [0.35, 8.0] 不变；
- * 4. encodedDataLength 仅在同窗可靠非零时参与弱排序与现代流 ratioScore，缺失一律按 null 处理绝不当 0；多流近似歧义（停笔时刻分歧 >500ms 且无明显领先）一律返回 null。
+ * 2. 先截取点击后窗口 [tSendClickNodeMs - 50, tDomEndAbsNodeMs + 2000ms] 内 > 64 B 有效载荷帧并剥离停笔后 > tDomEnd 且与上一帧真实间隔 > 500ms 的孤立尾元数据帧（绝不硬删尾 73B 帧），再计算体量比、末帧时刻与评分。
+ */
+const MODERN_STREAM_COALESCE_MAX_OVERLAP_MS = 1500;
+const MODERN_STREAM_COALESCE_MAX_GAP_MS = 15000;
+const MODERN_STREAM_COALESCE_INTERRUPTED_RECONNECT_MAX_GAP_MS = 5000;
+
+function normalizeModernStreamPathKeyInput(rawKey) {
+  const s = typeof rawKey === 'string' ? rawKey.trim() : '';
+  if (!s) return '';
+  const prodMatch = GEMINI_MODERN_STREAM_CANONICAL_PREFIX_PATTERN.exec(s);
+  if (prodMatch) return prodMatch[1].toLowerCase();
+  return s.split(/[?#]/)[0].replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * V2.2.19：安全合并同一现代流式端点（executeGraphqlStream / processSession）在 ~45s 跨度下的顺序续连分段流：
+ * - 仅合并 isModernStream=true、2xx 且具备相同非空规范化 streamPathKey 的子流；
+ * - 允许 45s HTTP/2 RST_STREAM 等中断的 interruptedAfterData=true 现代流作为前驱在 <=5s 内并入健康续连段，但严禁其单独胜出或作尾段；
+ * - 严格要求 seg.minT > chain.minT，禁止同毫秒并发短流误合并；重叠交接须满足占比 <=25% 且跨度 >=4s（或 <=500ms 1~2 帧微抖动尾段）；
+ * - 非负续连（gapMs >= 0）严格优先于负重叠；存在 >=2 条并发活跃链竞争时拒绝猜测合并；
+ * - 若前驱早于 tDomEnd 且后续段晚于 tDomEnd 超过 2000ms 间隙，拒绝拼入以防元数据同步流抹掉真实 render_lag_ms。
+ */
+export function coalesceSequentialModernStreams(
+  preconnectedStreams = [],
+  {
+    windowStartMs,
+    windowEndMs,
+    tDomEndAbsNodeMs = null,
+    keepaliveMaxBytes = SPEED_SAMPLE_DEFAULTS.PRECONNECTED_KEEPALIVE_MAX_BYTES,
+    maxOverlapMs = MODERN_STREAM_COALESCE_MAX_OVERLAP_MS,
+    maxGapMs = MODERN_STREAM_COALESCE_MAX_GAP_MS,
+  } = {},
+) {
+  if (!Array.isArray(preconnectedStreams) || preconnectedStreams.length === 0) return [];
+  const hasWindow = Number.isFinite(windowStartMs) && Number.isFinite(windowEndMs);
+  const passthrough = [];
+  const groupedModern = new Map();
+
+  for (const stream of preconnectedStreams) {
+    if (!stream || !Array.isArray(stream.frames) || stream.frames.length === 0) {
+      passthrough.push(stream);
+      continue;
+    }
+    const isRecoverableInterruptedModern = Boolean(
+      stream.isModernStream && stream.failed === true && stream.interruptedAfterData === true,
+    );
+    if (stream.failed === true && !isRecoverableInterruptedModern) {
+      passthrough.push(stream);
+      continue;
+    }
+    const statusOk = !stream.isWs &&
+      stream.httpStatus !== null &&
+      stream.httpStatus !== undefined &&
+      stream.httpStatus >= 200 &&
+      stream.httpStatus < 300;
+    const rawKey = normalizeModernStreamPathKeyInput(stream.streamPathKey);
+    if (!stream.isModernStream || !statusOk || !rawKey) {
+      passthrough.push(stream);
+      continue;
+    }
+    const validFrames = [];
+    for (const f of stream.frames) {
+      const tMs = Number(f?.tMs);
+      const bytes = Number(f?.bytes);
+      const rawEnc = f?.encodedBytes !== null && f?.encodedBytes !== undefined ? Number(f.encodedBytes) : null;
+      const encodedBytes = Number.isFinite(rawEnc) && rawEnc > 0 ? rawEnc : null;
+      if (!Number.isFinite(tMs) || !Number.isFinite(bytes)) continue;
+      if (hasWindow && (tMs < windowStartMs || tMs > windowEndMs)) continue;
+      if (bytes <= keepaliveMaxBytes) continue;
+      validFrames.push({ tMs, bytes, encodedBytes });
+    }
+    if (validFrames.length === 0) {
+      continue;
+    }
+    validFrames.sort((a, b) => a.tMs - b.tMs);
+    const minT = validFrames[0].tMs;
+    const maxT = validFrames[validFrames.length - 1].tMs;
+    const entry = {
+      stream,
+      validFrames,
+      minT,
+      maxT,
+      spanMs: Math.max(0, maxT - minT),
+      interrupted: isRecoverableInterruptedModern,
+    };
+    if (!groupedModern.has(rawKey)) groupedModern.set(rawKey, []);
+    groupedModern.get(rawKey).push(entry);
+  }
+
+  for (const [pathKey, entries] of groupedModern.entries()) {
+    if (entries.length === 1) {
+      passthrough.push(entries[0].stream);
+      continue;
+    }
+    entries.sort((a, b) => (a.minT !== b.minT ? a.minT - b.minT : a.maxT - b.maxT));
+    const chains = [];
+    for (const seg of entries) {
+      const matchingChains = [];
+      for (const ch of chains) {
+        // 严禁同毫秒起始的并发双流误拼
+        if (seg.minT <= ch.minT) continue;
+        const lastSeg = ch.segments[ch.segments.length - 1];
+        const gapMs = seg.minT - ch.maxT;
+        const effectiveMaxGapMs = lastSeg.interrupted
+          ? Math.min(maxGapMs, MODERN_STREAM_COALESCE_INTERRUPTED_RECONNECT_MAX_GAP_MS)
+          : maxGapMs;
+        if (gapMs > effectiveMaxGapMs) continue;
+        // 若前驱已于 tDomEnd 前收尾，而后续段晚于 tDomEnd 且间隙 >2s，属停笔后元数据同步包，绝不并入抹掉真实 render_lag_ms
+        if (
+          Number.isFinite(tDomEndAbsNodeMs) &&
+          ch.maxT < tDomEndAbsNodeMs &&
+          seg.minT > tDomEndAbsNodeMs &&
+          gapMs > 2000
+        ) {
+          continue;
+        }
+        if (gapMs < 0) {
+          const overlapMs = -gapMs;
+          const chSpanMs = Math.max(0, ch.maxT - ch.minT);
+          const normalOverlapValid =
+            overlapMs <= maxOverlapMs &&
+            seg.maxT >= ch.maxT &&
+            Math.max(chSpanMs, seg.spanMs) >= 4000 &&
+            overlapMs <= Math.min(chSpanMs, seg.spanMs) * 0.25;
+          const microTailValid =
+            seg.validFrames.length <= 2 &&
+            overlapMs <= 500 &&
+            seg.maxT >= ch.maxT - 500 &&
+            chSpanMs >= 4000;
+          if (!normalOverlapValid && !microTailValid) continue;
+        }
+        matchingChains.push({ ch, gapMs });
+      }
+
+      let chosenChain = null;
+      if (matchingChains.length === 1) {
+        chosenChain = matchingChains[0].ch;
+      } else if (matchingChains.length >= 2) {
+        // 严格优先非负正间隙续连；若仍有 >=2 条同档并发活跃链同时满足，拒绝猜测合并留给上游歧义裁决
+        const nonNeg = matchingChains.filter((m) => m.gapMs >= 0);
+        if (nonNeg.length === 1) {
+          chosenChain = nonNeg[0].ch;
+        }
+      }
+
+      if (chosenChain) {
+        chosenChain.segments.push(seg);
+        chosenChain.maxT = Math.max(chosenChain.maxT, seg.maxT);
+      } else {
+        chains.push({ segments: [seg], minT: seg.minT, maxT: seg.maxT });
+      }
+    }
+
+    for (const ch of chains) {
+      const tailSeg = ch.segments[ch.segments.length - 1];
+      if (ch.segments.length === 1 || tailSeg.interrupted) {
+        // 严禁 interruptedAfterData 段单独胜出或作为未续上的链尾，原样退回保留 failed=true
+        for (const seg of ch.segments) {
+          passthrough.push(seg.stream);
+        }
+      } else {
+        const mergedFrames = [];
+        let mergedOverflow = 0;
+        let firstStatus = null;
+        let firstMime = '';
+        for (const seg of ch.segments) {
+          for (const f of seg.validFrames) mergedFrames.push(f);
+          mergedOverflow += Number(seg.stream.overflowFrames || 0);
+          if (firstMime === '' && seg.stream.mimeType) firstMime = String(seg.stream.mimeType);
+          if (firstStatus === null && Number.isFinite(Number(seg.stream.httpStatus))) {
+            firstStatus = Number(seg.stream.httpStatus);
+          }
+        }
+        mergedFrames.sort((a, b) => a.tMs - b.tMs);
+        passthrough.push({
+          isLongPoll: false,
+          isModernStream: true,
+          isWs: false,
+          failed: false,
+          httpStatus: firstStatus ?? 200,
+          mimeType: firstMime,
+          streamPathKey: pathKey,
+          coalescedSegmentCount: ch.segments.length,
+          overflowFrames: mergedOverflow,
+          frames: mergedFrames,
+        });
+      }
+    }
+  }
+
+  return passthrough;
+}
+
+/**
+ * V2.2.11 / V2.2.13+ / V2.2.19：从预建或发后重连的持久长连（executeGraphqlStream / processSession / signaler-pa / WebSocket / SSE）中高置信筛选唯一网络锚点。
+ * 1. 先经 coalesceSequentialModernStreams 将同路径 ~45s 顺序续连现代流聚合为完整流时间线（非并发重叠），消除分段断流误淘汰与假滞后；
+ * 2. 强制核对 2xx（或 WS）、点击后窗口 [tSendClickNodeMs - 50, tDomEnd + 2000ms]、正文期实时载荷覆盖；
+ * 3. 仅剥离已证孤立小控制尾帧（<= 512 B、严格晚于 tDomEnd 且与前帧间隔 > 500ms），绝不级联误删大载荷尾帧；
+ * 4. 对已通过精确现代流路由（GET executeGraphqlStream/processSession）、2xx、有效正文期 >=2 个有时间跨度独立内容点、覆盖度 (>=0.25) 与下界 (>=0.35) 的 isModernStream 取消未压缩 8x 上界（适配 O(N^2) 累积快照 GraphQL JSON 流，且严禁把 8x 门移给单帧峰值）；非现代流严格维持 [0.35, 8.0] 不变；
+ * 5. encodedDataLength 仅在同窗可靠非零时参与弱排序与现代流 ratioScore，缺失一律按 null 处理绝不当 0；多流近似歧义（停笔时刻分歧 >500ms 且无明显领先）一律返回 null。
  */
 export function selectPreconnectedStreamAnchor({
   preconnectedStreams = [],
@@ -415,6 +635,12 @@ export function selectPreconnectedStreamAnchor({
   const answerSpanMs = Math.max(0, tDomEndAbsNodeMs - tAnswerAbsNodeMs);
   const utf8Bytes = Number(finalUtf8Bytes);
   const hasThinking = Number.isFinite(tThinkAbsNodeMs);
+  const effectiveStreams = coalesceSequentialModernStreams(preconnectedStreams, {
+    windowStartMs,
+    windowEndMs,
+    tDomEndAbsNodeMs,
+    keepaliveMaxBytes,
+  });
   const candidates = [];
 
   const stripPostDomIsolatedMetaFrames = (sortedFrames) => {
@@ -462,7 +688,7 @@ export function selectPreconnectedStreamAnchor({
     return count > 0 && sum > 0 ? { totalEncodedBytes: sum, encodedFrameCount: count } : { totalEncodedBytes: null, encodedFrameCount: 0 };
   };
 
-  for (const stream of Array.isArray(preconnectedStreams) ? preconnectedStreams : []) {
+  for (const stream of effectiveStreams) {
     if (!stream || stream.failed === true || !Array.isArray(stream.frames) || stream.frames.length === 0) continue;
     const isPersistentChannel = Boolean(
       stream.isModernStream ||
@@ -648,6 +874,7 @@ export function selectPreconnectedStreamAnchor({
       httpStatus: stream.isWs ? 101 : stream.httpStatus,
       mimeType: stream.mimeType || (stream.isWs ? 'websocket' : ''),
       isModernStream: Boolean(stream.isModernStream),
+      coalescedSegmentCount: Number(stream.coalescedSegmentCount || 1),
       exceedsLegacyMaxRatio,
       isLongPoll: Boolean(stream.isLongPoll),
       isWs: Boolean(stream.isWs),
@@ -1196,8 +1423,50 @@ export function installInPageStreamProbeScript({
     const re = new RegExp(`^[\\uFEFF\\s「『"'\\x60\\*\\[【（(]*(?:采样标识[：:]\\s*)?RUN_NONCE\\s*[=：:]\\s*${escaped}`, 'i');
     return re.test(String(raw || '').replace(/\r\n/g, '\n'));
   };
+  const hasLeadingAnswerAnchorIn = (raw) => (isNaturalPromptV3 ? hasLeadingNaturalTitleIn(raw) : hasLeadingRunNonceLineIn(raw));
 
   const NON_PROSE_UNWRAP_STOP_TAGS = new Set(['script', 'style', 'svg', 'button', 'mat-icon', 'gem-icon', 'remy-confirmation-card-v2', 'noscript']);
+  // V2.2.19：双架构（Island 2026 <div data-testid="spark-thinking-steps"> 与 Angular <spark-thinking-steps>）统一思考/步骤提纲外壳识别单一真源；
+  // 严格按单属性值锚定具体思考组件 token，杜绝 thinking-response-wrapper 等宽泛容器误吞 Island 正文或误杀 toolbar
+  const EXPLICIT_THOUGHT_TAG_RE = /^(?:model-thoughts|spark-thinking-steps|thinking-dots-animation)$/i;
+  const EXPLICIT_THOUGHT_TESTID_RE =
+    /^(?:spark-thinking-steps(?:-.*)?|chat-turn-thinking|thinking-dots-animation|model-thoughts|thought(?:s)?(?:-.*)?|.*-thought(?:s|-container|-panel|-box|-steps|-header)?|.*-thinking-steps|reasoning-(?:steps|panel|container|box|header))$/i;
+  const SPARK_OR_MODEL_THOUGHT_TESTID_RE = /^(?:spark-thinking-steps(?:-.*)?|model-thoughts)$/i;
+  const getNodeTestIdValuesLower = (node) => {
+    if (!node || node.nodeType !== 1) return [];
+    const vals = [];
+    for (const attr of ['data-test-id', 'data-testid']) {
+      const raw = String(node.getAttribute?.(attr) || '').trim().toLowerCase();
+      if (!raw) continue;
+      for (const tok of raw.split(/\s+/)) {
+        if (tok) vals.push(tok);
+      }
+    }
+    return vals;
+  };
+  const isStrictSparkOrModelThoughtShell = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || '').toLowerCase();
+    if (tag === 'model-thoughts' || tag === 'spark-thinking-steps') return true;
+    return getNodeTestIdValuesLower(node).some((v) => SPARK_OR_MODEL_THOUGHT_TESTID_RE.test(v));
+  };
+  const isExplicitThoughtShell = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || '').toLowerCase();
+    if (EXPLICIT_THOUGHT_TAG_RE.test(tag)) return true;
+    const vals = getNodeTestIdValuesLower(node);
+    if (vals.length > 0 && vals.some((v) => EXPLICIT_THOUGHT_TESTID_RE.test(v))) {
+      if (typeof node.querySelector === 'function' && node.querySelector('message-content, model-response-content, [role="toolbar"]')) {
+        return false;
+      }
+      const isSparkSteps = vals.some((v) => SPARK_OR_MODEL_THOUGHT_TESTID_RE.test(v));
+      if (!isSparkSteps && hasLeadingAnswerAnchorIn(extractVisibleBlockText(node))) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  };
   // 状态/警报/工具栏/提示气泡/确认卡外壳节点（绝不混入正文或假思考，同时不误伤独立的 <button aria-expanded> 思考按钮与 <model-thoughts>）
   const isStatusOrChromeShellNode = (node) => {
     if (!node || node.nodeType !== 1) return false;
@@ -1240,21 +1509,20 @@ export function installInPageStreamProbeScript({
     if (!el || el.nodeType !== 1) return false;
     if (respRoot && hasStatusOrChromeAncestorWithinResp(el, respRoot)) return false;
     if (knownThoughtEls.has(el)) {
-      // 仅对无语义启发式加黑节点允许独立行首 RUN_NONCE 逃生舱；显式思考节点永不因 CoT 复述 RUN_NONCE 被击穿泄露
-      if (knownHeuristicThoughtEls.has(el) && !knownSemanticThoughtEls.has(el) && hasLeadingRunNonceLineIn(extractVisibleBlockText(el))) {
-        knownThoughtEls.delete(el);
-        knownHeuristicThoughtEls.delete(el);
-        return false;
+      // 仅对无语义启发式加黑节点允许回答锚点（V2 RUN_NONCE / V3 自然中文标题）或长多句正文逃生舱；显式思考节点永不因 CoT 复述被击穿泄露
+      if (knownHeuristicThoughtEls.has(el) && !knownSemanticThoughtEls.has(el)) {
+        const escBlk = extractVisibleBlockText(el);
+        const looksEscProse = Array.from(escBlk).length > 260 && /[。！？.!?].{6,}[。！？.!?]/.test(escBlk);
+        if (hasLeadingAnswerAnchorIn(escBlk) || looksEscProse) {
+          knownThoughtEls.delete(el);
+          knownHeuristicThoughtEls.delete(el);
+          return false;
+        }
       }
       return true;
     }
     const tag = el.tagName.toLowerCase();
-    if (tag === 'model-thoughts') {
-      markSemanticThoughtEl(el);
-      return true;
-    }
-    const dtid = (el.getAttribute('data-test-id') || '').toLowerCase();
-    if (dtid.includes('thought')) {
+    if (isExplicitThoughtShell(el)) {
       markSemanticThoughtEl(el);
       return true;
     }
@@ -1262,15 +1530,31 @@ export function installInPageStreamProbeScript({
     if (role === 'toolbar' || role === 'status' || role === 'alert' || role === 'tooltip') return false;
     if (el.matches('[data-test-id="confirmation-action-card"], remy-confirmation-card-v2')) return false;
 
-    // V2.2.11 / V2.2.13+（P0-1 根修）：思考按钮探测严格排除代码块头、确认卡及 respEl 内 status/alert/toolbar/tooltip 子树，绝不因状态栏内嵌按钮拉黑整个内容容器
+    // V2.2.11 / V2.2.13+ / V2.2.19：思考按钮探测同时兼认 <button aria-expanded> 与 Angular <div role="button" aria-expanded>，
+    // 严格排除代码块头、确认卡、status/alert/toolbar/tooltip 子树，以及已位于内层显式思考壳（spark-thinking-steps / model-thoughts）内的按钮
+    // （防止把 Angular presented-response-container 等外层大容器误判为纯思考块永久拉黑吞掉后续正文）
+    const EXP_BTN_SHALLOW_SELECTOR =
+      ':scope > button[aria-expanded], :scope > [role="button"][aria-expanded], :scope > div > button[aria-expanded], :scope > div > [role="button"][aria-expanded], :scope > div > div > button[aria-expanded], :scope > div > div > [role="button"][aria-expanded]';
+    const EXP_BTN_DEEP_SELECTOR = 'button[aria-expanded], [role="button"][aria-expanded]';
+    const findInnerExplicitThoughtShell = (node) => {
+      let cur = node?.parentElement || null;
+      while (cur && cur.nodeType === 1 && cur !== el) {
+        if (isExplicitThoughtShell(cur)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    };
     const findPrimaryExpBtn = () => {
-      const shallowList = Array.from(
-        el.querySelectorAll(':scope > button[aria-expanded], :scope > div > button[aria-expanded], :scope > div > div > button[aria-expanded]'),
-      );
+      const shallowList = Array.from(el.querySelectorAll(EXP_BTN_SHALLOW_SELECTOR));
       let firstNonActionShallow = null;
       for (const s of shallowList) {
         if (!s || !isVisibleEl(s) || s.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
         if (respRoot && hasStatusOrChromeAncestorWithinResp(s, respRoot)) continue;
+        const innerShell = findInnerExplicitThoughtShell(s);
+        if (innerShell) {
+          markSemanticThoughtEl(innerShell);
+          continue;
+        }
         const lbl = extractCleanElementLabel(s);
         const aria = stripIconWords(s.getAttribute('aria-label') || '');
         if (ACTION_BTN_RE.test(lbl) || ACTION_BTN_RE.test(aria)) continue;
@@ -1279,10 +1563,15 @@ export function installInPageStreamProbeScript({
         }
         if (!firstNonActionShallow) firstNonActionShallow = s;
       }
-      const deepBtns = Array.from(el.querySelectorAll('button[aria-expanded]'));
+      const deepBtns = Array.from(el.querySelectorAll(EXP_BTN_DEEP_SELECTOR));
       for (const b of deepBtns) {
         if (!b || !isVisibleEl(b) || b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
         if (respRoot && hasStatusOrChromeAncestorWithinResp(b, respRoot)) continue;
+        const innerShell = findInnerExplicitThoughtShell(b);
+        if (innerShell) {
+          markSemanticThoughtEl(innerShell);
+          continue;
+        }
         const lbl = extractCleanElementLabel(b);
         const aria = stripIconWords(b.getAttribute('aria-label') || '');
         if (ACTION_BTN_RE.test(lbl) || ACTION_BTN_RE.test(aria)) continue;
@@ -1293,7 +1582,48 @@ export function installInPageStreamProbeScript({
       return firstNonActionShallow;
     };
     const expBtn = findPrimaryExpBtn();
-    if (!expBtn) return false;
+    if (!expBtn) {
+      // V2.2.19 退化兜底：若未来某前端灰度移除了 spark-thinking-steps 标签/data-testid，且保留「无折叠按钮的 role="status" 思考头 + 额外非块级步骤提纲」形态，
+      // 必须同时满足：非唯一子容器且后续兄弟含正文、不含任何位于 [role="status"] 外的正文块标签（p/li/h1..h4/pre/table/message-content/model-response-content）、
+      // 原始文本长度 <=600 快速短路、无标题/RUN_NONCE 锚点、无多句标点、可见文本 <=200 码点且存在非 status 提纲文本；
+      // 严守 Island 短答 <div><div role="status">正在思考…</div><p>短答</p></div> 绝不被吞！
+      const rawTextLen = (el.textContent || '').length;
+      if (totalChildren >= 2 && idx < totalChildren - 1 && rawTextLen > 0 && rawTextLen <= 600) {
+        const hasVisibleNonStatusProseTag = Array.from(
+          el.querySelectorAll?.('p, li, h1, h2, h3, h4, pre, table, message-content, model-response-content') || [],
+        ).some((n) => isVisibleEl(n) && !n.closest?.('[role="status"]'));
+        if (!hasVisibleNonStatusProseTag) {
+          const statusNodes = Array.from(el.querySelectorAll?.('[role="status"]') || []).filter((n) => isVisibleEl(n));
+          const hasThinkingStatusHead = statusNodes.some((n) => {
+            const stLbl = extractCleanElementLabel(n);
+            const stAria = stripIconWords(n.getAttribute?.('aria-label') || '');
+            return THINK_START_HINT_RE.test(stLbl) || THOUGHT_HINT_RE.test(stLbl) || THINK_START_HINT_RE.test(stAria) || THOUGHT_HINT_RE.test(stAria);
+          });
+          if (hasThinkingStatusHead) {
+            const nonStatusOutlineText = extractVisibleCleanText(el, null);
+            const visBlk = extractVisibleBlockText(el);
+            const hasAnchor = isNaturalPromptV3 ? hasNaturalTitleTextIn(visBlk) : hasRunNonceIn(visBlk);
+            const looksMultiSentence = /[。！？.!?].{6,}[。！？.!?]/.test(visBlk);
+            if (nonStatusOutlineText.length > 0 && !hasAnchor && !looksMultiSentence && Array.from(visBlk).length <= 200) {
+              const laterSibsHaveProse = Boolean(
+                Array.isArray(siblingChildren) &&
+                  siblingChildren.slice(idx + 1).some((sib) => {
+                    if (!sib || sib === el || isHiddenSelf(sib)) return false;
+                    const sibTxt = sib.textContent || '';
+                    if (isNaturalPromptV3 ? hasNaturalTitleTextIn(sibTxt) : hasRunNonceIn(sibTxt)) return true;
+                    return Array.from(sib.querySelectorAll('p, li, h1, h2, h3, h4, pre, table, message-content, model-response-content')).some((n) => isVisibleEl(n));
+                  }),
+              );
+              if (laterSibsHaveProse) {
+                markHeuristicThoughtEl(el);
+                return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
+    }
     const btnLabel = extractCleanElementLabel(expBtn);
     const btnAria = stripIconWords(expBtn.getAttribute('aria-label') || '');
     const visibleProseNodes = Array.from(
@@ -1325,7 +1655,8 @@ export function installInPageStreamProbeScript({
         return isNaturalPromptV3 ? hasLeadingNaturalTitleIn(blk) : hasLeadingRunNonceLineIn(blk);
       };
       const visibleProseOutsideControlled = visibleProseNodes.filter((n) => !controlledPanel || !controlledPanel.contains?.(n));
-      if (visibleProseOutsideControlled.length === 0) {
+      const elContainsMessageContentSlot = Boolean(el.querySelector?.('message-content, model-response-content'));
+      if (visibleProseOutsideControlled.length === 0 && !elContainsMessageContentSlot) {
         markSemanticThoughtEl(el);
         return true;
       }
@@ -1442,8 +1773,8 @@ export function installInPageStreamProbeScript({
     return false;
   };
 
-  // 原 DOM 树只读遍历提取可见洁净正文（跳过隐藏节点、sr-only、按钮、图标、toolbar、status、alert、tooltip、思考块、确认卡）
-  const SKIP_TAGS = new Set(['script', 'style', 'svg', 'button', 'mat-icon', 'gem-icon', 'model-thoughts', 'remy-confirmation-card-v2', 'noscript']);
+  // 原 DOM 树只读遍历提取可见洁净正文（跳过隐藏节点、sr-only、按钮、图标、toolbar、status、alert、tooltip、思考块、task 步骤提纲、确认卡）
+  const SKIP_TAGS = new Set(['script', 'style', 'svg', 'button', 'mat-icon', 'gem-icon', 'model-thoughts', 'spark-thinking-steps', 'thinking-dots-animation', 'remy-confirmation-card-v2', 'noscript']);
   const extractVisibleCleanText = (rootEl, excludedNodes = null) => {
     if (!rootEl || isHiddenSelf(rootEl)) return '';
     if (excludedNodes && excludedNodes.has(rootEl)) return '';
@@ -1462,8 +1793,9 @@ export function installInPageStreamProbeScript({
       if (SKIP_TAGS.has(tag)) return;
       const role = (node.getAttribute('role') || '').toLowerCase();
       if (role === 'toolbar' || role === 'status' || role === 'alert' || role === 'tooltip' || role === 'button') return;
-      const dtid = (node.getAttribute('data-test-id') || '').toLowerCase();
-      if (dtid.includes('thought') || dtid === 'confirmation-action-card') return;
+      const dtidVals = getNodeTestIdValuesLower(node);
+      if (dtidVals.includes('confirmation-action-card')) return;
+      if (isExplicitThoughtShell(node)) return;
       if (isHiddenSelf(node)) return;
       for (let c = node.firstChild; c; c = c.nextSibling) {
         walk(c);
@@ -1591,11 +1923,16 @@ export function installInPageStreamProbeScript({
 
   const isExplicitThoughtNode = (node) => {
     if (!node || node.nodeType !== 1) return false;
+    if (isExplicitThoughtShell(node)) return true;
+    if (node.querySelector?.('message-content, model-response-content, [role="toolbar"]')) return false;
     const t = String(node.tagName || '').toLowerCase();
     const cls = String(node.getAttribute?.('class') || '').toLowerCase();
     const id = String(node.getAttribute?.('id') || '').toLowerCase();
-    const dt = String(node.getAttribute?.('data-test-id') || '').toLowerCase();
-    return /thought|thinking|reasoning/.test(t) || /thought|thinking|reasoning/.test(cls) || /thought|thinking|reasoning/.test(id) || /thought|thinking|reasoning/.test(dt);
+    return (
+      EXPLICIT_THOUGHT_TAG_RE.test(t) ||
+      /(?:^|[\s_-])(?:thought|thoughts|thinking-steps|thinking-header|thinking-collapsible|reasoning-steps)(?:$|[\s_-])/.test(cls) ||
+      /(?:^|[\s_-])(?:thought|thoughts|thinking-steps|reasoning-steps)(?:$|[\s_-])/.test(id)
+    );
   };
 
   const isToolbarVisibleOnResp = (respEl, thoughtChildSet = null) => {
@@ -1610,9 +1947,18 @@ export function installInPageStreamProbeScript({
         if (knownThoughtEls.has(cur) || (thoughtChildSet && thoughtChildSet.has(cur))) return true;
         if (isExplicitThoughtNode(cur)) return true;
         const tag = String(cur.tagName || '').toLowerCase();
-        if (tag === 'pre' || tag === 'code' || tag === 'model-thoughts' || tag === 'remy-confirmation-card-v2') return true;
-        const dtid = String(cur.getAttribute?.('data-test-id') || '').toLowerCase();
-        if (dtid.includes('thought') || dtid.includes('code') || dtid === 'confirmation-action-card') return true;
+        if (tag === 'pre' || tag === 'code' || tag === 'model-thoughts' || tag === 'spark-thinking-steps' || tag === 'remy-confirmation-card-v2') return true;
+        const dtidVals = getNodeTestIdValuesLower(cur);
+        if (
+          dtidVals.some(
+            (v) =>
+              EXPLICIT_THOUGHT_TESTID_RE.test(v) ||
+              v.includes('code') ||
+              v === 'confirmation-action-card',
+          )
+        ) {
+          return true;
+        }
         const cls = String(cur.getAttribute?.('class') || '').toLowerCase();
         if (cls.includes('code-block') || cls.includes('code-header') || cls.includes('code-decoration')) return true;
         if (cur !== node) {
@@ -1636,14 +1982,19 @@ export function installInPageStreamProbeScript({
     let hasThink = false;
     const parts = [];
 
-    // V2.2.11：解耦「防占位进正文（PLACEHOLDER_RE）」与「判思考阶段启动（hasThink）」：
-    // 显式可见的 model-thoughts / [data-test-id*="thought"] 仅当含可见文本/aria/可见按钮时才判思考启动（防空壳 div 误报）
-    const explicitThoughts = respEl.querySelectorAll('model-thoughts, [data-test-id*="thought"]');
+    // V2.2.11 / V2.2.19：解耦「防占位进正文（PLACEHOLDER_RE）」与「判思考阶段启动（hasThink）」：
+    // 经单一真源 isExplicitThoughtShell 严格核验；对非 model-thoughts/spark-thinking-steps 匹配项跳过 status 子树防误报
+    const explicitThoughts = respEl.querySelectorAll(
+      'model-thoughts, spark-thinking-steps, [data-test-id*="thought"], [data-testid*="thought"], [data-test-id*="thinking"], [data-testid*="thinking"], [data-test-id*="reasoning"], [data-testid*="reasoning"]',
+    );
     for (const th of explicitThoughts) {
       if (!isVisibleEl(th) || hasStatusOrChromeAncestorWithinResp(th, respEl)) continue;
-      const cleaned = extractCleanElementLabel(th);
+      if (!isExplicitThoughtShell(th)) continue;
+      if (th.querySelector?.('message-content, model-response-content')) continue;
+      const isStrictShell = isStrictSparkOrModelThoughtShell(th);
+      const cleaned = isStrictShell ? extractCleanElementLabel(th) : extractVisibleCleanText(th, null);
       const aria = stripIconWords(th.getAttribute?.('aria-label') || '');
-      const hasVisibleBtn = Array.from(th.querySelectorAll?.('button[aria-expanded]') || []).some((b) => isVisibleEl(b));
+      const hasVisibleBtn = Array.from(th.querySelectorAll?.('button[aria-expanded], [role="button"][aria-expanded]') || []).some((b) => isVisibleEl(b));
       if (cleaned.length > 0 || aria.length > 0 || hasVisibleBtn) {
         hasThink = true;
         break;
@@ -1652,7 +2003,7 @@ export function installInPageStreamProbeScript({
 
     // 深层可见思考折叠按钮兜底扫描（排除代码块头 .code-block/.code-header、确认卡与 status/alert/toolbar/tooltip 子树，严防 low 档误报）
     if (!hasThink) {
-      const allExpBtns = respEl.querySelectorAll('button[aria-expanded]');
+      const allExpBtns = respEl.querySelectorAll('button[aria-expanded], [role="button"][aria-expanded]');
       for (const b of allExpBtns) {
         if (!isVisibleEl(b) || hasStatusOrChromeAncestorWithinResp(b, respEl)) continue;
         if (b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) continue;
@@ -1667,18 +2018,29 @@ export function installInPageStreamProbeScript({
     }
 
     // 有界多层单子包装下钻（最多 5 层）：兼容多层 wrapper 包裹 [thought-box, prose]，
-    // V2.2.13+（P1-4 对齐）：遇 role="status"|"alert"|"toolbar"|"tooltip"|"button"、<button>/图标/确认卡立即硬停，杜绝钻穿剥出裸 span 漏进正文
+    // V2.2.13+ / V2.2.19：遇非正文外壳、显式思考壳或可见思考类展开按钮时立即硬停（过滤隐藏/操作/引用类非思考折叠按钮防卡住下钻）
     let children = Array.from(respEl.children);
     let unwrapDepth = 0;
     while (children.length === 1 && unwrapDepth < 5) {
       const onlyChild = children[0];
-      const onlyTag = String(onlyChild?.tagName || '').toLowerCase();
-      const onlyDtid = String(onlyChild?.getAttribute?.('data-test-id') || '').toLowerCase();
+      const hasThoughtLikeDirectExpBtn = Array.from(
+        onlyChild.querySelectorAll(':scope > button[aria-expanded], :scope > [role="button"][aria-expanded]'),
+      ).some((b) => {
+        if (!isVisibleEl(b) || b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR)) return false;
+        if (hasStatusOrChromeAncestorWithinResp(b, respEl)) return false;
+        const lbl = extractCleanElementLabel(b);
+        const aria = stripIconWords(b.getAttribute?.('aria-label') || '');
+        return !(
+          ACTION_BTN_RE.test(lbl) ||
+          ACTION_BTN_RE.test(aria) ||
+          NON_THOUGHT_COLLAPSE_RE.test(lbl) ||
+          NON_THOUGHT_COLLAPSE_RE.test(aria)
+        );
+      });
       if (
         isNonProseUnwrapStopNode(onlyChild) ||
-        onlyTag === 'model-thoughts' ||
-        onlyDtid.includes('thought') ||
-        onlyChild.querySelector(':scope > button[aria-expanded]') ||
+        isExplicitThoughtShell(onlyChild) ||
+        hasThoughtLikeDirectExpBtn ||
         !onlyChild.children ||
         onlyChild.children.length === 0
       ) {
@@ -1701,39 +2063,51 @@ export function installInPageStreamProbeScript({
       if (isThoughtContainer(ch, i, children.length, children, respEl)) {
         thoughtChildSet.add(ch);
         if (!hasThink && isVisibleEl(ch)) {
-          const btn = Array.from(ch.querySelectorAll('button[aria-expanded]')).find(
+          const btn = Array.from(ch.querySelectorAll('button[aria-expanded], [role="button"][aria-expanded]')).find(
             (b) => isVisibleEl(b) && !hasStatusOrChromeAncestorWithinResp(b, respEl) && !b.closest?.(CODE_OR_CARD_EXCLUDE_SELECTOR),
           ) || null;
-          const btnCleaned = extractCleanElementLabel(btn || ch);
-          const btnAria = stripIconWords((btn || ch).getAttribute?.('aria-label') || '');
-          const isExplicitThinkLabel =
-            THOUGHT_HINT_RE.test(btnCleaned) ||
-            THOUGHT_HINT_RE.test(btnAria) ||
-            THINK_START_HINT_RE.test(btnCleaned) ||
-            THINK_START_HINT_RE.test(btnAria);
-          // 仅当命中显式思考语义，或为长动态思考标题（>=10 字且非普通加载/引用折叠按钮）时置 hasThink=true，杜绝 low 档误报
-          const isDynamicThoughtSummary =
-            Boolean(btn) &&
-            Array.from(btnCleaned).length >= 10 &&
-            !PLACEHOLDER_RE.test(btnCleaned) &&
-            !NON_THOUGHT_COLLAPSE_RE.test(btnCleaned) &&
-            !ACTION_BTN_RE.test(btnCleaned);
-          if (isExplicitThinkLabel || isDynamicThoughtSummary) {
-            hasThink = true;
-          } else if (btn && knownSemanticThoughtEls.has(ch)) {
-            const chClone = ch.cloneNode(true);
-            for (const bNode of chClone.querySelectorAll('button, [role="button"], mat-icon, gem-icon, svg, .cdk-visually-hidden, .sr-only, script, style')) {
-              bNode.remove();
+          if (btn) {
+            const btnCleaned = extractCleanElementLabel(btn);
+            const btnAria = stripIconWords(btn.getAttribute?.('aria-label') || '');
+            const isExplicitThinkLabel =
+              THOUGHT_HINT_RE.test(btnCleaned) ||
+              THOUGHT_HINT_RE.test(btnAria) ||
+              THINK_START_HINT_RE.test(btnCleaned) ||
+              THINK_START_HINT_RE.test(btnAria);
+            // 仅当命中显式思考语义，或为长动态思考标题（>=10 字且非普通加载/引用折叠按钮）时置 hasThink=true，杜绝 low 档误报
+            const isDynamicThoughtSummary =
+              Array.from(btnCleaned).length >= 10 &&
+              !PLACEHOLDER_RE.test(btnCleaned) &&
+              !NON_THOUGHT_COLLAPSE_RE.test(btnCleaned) &&
+              !ACTION_BTN_RE.test(btnCleaned);
+            if (isExplicitThinkLabel || isDynamicThoughtSummary) {
+              hasThink = true;
+            } else if (knownSemanticThoughtEls.has(ch)) {
+              const chClone = ch.cloneNode(true);
+              for (const bNode of chClone.querySelectorAll('button, [role="button"], mat-icon, gem-icon, svg, .cdk-visually-hidden, .sr-only, script, style')) {
+                bNode.remove();
+              }
+              const bodyCleaned = stripIconWords(chClone.textContent || '');
+              if (bodyCleaned.length >= 2 && !PLACEHOLDER_RE.test(bodyCleaned)) {
+                hasThink = true;
+              }
             }
-            const bodyCleaned = stripIconWords(chClone.textContent || '');
-            if (bodyCleaned.length >= 2 && !PLACEHOLDER_RE.test(bodyCleaned)) {
+          } else if (isExplicitThoughtShell(ch) || knownSemanticThoughtEls.has(ch)) {
+            // 无展开按钮时绝不读取启发式节点内 role="status" 文案误报 hasThink，仅对已证实显式/语义思考壳核验非 status 正文或自身显式思考标语
+            const chNonStatusText = extractVisibleCleanText(ch, null);
+            const chAria = stripIconWords(ch.getAttribute?.('aria-label') || '');
+            if (
+              (chNonStatusText.length >= 2 && !PLACEHOLDER_RE.test(chNonStatusText)) ||
+              THOUGHT_HINT_RE.test(chAria) ||
+              THINK_START_HINT_RE.test(chAria)
+            ) {
               hasThink = true;
             }
           }
         }
       } else if (!beforeKnownCheck && !hasThink) {
-        // 遍历 ch 内部全部 button[aria-expanded]，避免仅查首个按钮漏掉同容器内第二个子思考卡
-        const nestedExps = Array.from(ch.querySelectorAll('button[aria-expanded]'));
+        // 遍历 ch 内部全部展开按钮（同时兼容 <button aria-expanded> 与 Angular [role="button"][aria-expanded]）
+        const nestedExps = Array.from(ch.querySelectorAll('button[aria-expanded], [role="button"][aria-expanded]'));
         for (const nestedExp of nestedExps) {
           if (!isVisibleEl(nestedExp) || hasStatusOrChromeAncestorWithinResp(nestedExp, respEl)) continue;
           let p = nestedExp;
@@ -2715,7 +3089,7 @@ export class GeminiSpeedSampler {
     slotId,
     requestedModel,
     requestedEffort = null,
-    mode = GEMINI_MODES.CHAT,
+    mode = GEMINI_MODES.TASK,
     promptProfile = SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
     targetTokens = SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS,
     maxDurationSec = SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC,
@@ -2741,12 +3115,12 @@ export class GeminiSpeedSampler {
     const resolvedTokenizerVersion = normalizeTokenizerVersion(tokenizerVersion);
     const allowPreconnectedAnchor = enableV2 && resolvedTokenizerVersion === SPEED_TOKENIZER_VERSIONS.TOK_EST_V2;
     const adapter = typeof this.driver?._getAdapter === 'function' ? this.driver._getAdapter() : null;
-    // 渠道 B 纯文本测速仅允许 chat 模式，严禁切入 task 模式误触发云端工具或代理操作
-    const rawMode = normalizeModeLabel(mode) || String(mode || '').trim().toLowerCase();
-    const normalizedMode = GEMINI_MODES.CHAT;
+    // V2.2.19：默认并支持 mode="task"（无思考档、不挂 MCP），同时向后兼容 mode="chat" 过渡期与历史单测；严禁宽松子串与对 task 传任何 effort
+    const hasExplicitMode = mode !== undefined && mode !== null;
+    const normalizedMode = hasExplicitMode ? normalizeModeRequest(mode) : GEMINI_MODES.TASK;
     const resolvedModel = resolveRequestedGeminiModel(requestedModel);
     const normalizedRequestedModel = resolvedModel.ok ? resolvedModel.model : null;
-    const hasExplicitEffort = requestedEffort !== undefined && requestedEffort !== null && String(requestedEffort).trim() !== '';
+    const hasExplicitEffort = requestedEffort !== undefined && requestedEffort !== null;
     const normalizedRequestedEffort = hasExplicitEffort ? normalizeEffortRequest(requestedEffort) : null;
     const normalizedProfile = String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim()
       || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE;
@@ -2763,9 +3137,15 @@ export class GeminiSpeedSampler {
         deprecated: Boolean(resolvedModel.deprecated),
       });
     }
-    if (rawMode && rawMode !== GEMINI_MODES.CHAT) {
+    if (!normalizedMode) {
       throw Object.assign(
-        new Error(`渠道 B 流式测速仅支持 chat 模式，收到非法 mode=${String(mode)}`),
+        new Error(`渠道 B 流式测速仅支持 task 或 chat 模式，收到非法 mode=${String(mode)}`),
+        { code: 'INVALID_ARGUMENT', statusCode: 400 },
+      );
+    }
+    if (normalizedMode === GEMINI_MODES.TASK && hasExplicitEffort) {
+      throw Object.assign(
+        new Error(`mode=task 不支持思考等级 requestedEffort=${String(requestedEffort)}`),
         { code: 'INVALID_ARGUMENT', statusCode: 400 },
       );
     }
@@ -2816,7 +3196,7 @@ export class GeminiSpeedSampler {
       );
       if (mockRes?.outcome && mockRes.outcome !== SAMPLE_OUTCOMES.COMPLETED) {
         const mockObsModel = normalizeModelLabel(mockRes?.observedModel) || null;
-        const mockObsEffort = normalizeEffortLabel(mockRes?.observedEffort) || null;
+        const mockObsEffort = normalizedMode === GEMINI_MODES.TASK ? null : (normalizeEffortLabel(mockRes?.observedEffort) || null);
         const resolvedMockNetMode = safeMockNetAnchorMode(mockRes.netAnchorMode);
         const mockDiag = enableV2
           ? {
@@ -2857,8 +3237,13 @@ export class GeminiSpeedSampler {
         };
       }
       const observedModel = normalizeModelLabel(mockRes?.observedModel) || null;
-      const observedEffort = normalizeEffortLabel(mockRes?.observedEffort) || null;
+      const observedModeMock = mockRes?.observedMode !== undefined && mockRes?.observedMode !== null
+        ? (normalizeModeLabel(mockRes.observedMode) || null)
+        : normalizedMode;
+      const observedEffort = normalizedMode === GEMINI_MODES.TASK ? null : (normalizeEffortLabel(mockRes?.observedEffort) || null);
       if (
+        !observedModeMock ||
+        observedModeMock !== normalizedMode ||
         !observedModel ||
         observedModel !== normalizedRequestedModel ||
         (normalizedRequestedEffort && observedEffort !== normalizedRequestedEffort)
@@ -3096,14 +3481,15 @@ export class GeminiSpeedSampler {
       resolvedAnchorMode: SPEED_NET_ANCHOR_MODES.NONE,
     };
 
-    const registerPreconnectedStream = (requestId, { isLongPoll = false, isModernStream = false } = {}) => {
+    const registerPreconnectedStream = (requestId, { isLongPoll = false, isModernStream = false, streamPathKey = null } = {}) => {
       if (!allowPreconnectedAnchor || !requestId || netState.preconnectedStreams.has(requestId)) return;
-      if (netState.preconnectedStreams.size >= 32) {
+      if (netState.preconnectedStreams.size >= 64) {
         if (!isLongPoll && !isModernStream) return;
-        // 为现代流式端点与 signaler-pa.../multi-watch/channel 保席：依次优先淘汰已断流残骸 -> 普通非持久 XHR -> 无发后帧旧项
+        // 为现代流式端点与 signaler-pa.../multi-watch/channel 保席（64 席）：
+        // 严格分层淘汰：(1) 非 interruptedAfterData 纯废残骸 -> (2) 普通非持久 XHR -> (3) 无发后载荷空流 -> (4) 最旧非现代流
         let evicted = false;
         for (const [oldId, oldStream] of netState.preconnectedStreams.entries()) {
-          if (oldStream.failed === true) {
+          if (oldStream.failed === true && !oldStream.interruptedAfterData) {
             netState.preconnectedStreams.delete(oldId);
             evicted = true;
             break;
@@ -3118,9 +3504,18 @@ export class GeminiSpeedSampler {
             }
           }
         }
+        if (!evicted) {
+          for (const [oldId, oldStream] of netState.preconnectedStreams.entries()) {
+            if (oldStream.frames.length === 0) {
+              netState.preconnectedStreams.delete(oldId);
+              evicted = true;
+              break;
+            }
+          }
+        }
         if (!evicted && isModernStream) {
           for (const [oldId, oldStream] of netState.preconnectedStreams.entries()) {
-            if (!oldStream.isModernStream || oldStream.frames.length === 0) {
+            if (!oldStream.isModernStream) {
               netState.preconnectedStreams.delete(oldId);
               evicted = true;
               break;
@@ -3132,8 +3527,12 @@ export class GeminiSpeedSampler {
       netState.preconnectedStreams.set(requestId, {
         isLongPoll: Boolean(isLongPoll),
         isModernStream: Boolean(isModernStream),
+        streamPathKey: isModernStream && typeof streamPathKey === 'string' && streamPathKey.trim()
+          ? normalizeModernStreamPathKeyInput(streamPathKey)
+          : null,
         isWs: false,
         failed: false,
+        interruptedAfterData: false,
         openedAtNodeMs: performance.now(),
         httpStatus: null,
         mimeType: '',
@@ -3175,8 +3574,9 @@ export class GeminiSpeedSampler {
         const isLongPollUrl = ISLAND_LONG_POLL_CHANNEL_URL_PATTERN.test(reqUrl);
         const isModernStreamUrl = isModernGeminiStreamUrl(reqUrl);
         const isModernStreamGet = method === 'GET' && isModernStreamUrl;
+        const modernStreamPathKey = isModernStreamGet ? extractModernStreamPathKey(reqUrl) : null;
         if (!netState.sendArmed) {
-          // V2.2.11 / V2.2.13：仅 allowPreconnectedAnchor 且仅 GET/POST 追踪预建长连（拒 OPTIONS/HEAD），并为现代流式通道与 signaler-pa 预留席位
+          // V2.2.11 / V2.2.13 / V2.2.19：仅 allowPreconnectedAnchor 且仅 GET/POST 追踪预建长连（拒 OPTIONS/HEAD），并为现代流式通道记录脱敏路径键供续连聚合
           if (
             allowPreconnectedAnchor &&
             (method === 'GET' || method === 'POST') &&
@@ -3186,6 +3586,7 @@ export class GeminiSpeedSampler {
             registerPreconnectedStream(ev?.requestId, {
               isLongPoll: isLongPollUrl,
               isModernStream: isModernStreamGet,
+              streamPathKey: modernStreamPathKey,
             });
           }
           return;
@@ -3205,6 +3606,7 @@ export class GeminiSpeedSampler {
           registerPreconnectedStream(ev?.requestId, {
             isLongPoll: isLongPollUrl,
             isModernStream: isModernStreamGet,
+            streamPathKey: modernStreamPathKey,
           });
           return;
         }
@@ -3406,7 +3808,17 @@ export class GeminiSpeedSampler {
             if (!netState.sendArmed || ps.frames.length === 0 || (ps.httpStatus !== null && ps.httpStatus >= 400)) {
               netState.preconnectedStreams.delete(ev?.requestId);
             } else if (!ev?.canceled) {
-              // 非主动取消的中途网络断流标为 failed，严禁其残骸参选造假 render_lag_ms
+              // 非主动取消的中途断流标为 failed；若系 2xx 现代流已收真实载荷后触发 45s RST_STREAM 续连断流，
+              // 附加 interruptedAfterData=true 仅允许作为前驱并入 <=5s 后续健康续连段（严禁单独胜出或作尾段）
+              if (
+                ps.isModernStream &&
+                ps.httpStatus !== null &&
+                ps.httpStatus >= 200 &&
+                ps.httpStatus < 300 &&
+                ps.frames.length > 0
+              ) {
+                ps.interruptedAfterData = true;
+              }
               ps.failed = true;
             }
           }
@@ -3648,16 +4060,16 @@ export class GeminiSpeedSampler {
         }
       }
 
-      // 切换到目标模式（chat）、模型与（可选）思考等级，并做真实 DOM 二次核验（严禁伪造 observed_model / observed_effort）
+      // 切换到目标模式（task / chat）、模型与（仅 chat 可选）思考等级，并做真实 DOM 二次核验（严禁伪造 observed_model / observed_effort）
       if (typeof adapter.selectModeAndModel === 'function') {
         const sel = await adapter.selectModeAndModel(page, {
           mode: normalizedMode,
           model: normalizedRequestedModel,
-          effort: normalizedRequestedEffort,
+          effort: normalizedMode === GEMINI_MODES.TASK ? null : normalizedRequestedEffort,
         });
         observedMode = normalizeModeLabel(sel?.observedMode) || null;
         observedModel = normalizeModelLabel(sel?.observedModel) || null;
-        observedEffort = normalizeEffortLabel(sel?.observedEffort) || null;
+        observedEffort = normalizedMode === GEMINI_MODES.TASK ? null : (normalizeEffortLabel(sel?.observedEffort) || null);
       }
       if ((!observedModel || !observedMode) && typeof adapter.readActiveRuntime === 'function') {
         const rt = await adapter.readActiveRuntime(page).catch(() => null);
@@ -3665,7 +4077,7 @@ export class GeminiSpeedSampler {
         if (!observedModel) observedModel = normalizeModelLabel(rt?.observedModel) || null;
       }
 
-      // 若模式未实核为 chat、模型未实核匹配目标模型，或显式要求了思考等级但未实核匹配（不可证/不符），立即失败报 dom_error，绝不伪造回退
+      // 若模式未实核匹配目标模式、模型未实核匹配目标模型，或 chat 模式显式要求思考等级但未实核匹配（不可证/不符），立即失败报 dom_error，绝不伪造回退
       if (
         !observedMode ||
         observedMode !== normalizedMode ||

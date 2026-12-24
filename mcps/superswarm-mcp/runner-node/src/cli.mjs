@@ -34,6 +34,7 @@ import {
   GeminiDriver,
   normalizeEffortRequest,
   normalizeModeLabel,
+  normalizeModeRequest,
   resolveRequestedGeminiModel,
 } from './browser/gemini-driver.mjs';
 import { GeminiSpeedSampler } from './sampling/gemini-speed-sampler.mjs';
@@ -214,14 +215,17 @@ async function cmdProbeSpeed(config, slotId, flags = {}) {
     throw new Error(resolvedModel.message);
   }
   const hasModeFlag = Object.prototype.hasOwnProperty.call(flags, 'mode');
-  const rawMode = hasModeFlag ? (flags['mode'] === true ? '' : String(flags['mode']).trim()) : 'chat';
-  const resolvedMode = normalizeModeLabel(rawMode);
-  if (resolvedMode !== 'chat') {
-    throw new Error(`渠道 B 流式测速仅支持 --mode chat，收到非法 --mode ${rawMode || '(空)'}`);
+  const rawMode = hasModeFlag ? (flags['mode'] === true ? '' : String(flags['mode']).trim()) : 'task';
+  const resolvedMode = normalizeModeRequest(rawMode);
+  if (resolvedMode !== 'task' && resolvedMode !== 'chat') {
+    throw new Error(`渠道 B 流式测速仅支持 --mode task 或 --mode chat，收到非法 --mode ${rawMode || '(空)'}`);
   }
   const hasEffortFlag = Object.prototype.hasOwnProperty.call(flags, 'effort');
   const rawEffort = hasEffortFlag ? (flags['effort'] === true ? '' : String(flags['effort']).trim()) : '';
   const resolvedEffort = rawEffort ? normalizeEffortRequest(rawEffort) : null;
+  if (resolvedMode === 'task' && hasEffortFlag) {
+    throw new Error(`--mode task 不支持思考等级 --effort（收到：${rawEffort || '(空)'}）`);
+  }
   if (hasEffortFlag && !resolvedEffort) {
     throw new Error(`非法的思考等级 --effort ${rawEffort || '(空)'}（仅支持 low / medium / high）`);
   }

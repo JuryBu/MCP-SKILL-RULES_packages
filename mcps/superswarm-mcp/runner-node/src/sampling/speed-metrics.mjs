@@ -1304,6 +1304,8 @@ export function buildNonCompletedSampleReport({
 
   const normalizedProfile = String(promptProfile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim()
     || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE;
+  const resolvedMode = String(mode || 'task').trim().toLowerCase() || 'task';
+  const allowEffortForMode = resolvedMode === 'chat';
 
   const base = {
     session_gen: Number(sessionGen),
@@ -1311,9 +1313,9 @@ export function buildNonCompletedSampleReport({
     slot_id: String(slotId),
     requested_model: String(requestedModel),
     observed_model: diagnosticsV2 ? (observedModel ?? null) : null,
-    requested_effort: requestedEffort ?? null,
-    observed_effort: diagnosticsV2 ? (observedEffort ?? null) : null,
-    mode: String(mode || 'chat'),
+    requested_effort: allowEffortForMode ? (requestedEffort ?? null) : null,
+    observed_effort: allowEffortForMode && diagnosticsV2 ? (observedEffort ?? null) : null,
+    mode: resolvedMode,
     prompt_profile: normalizedProfile,
     outcome,
     sample_quality: sampleQuality,

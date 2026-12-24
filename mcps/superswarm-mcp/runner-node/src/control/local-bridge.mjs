@@ -245,10 +245,32 @@ export class LocalBridgeServer {
           writeJsonResponse(res, 501, { ok: false, error: 'not_implemented' });
           return;
         }
+        const hasEffortParam = searchParams.has('effort');
+        const hasRequestedEffortParam = searchParams.has('requestedEffort');
+        const rawEffParam = hasEffortParam ? searchParams.get('effort') : undefined;
+        const rawReqEffParam = hasRequestedEffortParam ? searchParams.get('requestedEffort') : undefined;
+        let resolvedEffortOpt = undefined;
+        if (hasEffortParam && hasRequestedEffortParam) {
+          const trimA = String(rawEffParam ?? '').trim().toLowerCase();
+          const trimB = String(rawReqEffParam ?? '').trim().toLowerCase();
+          if (trimA !== trimB) {
+            writeJsonResponse(res, 400, {
+              ok: false,
+              error: 'INVALID_ARGUMENT',
+              message: '参数 effort 与 requestedEffort 同时传入且取值冲突',
+            });
+            return;
+          }
+          resolvedEffortOpt = rawEffParam;
+        } else if (hasEffortParam) {
+          resolvedEffortOpt = rawEffParam;
+        } else if (hasRequestedEffortParam) {
+          resolvedEffortOpt = rawReqEffParam;
+        }
         const opts = {
-          model: searchParams.get('model') || undefined,
-          effort: searchParams.get('effort') || searchParams.get('requestedEffort') || undefined,
-          mode: searchParams.get('mode') || undefined,
+          model: searchParams.has('model') ? searchParams.get('model') : undefined,
+          effort: resolvedEffortOpt,
+          mode: searchParams.has('mode') ? searchParams.get('mode') : undefined,
           promptProfile: searchParams.get('promptProfile') || undefined,
           targetTokens: searchParams.get('targetTokens') ? Number(searchParams.get('targetTokens')) : undefined,
           maxDurationSec: searchParams.get('maxDurationSec') ? Number(searchParams.get('maxDurationSec')) : undefined,
@@ -261,8 +283,9 @@ export class LocalBridgeServer {
         const result = await this.onProbeSpeed(slotId, opts);
         this._emitEvent('local_bridge_probe_speed', {
           slot_id: slotId,
-          model: opts.model || 'carbon',
-          effort: opts.effort || null,
+          model: String(opts.model || 'carbon').trim() || 'carbon',
+          mode: String(opts.mode || 'task').trim().toLowerCase() || 'task',
+          effort: opts.effort !== undefined && String(opts.effort).trim() ? String(opts.effort).trim().toLowerCase() : null,
           allow_launch: opts.allowLaunch,
         });
         const payload = result && typeof result === 'object' && !Array.isArray(result)

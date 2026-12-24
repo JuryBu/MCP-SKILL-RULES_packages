@@ -8,6 +8,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -61,6 +62,9 @@ export function buildChromeLaunchArgs({
     `--remote-debugging-port=${port}`,
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-session-crashed-bubble',
+    '--hide-crash-restore-bubble',
+    '--noerrdialogs',
     '--disable-background-networking',
     '--disable-popup-blocking',
     '--disable-backgrounding-occluded-windows',
@@ -152,8 +156,19 @@ export function sanitizeOffscreenWindowPlacement(prefData) {
  * 任何读/解析/写盘异常一律静默容错，绝不阻断浏览器启动或损伤原有登录态与配置。
  */
 export function ensureProfileWindowOnScreen(profileDir) {
-  const prefPath = path.join(String(profileDir || ''), 'Default', 'Preferences');
-  if (!prefPath || !fs.existsSync(prefPath)) {
+  const dir = String(profileDir || '').trim();
+  if (!dir) {
+    return { repaired: false, reason: 'missing_profile_dir' };
+  }
+  const prefPath = path.join(dir, 'Default', 'Preferences');
+  if (!fs.existsSync(prefPath)) {
+    return { repaired: false, reason: 'missing_file' };
+  }
+  try {
+    if (fs.lstatSync(prefPath).isSymbolicLink()) {
+      return { repaired: false, reason: 'symlink_skipped' };
+    }
+  } catch {
     return { repaired: false, reason: 'missing_file' };
   }
   let parsed;
@@ -166,7 +181,7 @@ export function ensureProfileWindowOnScreen(profileDir) {
   if (!result.changed) {
     return { repaired: false, reason: result.reason };
   }
-  const tmpPath = `${prefPath}.tmp.${process.pid}.${Date.now()}`;
+  const tmpPath = `${prefPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
   try {
     fs.writeFileSync(tmpPath, JSON.stringify(parsed), 'utf8');
     fs.renameSync(tmpPath, prefPath);
@@ -175,6 +190,86 @@ export function ensureProfileWindowOnScreen(profileDir) {
       reason: result.reason,
       previousRect: result.previousRect,
       repairedRect: result.repairedRect,
+    };
+  } catch {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    return { repaired: false, reason: 'write_error' };
+  }
+}
+
+const DIRTY_PROFILE_EXIT_TYPES = new Set(['crashed', 'sessionended']);
+
+/**
+ * 纯函数：检查 Chrome Default/Preferences 是否残留非正常退出崩溃标记（exit_type="Crashed"/"SessionEnded" 或 exited_cleanly=false），
+ * 仅在命中脏崩溃标记时就地归一为正常退出态，配合命令行禁用气泡标志双保险消除高版本 Chrome 恢复弹窗挡屏。
+ */
+export function sanitizeCrashedProfileExitState(prefData) {
+  const profile = prefData?.profile;
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+    return { changed: false, reason: 'missing_profile' };
+  }
+  const prevExitType = profile.exit_type;
+  const prevExitedCleanly = profile.exited_cleanly;
+  const isDirtyExitType = typeof prevExitType === 'string' && DIRTY_PROFILE_EXIT_TYPES.has(prevExitType.trim().toLowerCase());
+  const isDirtyCleanFlag = prevExitedCleanly === false;
+  if (!isDirtyExitType && !isDirtyCleanFlag) {
+    return { changed: false, reason: 'already_clean' };
+  }
+  if (isDirtyExitType) {
+    profile.exit_type = 'Normal';
+  }
+  if (isDirtyCleanFlag) {
+    profile.exited_cleanly = true;
+  }
+  return {
+    changed: true,
+    reason: 'crash_state_cleared',
+    previousExitType: prevExitType ?? null,
+    previousExitedCleanly: prevExitedCleanly ?? null,
+  };
+}
+
+/**
+ * 启动新 Chrome 进程前检查并原子清除 Default/Preferences 中的崩溃退出标记（仅在无运行实例时调用）。
+ * 绝不触碰登录态、Cookie、符号链接或账号配置；任何读/解析/写盘异常静默容错。
+ */
+export function ensureProfileCleanExitState(profileDir) {
+  const dir = String(profileDir || '').trim();
+  if (!dir) {
+    return { repaired: false, reason: 'missing_profile_dir' };
+  }
+  const prefPath = path.join(dir, 'Default', 'Preferences');
+  if (!fs.existsSync(prefPath)) {
+    return { repaired: false, reason: 'missing_file' };
+  }
+  try {
+    if (fs.lstatSync(prefPath).isSymbolicLink()) {
+      return { repaired: false, reason: 'symlink_skipped' };
+    }
+  } catch {
+    return { repaired: false, reason: 'missing_file' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+  } catch {
+    return { repaired: false, reason: 'parse_error' };
+  }
+  const result = sanitizeCrashedProfileExitState(parsed);
+  if (!result.changed) {
+    return { repaired: false, reason: result.reason };
+  }
+  const tmpPath = `${prefPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(parsed), 'utf8');
+    fs.renameSync(tmpPath, prefPath);
+    return {
+      repaired: true,
+      reason: result.reason,
+      previousExitType: result.previousExitType,
+      previousExitedCleanly: result.previousExitedCleanly,
     };
   } catch {
     try {
@@ -431,6 +526,20 @@ export class ChromePool {
         slot_id: slot.slotId,
         previous_rect: placementCheck.previousRect,
         repaired_rect: placementCheck.repairedRect,
+      });
+    }
+    // 启动前同步清除上次强退残留的崩溃退出标记，配合命令行禁气泡标志双保险消除「要恢复页面吗」弹窗挡屏
+    const crashCheck = ensureProfileCleanExitState(slot.profileDir);
+    if (crashCheck.repaired) {
+      this._emitEvent('slot_crash_exit_state_cleared', {
+        slot_id: slot.slotId,
+        previous_exit_type: crashCheck.previousExitType,
+        previous_exited_cleanly: crashCheck.previousExitedCleanly,
+      });
+    } else if (crashCheck.reason === 'write_error') {
+      this._emitEvent('slot_crash_exit_state_clear_failed', {
+        slot_id: slot.slotId,
+        reason: crashCheck.reason,
       });
     }
 
