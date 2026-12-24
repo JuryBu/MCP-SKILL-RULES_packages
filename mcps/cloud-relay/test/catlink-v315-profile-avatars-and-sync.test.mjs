@@ -152,7 +152,7 @@ test("v3.1.5 unit: decoupled owner_entity_avatars breaks 64 cap (75+ avatars), v
   // 1. Bootstrap advertises v3.1.5 & 23 capabilities including profile_avatars_v1
   const boot = await call("GET", "/api/v1/bootstrap");
   assert.equal(boot.status, 200);
-  assert.equal(boot.body.data.bridge_version, "3.1.6");
+  assert.equal(boot.body.data.bridge_version, "3.1.7");
   assert.equal(Object.keys(boot.body.data.capabilities).length, 23);
   assert.equal(boot.body.data.capabilities.profile_avatars_v1, true);
 

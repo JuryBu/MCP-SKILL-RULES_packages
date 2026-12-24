@@ -533,3 +533,16 @@
     - `3`（`CORE_INGESTED`）：消息未成功入账交流核心（并附 `meta.error_code`）；
     - `4`（`HOST_DELIVERED`）：交流核心已入账但投递至目标宿主对话前失败（如 `failed_before_send` / `unsupported` / `expired`，并附 `meta.delivery_status`）；
     - `5`（`PROCESSED`）：已送达目标对话后对方显式报告处理失败或送达后追踪超时。
+
+---
+
+## 17. v3.1.7 增量扩展规范（跨城异网 LAN 负缓存、分层壁纸缓存与设备列表短预算保护）
+
+- **全链路 LAN 不可达短期负缓存与快速握手感知（`CatLinkPeerSync`）**：
+  - 统一收口 `refreshRemoteDeviceSnapshots`、`fetchRemoteDeviceWallpaper`、`refreshPeerDirectory`、`ensureRemoteTransferFile`（缩略图/原文件）、`fetchRemoteClipboardImage` 与 `pushRemoteClipboardImage` 全部 6 处 LAN-first 回退云 RPC 链路。
+  - LAN TLS 握手超时收紧至默认 `1,200 ms`，仅对确定性网络/握手不可达错误（`LAN_HANDSHAKE_TIMEOUT`/`LAN_TLS_CLOSED`/`LAN_CERT_PIN_MISMATCH`/`ECONNREFUSED`/`ETIMEDOUT`/`EHOSTUNREACH`/`ENETUNREACH` 等，严禁因握手成功后的应用慢超时 `LAN_FETCH_TIMEOUT`、HTTP 4xx/5xx 或半路流中断误触发）按 `(machine_id, ip:port, cert_sha256)` 写入 `90s` 短期负缓存；冷却期内 0ms 跳过黑洞内网 IP 直走云 RPC。
+  - 对端重新上线、对端 `lan_ips`/`lan_tls_port`/`lan_cert_sha256` 变化，或本机局域网 IP 集合变化（切回同局域网 Wi-Fi）时立刻清空负缓存并恢复 LAN 直连；连通端点自动提升为偏好首位 IP；`refreshRemoteDeviceSnapshots` 严格限制 LAN 探测预算占比（`<= 50%` 且 `<= 1,200 ms`）确保云 RPC 回退拥有充足时间，并同步刷新 `wallpaper_etag`。
+- **分层远端壁纸缓存与并发单飞去重**：
+  - 存在 `peer.wallpaper_etag` 且命中一致校验时，内存壁纸缓存 TTL 由 `30s` 延至 `10 min`（对端心跳或刷新上报新 `wallpaper_etag` 时立即失效）；无 `etag` 校验时维持 `30s` 保守兜底；同时对并发 `fetchRemoteDeviceWallpaper` 做按 `device_id` 单飞去重。
+- **`GET /api/v1/remote/devices?include_wallpaper_b64=1` 内联壁纸短预算隔离（`CatLinkRemoteControl`）**：
+  - 远端内联壁纸拉取增加独立 `1,800 ms` 预算保护（`Promise.race` + 严格清理 timer），超时立刻降级跳过该设备 `wallpaper_thumb_b64` 并按期返回完整在线设备列表（仍保留 `wallpaper_url` 与 `wallpaper_etag`），后台单飞拉取继续静默回填缓存，彻底消除首屏阻塞。

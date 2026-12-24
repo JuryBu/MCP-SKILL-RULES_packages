@@ -46,6 +46,7 @@ const DEFAULT_PRIVACY_TOPO_INTERVAL_MS = 5_000;
 const DEFAULT_PRIVACY_TOPO_WARMUP_INTERVAL_MS = 1_500;
 const DEFAULT_PRIVACY_TOPO_GRACE_MS = 10_000;
 const MAX_PRIVACY_VIRTUAL_ENFORCE_ATTEMPTS = 3;
+const DEFAULT_INLINE_REMOTE_WALLPAPER_BUDGET_MS = 1_800;
 
 function sha256Hex(input) {
   return crypto.createHash("sha256").update(Buffer.from(String(input ?? ""), "utf8")).digest("hex");
@@ -82,6 +83,7 @@ export class CatLinkRemoteControl {
   #tunnelExitGraceMs;
   #stunServers;
   #rateLimitDisabled;
+  #inlineRemoteWallpaperBudgetMs;
   #explicitRemoteReady = null;
   #peerSync = null;
   #extraCapabilitiesProvider = null;
@@ -210,6 +212,12 @@ export class CatLinkRemoteControl {
       10 * 60 * 1000
     );
     this.#rateLimitDisabled = cfg.rate_limit_disabled === true;
+    this.#inlineRemoteWallpaperBudgetMs = clampedFiniteInt(
+      cfg.inline_remote_wallpaper_budget_ms,
+      DEFAULT_INLINE_REMOTE_WALLPAPER_BUDGET_MS,
+      50,
+      10_000
+    );
     this.#explicitRemoteReady = typeof cfg.remote_ready === "boolean" ? cfg.remote_ready : null;
     this.#stunServers =
       Array.isArray(cfg.stun_servers) && cfg.stun_servers.length > 0
@@ -1105,14 +1113,26 @@ export class CatLinkRemoteControl {
         .listRemoteDevices()
         .filter((rd) => rd && rd.device_id !== localDevice.device_id && rd.machine_id !== localDevice.machine_id);
       if (includeWallpaperB64 && remotes.length > 0 && this.#peerSync.fetchRemoteDeviceWallpaper) {
+        const wpBudgetMs = this.#inlineRemoteWallpaperBudgetMs;
         await Promise.allSettled(
           remotes.map(async (rd) => {
             if (!rd.online || !rd.wallpaper_etag) return;
-            const wp = await this.#peerSync.fetchRemoteDeviceWallpaper(rd.device_id).catch(() => null);
-            if (wp?.buf && wp.buf.length > 0) {
-              rd.wallpaper_thumb_b64 = wp.buf.toString("base64");
-              rd.wallpaper_mime = wp.mime || rd.wallpaper_mime || "image/webp";
-              rd.wallpaper_etag = wp.etag || rd.wallpaper_etag;
+            let timer = null;
+            try {
+              const wp = await Promise.race([
+                this.#peerSync.fetchRemoteDeviceWallpaper(rd.device_id).catch(() => null),
+                new Promise((resolve) => {
+                  timer = setTimeout(() => resolve(null), wpBudgetMs);
+                  timer.unref?.();
+                }),
+              ]);
+              if (wp?.buf && wp.buf.length > 0) {
+                rd.wallpaper_thumb_b64 = wp.buf.toString("base64");
+                rd.wallpaper_mime = wp.mime || rd.wallpaper_mime || "image/webp";
+                rd.wallpaper_etag = wp.etag || rd.wallpaper_etag;
+              }
+            } finally {
+              if (timer) clearTimeout(timer);
             }
           })
         );

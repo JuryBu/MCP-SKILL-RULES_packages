@@ -54,11 +54,28 @@ const MIN_RECONCILE_GAP_MS = 30_000;
 const RECONCILE_PROFILE_TIMEOUT_MS = 15_000;
 const RECONCILE_RETRY_DELAYS_MS = [10_000, 30_000, 90_000];
 const LAN_FETCH_TIMEOUT_MS = 2_500;
+const LAN_HANDSHAKE_TIMEOUT_MS = 1_200;
+const LAN_UNREACHABLE_COOLDOWN_MS = 90_000;
+const MAX_LAN_NEG_CACHE_ENTRIES = 128;
 const LAN_DIR_IDLE_TIMEOUT_MS = 4_500;
 const LAN_DIR_TOTAL_TIMEOUT_MS = 6_000;
 const LAN_SMALL_IDLE_TIMEOUT_MS = 3_000;
 const LAN_SMALL_TOTAL_TIMEOUT_MS = 6_000;
 const LAN_FILE_IDLE_TIMEOUT_MS = 15_000;
+const LAN_UNREACHABLE_ERROR_CODES = new Set([
+  "LAN_HANDSHAKE_TIMEOUT",
+  "LAN_TLS_CLOSED",
+  "LAN_CERT_PIN_MISMATCH",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EHOSTDOWN",
+  "ENETDOWN",
+  "ECONNRESET",
+  "EPIPE",
+  "EADDRNOTAVAIL",
+]);
 const MAX_REMOTE_CATALOG_EXTRAS = 500;
 const MAX_SYNC_THUMB_BYTES = MAX_CHAT_THUMB_BYTES;
 const THUMB_SYNC_CLOUD_TTL_SEC = 48 * 3600;
@@ -72,6 +89,7 @@ const MAX_PEER_LAN_IPS = 8;
 const MAX_TRANSPORT_HISTORY = 256;
 const REMOTE_CATALOG_META_KEY = "catlink_remote_transfer_catalog";
 const WALLPAPER_CACHE_TTL_MS = 30_000;
+const WALLPAPER_ETAG_CACHE_TTL_MS = 10 * 60 * 1000;
 const PEER_DIR_CACHE_TTL_MS = 30_000;
 const PEER_DIR_STALE_TTL_MS = 10 * 60 * 1000;
 const PEER_DIR_ONLINE_GRACE_TTL_MS = 60 * 60 * 1000;
@@ -134,6 +152,10 @@ export class CatLinkPeerSync {
   #presenceIntervalMs;
   #lanDirIdleTimeoutMs;
   #lanDirTotalTimeoutMs;
+  #lanHandshakeTimeoutMs;
+  #lanUnreachableCooldownMs;
+  #wallpaperCacheTtlMs;
+  #wallpaperEtagCacheTtlMs;
 
   #rpcClient = null;
   #remotePeers = new Map(); // machineId -> presence record
@@ -149,6 +171,10 @@ export class CatLinkPeerSync {
   #lastDirFetchFailAtMs = new Map(); // machineId -> ts
   #onPeerDirectoryUpdated = null;
   #wallpaperCache = new Map(); // deviceId -> { buf, mime, etag, fetchedAtMs }
+  #inflightWallpaperFetches = new Map(); // deviceId -> Promise
+  #lanUnreachableUntil = new Map(); // `${machineId}|${ip}:${port}|${certSha256}` -> expiresAtMs
+  #preferredLanIpByMachine = new Map(); // machineId -> last reachable ip
+  #lastLocalLanIpsSig = null;
   #lastReplyPresenceByPeer = new Map(); // machineId -> ts
   #activeLanRequests = new Set(); // active ClientRequest handles for deterministic close()
   #activeLanSockets = new Set(); // in-flight handshake TLS sockets for deterministic close()
@@ -172,6 +198,10 @@ export class CatLinkPeerSync {
     presenceIntervalMs = DEFAULT_PRESENCE_INTERVAL_MS,
     lanDirIdleTimeoutMs = LAN_DIR_IDLE_TIMEOUT_MS,
     lanDirTotalTimeoutMs = LAN_DIR_TOTAL_TIMEOUT_MS,
+    lanHandshakeTimeoutMs = LAN_HANDSHAKE_TIMEOUT_MS,
+    lanUnreachableCooldownMs = LAN_UNREACHABLE_COOLDOWN_MS,
+    wallpaperCacheTtlMs = WALLPAPER_CACHE_TTL_MS,
+    wallpaperEtagCacheTtlMs = WALLPAPER_ETAG_CACHE_TTL_MS,
   }) {
     this.#pool = pool;
     this.#authToken = String(authToken ?? "");
@@ -187,6 +217,16 @@ export class CatLinkPeerSync {
       this.#lanDirIdleTimeoutMs + 250,
       Number(lanDirTotalTimeoutMs) || LAN_DIR_TOTAL_TIMEOUT_MS
     );
+    this.#lanHandshakeTimeoutMs = Math.max(150, Math.min(10_000, Number(lanHandshakeTimeoutMs) || LAN_HANDSHAKE_TIMEOUT_MS));
+    const parsedCooldown = Number(lanUnreachableCooldownMs);
+    this.#lanUnreachableCooldownMs = Number.isFinite(parsedCooldown)
+      ? Math.max(0, Math.min(10 * 60 * 1000, parsedCooldown))
+      : LAN_UNREACHABLE_COOLDOWN_MS;
+    const parsedWpTtl = Number(wallpaperCacheTtlMs);
+    this.#wallpaperCacheTtlMs = Number.isFinite(parsedWpTtl) && parsedWpTtl >= 0 ? parsedWpTtl : WALLPAPER_CACHE_TTL_MS;
+    const parsedWpEtagTtl = Number(wallpaperEtagCacheTtlMs);
+    this.#wallpaperEtagCacheTtlMs =
+      Number.isFinite(parsedWpEtagTtl) && parsedWpEtagTtl >= 0 ? parsedWpEtagTtl : WALLPAPER_ETAG_CACHE_TTL_MS;
   }
 
   setLanTlsInfoProvider(fn) {
@@ -332,6 +372,10 @@ export class CatLinkPeerSync {
     this.#lastDirFetchFailAtMs.clear();
     this.#onPeerDirectoryUpdated = null;
     this.#wallpaperCache.clear();
+    this.#inflightWallpaperFetches.clear();
+    this.#lanUnreachableUntil.clear();
+    this.#preferredLanIpByMachine.clear();
+    this.#lastLocalLanIpsSig = null;
     this.#remotePeers.clear();
     this.#remoteCatalogExtras.clear();
     this.#lastReconcileAtMs.clear();
@@ -594,6 +638,13 @@ export class CatLinkPeerSync {
     if (prev && prev.wallpaper_etag !== normalized.wallpaper_etag) {
       this.#wallpaperCache.delete(deviceId);
     }
+    const prevLanSig = prev
+      ? `${prev.lan_tls_port}|${prev.lan_cert_sha256}|${(prev.lan_ips ?? []).join(",")}`
+      : "";
+    const nextLanSig = `${normalized.lan_tls_port}|${normalized.lan_cert_sha256}|${normalized.lan_ips.join(",")}`;
+    if (wasOfflineOrNew || prevLanSig !== nextLanSig) {
+      this.#clearLanUnreachableForMachine(machineId);
+    }
     const remoteStateChanged =
       !prev ||
       prev.apollo_running !== normalized.apollo_running ||
@@ -757,9 +808,24 @@ export class CatLinkPeerSync {
       ...(Number.isFinite(Number(patch.ssh_port)) && Number(patch.ssh_port) > 0 ? { ssh_port: Math.floor(Number(patch.ssh_port)) } : {}),
       ...(typeof patch.ssh_user === "string" ? { ssh_user: patch.ssh_user } : {}),
       ...(typeof patch.display_name === "string" && patch.display_name.trim() ? { display_name: patch.display_name.trim() } : {}),
+      ...(patch.wallpaper_etag !== undefined ? { wallpaper_etag: patch.wallpaper_etag } : {}),
+      ...(patch.wallpaper_mime !== undefined ? { wallpaper_mime: patch.wallpaper_mime } : {}),
+      ...(Number.isFinite(Number(patch.wallpaper_bytes)) && Number(patch.wallpaper_bytes) >= 0
+        ? { wallpaper_bytes: Math.floor(Number(patch.wallpaper_bytes)) }
+        : {}),
+      ...(patch.wallpaper_etag !== undefined
+        ? {
+            wallpaper_url: patch.wallpaper_etag
+              ? `/api/v1/remote/devices/${encodeURIComponent(peer.device_id)}/wallpaper`
+              : null,
+          }
+        : {}),
       updated_at_ms: nextUpdatedAtMs,
       last_seen_at_ms: nowMs,
     };
+    if (peer.wallpaper_etag !== nextPeer.wallpaper_etag) {
+      this.#wallpaperCache.delete(peer.device_id);
+    }
     const privacyPatched =
       Boolean(peer.privacy_active) !== Boolean(nextPeer.privacy_active) ||
       String(peer.privacy_mode || "none") !== String(nextPeer.privacy_mode || "none") ||
@@ -820,14 +886,21 @@ export class CatLinkPeerSync {
       peers.map(async (peer) => {
         let devObj = null;
         let remoteUpdatedAtMs = 0;
-        // 1. Prefer direct pinned LAN TLS (sub-100ms on local subnet)
-        if (peer.lan_tls_port > 0 && peer.lan_cert_sha256 && Array.isArray(peer.lan_ips) && peer.lan_ips.length > 0) {
-          for (const ip of peer.lan_ips) {
+        const startedAtMs = Date.now();
+        // 1. Prefer direct pinned LAN TLS (sub-100ms on local subnet; skips negative-cached unreachable endpoints)
+        const lanIps = this.#getCandidateLanIps(peer);
+        if (lanIps.length > 0) {
+          const lanPhaseBudgetMs = Math.max(400, Math.min(this.#lanHandshakeTimeoutMs + 200, Math.floor(budgetMs * 0.6)));
+          const lanDeadlineMs = startedAtMs + lanPhaseBudgetMs;
+          for (let idx = 0; idx < lanIps.length; idx += 1) {
+            const ip = lanIps[idx];
+            if (idx > 0 && Date.now() >= lanDeadlineMs) break;
             try {
               const res = await this.#pinnedLanHttpsGet({
                 ip,
                 port: peer.lan_tls_port,
                 certSha256: peer.lan_cert_sha256,
+                peerMachineId: peer.machine_id,
                 reqPath: "/api/v1/remote/devices?direct_only=1&refresh=1",
                 maxBytes: 256 * 1024,
                 idleTimeoutMs: Math.min(budgetMs, 1_800),
@@ -847,12 +920,13 @@ export class CatLinkPeerSync {
         }
         // 2. Fallback to directed cloud RPC
         if (!devObj && this.#pool.getAuthenticatedNodeIds().length > 0) {
+          const remainingRpcBudgetMs = Math.max(800, budgetMs - (Date.now() - startedAtMs));
           try {
             const rpcRes = await this.callPeerRpc(peer.machine_id, {
               method: "GET",
               path: "/api/v1/remote/devices",
               query: { direct_only: "1", refresh: "1" },
-              timeoutMs: budgetMs,
+              timeoutMs: remainingRpcBudgetMs,
             });
             if (rpcRes?.status === 200) {
               const list = Array.isArray(rpcRes.body?.data?.devices) ? rpcRes.body.data.devices : [];
@@ -882,6 +956,9 @@ export class CatLinkPeerSync {
             ...(typeof devObj.ssh_supported === "boolean" ? { ssh_supported: devObj.ssh_supported } : {}),
             ...(Number.isFinite(Number(devObj.ssh_port)) && Number(devObj.ssh_port) > 0 ? { ssh_port: Math.floor(Number(devObj.ssh_port)) } : {}),
             ...(typeof devObj.ssh_user === "string" ? { ssh_user: devObj.ssh_user } : {}),
+            ...(devObj.wallpaper_etag !== undefined ? { wallpaper_etag: devObj.wallpaper_etag } : {}),
+            ...(devObj.wallpaper_mime !== undefined ? { wallpaper_mime: devObj.wallpaper_mime } : {}),
+            ...(Number.isFinite(Number(devObj.wallpaper_bytes)) ? { wallpaper_bytes: Number(devObj.wallpaper_bytes) } : {}),
             ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0 ? { remote_updated_at_ms: remoteUpdatedAtMs } : {}),
           });
           refreshed += 1;
@@ -1234,10 +1311,125 @@ export class CatLinkPeerSync {
     return true;
   }
 
+  #lanNegCacheKey(machineId, ip, port, certSha256) {
+    return `${String(machineId || "")}|${String(ip || "")}:${Number(port || 0)}|${String(certSha256 || "").toLowerCase()}`;
+  }
+
+  #syncLocalLanFingerprint() {
+    if (!this.#lanTlsInfoProvider) return;
+    let info = null;
+    try {
+      info = this.#lanTlsInfoProvider();
+    } catch {
+      return;
+    }
+    const ips = Array.isArray(info?.lan_ips)
+      ? [...new Set(info.lan_ips.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()))].sort()
+      : [];
+    const sig = ips.join(",");
+    if (this.#lastLocalLanIpsSig !== null && this.#lastLocalLanIpsSig !== sig) {
+      // Local network changed (e.g. moved back onto same Wi-Fi): invalidate stale LAN negative cache immediately
+      this.#lanUnreachableUntil.clear();
+    }
+    this.#lastLocalLanIpsSig = sig;
+  }
+
+  #clearLanUnreachableForMachine(machineId) {
+    const prefix = `${String(machineId || "")}|`;
+    for (const key of this.#lanUnreachableUntil.keys()) {
+      if (key.startsWith(prefix)) {
+        this.#lanUnreachableUntil.delete(key);
+      }
+    }
+    this.#preferredLanIpByMachine.delete(String(machineId || ""));
+  }
+
+  #isLanUnreachableError(err) {
+    if (this.#closed || !err) return false;
+    const code = typeof err.code === "string" ? err.code : "";
+    if (code && LAN_UNREACHABLE_ERROR_CODES.has(code)) return true;
+    const causeCode = typeof err.cause?.code === "string" ? err.cause.code : "";
+    if (causeCode && LAN_UNREACHABLE_ERROR_CODES.has(causeCode)) return true;
+    return false;
+  }
+
+  #markLanEndpointUnreachable(machineId, ip, port, certSha256) {
+    if (this.#closed || this.#lanUnreachableCooldownMs <= 0 || !machineId || !ip) return;
+    const key = this.#lanNegCacheKey(machineId, ip, port, certSha256);
+    const expiresAtMs = Date.now() + this.#lanUnreachableCooldownMs;
+    this.#lanUnreachableUntil.delete(key);
+    this.#lanUnreachableUntil.set(key, expiresAtMs);
+    while (this.#lanUnreachableUntil.size > MAX_LAN_NEG_CACHE_ENTRIES) {
+      const oldest = this.#lanUnreachableUntil.keys().next().value;
+      if (oldest === undefined) break;
+      this.#lanUnreachableUntil.delete(oldest);
+    }
+    if (this.#preferredLanIpByMachine.get(machineId) === ip) {
+      this.#preferredLanIpByMachine.delete(machineId);
+    }
+  }
+
+  #markLanEndpointReachable(machineId, ip, port, certSha256) {
+    if (!machineId || !ip) return;
+    this.#lanUnreachableUntil.delete(this.#lanNegCacheKey(machineId, ip, port, certSha256));
+    this.#preferredLanIpByMachine.set(machineId, ip);
+  }
+
+  #getCandidateLanIps(peer) {
+    if (!peer || peer.lan_tls_port <= 0 || !peer.lan_cert_sha256 || !Array.isArray(peer.lan_ips) || peer.lan_ips.length === 0) {
+      return [];
+    }
+    this.#syncLocalLanFingerprint();
+    const nowMs = Date.now();
+    const preferred = this.#preferredLanIpByMachine.get(peer.machine_id) ?? "";
+    const active = [];
+    for (const ip of peer.lan_ips) {
+      const key = this.#lanNegCacheKey(peer.machine_id, ip, peer.lan_tls_port, peer.lan_cert_sha256);
+      const exp = this.#lanUnreachableUntil.get(key);
+      if (exp !== undefined) {
+        if (nowMs < exp) continue;
+        this.#lanUnreachableUntil.delete(key);
+      }
+      active.push(ip);
+    }
+    if (preferred && active.length > 1) {
+      const idx = active.indexOf(preferred);
+      if (idx > 0) {
+        active.splice(idx, 1);
+        active.unshift(preferred);
+      }
+    }
+    return active;
+  }
+
+  getLanReachabilityDiagnostics() {
+    const nowMs = Date.now();
+    const unreachable = [];
+    for (const [key, exp] of this.#lanUnreachableUntil.entries()) {
+      if (nowMs >= exp) {
+        this.#lanUnreachableUntil.delete(key);
+        continue;
+      }
+      const [machineId, addr] = key.split("|");
+      unreachable.push({
+        machine_id: machineId,
+        addr,
+        remaining_ms: Math.max(0, exp - nowMs),
+      });
+    }
+    return {
+      cooldown_ms: this.#lanUnreachableCooldownMs,
+      handshake_timeout_ms: this.#lanHandshakeTimeoutMs,
+      unreachable,
+      preferred_lan_ips: Object.fromEntries(this.#preferredLanIpByMachine.entries()),
+    };
+  }
+
   async #pinnedLanHttpsGet({
     ip,
     port,
     certSha256,
+    peerMachineId = "",
     reqPath,
     method = "GET",
     requestBodyBuf = null,
@@ -1256,10 +1448,11 @@ export class CatLinkPeerSync {
       throw createRelayError("LAN_PORT_INVALID", `Invalid LAN TLS port: ${port}`);
     }
     const effectiveIdleMs = Math.max(250, Number(idleTimeoutMs) || LAN_FETCH_TIMEOUT_MS);
-    const handshakeTimeoutMs = Math.max(250, Math.min(effectiveIdleMs, 3_500));
+    const handshakeTimeoutMs = Math.max(150, Math.min(effectiveIdleMs, this.#lanHandshakeTimeoutMs));
     const effectiveTotalMs = Number(totalTimeoutMs) > 0 ? Math.max(effectiveIdleMs + 250, Number(totalTimeoutMs)) : 0;
 
-    return await new Promise((resolve, reject) => {
+    try {
+      const result = await new Promise((resolve, reject) => {
       let settled = false;
       let writeStream = null;
       let req = null;
@@ -1342,7 +1535,7 @@ export class CatLinkPeerSync {
           failConnect(createRelayError("LAN_TLS_CLOSED", "LAN TLS socket closed before handshake completed"));
         };
         hsTimer = setTimeout(() => {
-          failConnect(createRelayError("LAN_FETCH_TIMEOUT", "LAN TLS handshake timed out"));
+          failConnect(createRelayError("LAN_HANDSHAKE_TIMEOUT", "LAN TLS handshake timed out"));
         }, handshakeTimeoutMs);
         hsTimer.unref?.();
         sock.once("error", failConnect);
@@ -1503,6 +1696,16 @@ export class CatLinkPeerSync {
         req.end();
       }
     });
+      if (peerMachineId) {
+        this.#markLanEndpointReachable(peerMachineId, ip, port, certSha256);
+      }
+      return result;
+    } catch (err) {
+      if (peerMachineId && this.#isLanUnreachableError(err)) {
+        this.#markLanEndpointUnreachable(peerMachineId, ip, port, certSha256);
+      }
+      throw err;
+    }
   }
 
   /**
@@ -1515,13 +1718,15 @@ export class CatLinkPeerSync {
     if (!peer || !this.isPeerOnline(peer)) return null;
     const budgetMs = Math.max(1_000, Math.min(20_000, Number(timeoutMs) || 8_000));
 
-    if (peer.lan_tls_port > 0 && peer.lan_cert_sha256 && Array.isArray(peer.lan_ips) && peer.lan_ips.length > 0) {
-      for (const ip of peer.lan_ips) {
+    const clipLanIps = this.#getCandidateLanIps(peer);
+    if (clipLanIps.length > 0) {
+      for (const ip of clipLanIps) {
         try {
           const res = await this.#pinnedLanHttpsGet({
             ip,
             port: peer.lan_tls_port,
             certSha256: peer.lan_cert_sha256,
+            peerMachineId: peer.machine_id,
             reqPath: `/api/v1/remote/clipboard/image?device_id=${encodeURIComponent(peer.device_id)}&direct_only=1`,
             maxBytes,
             idleTimeoutMs: Math.min(budgetMs, 5_000),
@@ -1599,18 +1804,20 @@ export class CatLinkPeerSync {
     }
     const budgetMs = Math.max(1_500, Math.min(25_000, Number(timeoutMs) || 10_000));
 
-    if (peer.lan_tls_port > 0 && peer.lan_cert_sha256 && Array.isArray(peer.lan_ips) && peer.lan_ips.length > 0) {
+    const pushLanIps = this.#getCandidateLanIps(peer);
+    if (pushLanIps.length > 0) {
       const qs = new URLSearchParams({
         device_id: peer.device_id,
         direct_only: "1",
         origin_device_id: String(originDeviceId || "remote_client"),
       });
-      for (const ip of peer.lan_ips) {
+      for (const ip of pushLanIps) {
         try {
           const res = await this.#pinnedLanHttpsGet({
             ip,
             port: peer.lan_tls_port,
             certSha256: peer.lan_cert_sha256,
+            peerMachineId: peer.machine_id,
             reqPath: `/api/v1/remote/clipboard/image?${qs.toString()}`,
             method: "POST",
             requestBodyBuf: buf,
@@ -1786,15 +1993,17 @@ export class CatLinkPeerSync {
     const expectedSha = typeof meta.sha256 === "string" && SHA256_HEX_RE.test(meta.sha256) ? meta.sha256.toLowerCase() : "";
     const peer = this.getRemotePeer(sourceMachine);
 
-    // Path A: Direct LAN Pinned TLS streaming fetch (zero cloud hops, full LAN speed)
-    if (peer && this.isPeerOnline(peer) && peer.lan_tls_port > 0 && peer.lan_cert_sha256 && peer.lan_ips.length > 0) {
-      for (const ip of peer.lan_ips) {
+    // Path A: Direct LAN Pinned TLS streaming fetch (zero cloud hops, full LAN speed; skips negative-cached endpoints)
+    const fileLanIps = peer && this.isPeerOnline(peer) ? this.#getCandidateLanIps(peer) : [];
+    if (fileLanIps.length > 0) {
+      for (const ip of fileLanIps) {
         if (variant === "thumb") {
           try {
             const res = await this.#pinnedLanHttpsGet({
               ip,
               port: peer.lan_tls_port,
               certSha256: peer.lan_cert_sha256,
+              peerMachineId: peer.machine_id,
               reqPath: `/api/v1/files/${encodeURIComponent(fileId)}?variant=thumb&direct_only=1`,
               maxBytes: MAX_CHAT_THUMB_BYTES,
               idleTimeoutMs: LAN_SMALL_IDLE_TIMEOUT_MS,
@@ -1824,6 +2033,7 @@ export class CatLinkPeerSync {
             ip,
             port: peer.lan_tls_port,
             certSha256: peer.lan_cert_sha256,
+            peerMachineId: peer.machine_id,
             reqPath: `/api/v1/files/${encodeURIComponent(fileId)}?direct_only=1`,
             maxBytes: this.#mediaStore.maxUploadBytes,
             writeToPath: tmpPath,
@@ -2068,76 +2278,112 @@ export class CatLinkPeerSync {
   }
 
   /**
-   * Fetches a remote device's desktop wallpaper thumbnail (LAN Pinned TLS first -> peer RPC fallback).
+   * Fetches a remote device's desktop wallpaper thumbnail (LAN Pinned TLS first -> peer RPC fallback),
+   * with single-flight deduplication, negative-cached LAN bypass, and extended ETag-validated cache TTL.
    */
-  async fetchRemoteDeviceWallpaper(deviceId) {
+  async fetchRemoteDeviceWallpaper(deviceId, { timeoutMs = 8_000 } = {}) {
     const peer = this.getRemotePeer(deviceId);
     if (!peer || !this.isPeerOnline(peer)) return null;
 
     const cached = this.#wallpaperCache.get(peer.device_id);
+    const normPeerEtag =
+      typeof peer.wallpaper_etag === "string" ? peer.wallpaper_etag.trim().replace(/^"|"$/g, "") : "";
+    const hasPeerEtag = normPeerEtag.length > 0;
+    const cacheTtlMs = hasPeerEtag ? this.#wallpaperEtagCacheTtlMs : this.#wallpaperCacheTtlMs;
     if (
       cached &&
-      Date.now() - cached.fetchedAtMs < WALLPAPER_CACHE_TTL_MS &&
-      (!peer.wallpaper_etag || cached.etag === peer.wallpaper_etag)
+      Date.now() - cached.fetchedAtMs < cacheTtlMs &&
+      (!hasPeerEtag || cached.etag === normPeerEtag)
     ) {
       return cached;
     }
 
-    if (peer.lan_tls_port > 0 && peer.lan_cert_sha256 && peer.lan_ips.length > 0) {
-      for (const ip of peer.lan_ips) {
-        try {
-          const res = await this.#pinnedLanHttpsGet({
-            ip,
-            port: peer.lan_tls_port,
-            certSha256: peer.lan_cert_sha256,
-            reqPath: `/api/v1/remote/devices/${encodeURIComponent(peer.device_id)}/wallpaper?direct_only=1`,
-            maxBytes: 256 * 1024,
-            idleTimeoutMs: LAN_SMALL_IDLE_TIMEOUT_MS,
-            totalTimeoutMs: LAN_SMALL_TOTAL_TIMEOUT_MS,
-          });
-          if (res.status === 200 && res.bodyBuf && res.bodyBuf.length > 0) {
-            const entry = {
-              buf: res.bodyBuf,
-              mime: res.contentType || peer.wallpaper_mime || "image/webp",
-              etag: (res.etag || peer.wallpaper_etag || sha256Hex(res.bodyBuf).slice(0, 16)).replace(/^"|"$/g, ""),
-              fetchedAtMs: Date.now(),
-            };
-            this.#wallpaperCache.set(peer.device_id, entry);
-            return entry;
-          }
-        } catch {
-          // Fall back to peer RPC
-        }
-      }
+    const inflight = this.#inflightWallpaperFetches.get(peer.device_id);
+    if (inflight) {
+      return await inflight;
     }
 
-    try {
-      const res = await this.callPeerRpc(peer.machine_id, {
-        method: "GET",
-        path: "/api/v1/remote/devices",
-        query: { include_wallpaper_b64: "1", direct_only: "1" },
-        timeoutMs: 8_000,
-      });
-      const dev = Array.isArray(res?.body?.data?.devices)
-        ? res.body.data.devices.find((d) => d.device_id === peer.device_id || d.machine_id === peer.machine_id)
-        : null;
-      if (dev?.wallpaper_thumb_b64) {
-        const buf = Buffer.from(dev.wallpaper_thumb_b64, "base64");
-        if (buf.length > 0) {
-          const entry = {
-            buf,
-            mime: dev.wallpaper_mime || "image/webp",
-            etag: String(dev.wallpaper_etag || sha256Hex(buf).slice(0, 16)).replace(/^"|"$/g, ""),
-            fetchedAtMs: Date.now(),
-          };
-          this.#wallpaperCache.set(peer.device_id, entry);
-          return entry;
+    const rpcTimeoutMs = Math.max(500, Math.min(20_000, Number(timeoutMs) || 8_000));
+    const task = (async () => {
+      const storeIfFresh = (entry) => {
+        if (this.#closed) return;
+        const livePeer = this.#remotePeers.get(peer.machine_id);
+        const liveEtag =
+          typeof livePeer?.wallpaper_etag === "string" ? livePeer.wallpaper_etag.trim().replace(/^"|"$/g, "") : "";
+        if (liveEtag && entry.etag && liveEtag !== entry.etag) {
+          return;
+        }
+        this.#wallpaperCache.set(peer.device_id, entry);
+      };
+
+      const lanIps = this.#getCandidateLanIps(peer);
+      if (lanIps.length > 0) {
+        for (const ip of lanIps) {
+          try {
+            const res = await this.#pinnedLanHttpsGet({
+              ip,
+              port: peer.lan_tls_port,
+              certSha256: peer.lan_cert_sha256,
+              peerMachineId: peer.machine_id,
+              reqPath: `/api/v1/remote/devices/${encodeURIComponent(peer.device_id)}/wallpaper?direct_only=1`,
+              maxBytes: 256 * 1024,
+              idleTimeoutMs: Math.min(LAN_SMALL_IDLE_TIMEOUT_MS, rpcTimeoutMs),
+              totalTimeoutMs: Math.min(LAN_SMALL_TOTAL_TIMEOUT_MS, rpcTimeoutMs),
+            });
+            if (res.status === 200 && res.bodyBuf && res.bodyBuf.length > 0) {
+              const entry = {
+                buf: res.bodyBuf,
+                mime: res.contentType || peer.wallpaper_mime || "image/webp",
+                etag: (res.etag || peer.wallpaper_etag || sha256Hex(res.bodyBuf).slice(0, 16)).replace(/^"|"$/g, ""),
+                fetchedAtMs: Date.now(),
+              };
+              storeIfFresh(entry);
+              return entry;
+            }
+          } catch {
+            // Fall back to next LAN IP or peer RPC
+          }
         }
       }
-    } catch {
-      // Best-effort
+
+      if (this.#closed) return null;
+      try {
+        const res = await this.callPeerRpc(peer.machine_id, {
+          method: "GET",
+          path: "/api/v1/remote/devices",
+          query: { include_wallpaper_b64: "1", direct_only: "1" },
+          timeoutMs: rpcTimeoutMs,
+        });
+        const dev = Array.isArray(res?.body?.data?.devices)
+          ? res.body.data.devices.find((d) => d.device_id === peer.device_id || d.machine_id === peer.machine_id)
+          : null;
+        if (dev?.wallpaper_thumb_b64) {
+          const buf = Buffer.from(dev.wallpaper_thumb_b64, "base64");
+          if (buf.length > 0) {
+            const entry = {
+              buf,
+              mime: dev.wallpaper_mime || "image/webp",
+              etag: String(dev.wallpaper_etag || sha256Hex(buf).slice(0, 16)).replace(/^"|"$/g, ""),
+              fetchedAtMs: Date.now(),
+            };
+            storeIfFresh(entry);
+            return entry;
+          }
+        }
+      } catch {
+        // Best-effort
+      }
+      return null;
+    })();
+
+    this.#inflightWallpaperFetches.set(peer.device_id, task);
+    try {
+      return await task;
+    } finally {
+      if (this.#inflightWallpaperFetches.get(peer.device_id) === task) {
+        this.#inflightWallpaperFetches.delete(peer.device_id);
+      }
     }
-    return null;
   }
 
   getCachedPeerDirectories() {
@@ -2266,14 +2512,16 @@ export class CatLinkPeerSync {
       const peer = this.getRemotePeer(mId);
       let dirData = null;
 
-      // Path A: Direct LAN Pinned TLS (sub-50ms, zero cloud traffic)
-      if (peer && this.isPeerOnline(peer) && peer.lan_tls_port > 0 && peer.lan_cert_sha256 && peer.lan_ips.length > 0) {
-        for (const ip of peer.lan_ips) {
+      // Path A: Direct LAN Pinned TLS (sub-50ms, zero cloud traffic; skips negative-cached unreachable endpoints)
+      const dirLanIps = peer && this.isPeerOnline(peer) ? this.#getCandidateLanIps(peer) : [];
+      if (dirLanIps.length > 0) {
+        for (const ip of dirLanIps) {
           try {
             const res = await this.#pinnedLanHttpsGet({
               ip,
               port: peer.lan_tls_port,
               certSha256: peer.lan_cert_sha256,
+              peerMachineId: peer.machine_id,
               reqPath: `/api/v1/directory?direct_only=1${force ? "&refresh=1" : ""}`,
               maxBytes: MAX_PEER_DIR_BYTES,
               idleTimeoutMs: this.#lanDirIdleTimeoutMs,

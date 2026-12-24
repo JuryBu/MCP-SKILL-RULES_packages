@@ -400,7 +400,7 @@ test("CatLink v2.0.0 Full E2E: Real dual-cloud OwnerDual + offline RangeSync + c
     const bootRes = await (await fetch(`${devBase}/api/v1/bootstrap`, { headers: devHeaders })).json();
     assert.equal(bootRes.ok, true);
     assert.equal(bootRes.data.protocol_version, "3.0");
-    assert.equal(bootRes.data.bridge_version, "3.1.6");
+    assert.equal(bootRes.data.bridge_version, "3.1.7");
     assert.equal(Object.keys(bootRes.data.capabilities).length, 23);
     assert.equal(bootRes.data.capabilities.communication_core, true);
     assert.equal(bootRes.data.capabilities.p2p_friends, true);
