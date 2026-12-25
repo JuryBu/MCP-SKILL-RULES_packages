@@ -15,11 +15,11 @@ import {
   CHUNKED_MIN_PART_BYTES,
 } from "./chunked-upload-manager.mjs";
 
-export const CATLINK_BRIDGE_VERSION = "3.1.10";
+export const CATLINK_BRIDGE_VERSION = "3.1.11";
 export const CATLINK_PROTOCOL_VERSION = "3.0";
 
 /**
- * Handles `GET /api/v1/bootstrap` (24-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
+ * Handles `GET /api/v1/bootstrap` (25-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
  */
 export async function handleBootstrapAndSocialRoutes({
   upperMethod,
@@ -34,6 +34,8 @@ export async function handleBootstrapAndSocialRoutes({
   remoteControl = null,
   remoteTerminal = null,
   remoteAdb = null,
+  lockscreenRescue = false,
+  prelogonRescueInstalled = false,
 }) {
   if (upperMethod === "GET" && pathname === "/api/v1/bootstrap") {
     const account = socialService ? socialService.getIdentitySummary() : null;
@@ -47,6 +49,8 @@ export async function handleBootstrapAndSocialRoutes({
           bridge_name: "catlink-bridge",
           bridge_version: CATLINK_BRIDGE_VERSION,
           machine_id: pool.machineId,
+          lockscreen_rescue: Boolean(lockscreenRescue),
+          prelogon_rescue_installed: Boolean(prelogonRescueInstalled),
           ...(account
             ? {
                 account: {
@@ -81,8 +85,8 @@ export async function handleBootstrapAndSocialRoutes({
             communication_core: Boolean(coreBridge),
             boards: Boolean(coreBridge),
             remote_control: Boolean(remoteControl),
-            remote_terminal: Boolean(remoteTerminal),
-            wireless_adb: Boolean(remoteAdb),
+            remote_terminal: !lockscreenRescue && Boolean(remoteTerminal),
+            wireless_adb: !lockscreenRescue && Boolean(remoteAdb),
             p2p_friends: Boolean(socialService),
             direct_relay_v2: Boolean(socialService),
             mixed_rooms_reserved: Boolean(socialService),
@@ -92,8 +96,9 @@ export async function handleBootstrapAndSocialRoutes({
             domain_admin_console: Boolean(domainService),
             array_access_pass_v3: Boolean(domainService),
             remote_relay_tenant_tickets: false,
-            profile_avatars_v1: true,
-            chunked_transfer_v1: true,
+            profile_avatars_v1: !lockscreenRescue,
+            chunked_transfer_v1: !lockscreenRescue,
+            prelogon_rescue_v1: true,
           },
         },
       },

@@ -227,7 +227,7 @@ async function startMockCloudNode({
 }
 
 test("v3.1.10 MediaStore dual-bucket LRU isolation, proportional caps, smooth unpinned reserve, storage stats & restart persistence", async (t) => {
-  assert.equal(CATLINK_BRIDGE_VERSION, "3.1.10");
+  assert.equal(CATLINK_BRIDGE_VERSION, "3.1.11");
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v3110-lru-"));
   const ring = new RelayRingStore({ dbPath: path.join(tmpDir, "ring.sqlite") });
@@ -847,10 +847,10 @@ test("v3.1.10 Pure ewmaRttMs ranking (zero ewmaUploadBps bias, beats 50 GiB disk
   await gwPool.start({ waitForAll: true, timeoutMs: 4_000 });
   await gw.start();
 
-  // 1. Bootstrap reports 3.1.10 & transfer items exposes oversized_budget_bytes (256 MiB passthrough verified!).
+  // 1. Bootstrap reports 3.1.11 & transfer items exposes oversized_budget_bytes (256 MiB passthrough verified!).
   const headers = { Authorization: `Bearer ${authToken}` };
   const boot = await (await fetch(`${gw.baseUrl}/api/v1/bootstrap`, { headers })).json();
-  assert.equal(boot.data.bridge_version, "3.1.10");
+  assert.equal(boot.data.bridge_version, "3.1.11");
   const trItems = await (await fetch(`${gw.baseUrl}/api/v1/transfer/items`, { headers })).json();
   assert.equal(trItems.data.oversized_budget_bytes, 256 * 1024 * 1024);
 

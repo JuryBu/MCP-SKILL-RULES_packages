@@ -181,7 +181,7 @@ export class CloudPresenceTracker {
           } else if (
             norm.machine_id &&
             !peerId.startsWith("u_") &&
-            peerId.endsWith("_catlink_bridge") &&
+            (peerId.endsWith("_catlink_bridge") || peerId.endsWith("_catlink_bridge_prelogon")) &&
             norm.role !== "owner_app" &&
             norm.role !== "mobile" &&
             norm.role !== "cloud_peer"
@@ -289,12 +289,21 @@ export class CloudPresenceTracker {
           },
         ]);
       } else {
-        // Merge any local rpc_entities onto the matching self peer (or first self-machine entry)
-        const target =
-          existing.find((p) => p.peer_id === this.#selfPeerId) ?? existing[0];
-        const merged = new Set([...target.rpc_entities, ...this.#selfRpcEntities]);
-        target.rpc_entities = [...merged].sort();
-        if (!target.role && this.#selfRole) target.role = this.#selfRole;
+        // Merge any local rpc_entities strictly onto our matching self peer; NEVER fold into a sibling
+        // peer (such as an outgoing `*_prelogon` rescue peer during Session 1 handoff).
+        const target = existing.find((p) => p.peer_id === this.#selfPeerId);
+        if (target) {
+          const merged = new Set([...target.rpc_entities, ...this.#selfRpcEntities]);
+          target.rpc_entities = [...merged].sort();
+          if (!target.role && this.#selfRole) target.role = this.#selfRole;
+        } else {
+          existing.push({
+            peer_id: this.#selfPeerId || `P_${this.#selfMachineId}_catlink_bridge`,
+            machine_id: this.#selfMachineId,
+            role: this.#selfRole,
+            rpc_entities: [...this.#selfRpcEntities],
+          });
+        }
       }
     }
 

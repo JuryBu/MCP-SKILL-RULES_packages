@@ -255,6 +255,7 @@ export class RemoteHostAdapter {
   #serviceStopWaitMs;
   #ffmpegPath;
   #lanIpsProvider;
+  #lockscreenRescue = false;
 
   #apolloCookie = "";
   #capCache = null;
@@ -274,9 +275,10 @@ export class RemoteHostAdapter {
   #closed = false;
 
   constructor(options = {}) {
+    this.#lockscreenRescue = Boolean(options.lockscreenRescue);
     this.#workDir = options.workDir ? path.resolve(options.workDir) : path.join(os.tmpdir(), "catlink-remote");
     this.#cacheDir = options.cacheDir ? path.resolve(options.cacheDir) : path.join(this.#workDir, "cache");
-    const explicitExe = options.apolloExe ? path.resolve(options.apolloExe) : null;
+    const explicitExe = !this.#lockscreenRescue && options.apolloExe ? path.resolve(options.apolloExe) : null;
     this.#apolloDir = options.apolloDir
       ? path.resolve(options.apolloDir)
       : explicitExe
@@ -337,14 +339,16 @@ export class RemoteHostAdapter {
         : path.join(this.#apolloDir, "config", "sunshine.conf");
 
     this.#managedStartCmd =
-      Array.isArray(options.managedStartCmd) && options.managedStartCmd.length > 0
+      !this.#lockscreenRescue && Array.isArray(options.managedStartCmd) && options.managedStartCmd.length > 0
         ? options.managedStartCmd.map(String)
         : null;
     this.#managedStopCmd =
-      Array.isArray(options.managedStopCmd) && options.managedStopCmd.length > 0
+      !this.#lockscreenRescue && Array.isArray(options.managedStopCmd) && options.managedStopCmd.length > 0
         ? options.managedStopCmd.map(String)
         : null;
-    const rawSvcName = String(options.apolloServiceName ?? managed?.service_name ?? "ApolloService").trim();
+    const rawSvcName = this.#lockscreenRescue
+      ? "ApolloService"
+      : String(options.apolloServiceName ?? managed?.service_name ?? "ApolloService").trim();
     this.#apolloServiceName = /^[A-Za-z0-9._-]{1,64}$/.test(rawSvcName) ? rawSvcName : "ApolloService";
     this.#preferWindowsService = options.preferWindowsService !== false;
     this.#serviceController =
@@ -462,7 +466,35 @@ export class RemoteHostAdapter {
   }
 
   async #probeWindowsHardware() {
-    const psScript = `
+    // In Session 0 pre-logon rescue mode, skip heavy C# Add-Type compilation (which can hit 5s cold-boot timeout)
+    // and skip HKCU/APPDATA wallpaper lookup; query registry GPUs, SudoVDA, and ApolloService directly (<200ms).
+    const psScript = this.#lockscreenRescue
+      ? `
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$gpuProps = @(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*')
+$gpus = @($gpuProps | Where-Object { $_.DriverDesc } | ForEach-Object { [string]$_.DriverDesc })
+$sudovda = [bool]($gpuProps | Where-Object { ([string]$_.DriverDesc -match 'sudovda|sudomaker') -or ([string]$_.MatchingDeviceId -match 'sudovda|sudomaker') } | Select-Object -First 1)
+$svcName = $env:CATLINK_APOLLO_SERVICE_NAME
+$apolloRoot = [string]$env:CATLINK_APOLLO_DIR
+$uacSvc = $false
+if ($svcName -and $apolloRoot) {
+  $svcKey = Get-ItemProperty -Path ("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\" + $svcName) -ErrorAction SilentlyContinue
+  if ($null -ne $svcKey -and ([int]$svcKey.Start -eq 2 -or [int]$svcKey.Start -eq 3)) {
+    $rawImg = [string]$svcKey.ImagePath
+    $hasLeadSpace = $rawImg.Length -gt 0 -and [char]::IsWhiteSpace($rawImg[0])
+    $imgClean = ($rawImg -replace '"', '').Trim().ToLower()
+    $rootPrefix = ($apolloRoot.TrimEnd('\\') + '\\').ToLower()
+    if (-not $hasLeadSpace -and $imgClean.StartsWith($rootPrefix) -and ($imgClean -match 'sunshinesvc')) {
+      $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+      $isSystemOrAdmin = ($id.User.Value -eq 'S-1-5-18') -or (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+      if ($isSystemOrAdmin) { $uacSvc = $true }
+    }
+  }
+}
+@{ displays = @(); gpus = @($gpus); wallpaper_path = $null; uac_service_installed = $uacSvc; sudovda_installed = $sudovda } | ConvertTo-Json -Depth 4 -Compress
+`.trim()
+      : `
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -TypeDefinition @"
@@ -571,7 +603,7 @@ if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
         ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
         {
           encoding: "utf8",
-          timeout: 5_000,
+          timeout: this.#lockscreenRescue ? 8_000 : 5_000,
           maxBuffer: 512 * 1024,
           windowsHide: true,
           env: {
@@ -1611,6 +1643,14 @@ while ($true) {
               return { ...before, running: false, launched: false, error_code: "APOLLO_STOP_PENDING" };
             }
             if (!launchedViaService) {
+              if (this.#lockscreenRescue) {
+                return {
+                  ...before,
+                  running: false,
+                  launched: false,
+                  error_code: svcState.installed ? "APOLLO_START_FAILED" : "APOLLO_SERVICE_REQUIRED",
+                };
+              }
               this.#startedViaService = false;
               const child = spawn(this.#apolloExe, this.#apolloArgs, {
                 cwd: path.dirname(this.#apolloExe),

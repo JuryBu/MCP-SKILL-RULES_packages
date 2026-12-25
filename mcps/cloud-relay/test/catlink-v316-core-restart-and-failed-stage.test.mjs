@@ -304,12 +304,12 @@ test("v3.1.6 meta.failed_stage honesty: stage 3 (core ingest failure -> 503 CORE
   await gw.start();
   t.after(() => gw.close());
 
-  // Verify bootstrap reports 3.1.10 with 24 capabilities
+  // Verify bootstrap reports 3.1.11 with 25 capabilities
   const bootRes = await (
     await fetch(`${gw.baseUrl}/api/v1/bootstrap`, { headers: { Authorization: `Bearer ${AUTH_TOKEN}` } })
   ).json();
-  assert.equal(bootRes.data.bridge_version, "3.1.10");
-  assert.equal(Object.keys(bootRes.data.capabilities).length, 24);
+  assert.equal(bootRes.data.bridge_version, "3.1.11");
+  assert.equal(Object.keys(bootRes.data.capabilities).length, 25);
 
   // 1. Stage 3 failure: core dead beyond retry budget -> HTTP 503 CORE_UNAVAILABLE + state_tracks meta.failed_stage === 3
   const stage3Http = await fetch(`${gw.baseUrl}/api/v1/messages`, {

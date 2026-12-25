@@ -24,6 +24,19 @@ import { DomainStore } from "./domain/domain-store.mjs";
 import { DomainService } from "./domain/domain-service.mjs";
 import { createEnvelopeCryptoProvider } from "./domain/envelope-crypto-provider.mjs";
 import { deriveLanAuthKeyV3, encodePairingQrV3 } from "./domain/domain-crypto.mjs";
+import {
+  PrelogonRescueController,
+  formatPrelogonPeerId,
+  getCachedPrelogonRescueInstalled,
+  getDefaultPrelogonControlFilePath,
+  isPrelogonTaskProbeStale,
+  probePrelogonRescueTaskInstalled,
+  probePrimaryBridgeHealth,
+  removePrelogonControlFileIfOwner,
+  requestPrelogonHandoff,
+  sanitizeMachineSegment,
+  writePrelogonControlFileAtomic,
+} from "./gateway/prelogon-rescue.mjs";
 
 function normalizeIpv4Address(raw) {
   if (typeof raw !== "string") return "";
@@ -145,7 +158,9 @@ export async function startCatLinkBridge(config) {
     .slice(0, 32);
   const explicitMachineId = typeof config.machine_id === "string" ? config.machine_id.trim() : "";
   const machineId = explicitMachineId || fallbackHostnameId || "local";
-  const peerId = config.peer_id || `P_${machineId}_catlink_bridge`;
+  const prelogonRescue = config.prelogon_rescue === true;
+  const basePeerId = config.peer_id || `P_${machineId}_catlink_bridge`;
+  const peerId = prelogonRescue ? formatPrelogonPeerId(basePeerId) : basePeerId;
   const displayName =
     String(config.display_name ?? config.remote_control?.display_name ?? "").trim() ||
     (machineId === "development" ? "开发机" : machineId === "training" ? "训练机" : os.hostname() || machineId);
@@ -159,9 +174,43 @@ export async function startCatLinkBridge(config) {
       `Staging/smoke bridge identity (${peerId} / ${machineId}) must set connect_cloud: false to prevent production cloud contamination`
     );
   }
+  const primaryListenHost = config.listen_host || "127.0.0.1";
+  const primaryListenPort = Number(config.listen_port ?? 19800);
+  const prelogonControlFile = config.prelogon_rescue_runtime_file
+    ? path.resolve(config.prelogon_rescue_runtime_file)
+    : getDefaultPrelogonControlFilePath(machineId);
+
+  // Guard: If the primary Session 1 full Bridge is already alive on primaryListenPort,
+  // a pre-logon rescue launch exits cleanly without connecting to cloud or claiming resources.
+  if (prelogonRescue && config.skip_primary_probe !== true && primaryListenPort > 0) {
+    const primaryHealth = await probePrimaryBridgeHealth({
+      host: primaryListenHost,
+      port: primaryListenPort,
+      timeoutMs: Number(config.prelogon_primary_probe_timeout_ms ?? 800),
+    });
+    if (primaryHealth.running && !primaryHealth.lockscreen_rescue) {
+      return {
+        skipped: true,
+        reason: "primary_bridge_already_running",
+        runtimeInfo: {
+          version: 1,
+          state: "skipped",
+          reason: "primary_bridge_already_running",
+          lockscreen_rescue: true,
+          pid: process.pid,
+          peer_id: peerId,
+          machine_id: machineId,
+        },
+        close: async () => {},
+      };
+    }
+  }
+
   const ownerEntity = config.owner_entity || CATLINK_OWNER_ENTITY;
   const rpcEntity = config.rpc_entity || CATLINK_RPC_ENTITY;
-  const rpcPrimary = config.rpc_primary !== false;
+  // Pre-logon lockscreen rescue NEVER claims the global `L_catlink_rpc` primary queue so it cannot
+  // hijack 5G chat/file traffic away from another online full Bridge (e.g. Training PC failover).
+  const rpcPrimary = prelogonRescue ? false : config.rpc_primary !== false;
   const machineRpcEntity = config.machine_rpc_entity || getMachineRpcEntity(machineId);
   const activeRpcEntities = [
     ...new Set([
@@ -171,32 +220,42 @@ export async function startCatLinkBridge(config) {
   ];
   const authToken = config.auth_token;
   const internalToken = config.internal_token ?? null;
-  const workDir = path.resolve(config.work_dir || path.join(os.tmpdir(), "catlink-bridge-work"));
-  const ringStorePath = config.ring_store_path ? path.resolve(config.ring_store_path) : path.join(workDir, "catlink-ring.sqlite");
+  const primaryWorkDir = path.resolve(config.work_dir || path.join(os.tmpdir(), "catlink-bridge-work"));
+  const safeMachineDirSlug = sanitizeMachineSegment(machineId);
+  const workDir = prelogonRescue
+    ? path.resolve(config.prelogon_rescue_work_dir || path.join(path.dirname(prelogonControlFile), `work-${safeMachineDirSlug}`))
+    : primaryWorkDir;
+  const ringStorePath = prelogonRescue
+    ? ":memory:"
+    : config.ring_store_path
+      ? path.resolve(config.ring_store_path)
+      : path.join(primaryWorkDir, "catlink-ring.sqlite");
 
   await fs.mkdir(workDir, { recursive: true });
   const ringStore = new RelayRingStore({
     dbPath: ringStorePath,
-    maxEntries: positiveFiniteInt(config.ring_max_entries, DEFAULT_BRIDGE_RING_MAX_ENTRIES, 64),
-    maxBytes: positiveFiniteInt(config.ring_max_bytes, DEFAULT_BRIDGE_RING_MAX_BYTES, 1024 * 1024),
+    maxEntries: prelogonRescue ? 256 : positiveFiniteInt(config.ring_max_entries, DEFAULT_BRIDGE_RING_MAX_ENTRIES, 64),
+    maxBytes: prelogonRescue ? 2 * 1024 * 1024 : positiveFiniteInt(config.ring_max_bytes, DEFAULT_BRIDGE_RING_MAX_BYTES, 1024 * 1024),
     ttlMs: positiveFiniteInt(config.ring_ttl_ms, DEFAULT_BRIDGE_RING_TTL_MS, 60_000),
   });
   // Self-heal legacy SQLite stores polluted by pre-v1.10.4 RangeSync system_control frames
-  try {
-    ringStore.purgeEphemeralSystemControl({
-      recordIgnored: true,
-      vacuum: true,
-      vacuumMinRows: 256,
-      vacuumMinBytes: 4 * 1024 * 1024,
-    });
-  } catch {
-    // Non-fatal startup hygiene
+  if (!prelogonRescue) {
+    try {
+      ringStore.purgeEphemeralSystemControl({
+        recordIgnored: true,
+        vacuum: true,
+        vacuumMinRows: 256,
+        vacuumMinBytes: 4 * 1024 * 1024,
+      });
+    } catch {
+      // Non-fatal startup hygiene
+    }
   }
 
   const subscribed = [
     ...new Set([
       ownerEntity,
-      CATLINK_PEER_SYNC_ENTITY,
+      ...(prelogonRescue ? [] : [CATLINK_PEER_SYNC_ENTITY]),
       ...activeRpcEntities,
       ...(Array.isArray(config.extra_subscribed_entities) ? config.extra_subscribed_entities : []),
     ]),
@@ -207,8 +266,9 @@ export async function startCatLinkBridge(config) {
     machineId,
     role: config.role || "machine",
     clusterSecret: cloudCfg.cluster_secret || "",
-    tenantMode: isSecretlessTenant,
+    tenantMode: prelogonRescue ? false : isSecretlessTenant,
     ringStore,
+    autoRangeSync: prelogonRescue ? false : undefined,
     initialManifest: cloudCfg.manifest ?? null,
     endpointOverrides: cloudCfg.endpoint_overrides ?? null,
     subscribedEntities: subscribed,
@@ -216,8 +276,9 @@ export async function startCatLinkBridge(config) {
   });
 
   // CatLink v2.0.0 Social Domain (physically isolated social.sqlite + owner_dual_v2 / tenant_ed25519_v3 auth + dedicated social_read_token)
-  const socialEnabled = isSecretlessTenant ? true : config.social_enabled !== false;
-  const domainEnabled = config.domain_enabled !== false && socialEnabled;
+  // Pre-logon lockscreen rescue mode skips CurrentUser DPAPI social/domain stores so SYSTEM Session 0 boots cleanly.
+  const socialEnabled = prelogonRescue ? false : isSecretlessTenant ? true : config.social_enabled !== false;
+  const domainEnabled = prelogonRescue ? false : config.domain_enabled !== false && socialEnabled;
   let socialStore = null;
   let socialService = null;
   let socialReadToken = null;
@@ -365,7 +426,7 @@ export async function startCatLinkBridge(config) {
   }
 
   let coreBridge = null;
-  if (config.core_bridge && (config.core_bridge.endpoint_file || config.core_bridge.endpoint_url)) {
+  if (!prelogonRescue && config.core_bridge && (config.core_bridge.endpoint_file || config.core_bridge.endpoint_url)) {
     coreBridge = new CommunicationCoreBridge({
       endpointFile: config.core_bridge.endpoint_file ?? null,
       endpointUrl: config.core_bridge.endpoint_url ?? null,
@@ -376,7 +437,7 @@ export async function startCatLinkBridge(config) {
   }
 
   let metadataBridge = null;
-  if (config.metadata_bridge?.endpoint_url) {
+  if (!prelogonRescue && config.metadata_bridge?.endpoint_url) {
     metadataBridge = new MemoryStoreMetadataBridge({
       endpointUrl: config.metadata_bridge.endpoint_url,
       callerConversationId: config.metadata_bridge.caller_conversation_id ?? "catlink-metadata-reader",
@@ -571,6 +632,61 @@ export async function startCatLinkBridge(config) {
     };
   };
 
+  const prelogonTaskNames = Array.isArray(config.prelogon_rescue_task_names)
+    ? config.prelogon_rescue_task_names
+    : null;
+  const prelogonInstalledOverride =
+    typeof config.prelogon_rescue_installed_override === "boolean"
+      ? config.prelogon_rescue_installed_override
+      : null;
+  let prelogonRescueInstalledCached =
+    prelogonInstalledOverride !== null
+      ? prelogonInstalledOverride
+      : prelogonRescue
+        ? true
+        : getCachedPrelogonRescueInstalled(machineId, prelogonTaskNames);
+  let gatewayRef = null;
+  const refreshPrelogonInstalledBg = (forceRefresh = false) => {
+    if (prelogonInstalledOverride !== null) {
+      prelogonRescueInstalledCached = prelogonInstalledOverride;
+      return;
+    }
+    if (prelogonRescue) {
+      prelogonRescueInstalledCached = true;
+      return;
+    }
+    void probePrelogonRescueTaskInstalled({
+      machineId,
+      taskNames: prelogonTaskNames,
+      forceRefresh,
+    })
+      .then((val) => {
+        const nextVal = Boolean(val);
+        const changed = nextVal !== prelogonRescueInstalledCached;
+        prelogonRescueInstalledCached = nextVal;
+        if (changed) {
+          void gatewayRef?.peerSync?.broadcastLocalPresence?.({ forceRefresh: false, requestReply: false }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  };
+  refreshPrelogonInstalledBg(false);
+
+  const prelogonInstanceId = prelogonRescue ? crypto.randomBytes(12).toString("hex") : null;
+  let prelogonRescueController = null;
+  const listenHost = prelogonRescue ? "127.0.0.1" : primaryListenHost;
+  const listenPort = prelogonRescue ? Number(config.prelogon_rescue_listen_port ?? 0) : primaryListenPort;
+
+  const baseRemoteCfg = config.remote_control && typeof config.remote_control === "object" ? { ...config.remote_control } : {};
+  if (prelogonRescue) {
+    // Defense-in-depth: strip arbitrary command/executable overrides in SYSTEM pre-logon rescue mode
+    delete baseRemoteCfg.managed_start_cmd;
+    delete baseRemoteCfg.managed_stop_cmd;
+    delete baseRemoteCfg.apollo_exe;
+    delete baseRemoteCfg.apollo_args;
+    delete baseRemoteCfg.ffmpeg_path;
+  }
+
   const gateway = new LocalAppGateway({
     pool,
     authToken,
@@ -578,14 +694,34 @@ export async function startCatLinkBridge(config) {
     socialReadToken,
     socialService,
     domainService,
-    host: config.listen_host || "127.0.0.1",
-    port: Number(config.listen_port ?? 19800),
+    host: listenHost,
+    port: listenPort,
     bundleWorkDir: workDir,
-    uploadRoot: config.upload_root ? path.resolve(config.upload_root) : path.join(workDir, "uploads"),
-    transferRoot: config.transfer_root ? path.resolve(config.transfer_root) : path.join(workDir, "transfer"),
-    chatThumbsRoot: config.chat_thumbs_root ? path.resolve(config.chat_thumbs_root) : path.join(workDir, "chat-thumbs"),
-    diagnosticsRoot: config.diagnostics_root ? path.resolve(config.diagnostics_root) : path.join(workDir, "diagnostics"),
-    bundleCacheRoot: config.bundle_cache_root ? path.resolve(config.bundle_cache_root) : path.join(workDir, "preview-cache"),
+    uploadRoot: prelogonRescue
+      ? path.join(workDir, "uploads")
+      : config.upload_root
+        ? path.resolve(config.upload_root)
+        : path.join(workDir, "uploads"),
+    transferRoot: prelogonRescue
+      ? path.join(workDir, "transfer")
+      : config.transfer_root
+        ? path.resolve(config.transfer_root)
+        : path.join(workDir, "transfer"),
+    chatThumbsRoot: prelogonRescue
+      ? path.join(workDir, "chat-thumbs")
+      : config.chat_thumbs_root
+        ? path.resolve(config.chat_thumbs_root)
+        : path.join(workDir, "chat-thumbs"),
+    diagnosticsRoot: prelogonRescue
+      ? path.join(workDir, "diagnostics")
+      : config.diagnostics_root
+        ? path.resolve(config.diagnostics_root)
+        : path.join(workDir, "diagnostics"),
+    bundleCacheRoot: prelogonRescue
+      ? path.join(workDir, "preview-cache")
+      : config.bundle_cache_root
+        ? path.resolve(config.bundle_cache_root)
+        : path.join(workDir, "preview-cache"),
     maxUploadBytes: Number(config.max_upload_bytes ?? 64 * 1024 * 1024),
     uploadCacheBudgetBytes: Number(config.upload_cache_budget_bytes ?? DEFAULT_BRIDGE_UPLOAD_BUDGET_BYTES),
     oversizedUploadBudgetBytes: config.oversized_upload_budget_bytes ?? null,
@@ -600,9 +736,25 @@ export async function startCatLinkBridge(config) {
     ownerSyncEntity: ownerEntity,
     allowedStagedRoots: Array.isArray(config.allowed_staged_roots) ? config.allowed_staged_roots : null,
     localDisplayName: displayName,
+    remoteHostAdapter: config.remote_host_adapter ?? null,
     remoteConfig: {
-      ...(config.remote_control && typeof config.remote_control === "object" ? config.remote_control : {}),
+      ...baseRemoteCfg,
       display_name: displayName,
+      ...(prelogonRescue
+        ? {
+            // Point RemoteHostAdapter at the host's real Apollo manifest directory (read-only)
+            // while isolating any temporary cache writes inside the rescue workDir.
+            work_dir: baseRemoteCfg.work_dir
+              ? path.resolve(baseRemoteCfg.work_dir)
+              : path.join(primaryWorkDir, "remote"),
+            cache_dir: path.join(workDir, "remote-cache"),
+            apollo_service_name: "ApolloService",
+            exec_enabled: false,
+            terminal_enabled: false,
+            ssh_enabled: false,
+            aerodesk_handoff_enabled: false,
+          }
+        : {}),
     },
     lanIpsProvider: discoverPhysicalLanIpv4s,
     lanTlsInfoProvider: () => {
@@ -611,7 +763,30 @@ export async function startCatLinkBridge(config) {
       return { ...lanTlsInfo, lan_ips: discoverPhysicalLanIpv4s() };
     },
     peerSyncConfig: config.peer_sync && typeof config.peer_sync === "object" ? config.peer_sync : {},
+    lockscreenRescue: prelogonRescue,
+    prelogonInstanceId,
+    prelogonRescueInstalledProvider: ({ forceRefresh = false } = {}) => {
+      if (
+        forceRefresh ||
+        (prelogonInstalledOverride === null &&
+          !prelogonRescue &&
+          isPrelogonTaskProbeStale(machineId, { taskNames: prelogonTaskNames }))
+      ) {
+        refreshPrelogonInstalledBg(forceRefresh);
+      }
+      return prelogonRescueInstalledCached;
+    },
+    prelogonHandoffHandler: prelogonRescue
+      ? async (payload) => {
+          if (!prelogonRescueController) return { status: "not_ready", active_tunnels: 0 };
+          return await prelogonRescueController.triggerHandoff({
+            reason: typeof payload?.reason === "string" && payload.reason.trim() ? payload.reason.trim() : "primary_handoff_post",
+          });
+        }
+      : null,
   });
+
+  gatewayRef = gateway;
 
   const rpcResponder = new CatLinkRpcResponder({
     pool,
@@ -620,6 +795,7 @@ export async function startCatLinkBridge(config) {
     rpcEntity: rpcPrimary ? rpcEntity : machineRpcEntity,
     rpcEntities: activeRpcEntities,
     rpcPrimary,
+    lockscreenRescue: prelogonRescue,
     ownerEntity,
   });
 
@@ -628,7 +804,8 @@ export async function startCatLinkBridge(config) {
   await gateway.start();
 
   // Optional LAN-only pinned-TLS HTTPS+WSS listener for in-home Android/phone instant connectivity
-  if (config.lan_tls?.enabled && config.lan_tls?.key_pem_path && config.lan_tls?.cert_pem_path) {
+  // Pre-logon rescue mode intentionally skips LAN :19843 so Session 1 full Bridge never hits port conflicts on sign-in.
+  if (!prelogonRescue && config.lan_tls?.enabled && config.lan_tls?.key_pem_path && config.lan_tls?.cert_pem_path) {
     const [keyPem, certPem] = await Promise.all([
       fs.readFile(path.resolve(config.lan_tls.key_pem_path), "utf8"),
       fs.readFile(path.resolve(config.lan_tls.cert_pem_path), "utf8"),
@@ -699,8 +876,22 @@ export async function startCatLinkBridge(config) {
   socialService?.start?.();
   domainService?.start?.();
   gateway.peerSync?.start?.();
-  gateway.warmupAeroDeskHandoff?.();
+  if (!prelogonRescue) {
+    gateway.warmupAeroDeskHandoff?.();
+  }
   metadataBridge?.start();
+
+  // When Session 1 full Bridge starts, immediately signal any running pre-logon rescue process to yield cloud ownership.
+  if (!prelogonRescue && config.skip_prelogon_handoff !== true) {
+    await requestPrelogonHandoff({
+      controlFilePath: prelogonControlFile,
+      authToken,
+      internalToken,
+      machineId,
+      reason: "primary_bridge_started",
+      timeoutMs: Number(config.prelogon_handoff_timeout_ms ?? 1_500),
+    }).catch(() => {});
+  }
 
   // Persist minimal-privilege social_read_token file (NEVER writes auth_token) for local AI read-only CLI
   if (socialEnabled && socialReadToken) {
@@ -724,8 +915,107 @@ export async function startCatLinkBridge(config) {
     ).catch(() => {});
   }
 
-  // Connect cloud pool best-effort after all listeners are bound (never block loopback startup)
-  if (config.connect_cloud !== false) {
+  const runtimeInfo = {
+    version: 1,
+    state: "listening",
+    lockscreen_rescue: prelogonRescue,
+    ...(prelogonInstanceId ? { instance_id: prelogonInstanceId } : {}),
+    pid: process.pid,
+    peer_id: pool.peerId,
+    machine_id: machineId,
+    rpc_primary: rpcPrimary,
+    rpc_entities: activeRpcEntities,
+    host: gateway.address.address,
+    port: gateway.address.port,
+    base_url: gateway.baseUrl,
+    ws_url: gateway.wsUrl,
+    ...(lanTlsInfo ? { lan_tls: lanTlsInfo } : {}),
+    started_at: new Date().toISOString(),
+  };
+
+  const runtimeFile = !prelogonRescue && config.runtime_file ? path.resolve(config.runtime_file) : null;
+  const bootstrapFile = !prelogonRescue && config.bootstrap_file ? path.resolve(config.bootstrap_file) : null;
+
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    prelogonRescueController?.close?.();
+    coreBridge?.close?.();
+    metadataBridge?.close();
+    rpcResponder.stop();
+    domainService?.close?.();
+    socialService?.close?.();
+    if (lanServer) {
+      for (const s of [...lanSockets]) {
+        try {
+          s.destroy();
+        } catch {}
+      }
+      lanSockets.clear();
+      const srv = lanServer;
+      lanServer = null;
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+    await gateway.close().catch(() => {});
+    await pool.close().catch(() => {});
+    domainStore?.close?.();
+    socialStore?.close?.();
+    ringStore.close();
+    if (prelogonRescue) {
+      await removePrelogonControlFileIfOwner(prelogonControlFile, process.pid, prelogonInstanceId || "").catch(() => {});
+    }
+    if (runtimeFile) {
+      await writeFileAtomic(
+        runtimeFile,
+        JSON.stringify({ ...runtimeInfo, state: "stopped", stopped_at: new Date().toISOString() }, null, 2) + "\n"
+      ).catch(() => {});
+    }
+  };
+
+  // Initialize prelogonRescueController & write control file BEFORE pool.start() so an early Session 1 boot
+  // during the up-to-3.5s cloud connect window immediately finds and hands off the rescue daemon (zero race).
+  if (prelogonRescue) {
+    prelogonRescueController = new PrelogonRescueController({
+      primaryHost: primaryListenHost,
+      primaryPort: config.skip_primary_probe === true ? 0 : primaryListenPort,
+      probeIntervalMs: Number(config.prelogon_primary_probe_interval_ms ?? 5_000),
+      drainPollMs: Number(config.prelogon_drain_poll_ms ?? 1_500),
+      ...(Number.isFinite(Number(config.prelogon_max_drain_ms)) && Number(config.prelogon_max_drain_ms) > 0
+        ? { maxDrainMs: Number(config.prelogon_max_drain_ms) }
+        : {}),
+      enterRemoteHandoffDrain: () => gateway.remoteControl?.enterHandoffDrainMode?.(),
+      hasActiveRemoteWork: () => Boolean(gateway.remoteControl?.hasActiveRelayTunnels?.()),
+      getActiveRemoteWorkCount: () => Number(gateway.remoteControl?.getActiveRelayTunnelCount?.() ?? 0),
+      yieldCloudControl: async () => {
+        rpcResponder.stop();
+        gateway.peerSync?.close?.();
+        await pool.close().catch(() => {});
+      },
+      onReadyToExit: async ({ reason }) => {
+        await close();
+        if (typeof config.on_prelogon_exit === "function") {
+          config.on_prelogon_exit({ reason });
+        }
+      },
+    });
+    gateway.remoteControl?.setOnTunnelIdleCallback?.(() => {
+      prelogonRescueController?.notifyRemoteWorkDrained?.();
+    });
+    await writePrelogonControlFileAtomic(prelogonControlFile, {
+      instance_id: prelogonInstanceId,
+      machine_id: machineId,
+      peer_id: pool.peerId,
+      pid: process.pid,
+      host: gateway.address.address,
+      port: gateway.address.port,
+      started_at_ms: Date.now(),
+    }).catch(() => {});
+    prelogonRescueController.start();
+  }
+
+  // Connect cloud pool best-effort after all listeners & rescue handoff hooks are bound (never block loopback startup)
+  if (!closed && config.connect_cloud !== false) {
     if (cloudCfg.manifest?.nodes?.length > 0) {
       await pool.start({ waitForAny: true, timeoutMs: Number(config.startup_cloud_wait_ms ?? 3500) }).catch(() => {});
     } else if (isSecretlessTenant) {
@@ -749,30 +1039,17 @@ export async function startCatLinkBridge(config) {
     }
   }
 
-  const runtimeInfo = {
-    version: 1,
-    state: "listening",
-    pid: process.pid,
-    peer_id: pool.peerId,
-    machine_id: machineId,
-    rpc_primary: rpcPrimary,
-    rpc_entities: activeRpcEntities,
-    host: gateway.address.address,
-    port: gateway.address.port,
-    base_url: gateway.baseUrl,
-    ws_url: gateway.wsUrl,
-    ...(lanTlsInfo ? { lan_tls: lanTlsInfo } : {}),
-    started_at: new Date().toISOString(),
-  };
+  // Post-cloud-connect recheck: if Session 1 booted while pool.start() was waiting, trigger immediate handoff now
+  if (prelogonRescue && !closed && prelogonRescueController) {
+    await prelogonRescueController.checkPrimaryOnce().catch(() => {});
+  }
 
-  const runtimeFile = config.runtime_file ? path.resolve(config.runtime_file) : null;
-  if (runtimeFile) {
+  if (runtimeFile && !closed) {
     await writeFileAtomic(runtimeFile, JSON.stringify(runtimeInfo, null, 2) + "\n");
   }
 
   // Optional local desktop Tauri auto-discovery bootstrap file (out-of-repo private dir only)
-  const bootstrapFile = config.bootstrap_file ? path.resolve(config.bootstrap_file) : null;
-  if (bootstrapFile) {
+  if (bootstrapFile && !closed) {
     await writeFileAtomic(
       bootstrapFile,
       JSON.stringify(
@@ -788,39 +1065,6 @@ export async function startCatLinkBridge(config) {
     );
   }
 
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    coreBridge?.close?.();
-    metadataBridge?.close();
-    rpcResponder.stop();
-    domainService?.close?.();
-    socialService?.close?.();
-    if (lanServer) {
-      for (const s of [...lanSockets]) {
-        try {
-          s.destroy();
-        } catch {}
-      }
-      lanSockets.clear();
-      const srv = lanServer;
-      lanServer = null;
-      await new Promise((resolve) => srv.close(() => resolve()));
-    }
-    await gateway.close().catch(() => {});
-    await pool.close().catch(() => {});
-    domainStore?.close?.();
-    socialStore?.close?.();
-    ringStore.close();
-    if (runtimeFile) {
-      await writeFileAtomic(
-        runtimeFile,
-        JSON.stringify({ ...runtimeInfo, state: "stopped", stopped_at: new Date().toISOString() }, null, 2) + "\n"
-      ).catch(() => {});
-    }
-  };
-
   return {
     pool,
     gateway,
@@ -832,6 +1076,7 @@ export async function startCatLinkBridge(config) {
     domainStore,
     coreBridge,
     metadataBridge,
+    prelogonRescueController,
     runtimeInfo,
     lanTlsInfo,
     close,
@@ -841,18 +1086,32 @@ export async function startCatLinkBridge(config) {
 async function runMainFromCli() {
   const args = process.argv.slice(2);
   let configPath = null;
+  let prelogonRescueFlag = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--config" && args[i + 1]) {
       configPath = args[++i];
+    } else if (args[i] === "--prelogon-rescue") {
+      prelogonRescueFlag = true;
     }
   }
   if (!configPath) {
-    console.error("Usage: node src/catlink-bridge.mjs --config <path-to-private-config.json>");
+    console.error("Usage: node src/catlink-bridge.mjs --config <path-to-private-config.json> [--prelogon-rescue]");
     process.exit(2);
   }
   const raw = await fs.readFile(path.resolve(configPath), "utf8");
   const cfg = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  if (prelogonRescueFlag) {
+    cfg.prelogon_rescue = true;
+    cfg.on_prelogon_exit = ({ reason }) => {
+      console.log(JSON.stringify({ event: "catlink_prelogon_rescue_exited", ts: new Date().toISOString(), reason }));
+      process.exit(0);
+    };
+  }
   const bridge = await startCatLinkBridge(cfg);
+  if (bridge.skipped) {
+    console.log(JSON.stringify({ event: "catlink_prelogon_rescue_skipped", ts: new Date().toISOString(), ...bridge.runtimeInfo }));
+    process.exit(0);
+  }
   console.log(JSON.stringify({ event: "catlink_bridge_listening", ...bridge.runtimeInfo }));
 
   // Lightweight throttled cloud-pool diagnostics in bridge.log for rapid WAN-flap forensics

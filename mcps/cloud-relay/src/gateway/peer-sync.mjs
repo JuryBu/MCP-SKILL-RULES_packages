@@ -47,6 +47,7 @@ import {
   validateAvatarDataUrl,
   validateAvatarEntityId,
 } from "./profile-avatars.mjs";
+import { isPrelogonPeerId } from "./prelogon-rescue.mjs";
 import {
   DEFAULT_EXPORT_INLINE_MAX_BYTES,
   MAX_CHAT_THUMB_BYTES,
@@ -169,6 +170,7 @@ export class CatLinkPeerSync {
   #lanUnreachableCooldownMs;
   #wallpaperCacheTtlMs;
   #wallpaperEtagCacheTtlMs;
+  #lockscreenRescue = false;
 
   #rpcClient = null;
   #remotePeers = new Map(); // machineId -> presence record
@@ -215,8 +217,10 @@ export class CatLinkPeerSync {
     lanUnreachableCooldownMs = LAN_UNREACHABLE_COOLDOWN_MS,
     wallpaperCacheTtlMs = WALLPAPER_CACHE_TTL_MS,
     wallpaperEtagCacheTtlMs = WALLPAPER_ETAG_CACHE_TTL_MS,
+    lockscreenRescue = false,
   }) {
     this.#pool = pool;
+    this.#lockscreenRescue = Boolean(lockscreenRescue);
     this.#authToken = String(authToken ?? "");
     this.#ownerSyncEntity = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
     this.#mediaStore = mediaStore;
@@ -273,9 +277,10 @@ export class CatLinkPeerSync {
     bind("node_connected", () => {
       if (this.#closed) return;
       void this.broadcastLocalPresence({ forceRefresh: false, requestReply: true }).catch(() => {});
+      if (this.#lockscreenRescue) return;
       // Also schedule throttled reconcile against known online peers after short (<5m) reconnects
       for (const peer of this.#remotePeers.values()) {
-        if (this.isPeerOnline(peer)) {
+        if (this.isPeerOnline(peer) && !peer.lockscreen_rescue) {
           void this.reconcileFromPeer(peer.machine_id).catch(() => {});
         }
       }
@@ -285,7 +290,15 @@ export class CatLinkPeerSync {
       const mId = typeof ev.machine_id === "string" ? ev.machine_id.trim() : "";
       if (!mId || mId === this.#pool.machineId) return;
       const existing = this.#remotePeers.get(mId);
-      if (!existing || ev.peer_id !== existing.peer_id) return;
+      if (!existing) return;
+      if (ev.peer_id !== existing.peer_id) {
+        // When a full non-prelogon peer connects for a machine currently cached as lockscreen rescue,
+        // proactively refresh its snapshot so we converge to lockscreen_rescue=false without waiting 60s.
+        if (ev.online === true && existing.lockscreen_rescue && !isPrelogonPeerId(ev.peer_id)) {
+          void this.refreshRemoteDeviceSnapshots({ machineIds: [mId], timeoutMs: 2_500 }).catch(() => {});
+        }
+        return;
+      }
       const nodeId = typeof ev.nodeId === "string" && ev.nodeId.trim() ? ev.nodeId.trim() : "";
       if (!existing.online_nodes) existing.online_nodes = new Set();
       if (ev.online === true) {
@@ -294,10 +307,25 @@ export class CatLinkPeerSync {
           existing.online = true;
           existing.last_seen_at_ms = Date.now();
           this.#broadcastWs({ type: "remote_devices_updated", data: { machine_id: mId, device_id: existing.device_id, online: true } }, null);
-          void this.reconcileFromPeer(mId).catch(() => {});
+          if (!this.#lockscreenRescue && !existing.lockscreen_rescue) {
+            void this.reconcileFromPeer(mId).catch(() => {});
+          }
         }
       } else if (ev.online === false) {
         if (nodeId) existing.online_nodes.delete(nodeId);
+        // If an outgoing `*_prelogon` rescue peer disconnects while the full peer for the same machine is
+        // already online on the cloud, do NOT flash the machine offline; refresh to adopt the full peer!
+        const cloudSnap =
+          typeof this.#pool.getOnlinePresenceSnapshot === "function" ? this.#pool.getOnlinePresenceSnapshot() : null;
+        const machineStillOnlineWithFullPeer =
+          isPrelogonPeerId(ev.peer_id) &&
+          Array.isArray(cloudSnap?.online_peers) &&
+          cloudSnap.online_peers.some((p) => p?.machine_id === mId && p?.peer_id && !isPrelogonPeerId(p.peer_id));
+        if (machineStillOnlineWithFullPeer) {
+          existing.online_nodes.clear();
+          void this.refreshRemoteDeviceSnapshots({ machineIds: [mId], timeoutMs: 2_500 }).catch(() => {});
+          return;
+        }
         // Only mark globally offline when ALL observed cloud nodes report peer gone (prevents single-cloud blip outage)
         if (existing.online_nodes.size === 0 && existing.online !== false) {
           existing.online = false;
@@ -330,7 +358,13 @@ export class CatLinkPeerSync {
           existing.online = true;
           existing.last_seen_at_ms = Date.now();
           this.#broadcastWs({ type: "remote_devices_updated", data: { machine_id: mId, device_id: existing.device_id, online: true } }, null);
-          void this.reconcileFromPeer(mId).catch(() => {});
+          if (existing.lockscreen_rescue) {
+            void this.refreshRemoteDeviceSnapshots({ machineIds: [mId], timeoutMs: 2_500 }).catch(() => {});
+          } else if (!this.#lockscreenRescue) {
+            void this.reconcileFromPeer(mId).catch(() => {});
+          }
+        } else if (existing && existing.lockscreen_rescue) {
+          void this.refreshRemoteDeviceSnapshots({ machineIds: [mId], timeoutMs: 2_500 }).catch(() => {});
         }
       }
     });
@@ -496,6 +530,10 @@ export class CatLinkPeerSync {
       hostname: baseDevice?.hostname || this.#pool.machineId,
       os: baseDevice?.os || `${process.platform}`,
       online: true,
+      lockscreen_rescue: Boolean(baseDevice?.lockscreen_rescue),
+      ...(typeof baseDevice?.prelogon_rescue_installed === "boolean"
+        ? { prelogon_rescue_installed: baseDevice.prelogon_rescue_installed }
+        : {}),
       remote_ready: Boolean(baseDevice?.remote_ready),
       apollo_installed: Boolean(baseDevice?.apollo_installed),
       apollo_running: Boolean(baseDevice?.apollo_running),
@@ -572,11 +610,25 @@ export class CatLinkPeerSync {
     const incomingUpdatedAtMs = Number(presenceObj.updated_at_ms ?? nowMs);
     if (!Number.isFinite(incomingUpdatedAtMs) || incomingUpdatedAtMs <= 0) return false;
     const prev = this.#remotePeers.get(machineId);
+    const nextPeerId = String(presenceObj.peer_id || fromPeer || `P_${machineId}_catlink_bridge`);
+    const incomingRescue = Boolean(presenceObj.lockscreen_rescue) || isPrelogonPeerId(nextPeerId);
+    // Reject late-arriving rescue presence packets while a full non-rescue peer for the same machine is online.
+    if (incomingRescue && prev && prev.online !== false && !prev.lockscreen_rescue && !isPrelogonPeerId(prev.peer_id)) {
+      const cloudSnap =
+        typeof this.#pool.getOnlinePresenceSnapshot === "function" ? this.#pool.getOnlinePresenceSnapshot() : null;
+      const fullStillOnline =
+        Array.isArray(cloudSnap?.online_peers) &&
+        cloudSnap.online_peers.some((p) => p?.machine_id === machineId && p?.peer_id && !isPrelogonPeerId(p.peer_id));
+      if (fullStillOnline) {
+        return false;
+      }
+    }
     // Monotonic LWW guard: ignore out-of-order / replayed stale presence frames
     if (prev && incomingUpdatedAtMs < Number(prev.updated_at_ms ?? 0)) {
       return false;
     }
     const wasOfflineOrNew = !prev || prev.online === false || nowMs - prev.last_seen_at_ms > PEER_ONLINE_TTL_MS;
+    const promotedFromRescue = Boolean(prev?.lockscreen_rescue && !incomingRescue);
     const deviceId = String(presenceObj.device_id || `dev_${machineId}`).trim();
     const localLanInfo = this.#lanTlsInfoProvider ? this.#lanTlsInfoProvider() : null;
     const allowLoopback = Boolean(localLanInfo?.is_loopback);
@@ -591,7 +643,8 @@ export class CatLinkPeerSync {
       : [];
     const rawLanPort = Number(presenceObj.lan_tls_port ?? 0);
     const safeLanPort = Number.isInteger(rawLanPort) && rawLanPort >= 1 && rawLanPort <= 65535 ? rawLanPort : 0;
-    const onlineNodes = prev?.online_nodes ? new Set(prev.online_nodes) : new Set();
+    const peerSwitched = Boolean(prev?.peer_id && prev.peer_id !== nextPeerId);
+    const onlineNodes = !peerSwitched && prev?.online_nodes ? new Set(prev.online_nodes) : new Set();
     if (typeof fromNodeId === "string" && fromNodeId.trim()) {
       onlineNodes.add(fromNodeId.trim());
     }
@@ -599,13 +652,17 @@ export class CatLinkPeerSync {
     const normalized = {
       device_id: deviceId,
       machine_id: machineId,
-      peer_id: String(presenceObj.peer_id || fromPeer || `P_${machineId}_catlink_bridge`),
+      peer_id: nextPeerId,
       display_name: String(presenceObj.display_name || formatFriendlyMachineLabel(machineId)),
       rpc_entity: String(presenceObj.rpc_entity || getMachineRpcEntity(machineId)),
       ...(presenceObj.rpc_primary !== undefined ? { rpc_primary: Boolean(presenceObj.rpc_primary) } : {}),
       hostname: String(presenceObj.hostname || machineId),
       os: String(presenceObj.os || ""),
       online: true,
+      lockscreen_rescue: incomingRescue,
+      ...(typeof presenceObj.prelogon_rescue_installed === "boolean"
+        ? { prelogon_rescue_installed: presenceObj.prelogon_rescue_installed }
+        : {}),
       online_nodes: onlineNodes,
       remote_ready: Boolean(presenceObj.remote_ready),
       apollo_installed: Boolean(presenceObj.apollo_installed),
@@ -660,6 +717,8 @@ export class CatLinkPeerSync {
     }
     const remoteStateChanged =
       !prev ||
+      Boolean(prev.lockscreen_rescue) !== Boolean(normalized.lockscreen_rescue) ||
+      Boolean(prev.prelogon_rescue_installed) !== Boolean(normalized.prelogon_rescue_installed) ||
       prev.apollo_running !== normalized.apollo_running ||
       prev.active_session_count !== normalized.active_session_count ||
       prev.uac_service_installed !== normalized.uac_service_installed ||
@@ -721,8 +780,8 @@ export class CatLinkPeerSync {
         this.#lastReplyPresenceByPeer.set(machineId, nowMs);
         void this.broadcastLocalPresence({ forceRefresh: false, requestReply: false }).catch(() => {});
       }
-      if (wasOfflineOrNew) {
-        void this.reconcileFromPeer(machineId).catch(() => {});
+      if ((wasOfflineOrNew || promotedFromRescue) && !this.#lockscreenRescue && !incomingRescue) {
+        void this.reconcileFromPeer(machineId, { force: promotedFromRescue }).catch(() => {});
       }
     }
     return true;
@@ -791,6 +850,7 @@ export class CatLinkPeerSync {
     const peer = this.getRemotePeer(identifier);
     if (!peer || !patch || typeof patch !== "object") return false;
     const nowMs = Date.now();
+    const prevRescue = Boolean(peer.lockscreen_rescue);
     const prevRunning = Boolean(peer.apollo_running);
     const prevCount = Number(peer.active_session_count ?? 0);
     const remoteUpdatedAtMs = Number(patch.remote_updated_at_ms);
@@ -800,6 +860,11 @@ export class CatLinkPeerSync {
         : Number(peer.updated_at_ms ?? 0);
     const nextPeer = {
       ...peer,
+      ...(typeof patch.peer_id === "string" && patch.peer_id.trim() ? { peer_id: patch.peer_id.trim() } : {}),
+      ...(typeof patch.lockscreen_rescue === "boolean" ? { lockscreen_rescue: patch.lockscreen_rescue } : {}),
+      ...(typeof patch.prelogon_rescue_installed === "boolean"
+        ? { prelogon_rescue_installed: patch.prelogon_rescue_installed }
+        : {}),
       ...(typeof patch.apollo_running === "boolean" ? { apollo_running: patch.apollo_running } : {}),
       ...(Number.isFinite(Number(patch.active_session_count))
         ? { active_session_count: Math.max(0, Math.floor(Number(patch.active_session_count))) }
@@ -864,7 +929,12 @@ export class CatLinkPeerSync {
         null
       );
     }
-    if (prevRunning !== Boolean(nextPeer.apollo_running) || prevCount !== Number(nextPeer.active_session_count ?? 0) || privacyPatched) {
+    if (
+      prevRescue !== Boolean(nextPeer.lockscreen_rescue) ||
+      prevRunning !== Boolean(nextPeer.apollo_running) ||
+      prevCount !== Number(nextPeer.active_session_count ?? 0) ||
+      privacyPatched
+    ) {
       this.#broadcastWs(
         {
           type: "remote_devices_updated",
@@ -872,6 +942,7 @@ export class CatLinkPeerSync {
             machine_id: nextPeer.machine_id,
             device_id: nextPeer.device_id,
             online: true,
+            lockscreen_rescue: Boolean(nextPeer.lockscreen_rescue),
             apollo_running: Boolean(nextPeer.apollo_running),
             active_session_count: Number(nextPeer.active_session_count ?? 0),
             privacy_active: Boolean(nextPeer.privacy_active),
@@ -889,8 +960,11 @@ export class CatLinkPeerSync {
    * falling back to directed RPC) under a tight timeout budget so `GET /remote/devices?refresh=1`
    * always reflects real-time Apollo & session state.
    */
-  async refreshRemoteDeviceSnapshots({ timeoutMs = 2_500 } = {}) {
-    const peers = [...this.#remotePeers.values()].filter((p) => this.isPeerOnline(p));
+  async refreshRemoteDeviceSnapshots({ timeoutMs = 2_500, machineIds = null } = {}) {
+    const filterSet = Array.isArray(machineIds) && machineIds.length > 0 ? new Set(machineIds.map(String)) : null;
+    const peers = [...this.#remotePeers.values()].filter(
+      (p) => this.isPeerOnline(p) && (!filterSet || filterSet.has(p.machine_id))
+    );
     if (peers.length === 0) return 0;
     const budgetMs = Math.max(500, Math.min(8_000, Number(timeoutMs) || 2_500));
     let refreshed = 0;
@@ -951,7 +1025,14 @@ export class CatLinkPeerSync {
           }
         }
         if (devObj && typeof devObj === "object") {
+          const prevWasRescue = Boolean(peer.lockscreen_rescue);
+          const nextIsRescue = typeof devObj.lockscreen_rescue === "boolean" ? devObj.lockscreen_rescue : prevWasRescue;
           this.patchRemoteDeviceState(peer.machine_id, {
+            ...(typeof devObj.peer_id === "string" && devObj.peer_id.trim() ? { peer_id: devObj.peer_id.trim() } : {}),
+            ...(typeof devObj.lockscreen_rescue === "boolean" ? { lockscreen_rescue: devObj.lockscreen_rescue } : {}),
+            ...(typeof devObj.prelogon_rescue_installed === "boolean"
+              ? { prelogon_rescue_installed: devObj.prelogon_rescue_installed }
+              : {}),
             apollo_running: Boolean(devObj.apollo_running),
             active_session_count: Number(devObj.active_session_count ?? 0),
             active_sessions: Array.isArray(devObj.active_sessions) ? devObj.active_sessions : [],
@@ -974,6 +1055,9 @@ export class CatLinkPeerSync {
             ...(Number.isFinite(Number(devObj.wallpaper_bytes)) ? { wallpaper_bytes: Number(devObj.wallpaper_bytes) } : {}),
             ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0 ? { remote_updated_at_ms: remoteUpdatedAtMs } : {}),
           });
+          if (prevWasRescue && !nextIsRescue && !this.#lockscreenRescue) {
+            void this.reconcileFromPeer(peer.machine_id, { force: true }).catch(() => {});
+          }
           refreshed += 1;
         }
       })
@@ -1013,6 +1097,10 @@ export class CatLinkPeerSync {
         hostname: peer.hostname,
         os: peer.os,
         online,
+        lockscreen_rescue: Boolean(peer.lockscreen_rescue),
+        ...(typeof peer.prelogon_rescue_installed === "boolean"
+          ? { prelogon_rescue_installed: peer.prelogon_rescue_installed }
+          : {}),
         remote_ready: Boolean(peer.remote_ready),
         apollo_installed: Boolean(peer.apollo_installed),
         apollo_running: Boolean(peer.apollo_running),
@@ -1205,7 +1293,7 @@ export class CatLinkPeerSync {
   }
 
   async ingestTransferThumb({ fileId, dataB64, mimeType, expectedSha256 }) {
-    if (this.#closed || this.#pool.ringStore?.isClosed) return false;
+    if (this.#lockscreenRescue || this.#closed || this.#pool.ringStore?.isClosed) return false;
     if (!fileId || typeof dataB64 !== "string") return "invalid";
     if (this.#pool.isTransferFileTombstoned(fileId)) return "tombstoned";
     const rawBuf = Buffer.from(dataB64.replace(/\s+/g, ""), "base64");
@@ -1296,6 +1384,7 @@ export class CatLinkPeerSync {
   }
 
   async ingestTransferDelete({ fileId, deletedAtMs, sourceMachine = "", emitWs = true }) {
+    if (this.#lockscreenRescue) return false;
     const fid = String(fileId ?? "").trim();
     if (!fid) return false;
     const alreadyTombstoned = this.#pool.isTransferFileTombstoned(fid);
@@ -2747,7 +2836,9 @@ export class CatLinkPeerSync {
    */
   async refreshPeerDirectory(targetMachineId, { force = false } = {}) {
     const mId = String(targetMachineId ?? "").trim();
-    if (!mId || mId === this.#pool.machineId || this.#closed) return null;
+    if (!mId || mId === this.#pool.machineId || this.#closed || this.#lockscreenRescue) return null;
+    const knownPeer = this.#remotePeers.get(mId);
+    if (knownPeer?.lockscreen_rescue) return this.#peerDirectories.get(mId) ?? null;
     const prev = this.#peerDirectories.get(mId);
     const nowMs = Date.now();
     if (!force && prev && nowMs - Number(prev.fetchedAtMs ?? 0) < PEER_DIR_CACHE_TTL_MS) {
@@ -3042,7 +3133,9 @@ export class CatLinkPeerSync {
    */
   async reconcileFromPeer(targetMachineId, { force = false } = {}) {
     const mId = String(targetMachineId ?? "").trim();
-    if (!mId || mId === this.#pool.machineId || this.#closed) return { ok: false, skipped: true };
+    if (!mId || mId === this.#pool.machineId || this.#closed || this.#lockscreenRescue) return { ok: false, skipped: true };
+    const targetPeer = this.#remotePeers.get(mId);
+    if (targetPeer?.lockscreen_rescue) return { ok: false, skipped: true };
     const nowMs = Date.now();
     if (!force && nowMs - (this.#lastReconcileAtMs.get(mId) ?? 0) < MIN_RECONCILE_GAP_MS) {
       return { ok: false, skipped: true };
@@ -3325,7 +3418,10 @@ export class CatLinkPeerSync {
    */
   async backfillMissingThumbsFromPeer(targetMachineId, { limit = BACKFILL_THUMB_LIMIT } = {}) {
     const mId = String(targetMachineId ?? "").trim();
-    if (!mId || mId === this.#pool.machineId || this.#closed || this.#pool.ringStore?.isClosed) {
+    if (!mId || mId === this.#pool.machineId || this.#closed || this.#lockscreenRescue || this.#pool.ringStore?.isClosed) {
+      return { attempted: 0, fetched: 0, missing: 0, aborted: false };
+    }
+    if (this.#remotePeers.get(mId)?.lockscreen_rescue) {
       return { attempted: 0, fetched: 0, missing: 0, aborted: false };
     }
     if (this.#inflightThumbBackfills.has(mId)) {

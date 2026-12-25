@@ -115,6 +115,10 @@ export class LocalAppGateway {
   #wsClients = new Set();
   #poolHandlers = [];
   #boundAddress = null;
+  #lockscreenRescue = false;
+  #prelogonInstanceId = null;
+  #prelogonRescueInstalledProvider = null;
+  #prelogonHandoffHandler = null;
   #closed = false;
   #closingPromise = null;
 
@@ -160,6 +164,10 @@ export class LocalAppGateway {
     peerSyncConfig = null,
     localDisplayName = "",
     chunkedUploadOptions = null,
+    lockscreenRescue = false,
+    prelogonInstanceId = null,
+    prelogonRescueInstalledProvider = null,
+    prelogonHandoffHandler = null,
   }) {
     if (!pool) {
       throw createRelayError("GATEWAY_CONFIG_INVALID", "LocalAppGateway requires a CloudRelayPool instance");
@@ -234,6 +242,12 @@ export class LocalAppGateway {
     this.#metadataBridge = metadataBridge ?? null;
     this.#pairingProvider = typeof pairingProvider === "function" ? pairingProvider : null;
     this.#ownerSyncEntity = ownerSyncEntity ?? null;
+    this.#internalToken = typeof internalToken === "string" && internalToken.trim() ? internalToken.trim() : null;
+    this.#lockscreenRescue = Boolean(lockscreenRescue);
+    this.#prelogonInstanceId = typeof prelogonInstanceId === "string" && prelogonInstanceId.trim() ? prelogonInstanceId.trim() : null;
+    this.#prelogonRescueInstalledProvider =
+      typeof prelogonRescueInstalledProvider === "function" ? prelogonRescueInstalledProvider : null;
+    this.#prelogonHandoffHandler = typeof prelogonHandoffHandler === "function" ? prelogonHandoffHandler : null;
 
     const resolvedAllowedStagedRoots = Array.isArray(allowedStagedRoots)
       ? allowedStagedRoots.filter((r) => typeof r === "string" && r.length > 0).map((r) => path.resolve(r))
@@ -295,6 +309,8 @@ export class LocalAppGateway {
         workDir: bundleWorkDir,
         remoteConfig: remoteConfig ?? {},
         lanIpsProvider,
+        lockscreenRescue: this.#lockscreenRescue,
+        prelogonRescueInstalledProvider: this.#prelogonRescueInstalledProvider,
       });
 
     this.#remoteExec = new CatLinkRemoteExec({
@@ -371,6 +387,7 @@ export class LocalAppGateway {
       presenceIntervalMs: psc.presence_interval_ms,
       lanDirIdleTimeoutMs: psc.lan_dir_idle_timeout_ms,
       lanDirTotalTimeoutMs: psc.lan_dir_total_timeout_ms,
+      lockscreenRescue: this.#lockscreenRescue,
     });
     this.#mediaRoutes.setPeerSync(this.#peerSync);
     this.#remoteControl.setPeerSync(this.#peerSync);
@@ -723,7 +740,7 @@ export class LocalAppGateway {
       return;
     }
     const isMainWs = urlObj.pathname === "/api/v1/ws";
-    const isTerminalWs = urlObj.pathname === "/ws/terminal" || urlObj.pathname === "/api/v1/terminal/ws";
+    const isTerminalWs = !this.#lockscreenRescue && (urlObj.pathname === "/ws/terminal" || urlObj.pathname === "/api/v1/terminal/ws");
     if (!isMainWs && !isTerminalWs) {
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();
@@ -845,6 +862,8 @@ export class LocalAppGateway {
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,
+          lockscreen_rescue: Boolean(this.#lockscreenRescue),
+          ...(this.#prelogonInstanceId ? { instance_id: this.#prelogonInstanceId } : {}),
         },
       };
     }
@@ -853,6 +872,21 @@ export class LocalAppGateway {
       return {
         status: 401,
         body: { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid Bearer token" },
+      };
+    }
+
+    // Strict pre-logon lockscreen rescue route gate: permit only health/bootstrap/status/nodes & remote-control routes.
+    // All chat/message/file/profile/avatar/board/sync/ADB/exec/terminal/SSH/social routes fail fast with 503 so
+    // an isolated :memory: rescue daemon NEVER swallows messages, drops uploads, pollutes cloud state, or OOMs.
+    if (this.#lockscreenRescue && !this.#isAllowedLockscreenRescueRoute(upperMethod, pathname)) {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          error_code: "LOCKSCREEN_RESCUE_UNSUPPORTED",
+          error_message:
+            "This operation is unavailable in pre-logon lockscreen rescue mode and will automatically resume after Windows sign-in",
+        },
       };
     }
 
@@ -870,6 +904,8 @@ export class LocalAppGateway {
       remoteControl: this.#remoteControl,
       remoteTerminal: this.#remoteTerminal,
       remoteAdb: this.#remoteAdb,
+      lockscreenRescue: this.#lockscreenRescue,
+      prelogonRescueInstalled: Boolean(this.#prelogonRescueInstalledProvider?.()),
     });
     if (socialRouteRes) return socialRouteRes;
 
@@ -1116,6 +1152,8 @@ export class LocalAppGateway {
       bundleWorkDir: this.#bundleWorkDir,
       socialService: this.#socialService,
       domainService: this.#domainService,
+      peerSync: this.#peerSync,
+      lockscreenRescue: this.#lockscreenRescue,
       broadcastWs: (ev, tgt) => this.#broadcastWs(ev, tgt),
     });
     if (sysRouteRes) return sysRouteRes;
@@ -1124,6 +1162,34 @@ export class LocalAppGateway {
       status: 404,
       body: { ok: false, error_code: "NOT_FOUND", error_message: `No route for ${upperMethod} ${pathname}` },
     };
+  }
+
+  #isAllowedLockscreenRescueRoute(upperMethod, pathname) {
+    if (upperMethod === "GET" && (pathname === "/api/v1/bootstrap" || pathname === "/api/v1/status" || pathname === "/api/v1/nodes")) {
+      return true;
+    }
+    if (upperMethod === "GET" && pathname === "/api/v1/remote/devices") {
+      return true;
+    }
+    if (upperMethod === "GET" && /^\/api\/v1\/remote\/devices\/[^/]+\/wallpaper$/.test(pathname)) {
+      return true;
+    }
+    if (
+      upperMethod === "POST" &&
+      (pathname === "/api/v1/remote/session/warmup" ||
+        pathname === "/api/v1/remote/session/prepare" ||
+        pathname === "/api/v1/remote/prepare" ||
+        pathname === "/api/v1/remote/session/stop" ||
+        pathname === "/api/v1/remote/pair" ||
+        pathname === "/api/v1/remote/signal" ||
+        pathname === "/api/v1/remote/privacy")
+    ) {
+      return true;
+    }
+    if ((upperMethod === "GET" || upperMethod === "POST") && (pathname === "/api/v1/remote/clipboard" || pathname === "/api/v1/remote/clipboard/image")) {
+      return true;
+    }
+    return false;
   }
 
   #isRpcPrimary() {
@@ -1190,6 +1256,55 @@ export class LocalAppGateway {
     if (method === "OPTIONS") {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    // Internal loopback-only pre-logon lockscreen rescue handoff endpoint
+    if (isLocalHttp && method === "POST" && pathname === "/internal/prelogon-handoff") {
+      const token = extractBearerToken(req, urlObj, { allowQueryToken: false });
+      const tokenOk =
+        (this.#internalToken && timingSafeTokenEqual(token, this.#internalToken)) ||
+        timingSafeTokenEqual(token, this.#authToken);
+      if (!tokenOk) {
+        writeJson(res, 401, { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid handoff token" });
+        return;
+      }
+      if (!this.#prelogonHandoffHandler) {
+        writeJson(res, 409, { ok: false, error_code: "NOT_PRELOGON_RESCUE", error_message: "Gateway is not running in pre-logon rescue mode" });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, 16 * 1024).catch(() => ({}));
+        const data = await this.#prelogonHandoffHandler(body && typeof body === "object" ? body : {});
+        if (data?.status === "not_ready") {
+          writeJson(res, 503, { ok: false, error_code: "PRELOGON_NOT_READY", error_message: "Pre-logon rescue controller is still initializing" });
+          return;
+        }
+        writeJson(res, 200, { ok: true, data });
+      } catch (err) {
+        this.#writeHttpError(res, err);
+      }
+      return;
+    }
+
+    if (
+      this.#lockscreenRescue &&
+      pathname !== "/api/v1/health" &&
+      !this.#isAllowedLockscreenRescueRoute(String(method).toUpperCase(), pathname)
+    ) {
+      const token = extractBearerToken(req, urlObj, { allowQueryToken: false });
+      if (!timingSafeTokenEqual(token, this.#authToken)) {
+        writeJson(res, 401, { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid Bearer token" });
+        return;
+      }
+      res.setHeader("Connection", "close");
+      writeJson(res, 503, {
+        ok: false,
+        error_code: "LOCKSCREEN_RESCUE_UNSUPPORTED",
+        error_message:
+          "This endpoint is unavailable in pre-logon lockscreen rescue mode and will automatically resume after Windows sign-in",
+      });
+      req.resume();
       return;
     }
 

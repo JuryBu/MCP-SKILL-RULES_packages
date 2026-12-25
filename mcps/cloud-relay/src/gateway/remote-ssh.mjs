@@ -212,14 +212,14 @@ export class CatLinkRemoteSsh {
   }
 
   async probeLocalSsh({ forceRefresh = false } = {}) {
-    const sshUser = this.#resolveSshUser();
     if (!this.#sshEnabled) {
       return {
         ssh_supported: false,
         ssh_port: this.#sshPort,
-        ssh_user: sshUser,
+        ssh_user: this.#sshUser || "",
       };
     }
+    const sshUser = this.#resolveSshUser();
 
     const nowMs = Date.now();
     if (!forceRefresh && this.#probeCache && nowMs - this.#probeCache.checkedAtMs < SSH_PROBE_CACHE_TTL_MS) {

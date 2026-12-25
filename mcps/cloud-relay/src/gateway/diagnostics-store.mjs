@@ -137,12 +137,16 @@ export class CatLinkDiagnosticsStore {
 
     const onlinePeers = candidates.filter((p) => {
       if (!p || typeof p !== "object") return false;
+      if (p.lockscreen_rescue === true) return false;
       const mId = typeof p.machine_id === "string" ? p.machine_id.trim() : "";
       if (!mId) return false;
       if (localMachineId && mId === localMachineId) return false;
       if (typeof ps.isPeerOnline === "function") {
         const raw = typeof ps.getRemotePeer === "function" ? ps.getRemotePeer(mId) : null;
-        if (raw) return ps.isPeerOnline(raw);
+        if (raw) {
+          if (raw.lockscreen_rescue === true) return false;
+          return ps.isPeerOnline(raw);
+        }
       }
       return p.online !== false;
     });

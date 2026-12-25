@@ -652,6 +652,7 @@ export class CatLinkRpcResponder {
   #rpcEntities;
   #ownerEntity;
   #rpcPrimary;
+  #lockscreenRescue;
   #onMessageBound;
   #started = false;
   #inflight = new Set();
@@ -666,6 +667,7 @@ export class CatLinkRpcResponder {
     rpcEntity = CATLINK_RPC_ENTITY,
     rpcEntities = null,
     rpcPrimary = true,
+    lockscreenRescue = false,
     ownerEntity = CATLINK_OWNER_ENTITY,
   }) {
     if (!pool || !gateway) {
@@ -679,6 +681,7 @@ export class CatLinkRpcResponder {
     this.#authToken = authToken;
     this.#rpcEntity = rpcEntity;
     this.#rpcPrimary = rpcPrimary !== false;
+    this.#lockscreenRescue = Boolean(lockscreenRescue);
     const entityList = Array.isArray(rpcEntities) && rpcEntities.length > 0 ? rpcEntities : [rpcEntity];
     this.#rpcEntities = new Set(entityList.filter((e) => typeof e === "string" && e.trim().length > 0));
     if (this.#rpcEntities.size === 0 && rpcEntity) {
@@ -764,6 +767,17 @@ export class CatLinkRpcResponder {
     if (record.historical_read_only || record.external_untrusted) return;
     const payload = record.payload;
     if (!payload || typeof payload !== "object") return;
+
+    // Pre-logon lockscreen rescue mode strictly handles device presence, remote signaling, and remote-control RPC;
+    // ignore all owner chat/profile/avatar/thumb/transfer/ADB/diagnostics sync ops so rescue NEVER pollutes memory/disk.
+    if (
+      this.#lockscreenRescue &&
+      payload.op !== CATLINK_OP_DEVICE_PRESENCE &&
+      payload.op !== CATLINK_OP_REMOTE_SIGNAL &&
+      payload.op !== CATLINK_OP_RPC_REQ
+    ) {
+      return;
+    }
 
     // Cross-device read watermark / mute preference synchronization (owner channel + HMAC verified)
     if (

@@ -23,6 +23,7 @@ import {
   broadcastAvatarSyncItems,
   handleProfileAvatarRoutes,
 } from "./profile-avatars.mjs";
+import { isPrelogonPeerId } from "./prelogon-rescue.mjs";
 
 const PROFILE_SYNC_CLOUD_TTL_SEC = 48 * 3600;
 
@@ -56,6 +57,8 @@ export async function handleSystemAndSyncRoutes({
   bundleWorkDir,
   socialService = null,
   domainService = null,
+  peerSync = null,
+  lockscreenRescue = false,
   broadcastWs,
 }) {
   const commitOwnerProfile = ({
@@ -230,7 +233,48 @@ export async function handleSystemAndSyncRoutes({
     return responseData;
   };
   if (upperMethod === "GET" && pathname === "/api/v1/status") {
-    return { status: 200, body: { ok: true, data: pool.getPoolStatus() } };
+    const status = pool.getPoolStatus();
+    const rescueByPeer = new Map();
+    if (peerSync && typeof peerSync.listRemoteDevices === "function") {
+      for (const rd of peerSync.listRemoteDevices()) {
+        if (!rd || rd.online === false) continue;
+        if (rd.peer_id) rescueByPeer.set(rd.peer_id, Boolean(rd.lockscreen_rescue));
+      }
+    }
+    const rawPeers = Array.isArray(status.online_peers)
+      ? status.online_peers
+          .filter((p) => p && typeof p === "object")
+          .map((p) => {
+            let isRescue = false;
+            if (p.peer_id === pool.peerId) {
+              isRescue = Boolean(lockscreenRescue);
+            } else if (isPrelogonPeerId(p.peer_id)) {
+              isRescue = true;
+            } else if (p.peer_id && rescueByPeer.has(p.peer_id)) {
+              isRescue = Boolean(rescueByPeer.get(p.peer_id));
+            }
+            return { ...p, lockscreen_rescue: isRescue };
+          })
+      : [];
+    // During the brief handoff overlap where both full and *_prelogon peers exist for the same machine,
+    // hide the outgoing rescue peer so clients never see conflicting dual entries for one machine.
+    const fullOnlineMachines = new Set(
+      rawPeers.filter((p) => p.machine_id && !p.lockscreen_rescue).map((p) => p.machine_id)
+    );
+    const enrichedPeers = rawPeers.filter(
+      (p) => !(p.lockscreen_rescue && p.machine_id && fullOnlineMachines.has(p.machine_id))
+    );
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          ...status,
+          lockscreen_rescue: Boolean(lockscreenRescue),
+          online_peers: enrichedPeers,
+        },
+      },
+    };
   }
 
   if (upperMethod === "GET" && pathname === "/api/v1/nodes") {

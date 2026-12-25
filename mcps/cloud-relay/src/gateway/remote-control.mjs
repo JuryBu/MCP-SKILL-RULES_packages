@@ -143,6 +143,11 @@ export class CatLinkRemoteControl {
   #privacyTopoGraceMs = DEFAULT_PRIVACY_TOPO_GRACE_MS;
   #privacyTransitionChain = Promise.resolve();
   #rateBuckets = new Map(); // bucketKey -> { windowStartMs, count }
+  #lockscreenRescue = false;
+  #prelogonRescueInstalledProvider = null;
+  #handoffDraining = false;
+  #onTunnelIdle = null;
+  #rescueSweepTimer = null;
   #closeController = new AbortController();
   #closed = false;
 
@@ -156,11 +161,16 @@ export class CatLinkRemoteControl {
     workDir = null,
     remoteConfig = {},
     lanIpsProvider = null,
+    lockscreenRescue = false,
+    prelogonRescueInstalledProvider = null,
   }) {
     this.#pool = pool;
     this.#authToken = String(authToken ?? "");
     this.#ownerSyncEntity = ownerSyncEntity ?? null;
     this.#broadcastWs = typeof broadcastWs === "function" ? broadcastWs : () => {};
+    this.#lockscreenRescue = Boolean(lockscreenRescue);
+    this.#prelogonRescueInstalledProvider =
+      typeof prelogonRescueInstalledProvider === "function" ? prelogonRescueInstalledProvider : null;
     const cfg = remoteConfig && typeof remoteConfig === "object" ? remoteConfig : {};
     this.#deviceId = sanitizeShortToken(cfg.device_id || `dev_${pool.machineId || "local"}`, 48) || "dev_local";
     this.#displayName =
@@ -245,6 +255,7 @@ export class CatLinkRemoteControl {
         startupWaitMs: cfg.startup_wait_ms,
         ffmpegPath: cfg.ffmpeg_path,
         lanIpsProvider: lanIpsProvider ?? cfg.lan_ips_provider,
+        lockscreenRescue: this.#lockscreenRescue,
       });
 
     const runningUnderNodeTest =
@@ -252,9 +263,11 @@ export class CatLinkRemoteControl {
       (Array.isArray(process.execArgv) && process.execArgv.includes("--test"));
     const hasExplicitAeroDeskFlag = typeof cfg.aerodesk_handoff_enabled === "boolean";
     const usingRealHostAdapter = !hostAdapter || hostAdapter instanceof RemoteHostAdapter;
-    const aerodeskEnabled = hasExplicitAeroDeskFlag
-      ? cfg.aerodesk_handoff_enabled
-      : process.platform === "win32" && usingRealHostAdapter && !runningUnderNodeTest;
+    const aerodeskEnabled = this.#lockscreenRescue
+      ? false
+      : hasExplicitAeroDeskFlag
+        ? cfg.aerodesk_handoff_enabled
+        : process.platform === "win32" && usingRealHostAdapter && !runningUnderNodeTest;
     this.#aerodeskHandoff =
       aerodeskHandoff ??
       new AeroDeskHandoffCoordinator({
@@ -464,9 +477,53 @@ export class CatLinkRemoteControl {
     }
   }
 
+  getActiveSessionCount() {
+    return this.#sessions.size;
+  }
+
+  getActiveRelayTunnelCount() {
+    return this.#tunnelProcs.size + this.#preparingCount;
+  }
+
+  hasActiveRelayTunnels() {
+    return this.#tunnelProcs.size > 0 || this.#preparingCount > 0;
+  }
+
+  #ensureRescueSessionSweep() {
+    if (!this.#lockscreenRescue || this.#closed || this.#rescueSweepTimer || this.#sessions.size === 0) return;
+    const sweepMs = Math.min(30_000, Math.max(500, Math.floor(Math.min(this.#sessionMaxIdleMs, this.#tunnelExitGraceMs) / 3)));
+    this.#rescueSweepTimer = setInterval(() => {
+      if (this.#closed) return;
+      this.#pruneStaleSessions();
+      if (this.#sessions.size === 0 && this.#rescueSweepTimer) {
+        clearInterval(this.#rescueSweepTimer);
+        this.#rescueSweepTimer = null;
+      }
+    }, sweepMs);
+    this.#rescueSweepTimer.unref?.();
+  }
+
+  setOnTunnelIdleCallback(fn) {
+    this.#onTunnelIdle = typeof fn === "function" ? fn : null;
+  }
+
+  enterHandoffDrainMode() {
+    this.#handoffDraining = true;
+    this.#cancelIdleShutdown();
+    this.#cancelWarmupTimer();
+  }
+
+  #notifyTunnelIdleIfReady() {
+    if (this.#tunnelProcs.size === 0 && this.#preparingCount === 0 && this.#onTunnelIdle) {
+      try {
+        this.#onTunnelIdle();
+      } catch {}
+    }
+  }
+
   #scheduleWarmupExpiry(ttlSec, expectedToken) {
     this.#cancelWarmupTimer();
-    if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
+    if (this.#closed || this.#handoffDraining || this.#sessions.size > 0 || this.#preparingCount > 0) return;
     this.#warmupTimer = setTimeout(() => {
       this.#warmupTimer = null;
       if (this.#closed || this.#warmupToken !== expectedToken) return;
@@ -543,10 +600,10 @@ export class CatLinkRemoteControl {
 
   #scheduleIdleShutdown(delaySec, { force = false } = {}) {
     this.#cancelIdleShutdown();
-    if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
+    if (this.#closed || this.#handoffDraining || this.#sessions.size > 0 || this.#preparingCount > 0) return;
     const execStop = () => {
       void this.#runLifecycleSerialized(async () => {
-        if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
+        if (this.#closed || this.#handoffDraining || this.#sessions.size > 0 || this.#preparingCount > 0) return;
         if (!force && (await this.#hasActiveApolloStreamSafe())) {
           // Never kill a live Moonlight/CatLink streaming session due to expired warmup or missing heartbeat!
           const recheckSec = Math.max(this.#defaultIdleShutdownSec, 60);
@@ -714,6 +771,10 @@ export class CatLinkRemoteControl {
 
   #stopClipboardMonitorIfIdle() {
     if (this.#sessions.size > 0) return;
+    if (this.#rescueSweepTimer) {
+      clearInterval(this.#rescueSweepTimer);
+      this.#rescueSweepTimer = null;
+    }
     if (this.#clipboardWatcherStop) {
       try { this.#clipboardWatcherStop(); } catch {}
       this.#clipboardWatcherStop = null;
@@ -827,6 +888,7 @@ export class CatLinkRemoteControl {
         this.#tunnelProcs.delete(sessionId);
         const sess = this.#sessions.get(sessionId);
         if (sess && !sess.tunnel_exited_at_ms) sess.tunnel_exited_at_ms = Date.now();
+        this.#notifyTunnelIdleIfReady();
       }
     });
     child.once("exit", () => {
@@ -834,6 +896,7 @@ export class CatLinkRemoteControl {
         this.#tunnelProcs.delete(sessionId);
         const sess = this.#sessions.get(sessionId);
         if (sess && !sess.tunnel_exited_at_ms) sess.tunnel_exited_at_ms = Date.now();
+        this.#notifyTunnelIdleIfReady();
       }
     });
     child.once("close", (code) => {
@@ -1035,7 +1098,7 @@ export class CatLinkRemoteControl {
         ? Promise.resolve(this.#extraCapabilitiesProvider({ forceRefresh })).catch(() => ({}))
         : Promise.resolve({}),
     ]);
-    const thumb = await this.#hostAdapter.getWallpaperThumbnail({ caps });
+    const thumb = this.#lockscreenRescue ? null : await this.#hostAdapter.getWallpaperThumbnail({ caps });
 
     let wallpaperB64 = null;
     if (includeWallpaperB64 && thumb?.filePath) {
@@ -1060,7 +1123,10 @@ export class CatLinkRemoteControl {
       created_at_ms: s.created_at_ms,
     }));
 
-    const privacyModes = this.#computeSupportedPrivacyModes(caps);
+    const privacyModes = this.#lockscreenRescue ? [] : this.#computeSupportedPrivacyModes(caps);
+    const prelogonRescueInstalled = this.#prelogonRescueInstalledProvider
+      ? Boolean(this.#prelogonRescueInstalledProvider({ forceRefresh }))
+      : false;
     return {
       device_id: this.#deviceId,
       machine_id: this.#pool.machineId,
@@ -1070,7 +1136,14 @@ export class CatLinkRemoteControl {
       hostname: caps.hostname,
       os: caps.os,
       online: true,
-      remote_ready: this.#explicitRemoteReady === false ? false : apollo.installed,
+      lockscreen_rescue: Boolean(this.#lockscreenRescue),
+      prelogon_rescue_installed: prelogonRescueInstalled,
+      remote_ready:
+        this.#explicitRemoteReady === false
+          ? false
+          : this.#lockscreenRescue
+            ? Boolean(apollo.installed && caps.uac_service_installed)
+            : apollo.installed,
       apollo_installed: apollo.installed,
       apollo_running: apollo.running,
       apollo_ports: apollo.ports,
@@ -1203,6 +1276,14 @@ export class CatLinkRemoteControl {
       writeJson(res, 404, { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${safeId}` });
       return;
     }
+    if (this.#lockscreenRescue) {
+      writeJson(res, 404, {
+        ok: false,
+        error_code: "WALLPAPER_UNAVAILABLE",
+        error_message: "Desktop wallpaper is unavailable in pre-logon lockscreen rescue mode",
+      });
+      return;
+    }
     const thumb = await this.#hostAdapter.getWallpaperThumbnail();
     if (!thumb?.filePath) {
       writeJson(res, 404, { ok: false, error_code: "WALLPAPER_UNAVAILABLE", error_message: "Desktop wallpaper thumbnail unavailable" });
@@ -1306,7 +1387,9 @@ export class CatLinkRemoteControl {
     const myToken = ++this.#warmupToken;
     this.#warmupCancelled = false;
     this.#cancelIdleShutdown();
-    this.#hostAdapter?.warmupInputFocus?.();
+    if (!this.#lockscreenRescue) {
+      this.#hostAdapter?.warmupInputFocus?.();
+    }
 
     const expiresAtMs = Date.now() + ttlSec * 1000;
     if (this.#sessions.size === 0 && this.#preparingCount === 0) {
@@ -1342,6 +1425,7 @@ export class CatLinkRemoteControl {
       // Note: a newer non-cancelled warmup re-arms #warmupTimer and keeps #warmupCancelled=false, so it is never disrupted.
       if (
         !this.#closed &&
+        !this.#handoffDraining &&
         this.#sessions.size === 0 &&
         this.#preparingCount === 0 &&
         (this.#warmupCancelled || !this.#warmupTimer)
@@ -1489,8 +1573,12 @@ export class CatLinkRemoteControl {
         },
       };
     }
-    // Preserve any active privacy mode when privacy_mode is omitted (or during PIN pairing) so reconnects/pairing never expose the screen!
-    const preserveExistingPrivacy = !hasExplicitPrivacyMode || (hasPin && requestedPrivacyRaw === "none" && this.#privacyActive);
+    // In pre-logon lockscreen rescue mode (Session 0), never block remote login due to privacy_mode requests;
+    // gracefully downgrade privacy to "none" and skip Session 1 desktop/display/clipboard/AeroDesk calls.
+    const rescuePrivacyDowngraded =
+      this.#lockscreenRescue && hasExplicitPrivacyMode && requestedPrivacyRaw !== "none";
+    const preserveExistingPrivacy =
+      this.#lockscreenRescue || !hasExplicitPrivacyMode || (hasPin && requestedPrivacyRaw === "none" && this.#privacyActive);
     const privacyModeReq = preserveExistingPrivacy ? "none" : requestedPrivacyRaw;
     const capsForPrivacy =
       !preserveExistingPrivacy && privacyModeReq !== "none"
@@ -1506,13 +1594,15 @@ export class CatLinkRemoteControl {
         },
       };
     }
-    const resolvedPrivacyMode = preserveExistingPrivacy
-      ? this.#privacyMode
-      : privacyModeReq === "auto"
-        ? capsForPrivacy?.sudovda_installed
-          ? "virtual_exclusive"
-          : "capture_exempt_curtain"
-        : privacyModeReq;
+    const resolvedPrivacyMode = this.#lockscreenRescue
+      ? "none"
+      : preserveExistingPrivacy
+        ? this.#privacyMode
+        : privacyModeReq === "auto"
+          ? capsForPrivacy?.sudovda_installed
+            ? "virtual_exclusive"
+            : "capture_exempt_curtain"
+          : privacyModeReq;
     const rawW = Number(payload.width);
     const width =
       payload.width !== null && payload.width !== undefined && Number.isInteger(rawW) && rawW >= 640 && rawW <= 7680
@@ -1684,17 +1774,21 @@ export class CatLinkRemoteControl {
       this.#sessions.set(sessionId, sessionObj);
       sessionCreated = true;
 
-      // Notify local desktop automation (AeroDesk) to yield immediately before privacy switch / 200 reply.
-      // Strictly non-blocking & failure-tolerant: timeouts or offline AeroDesk NEVER block remote control.
-      await this.#acquireAeroDeskRemoteHold({ reason: `catlink_remote_session:${sessionId}` });
-      if (this.#closed) {
-        return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+      if (!this.#lockscreenRescue) {
+        // Notify local desktop automation (AeroDesk) to yield immediately before privacy switch / 200 reply.
+        // Strictly non-blocking & failure-tolerant: timeouts or offline AeroDesk NEVER block remote control.
+        await this.#acquireAeroDeskRemoteHold({ reason: `catlink_remote_session:${sessionId}` });
+        if (this.#closed) {
+          return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+        }
+
+        // Seed host clipboard baseline asynchronously so PowerShell cold-start (~1.2s) never blocks /prepare
+        void this.#seedClipboardBaselineAsync(nowMs);
+
+        this.#ensureClipboardMonitor();
+      } else {
+        this.#ensureRescueSessionSweep();
       }
-
-      // Seed host clipboard baseline asynchronously so PowerShell cold-start (~1.2s) never blocks /prepare
-      void this.#seedClipboardBaselineAsync(nowMs);
-
-      this.#ensureClipboardMonitor();
 
       if (!preserveExistingPrivacy) {
         if (resolvedPrivacyMode !== "none") {
@@ -1754,9 +1848,12 @@ export class CatLinkRemoteControl {
         fps,
         bitrate_kbps: bitrateKbps,
         relay_max_bitrate_kbps: this.#defaultRelayMaxKbps,
+        lockscreen_rescue: Boolean(this.#lockscreenRescue),
         privacy_active: Boolean(this.#privacyActive),
         privacy_mode: this.#privacyMode,
-        privacy_warning: this.#privacyWarning,
+        privacy_warning: rescuePrivacyDowngraded
+          ? "lockscreen_rescue_privacy_unsupported"
+          : this.#privacyWarning,
         recommended_app_name:
           this.#privacyMode === "virtual_exclusive"
             ? apolloApps.find((a) => a.virtual_display)?.name || "Virtual Desktop (20:9)"
@@ -1794,6 +1891,7 @@ export class CatLinkRemoteControl {
     } finally {
       this.#preparingCount = Math.max(0, this.#preparingCount - 1);
       this.#sessionPreparingCount = Math.max(0, this.#sessionPreparingCount - 1);
+      this.#notifyTunnelIdleIfReady();
       if (this.#sessions.size === 0 && this.#sessionPreparingCount === 0 && !this.#closed && this.#aerodeskHandoff?.isHeld) {
         this.#scheduleAeroDeskReleaseCheck({ reason: "prepare_aborted" });
       }
@@ -1935,13 +2033,14 @@ export class CatLinkRemoteControl {
       };
     } finally {
       this.#preparingCount = Math.max(0, this.#preparingCount - 1);
+      this.#notifyTunnelIdleIfReady();
       // Never leave Apollo burning VRAM if startup failed or no streaming session follows /pair
-      if (apolloFailedToReady && launchedByThisCall && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#warmupTimer && !this.#closed) {
+      if (apolloFailedToReady && launchedByThisCall && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#warmupTimer && !this.#closed && !this.#handoffDraining) {
         this.#scheduleIdleShutdown(0);
-      } else if (this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#warmupTimer && !this.#closed) {
+      } else if (this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#warmupTimer && !this.#closed && !this.#handoffDraining) {
         const shouldStop =
           launchedByThisCall || (await this.#hostAdapter.getApolloStatus().catch(() => ({ running: false }))).running;
-        if (shouldStop && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#warmupTimer && !this.#closed) {
+        if (shouldStop && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#warmupTimer && !this.#closed && !this.#handoffDraining) {
           this.#scheduleIdleShutdown(this.#defaultIdleShutdownSec);
         }
       }
@@ -2073,11 +2172,11 @@ export class CatLinkRemoteControl {
       this.#warmupCancelled = true;
       this.#cancelWarmupTimer();
     }
-    if (this.#sessions.size === 0 && this.#preparingCount === 0) {
+    if (this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#handoffDraining) {
       if (immediate || idleShutdownSec === 0) {
         this.#cancelIdleShutdown();
         const stopRes = await this.#runLifecycleSerialized(async () => {
-          if (this.#sessions.size > 0 || this.#preparingCount > 0) {
+          if (this.#handoffDraining || this.#sessions.size > 0 || this.#preparingCount > 0) {
             return { skipped: true };
           }
           const wasVirtualOrDirty = this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty;
@@ -2192,6 +2291,16 @@ export class CatLinkRemoteControl {
           timeoutMs: 8_000,
         });
       }
+    }
+    if (this.#lockscreenRescue) {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          error_code: "LOCKSCREEN_RESCUE_UNSUPPORTED",
+          error_message: "Clipboard sync is unavailable in pre-logon lockscreen rescue mode and will resume after Windows sign-in",
+        },
+      };
     }
     // Fast path: when long-lived STA clipboard watcher is active and baseline is seeded,
     // serve directly from memory with ZERO PowerShell/csc.exe cold-starts (unless ?refresh=1).
@@ -2398,6 +2507,15 @@ export class CatLinkRemoteControl {
       return;
     }
 
+    if (this.#lockscreenRescue) {
+      writeJson(res, 503, {
+        ok: false,
+        error_code: "LOCKSCREEN_RESCUE_UNSUPPORTED",
+        error_message: "Clipboard image sync is unavailable in pre-logon lockscreen rescue mode and will resume after Windows sign-in",
+      });
+      return;
+    }
+
     const forceRefresh = urlObj.searchParams.get("refresh") === "1" || urlObj.searchParams.get("refresh") === "true";
     if (forceRefresh || !this.#clipboardImageBuf || this.#clipboardKind !== "image" || !this.#clipboardWatcherStop || !this.#clipboardBaselineReady) {
       await this.handleGetClipboard({ getParam: (k) => (k === "refresh" && forceRefresh ? "1" : "") });
@@ -2439,6 +2557,14 @@ export class CatLinkRemoteControl {
     }
     const targetDevice = String(urlObj.searchParams.get("device_id") ?? urlObj.searchParams.get("host_id") ?? "").trim();
     const directOnly = urlObj.searchParams.get("direct_only") === "1" || urlObj.searchParams.get("direct_only") === "true";
+    if (this.#lockscreenRescue && (!targetDevice || this.#matchesLocalDevice(targetDevice))) {
+      writeJson(res, 503, {
+        ok: false,
+        error_code: "LOCKSCREEN_RESCUE_UNSUPPORTED",
+        error_message: "Clipboard image sync is unavailable in pre-logon lockscreen rescue mode and will resume after Windows sign-in",
+      });
+      return;
+    }
     const originDeviceId =
       sanitizeShortToken(urlObj.searchParams.get("origin_device_id") || req.headers["x-clipboard-origin"] || "remote_client", 48) ||
       "remote_client";
@@ -2546,6 +2672,16 @@ export class CatLinkRemoteControl {
           body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${targetDevice}` },
         };
       }
+      if (this.#lockscreenRescue) {
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: "LOCKSCREEN_RESCUE_UNSUPPORTED",
+            error_message: "Clipboard sync is unavailable in pre-logon lockscreen rescue mode and will resume after Windows sign-in",
+          },
+        };
+      }
       return await this.#applyLocalClipboardImage({
         imageBuf,
         mime,
@@ -2585,6 +2721,16 @@ export class CatLinkRemoteControl {
           timeoutMs: 8_000,
         });
       }
+    }
+    if (this.#lockscreenRescue) {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          error_code: "LOCKSCREEN_RESCUE_UNSUPPORTED",
+          error_message: "Clipboard sync is unavailable in pre-logon lockscreen rescue mode and will resume after Windows sign-in",
+        },
+      };
     }
     const bytes = Buffer.byteLength(payload.text, "utf8");
     if (bytes > MAX_REMOTE_CLIPBOARD_BYTES) {
@@ -2766,8 +2912,20 @@ export class CatLinkRemoteControl {
       }
       const requirePointerHit = payload?.require_pointer_hit === true;
       const pointerTolerancePx = clampedFiniteInt(payload?.pointer_tolerance_px, 12, 0, 64);
-      const probeRes =
-        typeof this.#hostAdapter?.queryInputFocus === "function"
+      const probeRes = this.#lockscreenRescue
+        ? {
+            editable: true,
+            cursor_kind: "ibeam",
+            control_type: "LockScreen",
+            reason: "lockscreen_rescue",
+            has_caret: false,
+            caret_blinking: false,
+            pointer_in_focus_rect: null,
+            point_editable: null,
+            focus_rect: null,
+            elapsed_ms: 0,
+          }
+        : typeof this.#hostAdapter?.queryInputFocus === "function"
           ? await this.#hostAdapter.queryInputFocus({ requirePointerHit, pointerTolerancePx })
           : {
               editable: false,
@@ -2856,6 +3014,15 @@ export class CatLinkRemoteControl {
         }
         active = true;
       }
+      let handoffAdopted = false;
+      if (maybeSid && !active && !this.#lockscreenRescue) {
+        // Right after a zero-drop pre-logon -> Session 1 handoff, clients streaming through the draining
+        // rescue tunnel may send heartbeats bearing the rescue session_id to Session 1. Adopt while Apollo is streaming!
+        if (await this.#hasActiveApolloStreamSafe()) {
+          active = true;
+          handoffAdopted = true;
+        }
+      }
       if (active) {
         this.#cancelIdleShutdown();
         this.#cancelWarmupTimer();
@@ -2863,6 +3030,7 @@ export class CatLinkRemoteControl {
       const hbData = {
         active,
         expired: Boolean(maybeSid && !active),
+        ...(handoffAdopted ? { handoff_adopted: true } : {}),
         session_id: maybeSid || null,
         device_id: this.#deviceId,
         active_session_count: this.#sessions.size,
@@ -3277,7 +3445,7 @@ export class CatLinkRemoteControl {
   }
 
   async #ensurePhysicalDisplayLit({ allowDuringActiveSession = false, wasVirtualOrDirty = false } = {}) {
-    if (this.#closed) return;
+    if (this.#lockscreenRescue || this.#closed) return;
     if (!allowDuringActiveSession && (this.#sessions.size > 0 || this.#preparingCount > 0)) return;
     if (typeof this.#hostAdapter?.queryDisplayTopology !== "function") return;
     try {
@@ -3348,7 +3516,7 @@ export class CatLinkRemoteControl {
    * whenever no active remote stream is running.
    */
   async runStartupPrivacyRecovery() {
-    if (this.#closed || !this.isRemoteReady() || this.#sessions.size > 0 || this.#preparingCount > 0) {
+    if (this.#lockscreenRescue || this.#closed || !this.isRemoteReady() || this.#sessions.size > 0 || this.#preparingCount > 0) {
       return { checked: false };
     }
     const signal = this.#closeController.signal;
@@ -3797,6 +3965,16 @@ export class CatLinkRemoteControl {
     }
 
     for (const s of this.#sessions.values()) s.last_activity_ms = Date.now();
+    if (this.#lockscreenRescue) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error_code: "LOCKSCREEN_RESCUE_UNSUPPORTED",
+          error_message: "Privacy screen modes are unavailable in pre-logon lockscreen rescue mode and will resume after Windows sign-in",
+        },
+      };
+    }
     return await this.#applyLocalPrivacySerialized({
       enabled: payload.enabled,
       mode,
@@ -3819,6 +3997,10 @@ export class CatLinkRemoteControl {
     if (this.#clipboardPollTimer) {
       clearInterval(this.#clipboardPollTimer);
       this.#clipboardPollTimer = null;
+    }
+    if (this.#rescueSweepTimer) {
+      clearInterval(this.#rescueSweepTimer);
+      this.#rescueSweepTimer = null;
     }
     this.#sessions.clear();
     this.#proxiedRemoteSessions.clear();

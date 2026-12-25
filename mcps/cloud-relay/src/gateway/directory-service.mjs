@@ -1020,6 +1020,7 @@ export class CatLinkDirectoryService {
           link_mode: prev?.link_mode || (Array.isArray(rd.lan_ips) && rd.lan_ips.length > 0 ? "lan_tls" : "cloud_443"),
           rtt_ms: prev?.rtt_ms ?? null,
           remote_desktop_ready: Boolean(rd.remote_ready),
+          lockscreen_rescue: Boolean(rd.lockscreen_rescue),
         });
       }
     }
