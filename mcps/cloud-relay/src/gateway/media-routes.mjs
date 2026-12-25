@@ -220,12 +220,24 @@ export class CatLinkMediaRoutes {
       .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
       .slice(0, safeLimit);
 
+    let regularUsedBytes = 0;
+    let oversizedUsedBytes = 0;
+    const cutoff = this.#mediaStore.regularCutoffBytes;
+    for (const item of fileItems) {
+      if (item.local_cached === false) continue;
+      if ((item.bytes ?? 0) > cutoff) oversizedUsedBytes += item.bytes ?? 0;
+      else regularUsedBytes += item.bytes ?? 0;
+    }
+
     return {
       items: combined,
       files: fileItems.sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0)).slice(0, safeLimit),
       total: fileItems.length + textItems.length,
       used_bytes: usedBytes,
+      regular_used_bytes: regularUsedBytes,
+      oversized_used_bytes: oversizedUsedBytes,
       budget_bytes: this.#mediaStore.transferBudgetBytes,
+      oversized_budget_bytes: this.#mediaStore.resolveOversizedBudgetBytes("transfer"),
       ...(includeTombstones ? { tombstones: this.#pool.listTransferTombstones({ limit: 500 }) } : {}),
     };
   }
@@ -628,7 +640,7 @@ export class CatLinkMediaRoutes {
       : DEFAULT_EXPORT_INLINE_MAX_BYTES;
 
     const refreshPinUntilMs =
-      meta.bytes > 64 * 1024 * 1024 || (meta.pinUntilMs ?? 0) > Date.now()
+      meta.bytes > this.#mediaStore.regularCutoffBytes || (meta.pinUntilMs ?? 0) > Date.now()
         ? Date.now() + 30 * 60 * 1000
         : 0;
     this.#mediaStore.touchUploadedFile(fileId, refreshPinUntilMs > 0 ? { pinUntilMs: refreshPinUntilMs } : undefined);
@@ -796,6 +808,7 @@ export class CatLinkMediaRoutes {
           preferredNodeId,
           namespace: bundleNamespace,
           ttlSec: this.#catlinkBundleTtlSec,
+          idleTimeoutMs: 15_000,
         });
         return {
           status: 200,
@@ -1077,7 +1090,7 @@ export class CatLinkMediaRoutes {
       return;
     }
     const refreshGetPinUntilMs =
-      meta.bytes > 64 * 1024 * 1024 || (meta.pinUntilMs ?? 0) > Date.now()
+      meta.bytes > this.#mediaStore.regularCutoffBytes || (meta.pinUntilMs ?? 0) > Date.now()
         ? Date.now() + 30 * 60 * 1000
         : 0;
     this.#mediaStore.touchUploadedFile(

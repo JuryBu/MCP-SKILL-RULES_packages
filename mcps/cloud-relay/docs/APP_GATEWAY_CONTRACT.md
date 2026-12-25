@@ -574,3 +574,17 @@
   - `MediaStore` LRU 驱逐显式保护刚提交的 `protectFileId`，且分片提交默认带 `10 min` `pinUntilMs` 免疫，彻底杜绝大文件提交瞬间被 LRU 自删。
   - `routes-messages.mjs` 在 `allFilesHaveIds && !force_cloud_bundle` 且命中本机对话目标、传输助手目标或附件总量 `> 56 MiB` 时跳过冗余整包 `PURE-DATA-V2` 云端回传，确保 5G 发往本机 AI 对话的大视频零阻断直投本地路径。
   - `POST /api/v1/files/:id/export-bundle` 支持可选 `range_offset` + `range_length`（`<= 16 MiB`）零拷贝分段 CBIN-V1/V2 加密导出，返回 `is_partial: true, range_offset, range_length, file_total_bytes, file_sha256, has_more`；未传范围且文件超过单包上限时返回 `413 FILE_TOO_LARGE_USE_RANGE` 与分片参数提示。
+
+---
+
+## 20. v3.1.10 增量扩展规范（大/常规媒体双桶 LRU 硬隔离、外发附件 30m 保活与大包传云秒切备云）
+
+- **版本号**：`GET /api/v1/bootstrap` 上报 `bridge_version: "3.1.10"`（24 项能力位结构保持向后兼容，零云端改动）。
+- **大/常规媒体双桶 LRU 硬隔离（`media-store.mjs` / `media-routes.mjs` / `app-gateway.mjs` / `catlink-bridge.mjs`）**：
+  - 生产级缓存（`budget >= 16 MiB`，涵盖 `upload` 与 `transfer` 两个独立作用域）按 `regularCutoffBytes = min(maxUploadBytes, 64 MiB)` 将常规文件与分片超大文件拆分为两个完全独立的 LRU 桶：常规桶独享完整配置预算（默认 `512 MiB`，并在常规已 pin 逼近预算时平滑保底最多 `min(25%, 64 MiB)` 普通热聊空间且防大文件击穿）；超大文件桶按独立预算执行 LRU（默认 `>= 512 MiB` 作用域为 `4 GiB`、较小自定义预算按 `4x` 比例封顶，可通过 `oversized_upload_budget_bytes` / `oversized_transfer_budget_bytes` 独立配置覆盖）；小预算单元测试（`< 16 MiB`）保留原单桶行为零破坏。
+  - `getStorageStats()`（`uploads_cache` / `transfer_store`）及 `GET /api/v1/transfer/items` 补充 `oversized_budget_bytes`、`regular_bytes`/`regular_used_bytes` 与 `oversized_bytes`/`oversized_used_bytes` 分桶透明统计，读续期阈值与 `regularCutoffBytes` 统一；`storeUploadedStream` 同步支持可选 `pinUntilMs`。
+- **AI 外发附件 30 分钟持久保活（`media-store.mjs` / `owner-outbound.mjs`）**：
+  - `copyVerifiedStagedAttachment(att, { pinUntilMs })` 透传持久化 `pin_until_ms`；`CatLinkOwnerOutboundBridge` 入库 AI 外发附件默认加 `30 min` 保活保护（跨重启持久化于 SQLite `upload_cache_entries.pin_until_ms`），且云端包上传显式附带 `finishTimeoutMs: 6_000` 防 12s 内黑洞占满预算。
+- **大包传云硬分层故障冷却、RTT 感知与全路径黑洞断连（`relay-pool.mjs` / `node-connection.mjs` / `media-routes.mjs`）**：
+  - `CloudRelayPool` 节点状态新增独立 `bundle_failures` / `bundle_cooldown_active` / `last_bundle_failure_at_ms`（仅在 `uploadBundle` 真实成功时清零，绝不被重连或小消息 ACK 洗白；超过 `180s` 冷却期后自动归零不再累加陈年旧计次；`BUNDLE_READ_EOF` 等确定性非云错误快速失败且不污染云节点）。`rankNodesForBundle` 采用**硬分层排序**（冷却期节点严格排在健康节点之后），同层内对 `ewmaUploadBps` 封顶 `20 MiB/s`、收紧磁盘余量权重至 `<= 4 GiB` 平局参考，使 `ewmaRttMs` 惩罚（`20,000/ms`）稳定生效；`preferredNodeId` 处于冷却期且存在健康备云时不再被顶回首位。
+  - `CloudNodeConnection.uploadBundleFile` 支持可选 `initTimeoutMs` / `finishTimeoutMs`（默认上限严格不超 `effectiveTotalTimeoutMs`），并在非外部取消导致的 `BUNDLE_UPLOAD_INIT` 超时（`upload_init_timeout`）、`BUNDLE_COMPLETE` 超时（`upload_finish_timeout`）及总超时（`upload_total_timeout`）时均主动关断僵尸黑洞 TLS 连接；存在健康备云时，`uploadBundle` 自动规范化 `idleTimeoutMs` 并收紧首节点探测窗（`init <= 8s`、`idle <= 12s`、`finish <= 15..35s` 按 `256 KiB/s` 弱网缓冲排空对齐、`total <= 20s + size/256KBps`），末节点保持原有保守兜底超时；`handleExportBundle` 默认传入 `idleTimeoutMs: 15_000`。

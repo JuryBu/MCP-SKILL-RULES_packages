@@ -1334,6 +1334,8 @@ export class CloudNodeConnection extends EventEmitter {
     ttlSec = 172_800,
     timeoutMs = undefined,
     idleTimeoutMs = 45_000,
+    initTimeoutMs = undefined,
+    finishTimeoutMs = undefined,
     chunkBytes = BUNDLE_UPLOAD_CHUNK_BYTES,
     signal,
   }) {
@@ -1354,8 +1356,12 @@ export class CloudNodeConnection extends EventEmitter {
       BUNDLE_CHUNK_BYTES,
       Math.min(1024 * 1024, Number.isSafeInteger(chunkBytes) ? chunkBytes : BUNDLE_UPLOAD_CHUNK_BYTES)
     );
-    const initTimeoutMs = Math.max(15_000, Math.min(effectiveTotalTimeoutMs, 60_000));
-    const finishTimeoutMs = Math.max(60_000, effectiveIdleTimeoutMs, Math.min(effectiveTotalTimeoutMs, 180_000));
+    const effectiveInitTimeoutMs = Number.isFinite(initTimeoutMs) && initTimeoutMs > 0
+      ? Math.max(1_000, Math.min(effectiveTotalTimeoutMs, Number(initTimeoutMs)))
+      : Math.max(1_000, Math.min(effectiveTotalTimeoutMs, 60_000));
+    const effectiveFinishTimeoutMs = Number.isFinite(finishTimeoutMs) && finishTimeoutMs > 0
+      ? Math.max(1_000, Math.min(effectiveTotalTimeoutMs, Number(finishTimeoutMs)))
+      : Math.max(1_000, Math.min(effectiveTotalTimeoutMs, Math.max(60_000, effectiveIdleTimeoutMs, Math.min(effectiveTotalTimeoutMs, 180_000))));
 
     const idleController = new AbortController();
     const totalController = new AbortController();
@@ -1368,6 +1374,10 @@ export class CloudNodeConnection extends EventEmitter {
       totalController.abort(
         createRelayError("BUNDLE_UPLOAD_TIMEOUT", `Bundle upload ${bundleId} exceeded ${effectiveTotalTimeoutMs}ms`)
       );
+      if (!signal?.aborted) {
+        // Tear down zombie/blackholed TLS socket even if totalTimer fired before finish/init timers.
+        void this.close({ emitDisconnected: true, reason: "upload_total_timeout" }).catch(() => {});
+      }
     }, effectiveTotalTimeoutMs);
     totalTimer.unref?.();
 
@@ -1394,23 +1404,31 @@ export class CloudNodeConnection extends EventEmitter {
 
     try {
       const initReqId = makeReqId("binit");
-      const initRes = await this.#sendJsonRequest(
-        initReqId,
-        FRAME_TYPES.BUNDLE_UPLOAD_INIT,
-        {
-          req_id: initReqId,
-          bundle_id: bundleId,
-          bundle_sha256: bundleSha256,
-          total_bytes: totalBytes,
-          target_entity: targetEntity,
-          expected_receivers: expectedReceivers,
-          ttl_sec: ttlSec,
-          ...(accessToken ? { access_token: accessToken } : {}),
-          ...(namespace ? { namespace } : {}),
-        },
-        initTimeoutMs,
-        combinedSignal,
-      );
+      let initRes;
+      try {
+        initRes = await this.#sendJsonRequest(
+          initReqId,
+          FRAME_TYPES.BUNDLE_UPLOAD_INIT,
+          {
+            req_id: initReqId,
+            bundle_id: bundleId,
+            bundle_sha256: bundleSha256,
+            total_bytes: totalBytes,
+            target_entity: targetEntity,
+            expected_receivers: expectedReceivers,
+            ttl_sec: ttlSec,
+            ...(accessToken ? { access_token: accessToken } : {}),
+            ...(namespace ? { namespace } : {}),
+          },
+          effectiveInitTimeoutMs,
+          combinedSignal,
+        );
+      } catch (err) {
+        if (err?.code === "REQUEST_TIMEOUT" && !signal?.aborted) {
+          void this.close({ emitDisconnected: true, reason: "upload_init_timeout" }).catch(() => {});
+        }
+        throw err;
+      }
 
       if (initRes.status === "ALREADY_EXISTS") {
         return { ...initRes, node_id: this.#nodeId, skippedUpload: true };
@@ -1451,18 +1469,28 @@ export class CloudNodeConnection extends EventEmitter {
       }
 
       const finishReqId = makeReqId("bfin");
-      const finishRes = await this.#sendJsonRequest(
-        finishReqId,
-        FRAME_TYPES.BUNDLE_COMPLETE,
-        {
-          req_id: finishReqId,
-          bundle_id: bundleId,
-          finish: true,
-          ...(namespace ? { namespace } : {}),
-        },
-        finishTimeoutMs,
-        combinedSignal,
-      );
+      let finishRes;
+      try {
+        finishRes = await this.#sendJsonRequest(
+          finishReqId,
+          FRAME_TYPES.BUNDLE_COMPLETE,
+          {
+            req_id: finishReqId,
+            bundle_id: bundleId,
+            finish: true,
+            ...(namespace ? { namespace } : {}),
+          },
+          effectiveFinishTimeoutMs,
+          combinedSignal,
+        );
+      } catch (err) {
+        if (err?.code === "REQUEST_TIMEOUT" && !signal?.aborted) {
+          // Blackholed TCP buffers can accept a small bundle without triggering idle backpressure,
+          // then hang waiting for BUNDLE_COMPLETE; tear down the dead socket so the pool reconnects cleanly.
+          void this.close({ emitDisconnected: true, reason: "upload_finish_timeout" }).catch(() => {});
+        }
+        throw err;
+      }
       if (finishRes.status !== "STORED" && finishRes.status !== "ALREADY_EXISTS") {
         throw createRelayError(
           finishRes.error_code ?? "BUNDLE_FINISH_FAILED",

@@ -16,6 +16,8 @@ import {
 const OWNER_OUTBOUND_SEND_TIMEOUT_MS = 4_500;
 const OWNER_OUTBOUND_BUNDLE_TIMEOUT_MS = 12_000;
 const OWNER_OUTBOUND_BUNDLE_IDLE_TIMEOUT_MS = 8_000;
+const OWNER_OUTBOUND_BUNDLE_FINISH_TIMEOUT_MS = 6_000;
+const OWNER_OUTBOUND_ATTACHMENT_PIN_MS = 30 * 60 * 1000;
 const OWNER_OUTBOUND_RECONCILE_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000];
 const OWNER_OUTBOUND_MAX_PENDING_RECONCILES = 256;
 const OWNER_OUTBOUND_FALLBACK_RSYNC_COOLDOWN_MS = 30_000;
@@ -274,7 +276,9 @@ export class CatLinkOwnerOutboundBridge {
       if (Array.isArray(body.attachments)) {
         for (const att of body.attachments) {
           if (!att || typeof att !== "object") continue;
-          const stored = await this.#mediaStore.copyVerifiedStagedAttachment(att);
+          const stored = await this.#mediaStore.copyVerifiedStagedAttachment(att, {
+            pinUntilMs: receivedAtMs + OWNER_OUTBOUND_ATTACHMENT_PIN_MS,
+          });
           storedFileIdsForRollback.push(stored.file_id);
           this.#mediaStore.pinUpload(stored.file_id);
           const storedRecord = this.#mediaStore.getUploadedFile(stored.file_id);
@@ -315,6 +319,7 @@ export class CatLinkOwnerOutboundBridge {
             ttlSec: this.#catlinkBundleTtlSec,
             timeoutMs: OWNER_OUTBOUND_BUNDLE_TIMEOUT_MS,
             idleTimeoutMs: OWNER_OUTBOUND_BUNDLE_IDLE_TIMEOUT_MS,
+            finishTimeoutMs: OWNER_OUTBOUND_BUNDLE_FINISH_TIMEOUT_MS,
           });
           bundleRef = {
             bundle_id: uploaded.bundle_id,

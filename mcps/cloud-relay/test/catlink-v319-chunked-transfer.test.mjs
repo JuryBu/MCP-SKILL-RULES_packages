@@ -264,7 +264,7 @@ test("v3.1.9 bootstrap capabilities, CORS X-Part-Sha256, RPC allowlist & status 
     await fetch(`${gw.baseUrl}/api/v1/bootstrap`, { headers: { Authorization: `Bearer ${AUTH_TOKEN}` } })
   ).json();
   assert.equal(boot.ok, true);
-  assert.equal(boot.data.bridge_version, "3.1.9");
+  assert.equal(boot.data.bridge_version, "3.1.10");
   assert.equal(Object.keys(boot.data.capabilities).length, 24);
   assert.equal(boot.data.capabilities.chunked_transfer_v1, true);
   assert.equal(boot.data.chunked_max_total_bytes, CHUNKED_MAX_TOTAL_BYTES);

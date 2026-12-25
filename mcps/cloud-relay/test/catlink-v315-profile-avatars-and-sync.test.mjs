@@ -149,10 +149,10 @@ test("v3.1.5 unit: decoupled owner_entity_avatars breaks 64 cap (75+ avatars), v
   const call = (method, reqPath, { query = {}, body = null } = {}) =>
     gw.dispatchInternal({ method, path: reqPath, query, body, authToken: AUTH_TOKEN, context: { source: "local_http" } });
 
-  // 1. Bootstrap advertises v3.1.9 & 24 capabilities including profile_avatars_v1
+  // 1. Bootstrap advertises v3.1.10 & 24 capabilities including profile_avatars_v1
   const boot = await call("GET", "/api/v1/bootstrap");
   assert.equal(boot.status, 200);
-  assert.equal(boot.body.data.bridge_version, "3.1.9");
+  assert.equal(boot.body.data.bridge_version, "3.1.10");
   assert.equal(Object.keys(boot.body.data.capabilities).length, 24);
   assert.equal(boot.body.data.capabilities.profile_avatars_v1, true);
 

@@ -15,7 +15,7 @@ import {
   CHUNKED_MIN_PART_BYTES,
 } from "./chunked-upload-manager.mjs";
 
-export const CATLINK_BRIDGE_VERSION = "3.1.9";
+export const CATLINK_BRIDGE_VERSION = "3.1.10";
 export const CATLINK_PROTOCOL_VERSION = "3.0";
 
 /**

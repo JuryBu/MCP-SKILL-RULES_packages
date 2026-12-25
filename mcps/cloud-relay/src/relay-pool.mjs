@@ -714,9 +714,11 @@ export class CloudRelayPool extends EventEmitter {
         epSig: endpointSignature(nodeDesc),
         conn: null,
         failures: 0,
+        bundleFailures: 0,
         successCount: 0,
         lastSelectedAtMs: 0,
         lastFailureAtMs: 0,
+        lastBundleFailureAtMs: 0,
         lastErrorCode: null,
         lastErrorMessage: null,
         reconnectTimer: null,
@@ -1590,7 +1592,19 @@ export class CloudRelayPool extends EventEmitter {
     return candidates;
   }
 
-  rankNodesForBundle(totalBytes = 0) {
+  static #BUNDLE_FAILURE_COOLDOWN_MS = 180_000;
+  static #NON_CLOUD_BUNDLE_ERROR_CODES = new Set([
+    "ACCESS_PIN_REQUIRED",
+    "BUNDLE_READ_EOF",
+    "FORBIDDEN",
+    "NAMESPACE_FORBIDDEN",
+    "TENANT_BUNDLE_MUST_BE_CBIN_V2",
+    "BUNDLE_TOO_LARGE",
+    "PAYLOAD_TOO_LARGE",
+    "INVALID_BUNDLE_ID",
+  ]);
+
+  rankNodesForBundle(totalBytes = 0, { nowMs = Date.now() } = {}) {
     const requiredFree = Math.ceil(totalBytes * 1.2);
     const candidates = [];
     for (const [nodeId, entry] of this.#entries.entries()) {
@@ -1599,14 +1613,31 @@ export class CloudRelayPool extends EventEmitter {
       if (conn.nodeState !== NODE_STATES.ACTIVE) continue;
       if (conn.freeBytes !== null && conn.freeBytes < requiredFree) continue;
 
-      const bwScore = (conn.highBandwidth ? 60_000_000 : 0) + (conn.ewmaUploadBps ?? 1_000_000);
-      const freeScore = conn.freeBytes !== null ? Math.min(conn.freeBytes / (1024 * 1024), 100_000) : 0;
+      const cappedUploadBps = Math.min(20_000_000, Math.max(0, conn.ewmaUploadBps ?? 1_000_000));
+      const bwScore = (conn.highBandwidth ? 60_000_000 : 0) + cappedUploadBps;
+      // Only tie-break disk headroom up to 4 GiB (+204.8k max) so large disk differences never drown RTT penalties.
+      const freeScore = conn.freeBytes !== null ? Math.min(conn.freeBytes / (1024 * 1024), 4_096) * 50 : 0;
       const failurePenalty = entry.failures * 35_000_000;
-      const score = bwScore + freeScore * 100 - failurePenalty;
-      candidates.push({ nodeId, entry, conn, score });
+      const rttPenalty = Math.min(5_000, Math.max(0, conn.ewmaRttMs ?? 50)) * 20_000;
+      const recentlyDegradedBundle =
+        (entry.bundleFailures ?? 0) > 0 &&
+        entry.lastBundleFailureAtMs > 0 &&
+        nowMs - entry.lastBundleFailureAtMs < CloudRelayPool.#BUNDLE_FAILURE_COOLDOWN_MS;
+      const recentBundlePenalty = recentlyDegradedBundle
+        ? 50_000_000 * Math.min(entry.bundleFailures, 4)
+        : 0;
+      const score = bwScore + freeScore - failurePenalty - rttPenalty - recentBundlePenalty;
+      candidates.push({ nodeId, entry, conn, score, recentlyDegradedBundle });
     }
 
-    candidates.sort((a, b) => b.score - a.score);
+    // Hard tiering: any node inside 180s bundle failure cooldown always ranks behind healthy nodes,
+    // regardless of highBandwidth flag or stale ewmaUploadBps history.
+    candidates.sort((a, b) => {
+      if (a.recentlyDegradedBundle !== b.recentlyDegradedBundle) {
+        return a.recentlyDegradedBundle ? 1 : -1;
+      }
+      return b.score - a.score;
+    });
     return candidates;
   }
 
@@ -2056,6 +2087,8 @@ export class CloudRelayPool extends EventEmitter {
     ttlSec = 172_800,
     timeoutMs = undefined,
     idleTimeoutMs = 45_000,
+    initTimeoutMs = undefined,
+    finishTimeoutMs = undefined,
     signal,
   }) {
     if (!targetEntity) {
@@ -2114,16 +2147,53 @@ export class CloudRelayPool extends EventEmitter {
       if (preferredNodeId) {
         const prefIdx = ranked.findIndex((c) => c.nodeId === preferredNodeId);
         if (prefIdx > 0) {
-          const [pref] = ranked.splice(prefIdx, 1);
-          ranked.unshift(pref);
+          const pref = ranked[prefIdx];
+          if (!pref.recentlyDegradedBundle || ranked.every((c) => c.recentlyDegradedBundle)) {
+            ranked.splice(prefIdx, 1);
+            ranked.unshift(pref);
+          }
         }
       }
 
       const resolvedAccessToken = accessToken ?? this.#accessTokens[targetEntity];
       const resolvedNamespace = namespace ?? (this.#tenantMode && !isSocialEntity(targetEntity) ? "tenant" : null);
+      const effectiveIdleTimeoutMs = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 ? Number(idleTimeoutMs) : 45_000;
+      const explicitInitTimeoutMs = Number.isFinite(initTimeoutMs) && initTimeoutMs > 0 ? Number(initTimeoutMs) : undefined;
+      const explicitFinishTimeoutMs = Number.isFinite(finishTimeoutMs) && finishTimeoutMs > 0 ? Number(finishTimeoutMs) : undefined;
       const errors = [];
-      for (const candidate of ranked) {
+      for (let i = 0; i < ranked.length; i += 1) {
+        const candidate = ranked[i];
+        const hasBackup = i < ranked.length - 1;
         signal?.throwIfAborted();
+        const candTotalTimeoutMs = hasBackup
+          ? Math.min(
+              effectiveTimeoutMs,
+              computeDynamicBundleTimeoutMs(totalBytes, {
+                baseMs: 20_000,
+                floorBytesPerSec: 256 * 1024,
+                maxMs: 300_000,
+              })
+            )
+          : effectiveTimeoutMs;
+        const candIdleTimeoutMs = hasBackup ? Math.min(effectiveIdleTimeoutMs, 12_000) : effectiveIdleTimeoutMs;
+        const candInitTimeoutMs =
+          explicitInitTimeoutMs !== undefined
+            ? Math.min(candTotalTimeoutMs, explicitInitTimeoutMs)
+            : hasBackup
+              ? Math.min(candTotalTimeoutMs, 8_000)
+              : undefined;
+        // Align backup finish timeout with draining up to 8 MiB of OS TCP send buffer at 256 KiB/s
+        // so slow-but-healthy uplinks are never falsely killed while true blackholes still fail over quickly.
+        const defaultBackupFinishTimeoutMs = Math.max(
+          15_000,
+          Math.min(35_000, 10_000 + Math.ceil(Math.min(Math.max(0, totalBytes), 8 * 1024 * 1024) / (256 * 1024)) * 1_000)
+        );
+        const candFinishTimeoutMs =
+          explicitFinishTimeoutMs !== undefined
+            ? Math.min(candTotalTimeoutMs, explicitFinishTimeoutMs)
+            : hasBackup
+              ? Math.min(candTotalTimeoutMs, defaultBackupFinishTimeoutMs)
+              : undefined;
         try {
           const res = await candidate.conn.uploadBundleFile({
             bundleId,
@@ -2135,12 +2205,16 @@ export class CloudRelayPool extends EventEmitter {
             accessToken: resolvedAccessToken,
             namespace: resolvedNamespace,
             ttlSec,
-            timeoutMs: effectiveTimeoutMs,
-            idleTimeoutMs,
+            timeoutMs: candTotalTimeoutMs,
+            idleTimeoutMs: candIdleTimeoutMs,
+            ...(candInitTimeoutMs !== undefined ? { initTimeoutMs: candInitTimeoutMs } : {}),
+            ...(candFinishTimeoutMs !== undefined ? { finishTimeoutMs: candFinishTimeoutMs } : {}),
             signal,
           });
           candidate.entry.successCount += 1;
           candidate.entry.failures = Math.max(0, candidate.entry.failures - 1);
+          candidate.entry.bundleFailures = 0;
+          candidate.entry.lastBundleFailureAtMs = 0;
           return {
             bundle_id: bundleId,
             bundle_sha256: bundleSha256,
@@ -2154,12 +2228,20 @@ export class CloudRelayPool extends EventEmitter {
           if (signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") {
             throw err;
           }
-          candidate.entry.failures += 1;
-          candidate.entry.lastFailureAtMs = Date.now();
-          errors.push({ nodeId: candidate.nodeId, code: err.code, message: err.message });
-          if (err.code === "ACCESS_PIN_REQUIRED") {
+          if (CloudRelayPool.#NON_CLOUD_BUNDLE_ERROR_CODES.has(err?.code)) {
             throw err;
           }
+          const failNow = Date.now();
+          candidate.entry.failures += 1;
+          candidate.entry.lastFailureAtMs = failNow;
+          const prevBundleFailures =
+            candidate.entry.lastBundleFailureAtMs > 0 &&
+            failNow - candidate.entry.lastBundleFailureAtMs >= CloudRelayPool.#BUNDLE_FAILURE_COOLDOWN_MS
+              ? 0
+              : (candidate.entry.bundleFailures ?? 0);
+          candidate.entry.bundleFailures = prevBundleFailures + 1;
+          candidate.entry.lastBundleFailureAtMs = failNow;
+          errors.push({ nodeId: candidate.nodeId, code: err.code, message: err.message });
         }
       }
 
@@ -3095,6 +3177,7 @@ export class CloudRelayPool extends EventEmitter {
   }
 
   getPoolStatus() {
+    const statusNow = Date.now();
     const nodes = [];
     for (const [nodeId, entry] of this.#entries.entries()) {
       const metrics = entry.conn ? entry.conn.getMetrics() : {
@@ -3103,14 +3186,21 @@ export class CloudRelayPool extends EventEmitter {
         connected: false,
         authenticated: false,
       };
+      const bundleCooldownActive =
+        (entry.bundleFailures ?? 0) > 0 &&
+        entry.lastBundleFailureAtMs > 0 &&
+        statusNow - entry.lastBundleFailureAtMs < CloudRelayPool.#BUNDLE_FAILURE_COOLDOWN_MS;
       nodes.push({
         ...metrics,
         failures: entry.failures,
+        bundle_failures: bundleCooldownActive ? entry.bundleFailures : 0,
+        bundle_cooldown_active: bundleCooldownActive,
         success_count: entry.successCount,
         connecting: Boolean(entry.connecting),
         reconnect_scheduled: Boolean(entry.reconnectTimer),
         next_reconnect_at_ms: entry.nextReconnectAtMs || null,
         last_failure_at_ms: entry.lastFailureAtMs || null,
+        last_bundle_failure_at_ms: entry.lastBundleFailureAtMs || null,
         last_error_code: entry.lastErrorCode ?? null,
         last_error_message: entry.lastErrorMessage ?? null,
         on_fallback_endpoint: entry.activeEndpointIndex > 0,

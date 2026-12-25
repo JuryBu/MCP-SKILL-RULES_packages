@@ -298,7 +298,9 @@ export class CatLinkMediaStore {
   #bundleCacheRoot;
   #maxUploadBytes;
   #uploadCacheBudgetBytes;
+  #oversizedUploadBudgetBytes;
   #transferBudgetBytes;
+  #oversizedTransferBudgetBytes;
   #chatThumbsBudgetBytes;
   #bundleCacheBudgetBytes;
   #allowedStagedRoots;
@@ -327,7 +329,9 @@ export class CatLinkMediaStore {
     bundleCacheRoot,
     maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES,
     uploadCacheBudgetBytes = DEFAULT_UPLOAD_CACHE_BUDGET_BYTES,
+    oversizedUploadBudgetBytes = null,
     transferBudgetBytes = DEFAULT_TRANSFER_BUDGET_BYTES,
+    oversizedTransferBudgetBytes = null,
     chatThumbsBudgetBytes = DEFAULT_CHAT_THUMBS_BUDGET_BYTES,
     bundleCacheBudgetBytes = DEFAULT_BUNDLE_CACHE_BUDGET_BYTES,
     allowedStagedRoots = null,
@@ -343,10 +347,18 @@ export class CatLinkMediaStore {
       this.#maxUploadBytes,
       Number(uploadCacheBudgetBytes) || DEFAULT_UPLOAD_CACHE_BUDGET_BYTES
     );
+    this.#oversizedUploadBudgetBytes =
+      Number.isFinite(Number(oversizedUploadBudgetBytes)) && Number(oversizedUploadBudgetBytes) > 0
+        ? Math.floor(Number(oversizedUploadBudgetBytes))
+        : null;
     this.#transferBudgetBytes = Math.max(
       this.#maxUploadBytes,
       Number(transferBudgetBytes) || DEFAULT_TRANSFER_BUDGET_BYTES
     );
+    this.#oversizedTransferBudgetBytes =
+      Number.isFinite(Number(oversizedTransferBudgetBytes)) && Number(oversizedTransferBudgetBytes) > 0
+        ? Math.floor(Number(oversizedTransferBudgetBytes))
+        : null;
     this.#chatThumbsBudgetBytes = Math.max(
       MAX_CHAT_THUMB_BYTES,
       Number(chatThumbsBudgetBytes) || DEFAULT_CHAT_THUMBS_BUDGET_BYTES
@@ -364,7 +376,21 @@ export class CatLinkMediaStore {
   get bundleCacheRoot() { return this.#bundleCacheRoot; }
   get bundleWorkDir() { return this.#bundleWorkDir; }
   get maxUploadBytes() { return this.#maxUploadBytes; }
+  get regularCutoffBytes() { return Math.min(this.#maxUploadBytes, 64 * 1024 * 1024); }
+  get uploadCacheBudgetBytes() { return this.#uploadCacheBudgetBytes; }
+  get oversizedUploadBudgetBytes() { return this.#oversizedUploadBudgetBytes; }
   get transferBudgetBytes() { return this.#transferBudgetBytes; }
+  get oversizedTransferBudgetBytes() { return this.#oversizedTransferBudgetBytes; }
+
+  resolveOversizedBudgetBytes(scope = "upload") {
+    const normScope = normalizeUploadScope(scope);
+    const budget = normScope === "transfer" ? this.#transferBudgetBytes : this.#uploadCacheBudgetBytes;
+    const explicit = normScope === "transfer" ? this.#oversizedTransferBudgetBytes : this.#oversizedUploadBudgetBytes;
+    if (explicit !== null) return explicit;
+    if (budget < 16 * 1024 * 1024) return 0;
+    const defaultProdPool = budget >= 512 * 1024 * 1024 ? 4 * 1024 * 1024 * 1024 : 0;
+    return Math.min(4 * 1024 * 1024 * 1024, Math.max(budget * 4, defaultProdPool));
+  }
   get allowedStagedRoots() { return this.#allowedStagedRoots; }
 
   #nextTouchSeq() {
@@ -647,9 +673,6 @@ export class CatLinkMediaStore {
       const budget = normScope === "transfer" ? this.#transferBudgetBytes : this.#uploadCacheBudgetBytes;
       const scopedItems = [];
       const now = Date.now();
-      let totalBytes = 0;
-      let pinnedBytes = 0;
-      let unpinnedBytes = 0;
       const isItemProtected = (item) =>
         Boolean(
           (protectFileId && item.file_id === protectFileId) ||
@@ -659,32 +682,64 @@ export class CatLinkMediaStore {
       for (const item of this.#uploadedFiles.values()) {
         if (normalizeUploadScope(item.scope) !== normScope) continue;
         scopedItems.push(item);
-        totalBytes += item.bytes;
-        if (isItemProtected(item)) {
-          pinnedBytes += item.bytes;
-        } else {
-          unpinnedBytes += item.bytes;
+      }
+
+      const evictBucket = async (items, bucketBudget, { keepUnpinnedReserve = false } = {}) => {
+        let totalBytes = 0;
+        let pinnedBytes = 0;
+        let unpinnedBytes = 0;
+        for (const item of items) {
+          totalBytes += item.bytes;
+          if (isItemProtected(item)) {
+            pinnedBytes += item.bytes;
+          } else {
+            unpinnedBytes += item.bytes;
+          }
         }
+        if (totalBytes <= bucketBudget) return;
+        const targetReserve =
+          keepUnpinnedReserve && bucketBudget >= 16 * 1024 * 1024
+            ? Math.min(Math.floor(bucketBudget * 0.25), 64 * 1024 * 1024)
+            : 0;
+        const unpinnedReserveBytes =
+          targetReserve > 0 && bucketBudget - pinnedBytes < targetReserve ? targetReserve : 0;
+        items.sort((a, b) => a.lastUsedMs - b.lastUsedMs || (a.touchSeq ?? 0) - (b.touchSeq ?? 0));
+        for (const item of items) {
+          if (totalBytes <= bucketBudget) break;
+          if (unpinnedReserveBytes > 0 && unpinnedBytes <= unpinnedReserveBytes) break;
+          if (!this.#uploadedFiles.has(item.file_id)) continue;
+          if (isItemProtected(item)) continue;
+          if (unpinnedReserveBytes > 0 && unpinnedBytes - item.bytes < unpinnedReserveBytes) continue;
+          this.#uploadedFiles.delete(item.file_id);
+          this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
+          await fs.unlink(item.filePath).catch(() => {});
+          totalBytes -= item.bytes;
+          unpinnedBytes -= item.bytes;
+        }
+      };
+
+      // Dual-bucket LRU isolation for production-sized caches (>= 16 MiB):
+      // Regular chat/transfer media (<= regularCutoffBytes) keeps its full configured budget (default 512 MiB)
+      // and can never be evicted by oversized chunked files (> regularCutoffBytes), which are bounded
+      // by their own proportional/configured LRU pool (default 4 GiB at >= 512 MiB, or 4x custom budget).
+      if (budget >= 16 * 1024 * 1024) {
+        const regularCutoffBytes = this.regularCutoffBytes;
+        const regularItems = [];
+        const oversizedItems = [];
+        for (const item of scopedItems) {
+          if (item.bytes > regularCutoffBytes) oversizedItems.push(item);
+          else regularItems.push(item);
+        }
+        await evictBucket(regularItems, budget, { keepUnpinnedReserve: true });
+        if (oversizedItems.length > 0) {
+          const oversizedBudget = this.resolveOversizedBudgetBytes(normScope);
+          await evictBucket(oversizedItems, oversizedBudget, { keepUnpinnedReserve: false });
+        }
+        return;
       }
-      if (totalBytes <= budget) return;
-      // When a protected oversized file (>= budget) is live in a production-sized cache (>= 16 MiB),
-      // reserve up to 64 MiB (25% cap) of breathing room so recent normal chat images are not instantly wiped.
-      const unpinnedReserveBytes =
-        pinnedBytes >= budget && budget >= 16 * 1024 * 1024
-          ? Math.min(Math.floor(budget * 0.25), 64 * 1024 * 1024)
-          : 0;
-      scopedItems.sort((a, b) => a.lastUsedMs - b.lastUsedMs || (a.touchSeq ?? 0) - (b.touchSeq ?? 0));
-      for (const item of scopedItems) {
-        if (totalBytes <= budget) break;
-        if (unpinnedReserveBytes > 0 && unpinnedBytes <= unpinnedReserveBytes) break;
-        if (!this.#uploadedFiles.has(item.file_id)) continue;
-        if (isItemProtected(item)) continue;
-        this.#uploadedFiles.delete(item.file_id);
-        this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
-        await fs.unlink(item.filePath).catch(() => {});
-        totalBytes -= item.bytes;
-        unpinnedBytes -= item.bytes;
-      }
+
+      // Preserve legacy single-bucket LRU behavior for small-budget unit tests (< 16 MiB).
+      await evictBucket(scopedItems, budget, { keepUnpinnedReserve: false });
     });
   }
 
@@ -958,7 +1013,7 @@ export class CatLinkMediaStore {
     }
   }
 
-  async storeUploadedStream(req, originalName, { explicitMime = null, scope = "upload" } = {}) {
+  async storeUploadedStream(req, originalName, { pinUntilMs = 0, explicitMime = null, scope = "upload" } = {}) {
     const normScope = normalizeUploadScope(scope);
     const targetRoot = normScope === "transfer" ? this.#transferRoot : this.#uploadRoot;
     const safeName = sanitizeSafeFileName(originalName, "upload.bin");
@@ -1013,12 +1068,15 @@ export class CatLinkMediaStore {
         throw createRelayError("FILE_EMPTY", "Uploaded file is empty");
       }
 
+      const effectivePinUntilMs =
+        Number.isFinite(Number(pinUntilMs)) && Number(pinUntilMs) > 0 ? Math.floor(Number(pinUntilMs)) : 0;
       return await this.commitStoredFile({
         fileId,
         safeName,
         tmpPath,
         bytes: totalBytes,
         sha256: hash.digest("hex"),
+        pinUntilMs: effectivePinUntilMs,
         explicitMime,
         scope: normScope,
       });
@@ -1030,7 +1088,7 @@ export class CatLinkMediaStore {
     }
   }
 
-  async copyVerifiedStagedAttachment(att) {
+  async copyVerifiedStagedAttachment(att, { pinUntilMs = 0 } = {}) {
     const stagedPath = typeof att.staged_path === "string" ? att.staged_path.trim() : "";
     if (!stagedPath || stagedPath !== att.staged_path || hasControlChars(stagedPath) || !path.isAbsolute(stagedPath)) {
       throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Attachment staged_path must be a clean local absolute path");
@@ -1151,12 +1209,15 @@ export class CatLinkMediaStore {
         throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment SHA-256 mismatch for ${safeName}`);
       }
 
+      const effectivePinUntilMs =
+        Number.isFinite(Number(pinUntilMs)) && Number(pinUntilMs) > 0 ? Math.floor(Number(pinUntilMs)) : 0;
       return await this.commitStoredFile({
         fileId,
         safeName,
         tmpPath,
         bytes: copiedBytes,
         sha256: actualSha,
+        pinUntilMs: effectivePinUntilMs,
         explicitMime: typeof att.mime_type === "string" ? att.mime_type : null,
       });
     } catch (err) {
@@ -1314,15 +1375,62 @@ export class CatLinkMediaStore {
       getDirectoryBytes(this.#bundleCacheRoot),
     ]);
     let uploadTracked = 0;
+    let uploadRegularBytes = 0;
+    let uploadOversizedBytes = 0;
+    let uploadRegularTracked = 0;
+    let uploadOversizedTracked = 0;
     let transferTracked = 0;
+    let transferRegularBytes = 0;
+    let transferOversizedBytes = 0;
+    let transferRegularTracked = 0;
+    let transferOversizedTracked = 0;
+    const cutoff = this.regularCutoffBytes;
     for (const item of this.#uploadedFiles.values()) {
-      if (normalizeUploadScope(item.scope) === "transfer") transferTracked += 1;
-      else uploadTracked += 1;
+      const isOversized = item.bytes > cutoff;
+      if (normalizeUploadScope(item.scope) === "transfer") {
+        transferTracked += 1;
+        if (isOversized) {
+          transferOversizedTracked += 1;
+          transferOversizedBytes += item.bytes;
+        } else {
+          transferRegularTracked += 1;
+          transferRegularBytes += item.bytes;
+        }
+      } else {
+        uploadTracked += 1;
+        if (isOversized) {
+          uploadOversizedTracked += 1;
+          uploadOversizedBytes += item.bytes;
+        } else {
+          uploadRegularTracked += 1;
+          uploadRegularBytes += item.bytes;
+        }
+      }
     }
     return {
       ring_store: this.#pool.ringStore.getStats(),
-      uploads_cache: { ...uploadStats, budget_bytes: this.#uploadCacheBudgetBytes, tracked_items: uploadTracked },
-      transfer_store: { ...transferStats, budget_bytes: this.#transferBudgetBytes, tracked_items: transferTracked },
+      uploads_cache: {
+        ...uploadStats,
+        budget_bytes: this.#uploadCacheBudgetBytes,
+        oversized_budget_bytes: this.resolveOversizedBudgetBytes("upload"),
+        regular_cutoff_bytes: cutoff,
+        regular_bytes: uploadRegularBytes,
+        oversized_bytes: uploadOversizedBytes,
+        tracked_items: uploadTracked,
+        regular_tracked_items: uploadRegularTracked,
+        oversized_tracked_items: uploadOversizedTracked,
+      },
+      transfer_store: {
+        ...transferStats,
+        budget_bytes: this.#transferBudgetBytes,
+        oversized_budget_bytes: this.resolveOversizedBudgetBytes("transfer"),
+        regular_cutoff_bytes: cutoff,
+        regular_bytes: transferRegularBytes,
+        oversized_bytes: transferOversizedBytes,
+        tracked_items: transferTracked,
+        regular_tracked_items: transferRegularTracked,
+        oversized_tracked_items: transferOversizedTracked,
+      },
       chat_thumbs: { ...chatThumbsStats, budget_bytes: this.#chatThumbsBudgetBytes, tracked_items: this.#chatThumbs.size },
       bundle_preview_cache: {
         ...bundleCacheStats,
