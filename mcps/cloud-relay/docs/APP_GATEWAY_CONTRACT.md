@@ -558,3 +558,19 @@
 - **云端远控中继批量合并与非对称内存预算（`cat-remote-relay` / `remote_relay.rs`）**：
   - 配对后规范化 `(host_stream, client_stream)` 方向，采用非对称队列预算（Host→Client `512 帧 / 1.5 MiB` 视频 + `512 KiB` 高优，Client→Host `64 帧 / 256 KiB` 视频 + `512 KiB` 高优），单会话峰值稳控在 ~3.3 MiB，多会话满载仍远低于双云 `MemoryMax=64M`。
   - 拆分流包装 `72 KiB` `BufReader`/`BufWriter`（大于 `65,541 B` 最大帧线长，消除 5B 碎头记录），写循环采用优先级隔离 `try_pop_for_batch` 最多 32 帧 / 32 KiB 合并刷出，单包零额外等待，线协议 `CRMT1\0` 与历史客户端 100% 兼容。
+
+---
+
+## 19. v3.1.9 增量扩展规范（无上限自动并发分片流式上传/下载，零云端改动）
+
+- **能力声明与 CORS（`routes-social.mjs` / `app-gateway.mjs`）**：
+  - `GET /api/v1/bootstrap` 上报 `bridge_version: "3.1.9"`、24 项能力位新增 `capabilities.chunked_transfer_v1: true`，并在 `data` 顶层附带 `chunked_max_total_bytes`（`4 GiB`）、`chunked_default_part_bytes`（`8 MiB`）、`chunked_max_part_bytes`（`16 MiB`）与 `chunked_transfer` 汇总对象；`Access-Control-Allow-Headers` 补充 `X-Part-Sha256`。
+- **5 组分片流式上传接口（`chunked-upload-manager.mjs` / `catlink-rpc.mjs`）**：
+  - `POST /api/v1/files/uploads/init`（入 5G RPC 白名单）：校验 `total_bytes <= 4 GiB`、`part_size`（多片 `1..16 MiB`）与 `total_parts`，经 `fs.statfs` 校验本机剩余盘空间预留至少 `512 MiB` 安全余量（不足返 `507 INSUFFICIENT_STORAGE`）；同 `client_upload_id` 且关键参数一致时幂等续传并返回 `received_parts`（参数冲突返 `409 UPLOAD_CONFLICT`）；会话采用 2 小时滑动 TTL 自动 GC。
+  - `PUT /api/v1/files/uploads/:upload_id/parts/:part_index`（LAN/桌面直传流式 HTTP）：按偏移 `part_index * part_size` 流式 `pwrite` 支持乱序并发写与恒定低 V8 堆内存，支持可选头 `X-Part-Sha256` 校验与同片幂等去重（哈希冲突返 `409 PART_CONFLICT`）。
+  - `POST /api/v1/files/uploads/:upload_id/import-part`（入 5G RPC 白名单）：兼容 `preferred_node_id`/`node_id` 及 CBIN-V1/V2，直接流式解密验签落盘目标偏移（`decryptCbinV1ToOffset` / `decryptCbinV2ToOffset`，零双份临时文件），随后**立即调用 `pool.releaseBundle`（`0x25`）秒删云端分片**，确保 3 路 8 MiB 并发滑动窗口下云端峰值恒定 `<= 24 MiB`；并发上传/导出槽位由 `4` 扩至 `8`。
+  - `POST /api/v1/files/uploads/:upload_id/complete`（入 5G RPC 白名单）：校验全片齐与在途片为 0 后流式校验整文件大小及可选 `file_sha256`，原子提交至 `MediaStore` 并返回同 `/api/v1/files/upload` 结构（`10 min` 幂等结果缓存防弱网重试误报 404）；`DELETE /api/v1/files/uploads/:upload_id`（入 5G RPC 白名单）立即取消并清理临时文件。
+- **三项关键兜底与 5G 零拷贝分片导出（`media-store.mjs` / `routes-messages.mjs` / `media-routes.mjs` / `catlink-bin-crypto.mjs`）**：
+  - `MediaStore` LRU 驱逐显式保护刚提交的 `protectFileId`，且分片提交默认带 `10 min` `pinUntilMs` 免疫，彻底杜绝大文件提交瞬间被 LRU 自删。
+  - `routes-messages.mjs` 在 `allFilesHaveIds && !force_cloud_bundle` 且命中本机对话目标、传输助手目标或附件总量 `> 56 MiB` 时跳过冗余整包 `PURE-DATA-V2` 云端回传，确保 5G 发往本机 AI 对话的大视频零阻断直投本地路径。
+  - `POST /api/v1/files/:id/export-bundle` 支持可选 `range_offset` + `range_length`（`<= 16 MiB`）零拷贝分段 CBIN-V1/V2 加密导出，返回 `is_partial: true, range_offset, range_length, file_total_bytes, file_sha256, has_more`；未传范围且文件超过单包上限时返回 `413 FILE_TOO_LARGE_USE_RANGE` 与分片参数提示。

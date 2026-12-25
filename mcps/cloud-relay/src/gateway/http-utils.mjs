@@ -59,8 +59,8 @@ export const ALREADY_COMPRESSED_EXTS = new Set([
   ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".mp4", ".webm", ".weba",
   ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".zip", ".gz", ".7z", ".br", ".zst",
 ]);
-export const MAX_CONCURRENT_UPLOADS = 4;
-export const MAX_CONCURRENT_EXPORTS = 4;
+export const MAX_CONCURRENT_UPLOADS = 8;
+export const MAX_CONCURRENT_EXPORTS = 8;
 export const LOCAL_DELIVERY_PIN_MS = 120_000;
 export const DEFAULT_DELIVERY_TRACKER_TIMEOUT_MS = 600_000; // 10 min active wait budget
 export const DEFAULT_DELIVERY_TRACKER_POLL_MS = 15_000; // 15s wait slice

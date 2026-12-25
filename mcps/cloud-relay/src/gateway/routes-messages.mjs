@@ -1338,10 +1338,12 @@ export async function handleMessageAndBoardRoutes({
       const wireTargetEntity = isTransferTarget || mirrorConvOnOwnerChannel ? ownerEntity : targetEntity;
 
       const allFilesHaveIds = resolvedFiles.length > 0 && attachmentMetaList.length === resolvedFiles.length;
+      const totalResolvedBytes = resolvedFiles.reduce((sum, f) => sum + (Number(f.bytes ?? 0) || 0), 0);
+      const exceedsSingleCloudBundle = totalResolvedBytes > 56 * 1024 * 1024;
       const skipRedundantCloudUpload =
-        allFilesHaveIds &&
         !payload.force_cloud_bundle &&
-        ((source === "local_http" && isLocalConvTarget) || isTransferTarget);
+        (exceedsSingleCloudBundle ||
+          (allFilesHaveIds && ((source === "local_http" && isLocalConvTarget) || isTransferTarget)));
 
       let bundleRef = payload.bundle_ref ?? null;
       // In secretless tenant mode, cloud rejects legacy PURE-DATA-V2 bundles (TENANT_BUNDLE_MUST_BE_CBIN_V2);

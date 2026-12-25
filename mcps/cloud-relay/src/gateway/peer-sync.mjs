@@ -14,7 +14,20 @@ import {
   computeDynamicBundleTimeoutMs,
   createRelayError,
 } from "../protocol.mjs";
-import { decryptCbinV1ToFile, decryptCbinV2ToFile } from "../catlink-bin-crypto.mjs";
+import {
+  decryptCbinV1ToFile,
+  decryptCbinV1ToOffset,
+  decryptCbinV2ToFile,
+  decryptCbinV2ToOffset,
+} from "../catlink-bin-crypto.mjs";
+import {
+  CHUNKED_DEFAULT_PART_BYTES,
+  CHUNKED_LARGE_FILE_PIN_MS,
+  CHUNKED_MAX_PART_BYTES,
+  CHUNKED_MAX_TOTAL_BYTES,
+  CHUNKED_MIN_FREE_DISK_BYTES,
+  CHUNKED_TRANSFER_LARGE_FILE_PIN_MS,
+} from "./chunked-upload-manager.mjs";
 import {
   CATLINK_OP_DEVICE_PRESENCE,
   CATLINK_OP_THUMB_SYNC,
@@ -2022,6 +2035,17 @@ export class CatLinkPeerSync {
         }
 
         await fs.mkdir(targetRoot, { recursive: true });
+        if (typeof fs.statfs === "function" && Number(meta.bytes) > this.#mediaStore.maxUploadBytes) {
+          try {
+            const stfs = await fs.statfs(targetRoot);
+            const availBytes = Number(stfs.bavail) * Number(stfs.bsize);
+            if (Number.isFinite(availBytes) && availBytes < Number(meta.bytes) + CHUNKED_MIN_FREE_DISK_BYTES) {
+              throw createRelayError("INSUFFICIENT_STORAGE", `Insufficient free disk space to fetch large file ${fileId}`);
+            }
+          } catch (statErr) {
+            if (statErr?.code === "INSUFFICIENT_STORAGE") throw statErr;
+          }
+        }
         const tmpPath = path.join(
           targetRoot,
           `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`
@@ -2035,10 +2059,10 @@ export class CatLinkPeerSync {
             certSha256: peer.lan_cert_sha256,
             peerMachineId: peer.machine_id,
             reqPath: `/api/v1/files/${encodeURIComponent(fileId)}?direct_only=1`,
-            maxBytes: this.#mediaStore.maxUploadBytes,
+            maxBytes: CHUNKED_MAX_TOTAL_BYTES,
             writeToPath: tmpPath,
             idleTimeoutMs: LAN_FILE_IDLE_TIMEOUT_MS,
-            totalTimeoutMs: Math.min(180_000, Math.max(30_000, computeDynamicBundleTimeoutMs(Number(meta.bytes ?? 0)))),
+            totalTimeoutMs: Math.min(600_000, Math.max(30_000, computeDynamicBundleTimeoutMs(Number(meta.bytes ?? 0)))),
           });
           if (res.status === 404) {
             await fs.unlink(tmpPath).catch(() => {});
@@ -2061,6 +2085,11 @@ export class CatLinkPeerSync {
               await fs.unlink(tmpPath).catch(() => {});
               return null;
             }
+            const lanPinUntilMs =
+              res.bytes > this.#mediaStore.maxUploadBytes
+                ? Date.now() +
+                  (targetScope === "transfer" ? CHUNKED_TRANSFER_LARGE_FILE_PIN_MS : CHUNKED_LARGE_FILE_PIN_MS)
+                : 0;
             await this.#mediaStore.commitStoredFile({
               fileId,
               safeName: sanitizeSafeFileName(meta.name || "transfer.bin", "transfer.bin"),
@@ -2070,6 +2099,7 @@ export class CatLinkPeerSync {
               explicitMime: meta.mime_type || res.contentType || null,
               scope: targetScope,
               createdAtMs: meta.created_at_ms,
+              pinUntilMs: lanPinUntilMs,
             });
             if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
               await this.#mediaStore.deleteUploadedFile(fileId).catch(() => {});
@@ -2081,7 +2111,9 @@ export class CatLinkPeerSync {
           await fs.unlink(tmpPath).catch(() => {});
         } catch (err) {
           await fs.unlink(tmpPath).catch(() => {});
-          if (err?.code === "ORIGINAL_EVICTED" || err?.code === "ATTACHMENT_VERIFY_FAILED") throw err;
+          if (err?.code === "ORIGINAL_EVICTED" || err?.code === "ATTACHMENT_VERIFY_FAILED" || err?.code === "INSUFFICIENT_STORAGE") {
+            throw err;
+          }
           // Try next LAN IP or fall back to cloud RPC
         } finally {
           this.#mediaStore.deleteActiveTempPath(normTmp);
@@ -2120,6 +2152,18 @@ export class CatLinkPeerSync {
     if (rpcRes.status === 404) return null;
     if (rpcRes.status === 410) {
       throw createRelayError("ORIGINAL_EVICTED", `Original file evicted on ${sourceMachine}: ${fileId}`);
+    }
+    if (variant !== "thumb" && rpcRes.status === 413 && rpcRes.body?.error_code === "FILE_TOO_LARGE_USE_RANGE") {
+      return await this.#fetchRemoteFileChunkedViaCloudRpc({
+        sourceMachine,
+        fileId,
+        meta,
+        expectedSha,
+        targetScope,
+        targetRoot,
+        fileTotalBytes: Number(rpcRes.body.file_total_bytes ?? meta.bytes ?? 0),
+        stepBytes: Number(rpcRes.body.default_range_bytes ?? CHUNKED_DEFAULT_PART_BYTES),
+      });
     }
     if (rpcRes.status !== 200 || !rpcRes.body?.ok || !rpcRes.body?.data) {
       throw createRelayError(
@@ -2270,6 +2314,220 @@ export class CatLinkPeerSync {
 
       throw createRelayError("REMOTE_PROXY_FAILED", `Unsupported export mode from ${sourceMachine}: ${data.mode}`);
     } catch (err) {
+      await fs.unlink(tmpPlainPath).catch(() => {});
+      throw err;
+    } finally {
+      this.#mediaStore.deleteActiveTempPath(normTmpPlain);
+    }
+  }
+
+  async #fetchRemoteFileChunkedViaCloudRpc({
+    sourceMachine,
+    fileId,
+    meta,
+    expectedSha,
+    targetScope,
+    targetRoot,
+    fileTotalBytes,
+    stepBytes,
+  }) {
+    if (!Number.isSafeInteger(fileTotalBytes) || fileTotalBytes <= 0 || fileTotalBytes > CHUNKED_MAX_TOTAL_BYTES) {
+      throw createRelayError(
+        "FILE_TOO_LARGE",
+        `Remote file ${fileId} size (${fileTotalBytes}) exceeds chunked transfer limit (${CHUNKED_MAX_TOTAL_BYTES})`
+      );
+    }
+    const safeStepBytes = Math.max(
+      64 * 1024,
+      Math.min(
+        CHUNKED_MAX_PART_BYTES,
+        Number.isSafeInteger(stepBytes) && stepBytes > 0 ? stepBytes : CHUNKED_DEFAULT_PART_BYTES
+      )
+    );
+    await fs.mkdir(targetRoot, { recursive: true });
+    if (typeof fs.statfs === "function") {
+      try {
+        const stfs = await fs.statfs(targetRoot);
+        const availBytes = Number(stfs.bavail) * Number(stfs.bsize);
+        if (Number.isFinite(availBytes) && availBytes < fileTotalBytes + CHUNKED_MIN_FREE_DISK_BYTES) {
+          throw createRelayError(
+            "INSUFFICIENT_STORAGE",
+            `Insufficient free disk space for chunked remote pull (${availBytes} < ${fileTotalBytes + CHUNKED_MIN_FREE_DISK_BYTES})`
+          );
+        }
+      } catch (statErr) {
+        if (statErr?.code === "INSUFFICIENT_STORAGE") throw statErr;
+      }
+    }
+
+    const tmpPlainPath = path.join(
+      targetRoot,
+      `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.chunkpull`
+    );
+    const normTmpPlain = normFsPath(tmpPlainPath);
+    this.#mediaStore.addActiveTempPath(normTmpPlain);
+    let initHandle = null;
+    try {
+      initHandle = await fs.open(tmpPlainPath, "wx", 0o600);
+      await initHandle.close();
+      initHandle = null;
+
+      await fs.mkdir(this.#mediaStore.bundleWorkDir, { recursive: true });
+      let offset = 0;
+      let lastMeta = {};
+      let partSeq = 0;
+      while (offset < fileTotalBytes) {
+        if (this.#closed || (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId))) {
+          await fs.unlink(tmpPlainPath).catch(() => {});
+          return null;
+        }
+        const reqLen = Math.min(safeStepBytes, fileTotalBytes - offset);
+        const sliceRpc = await this.callPeerRpc(sourceMachine, {
+          method: "POST",
+          path: `/api/v1/files/${encodeURIComponent(fileId)}/export-bundle`,
+          body: {
+            direct_only: true,
+            receiver_peer: this.#pool.peerId,
+            range_offset: offset,
+            range_length: reqLen,
+          },
+          timeoutMs: Math.max(30_000, computeDynamicBundleTimeoutMs(reqLen)),
+        });
+        if (sliceRpc.status === 404) {
+          await fs.unlink(tmpPlainPath).catch(() => {});
+          return null;
+        }
+        if (sliceRpc.status === 410) {
+          await fs.unlink(tmpPlainPath).catch(() => {});
+          throw createRelayError("ORIGINAL_EVICTED", `Original file evicted on ${sourceMachine}: ${fileId}`);
+        }
+        if (sliceRpc.status !== 200 || !sliceRpc.body?.ok || !sliceRpc.body?.data?.bundle_id) {
+          throw createRelayError(
+            sliceRpc.body?.error_code || "REMOTE_PROXY_FAILED",
+            sliceRpc.body?.error_message || `Chunked export failed at offset ${offset} for ${fileId}`
+          );
+        }
+        const d = sliceRpc.body.data;
+        lastMeta = d;
+        const bundleNamespace =
+          (typeof d.namespace === "string" && d.namespace.trim() ? d.namespace.trim() : null) ||
+          (this.#pool.isTenantMode ? "tenant" : null);
+        const tmpCbinPath = path.join(
+          this.#mediaStore.bundleWorkDir,
+          `imp_${fileId}_r${partSeq}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.cbin`
+        );
+        const normTmpCbin = normFsPath(tmpCbinPath);
+        this.#mediaStore.addActiveTempPath(normTmpCbin);
+        let dlNodeId = d.node_id || null;
+        try {
+          const dlRes = await this.#pool.downloadBundle({
+            bundleId: d.bundle_id,
+            outFilePath: tmpCbinPath,
+            preferredNodeId: dlNodeId,
+            expectedSha256: d.bundle_sha256 || d.sha256 || null,
+            totalBytes: Number(d.total_bytes) || null,
+            releaseAfterDownload: false,
+            namespace: bundleNamespace,
+          });
+          dlNodeId = dlRes.nodeId || dlNodeId;
+          const useCbinV2 = Number(d.cbin_version) === 2 || d.format === "cbin-v2" || this.#pool.isTenantMode;
+          let decRes;
+          if (useCbinV2) {
+            const rawKeyHex =
+              typeof d.file_key_hex === "string" && /^[a-f0-9]{64}$/i.test(d.file_key_hex.trim())
+                ? d.file_key_hex.trim().toLowerCase()
+                : "";
+            if (!rawKeyHex) {
+              throw createRelayError("IMPORT_BUNDLE_INVALID", "Peer CBIN-V2 range bundle missing valid file_key_hex");
+            }
+            decRes = await decryptCbinV2ToOffset({
+              inputPath: tmpCbinPath,
+              targetPath: tmpPlainPath,
+              targetOffset: offset,
+              expectedPlainBytes: reqLen,
+              fileKeyHex: rawKeyHex,
+              bundleId: d.bundle_id,
+              expectedPlainSha256: typeof d.plain_sha256 === "string" ? d.plain_sha256.toLowerCase() : null,
+              maxPlainBytes: CHUNKED_MAX_PART_BYTES,
+            });
+          } else {
+            const key32 = this.#pool.deriveEntityKey(this.#ownerSyncEntity);
+            decRes = await decryptCbinV1ToOffset({
+              inputPath: tmpCbinPath,
+              targetPath: tmpPlainPath,
+              targetOffset: offset,
+              expectedPlainBytes: reqLen,
+              key32,
+              bundleId: d.bundle_id,
+              expectedPlainSha256: typeof d.plain_sha256 === "string" ? d.plain_sha256.toLowerCase() : null,
+              maxPlainBytes: CHUNKED_MAX_PART_BYTES,
+            });
+          }
+          offset += decRes.plainBytes;
+          partSeq += 1;
+        } finally {
+          try {
+            this.#pool.releaseBundle({ bundleId: d.bundle_id, nodeId: dlNodeId, namespace: bundleNamespace });
+          } catch {}
+          this.#mediaStore.deleteActiveTempPath(normTmpCbin);
+          await fs.unlink(tmpCbinPath).catch(() => {});
+        }
+      }
+
+      const verifyHandle = await fs.open(tmpPlainPath, "r");
+      let actualSha = "";
+      try {
+        const st = await verifyHandle.stat();
+        if (!st.isFile() || st.size !== fileTotalBytes) {
+          throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Chunked pull size mismatch: ${st.size} !== ${fileTotalBytes}`);
+        }
+        const hasher = crypto.createHash("sha256");
+        const rbuf = Buffer.allocUnsafe(256 * 1024);
+        let rpos = 0;
+        while (rpos < fileTotalBytes) {
+          const toRead = Math.min(rbuf.length, fileTotalBytes - rpos);
+          const { bytesRead } = await verifyHandle.read(rbuf, 0, toRead, rpos);
+          if (bytesRead <= 0) throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Unexpected EOF hashing chunked remote file");
+          hasher.update(rbuf.subarray(0, bytesRead));
+          rpos += bytesRead;
+        }
+        actualSha = hasher.digest("hex");
+      } finally {
+        await verifyHandle.close().catch(() => {});
+      }
+
+      const wantFileSha =
+        expectedSha || (typeof lastMeta.file_sha256 === "string" ? lastMeta.file_sha256.toLowerCase() : "");
+      if (wantFileSha && actualSha !== wantFileSha) {
+        throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Chunked remote pull SHA-256 mismatch for ${fileId}`);
+      }
+      if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
+        await fs.unlink(tmpPlainPath).catch(() => {});
+        return null;
+      }
+
+      const pinDurationMs =
+        targetScope === "transfer" ? CHUNKED_TRANSFER_LARGE_FILE_PIN_MS : CHUNKED_LARGE_FILE_PIN_MS;
+      await this.#mediaStore.commitStoredFile({
+        fileId,
+        safeName: sanitizeSafeFileName(lastMeta.name || meta.name || "transfer.bin", "transfer.bin"),
+        tmpPath: tmpPlainPath,
+        bytes: fileTotalBytes,
+        sha256: actualSha,
+        explicitMime: lastMeta.mime_type || meta.mime_type || null,
+        scope: targetScope,
+        createdAtMs: meta.created_at_ms,
+        pinUntilMs: Date.now() + pinDurationMs,
+        unlinkTmpOnRenameError: false,
+      });
+      if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
+        await this.#mediaStore.deleteUploadedFile(fileId).catch(() => {});
+        return null;
+      }
+      this.#recordFileFetchTransport(fileId, "cloud_rpc_cbin_chunked");
+      return this.#mediaStore.getUploadedFile(fileId);
+    } catch (err) {
+      if (initHandle) await initHandle.close().catch(() => {});
       await fs.unlink(tmpPlainPath).catch(() => {});
       throw err;
     } finally {

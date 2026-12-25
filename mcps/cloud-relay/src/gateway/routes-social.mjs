@@ -7,11 +7,19 @@ import {
   writeJson,
 } from "./http-utils.mjs";
 
-export const CATLINK_BRIDGE_VERSION = "3.1.8";
+import {
+  CHUNKED_DEFAULT_PART_BYTES,
+  CHUNKED_MAX_CONCURRENT_PARTS_PER_SESSION,
+  CHUNKED_MAX_PART_BYTES,
+  CHUNKED_MAX_TOTAL_BYTES,
+  CHUNKED_MIN_PART_BYTES,
+} from "./chunked-upload-manager.mjs";
+
+export const CATLINK_BRIDGE_VERSION = "3.1.9";
 export const CATLINK_PROTOCOL_VERSION = "3.0";
 
 /**
- * Handles `GET /api/v1/bootstrap` (23-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
+ * Handles `GET /api/v1/bootstrap` (24-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
  */
 export async function handleBootstrapAndSocialRoutes({
   upperMethod,
@@ -51,6 +59,16 @@ export async function handleBootstrapAndSocialRoutes({
               }
             : {}),
           ...(arraySummary ? { array_summary: arraySummary } : {}),
+          chunked_max_total_bytes: CHUNKED_MAX_TOTAL_BYTES,
+          chunked_default_part_bytes: CHUNKED_DEFAULT_PART_BYTES,
+          chunked_max_part_bytes: CHUNKED_MAX_PART_BYTES,
+          chunked_transfer: {
+            max_total_bytes: CHUNKED_MAX_TOTAL_BYTES,
+            default_part_bytes: CHUNKED_DEFAULT_PART_BYTES,
+            min_part_bytes: CHUNKED_MIN_PART_BYTES,
+            max_part_bytes: CHUNKED_MAX_PART_BYTES,
+            max_concurrent_parts: CHUNKED_MAX_CONCURRENT_PARTS_PER_SESSION,
+          },
           capabilities: {
             streaming_delta: false,
             structured_blocks: false,
@@ -75,6 +93,7 @@ export async function handleBootstrapAndSocialRoutes({
             array_access_pass_v3: Boolean(domainService),
             remote_relay_tenant_tickets: false,
             profile_avatars_v1: true,
+            chunked_transfer_v1: true,
           },
         },
       },

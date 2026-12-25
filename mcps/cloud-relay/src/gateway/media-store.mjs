@@ -641,29 +641,49 @@ export class CatLinkMediaStore {
     await this.#enforceBundleCacheBudget();
   }
 
-  async #enforceUploadCacheBudget(scope = "upload") {
+  async #enforceUploadCacheBudget(scope = "upload", { protectFileId = null } = {}) {
     const normScope = normalizeUploadScope(scope);
     return await this.#runSerializedBudget(`upload:${normScope}`, async () => {
       const budget = normScope === "transfer" ? this.#transferBudgetBytes : this.#uploadCacheBudgetBytes;
       const scopedItems = [];
+      const now = Date.now();
       let totalBytes = 0;
+      let pinnedBytes = 0;
+      let unpinnedBytes = 0;
+      const isItemProtected = (item) =>
+        Boolean(
+          (protectFileId && item.file_id === protectFileId) ||
+          (this.#pinnedUploadCounts.get(item.file_id) ?? 0) > 0 ||
+          (item.pinUntilMs ?? 0) > now
+        );
       for (const item of this.#uploadedFiles.values()) {
         if (normalizeUploadScope(item.scope) !== normScope) continue;
         scopedItems.push(item);
         totalBytes += item.bytes;
+        if (isItemProtected(item)) {
+          pinnedBytes += item.bytes;
+        } else {
+          unpinnedBytes += item.bytes;
+        }
       }
       if (totalBytes <= budget) return;
-      const now = Date.now();
+      // When a protected oversized file (>= budget) is live in a production-sized cache (>= 16 MiB),
+      // reserve up to 64 MiB (25% cap) of breathing room so recent normal chat images are not instantly wiped.
+      const unpinnedReserveBytes =
+        pinnedBytes >= budget && budget >= 16 * 1024 * 1024
+          ? Math.min(Math.floor(budget * 0.25), 64 * 1024 * 1024)
+          : 0;
       scopedItems.sort((a, b) => a.lastUsedMs - b.lastUsedMs || (a.touchSeq ?? 0) - (b.touchSeq ?? 0));
       for (const item of scopedItems) {
         if (totalBytes <= budget) break;
+        if (unpinnedReserveBytes > 0 && unpinnedBytes <= unpinnedReserveBytes) break;
         if (!this.#uploadedFiles.has(item.file_id)) continue;
-        if ((this.#pinnedUploadCounts.get(item.file_id) ?? 0) > 0) continue;
-        if ((item.pinUntilMs ?? 0) > now) continue;
+        if (isItemProtected(item)) continue;
         this.#uploadedFiles.delete(item.file_id);
         this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
         await fs.unlink(item.filePath).catch(() => {});
         totalBytes -= item.bytes;
+        unpinnedBytes -= item.bytes;
       }
     });
   }
@@ -825,6 +845,7 @@ export class CatLinkMediaStore {
     explicitMime = null,
     scope = "upload",
     createdAtMs = null,
+    unlinkTmpOnRenameError = true,
   }) {
     const normScope = normalizeUploadScope(scope);
     const targetRoot = normScope === "transfer" ? this.#transferRoot : this.#uploadRoot;
@@ -835,11 +856,27 @@ export class CatLinkMediaStore {
     const { mime } = detectMimeAndDisposition(safeName, explicitMime);
     this.#activeTempPaths.add(normDest);
     try {
-      try {
-        await fs.rename(tmpPath, destPath);
-      } catch (err) {
-        await fs.unlink(tmpPath).catch(() => {});
-        throw err;
+      let renameErr = null;
+      const maxAttempts = unlinkTmpOnRenameError ? 1 : 3;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        try {
+          await fs.rename(tmpPath, destPath);
+          renameErr = null;
+          break;
+        } catch (err) {
+          renameErr = err;
+          if (attempt + 1 < maxAttempts && (err?.code === "EBUSY" || err?.code === "EPERM" || err?.code === "EACCES")) {
+            await new Promise((r) => setTimeout(r, 60 * (attempt + 1)));
+            continue;
+          }
+          break;
+        }
+      }
+      if (renameErr) {
+        if (unlinkTmpOnRenameError) {
+          await fs.unlink(tmpPath).catch(() => {});
+        }
+        throw renameErr;
       }
 
       const now = Date.now();
@@ -859,8 +896,18 @@ export class CatLinkMediaStore {
         pinUntilMs,
       };
       this.#uploadedFiles.set(fileId, meta);
-      this.#pool.ringStore.upsertUploadCacheEntry(meta);
-      await this.#enforceUploadCacheBudget(normScope);
+      try {
+        this.#pool.ringStore.upsertUploadCacheEntry(meta);
+      } catch (dbErr) {
+        this.#uploadedFiles.delete(fileId);
+        if (!unlinkTmpOnRenameError) {
+          await fs.rename(destPath, tmpPath).catch(() => fs.unlink(destPath).catch(() => {}));
+        } else {
+          await fs.unlink(destPath).catch(() => {});
+        }
+        throw dbErr;
+      }
+      await this.#enforceUploadCacheBudget(normScope, { protectFileId: fileId });
       return {
         file_id: meta.file_id,
         name: meta.name,
@@ -1211,7 +1258,16 @@ export class CatLinkMediaStore {
             continue;
           }
           if (size > CORE_REMOTE_MAX_SINGLE_ATTACHMENT_BYTES) {
-            skippedNotes.push(`${f.name}（${(size / (1024 * 1024)).toFixed(1)} MiB 超出跨机 15 MiB 附件上限，已保留元数据与 SHA-256）`);
+            const refMeta = [
+              f.file_id ? `file_id=${f.file_id}` : null,
+              this.#pool?.machineId ? `source_machine=${this.#pool.machineId}` : null,
+              f.sha256 ? `sha256=${f.sha256}` : null,
+            ]
+              .filter(Boolean)
+              .join(", ");
+            skippedNotes.push(
+              `${f.name}（${(size / (1024 * 1024)).toFixed(1)} MiB 超出跨机 15 MiB 附件上限，已保留元数据${refMeta ? `：${refMeta}` : ""}）`
+            );
             continue;
           }
           if (remoteTotalBytes + size > CORE_REMOTE_MAX_TOTAL_ATTACHMENT_BYTES) {

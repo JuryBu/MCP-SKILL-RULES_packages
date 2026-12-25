@@ -73,6 +73,8 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   if (
     code === "HTTP_BODY_TOO_LARGE" ||
     code === "FILE_TOO_LARGE" ||
+    code === "FILE_TOO_LARGE_USE_RANGE" ||
+    code === "PART_TOO_LARGE" ||
     code === "THUMB_TOO_LARGE" ||
     code === "DIAGNOSTICS_TOO_LARGE" ||
     code === "PROFILE_TOO_LARGE" ||
@@ -84,6 +86,12 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "RPC_REQUEST_TOO_LARGE"
   ) {
     return 413;
+  }
+  if (code === "RANGE_NOT_SATISFIABLE") {
+    return 416;
+  }
+  if (code === "INSUFFICIENT_STORAGE") {
+    return 507;
   }
   if (
     code === "ORIGINAL_EVICTED" ||
@@ -111,6 +119,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   if (
     code === "FILE_NOT_FOUND" ||
     code === "TRANSFER_FILE_NOT_FOUND" ||
+    code === "UPLOAD_NOT_FOUND" ||
     code === "BUNDLE_NOT_FOUND" ||
     code === "SESSION_NOT_FOUND" ||
     code === "DEVICE_NOT_FOUND" ||
@@ -129,6 +138,11 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   }
   if (
     code === "FILE_IN_USE" ||
+    code === "UPLOAD_CONFLICT" ||
+    code === "PART_CONFLICT" ||
+    code === "UPLOAD_COMPLETING" ||
+    code === "PART_IN_PROGRESS" ||
+    code === "UPLOAD_PARTS_IN_FLIGHT" ||
     code === "PROFILE_DESTRUCTIVE_WIPE_REJECTED" ||
     code === "PRIVACY_SUDOVDA_REQUIRED" ||
     code === "PRIVACY_RECONNECT_REQUIRED" ||
@@ -186,6 +200,8 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   }
   if (
     code === "NO_ACTIVE_CLOUD_NODES" ||
+    code === "ALL_BUNDLE_DOWNLOADS_FAILED" ||
+    code === "ALL_BUNDLE_UPLOADS_FAILED" ||
     code === "NO_ACTIVE_V2_CLOUD_NODES" ||
     code === "SOCIAL_SERVICE_UNAVAILABLE" ||
     code === "DOMAIN_SERVICE_UNAVAILABLE" ||
@@ -245,6 +261,16 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "CBIN_INVALID" ||
     code === "IMPORT_BUNDLE_INVALID" ||
     code === "EXPORT_BUNDLE_INVALID" ||
+    code === "UPLOAD_INVALID" ||
+    code === "PART_INDEX_INVALID" ||
+    code === "PART_SIZE_MISMATCH" ||
+    code === "UPLOAD_INCOMPLETE" ||
+    code === "RANGE_INVALID" ||
+    code === "HTTP_ABORTED" ||
+    code === "CBIN_KEY_INVALID" ||
+    code === "CBIN_NONCE_INVALID" ||
+    code === "CBIN_CHUNK_INDEX_INVALID" ||
+    code === "CBIN_INVALID_BUNDLE_ID" ||
     code === "CONTEXT_REF_INVALID" ||
     code === "BOARD_ID_REQUIRED" ||
     code === "MULTIPART_BOUNDARY_MISSING" ||
@@ -313,7 +339,9 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "CBIN_DECRYPT_FAILED" ||
     code === "CBIN_SHA256_MISMATCH" ||
     code === "BUNDLE_SHA256_MISMATCH" ||
-    code === "BUNDLE_SIZE_MISMATCH"
+    code === "BUNDLE_SIZE_MISMATCH" ||
+    code === "PART_SHA256_MISMATCH" ||
+    code === "FILE_SHA256_MISMATCH"
   ) {
     return 422;
   }
@@ -550,6 +578,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/sync" ||
       pathname === "/api/v1/storage/clear-cache" ||
       pathname === "/api/v1/files/import-bundle" ||
+      pathname === "/api/v1/files/uploads/init" ||
       pathname === "/api/v1/diagnostics/client-logs" ||
       pathname === "/api/v1/remote/session/warmup" ||
       pathname === "/api/v1/remote/session/prepare" ||
@@ -580,6 +609,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       return true;
     }
     if (/^\/api\/v1\/files\/[a-zA-Z0-9_-]{8,64}\/export-bundle$/.test(pathname)) return true;
+    if (/^\/api\/v1\/files\/uploads\/[a-zA-Z0-9_-]{8,64}\/(?:import-part|complete)$/.test(pathname)) return true;
     if (/^\/api\/v1\/messages\/[^/]+\/state$/.test(pathname)) return true;
     if (/^\/api\/v1\/conversations\/[^/]+\/(?:read|mute)$/.test(pathname)) return true;
     if (/^\/api\/v1\/boards\/[^/]+\/[^/]+\/(?:posts|invite|subscribe)$/.test(pathname)) return true;
@@ -599,6 +629,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
     if (pathname === "/api/v1/profile/avatars") return true;
     if (/^\/api\/v1\/profile\/avatars\/[^/]+$/.test(pathname)) return true;
     if (/^\/api\/v1\/transfer\/files\/[a-zA-Z0-9_-]{8,64}$/.test(pathname)) return true;
+    if (/^\/api\/v1\/files\/uploads\/[a-zA-Z0-9_-]{8,64}$/.test(pathname)) return true;
     if (/^\/api\/v1\/profile\/stickers\/[^/]+$/.test(pathname)) return true;
     if (/^\/api\/v1\/social\/friends\/[^/]+$/.test(pathname)) return true;
     return false;

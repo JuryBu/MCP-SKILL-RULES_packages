@@ -157,6 +157,7 @@ export class LocalAppGateway {
     lanTlsInfoProvider = null,
     peerSyncConfig = null,
     localDisplayName = "",
+    chunkedUploadOptions = null,
   }) {
     if (!pool) {
       throw createRelayError("GATEWAY_CONFIG_INVALID", "LocalAppGateway requires a CloudRelayPool instance");
@@ -258,6 +259,7 @@ export class LocalAppGateway {
       mediaStore: this.#mediaStore,
       ownerSyncEntity: this.#ownerSyncEntity,
       catlinkBundleTtlSec: this.#catlinkBundleTtlSec,
+      chunkedUploadOptions,
     });
 
     const rcCfg = remoteConfig && typeof remoteConfig === "object" ? remoteConfig : {};
@@ -427,6 +429,10 @@ export class LocalAppGateway {
 
   get peerSync() {
     return this.#peerSync;
+  }
+
+  get mediaRoutes() {
+    return this.#mediaRoutes;
   }
 
   warmupAeroDeskHandoff() {
@@ -623,6 +629,7 @@ export class LocalAppGateway {
     this.#remoteSsh.resetForStart();
     this.#remoteTerminal.resetForStart();
     this.#remoteAdb.resetForStart();
+    this.#mediaRoutes.resetForStart();
 
     try {
       this.#pool.backfillOwnerLogicalEntities(this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY);
@@ -907,6 +914,21 @@ export class LocalAppGateway {
     if (upperMethod === "POST" && pathname === "/api/v1/files/import-bundle") {
       return await this.#mediaRoutes.handleImportBundle(body);
     }
+    if (upperMethod === "POST" && pathname === "/api/v1/files/uploads/init") {
+      return await this.#mediaRoutes.handleChunkedInit(body);
+    }
+    const chunkImportMatch = /^\/api\/v1\/files\/uploads\/([a-zA-Z0-9_-]{8,64})\/import-part$/.exec(pathname);
+    if (upperMethod === "POST" && chunkImportMatch) {
+      return await this.#mediaRoutes.handleChunkedImportPart(chunkImportMatch[1], body);
+    }
+    const chunkCompleteMatch = /^\/api\/v1\/files\/uploads\/([a-zA-Z0-9_-]{8,64})\/complete$/.exec(pathname);
+    if (upperMethod === "POST" && chunkCompleteMatch) {
+      return await this.#mediaRoutes.handleChunkedComplete(chunkCompleteMatch[1]);
+    }
+    const chunkCancelMatch = /^\/api\/v1\/files\/uploads\/([a-zA-Z0-9_-]{8,64})$/.exec(pathname);
+    if (upperMethod === "DELETE" && chunkCancelMatch) {
+      return await this.#mediaRoutes.handleChunkedCancel(chunkCancelMatch[1]);
+    }
     const thumbPutMatch = /^\/api\/v1\/files\/([a-zA-Z0-9_-]{8,64})\/thumb$/.exec(pathname);
     if (upperMethod === "PUT" && thumbPutMatch) {
       return await this.#mediaRoutes.handleJsonThumbPut({ fileId: thumbPutMatch[1], body, getParam });
@@ -1153,7 +1175,7 @@ export class LocalAppGateway {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, X-CatLink-Target-Machine, X-Clipboard-Origin, X-Clipboard-Sha256, Range"
+        "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, X-CatLink-Target-Machine, X-Clipboard-Origin, X-Clipboard-Sha256, X-Part-Sha256, Range"
       );
       res.setHeader(
         "Access-Control-Expose-Headers",
@@ -1190,6 +1212,19 @@ export class LocalAppGateway {
         return;
       }
       await this.#mediaRoutes.handleHttpFileUpload(req, res, urlObj);
+      return;
+    }
+
+    const chunkPartPutMatch = /^\/api\/v1\/files\/uploads\/([a-zA-Z0-9_-]{8,64})\/parts\/(\d+)$/.exec(pathname);
+    if (method === "PUT" && chunkPartPutMatch) {
+      const token = extractBearerToken(req, urlObj, { allowQueryToken: false });
+      if (!timingSafeTokenEqual(token, this.#authToken)) {
+        res.setHeader("Connection", "close");
+        writeJson(res, 401, { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid Bearer token" });
+        req.resume();
+        return;
+      }
+      await this.#mediaRoutes.handleHttpChunkedPartPut(req, res, chunkPartPutMatch[1], chunkPartPutMatch[2]);
       return;
     }
 
@@ -1318,7 +1353,6 @@ export class LocalAppGateway {
       this.#remoteSsh.close();
       this.#remoteAdb.close();
       await this.#remoteTerminal.close().catch(() => {});
-      this.#mediaStore.clearTransientState();
       this.#deliveryTracker.close();
       this.#unbindPoolEvents();
 
@@ -1352,6 +1386,8 @@ export class LocalAppGateway {
       }
 
       await Promise.allSettled(closeSockets);
+      await this.#mediaRoutes.close().catch(() => {});
+      this.#mediaStore.clearTransientState();
 
       if (this.#server) {
         const srv = this.#server;

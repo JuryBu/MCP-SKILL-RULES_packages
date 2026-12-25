@@ -7,6 +7,11 @@ import { createRelayError } from "../protocol.mjs";
 import { decryptCbinV1ToFile, decryptCbinV2ToFile, encryptFileToCbinV1, encryptFileToCbinV2 } from "../catlink-bin-crypto.mjs";
 import { CATLINK_OWNER_ENTITY } from "../catlink-rpc.mjs";
 import {
+  CHUNKED_DEFAULT_PART_BYTES,
+  CHUNKED_MAX_PART_BYTES,
+  ChunkedUploadManager,
+} from "./chunked-upload-manager.mjs";
+import {
   ALREADY_COMPRESSED_EXTS,
   DEFAULT_EXPORT_INLINE_MAX_BYTES,
   MAX_CHAT_THUMB_B64_CHARS,
@@ -45,13 +50,60 @@ export class CatLinkMediaRoutes {
   #ownerSyncEntity;
   #catlinkBundleTtlSec;
   #peerSync;
+  #chunkedUploads;
 
-  constructor({ pool, mediaStore, ownerSyncEntity = null, catlinkBundleTtlSec, peerSync = null }) {
+  constructor({
+    pool,
+    mediaStore,
+    ownerSyncEntity = null,
+    catlinkBundleTtlSec,
+    peerSync = null,
+    chunkedUploadOptions = null,
+  }) {
     this.#pool = pool;
     this.#mediaStore = mediaStore;
     this.#ownerSyncEntity = ownerSyncEntity;
     this.#catlinkBundleTtlSec = catlinkBundleTtlSec;
     this.#peerSync = peerSync ?? null;
+    const chunkOpts = chunkedUploadOptions && typeof chunkedUploadOptions === "object" ? chunkedUploadOptions : {};
+    this.#chunkedUploads = new ChunkedUploadManager({
+      pool,
+      mediaStore,
+      ownerSyncEntity,
+      ...chunkOpts,
+    });
+  }
+
+  get chunkedUploads() {
+    return this.#chunkedUploads;
+  }
+
+  resetForStart() {
+    this.#chunkedUploads.resetForStart();
+  }
+
+  async close() {
+    await this.#chunkedUploads.close();
+  }
+
+  async handleChunkedInit(body) {
+    return await this.#chunkedUploads.handleInit(body);
+  }
+
+  async handleHttpChunkedPartPut(req, res, uploadId, rawPartIndex) {
+    return await this.#chunkedUploads.handleHttpPartPut(req, res, uploadId, rawPartIndex);
+  }
+
+  async handleChunkedImportPart(uploadId, body) {
+    return await this.#chunkedUploads.handleImportPart(uploadId, body);
+  }
+
+  async handleChunkedComplete(uploadId) {
+    return await this.#chunkedUploads.handleComplete(uploadId);
+  }
+
+  async handleChunkedCancel(uploadId) {
+    return await this.#chunkedUploads.handleCancel(uploadId);
   }
 
   setPeerSync(peerSync) {
@@ -524,6 +576,46 @@ export class CatLinkMediaRoutes {
       }
       return { status: 404, body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File not found or evicted: ${fileId}` } };
     }
+    const rawRangeOffset = payload.range_offset ?? getParam("range_offset");
+    const rawRangeLength = payload.range_length ?? getParam("range_length");
+    const isRanged =
+      (rawRangeOffset !== undefined && rawRangeOffset !== null && rawRangeOffset !== "") ||
+      (rawRangeLength !== undefined && rawRangeLength !== null && rawRangeLength !== "");
+    let rangeOffset = 0;
+    let rangeLength = null;
+    if (isRanged) {
+      if (variant === "thumb") {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "RANGE_INVALID", error_message: "Range export is not supported for variant=thumb" },
+        };
+      }
+      if (rawRangeOffset !== undefined && rawRangeOffset !== null && rawRangeOffset !== "") {
+        rangeOffset = Number(rawRangeOffset);
+        if (!Number.isSafeInteger(rangeOffset) || rangeOffset < 0) {
+          return {
+            status: 400,
+            body: { ok: false, error_code: "RANGE_INVALID", error_message: `Invalid range_offset: ${rawRangeOffset}` },
+          };
+        }
+      }
+      if (rawRangeLength !== undefined && rawRangeLength !== null && rawRangeLength !== "") {
+        rangeLength = Number(rawRangeLength);
+        if (!Number.isSafeInteger(rangeLength) || rangeLength <= 0 || rangeLength > CHUNKED_MAX_PART_BYTES) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error_code: "RANGE_INVALID",
+              error_message: `range_length must be an integer in [1, ${CHUNKED_MAX_PART_BYTES}]`,
+            },
+          };
+        }
+      } else {
+        rangeLength = CHUNKED_DEFAULT_PART_BYTES;
+      }
+    }
+
     if (!this.#mediaStore.tryAcquireExportSlot(MAX_CONCURRENT_EXPORTS)) {
       return { status: 429, body: { ok: false, error_code: "EXPORT_BUSY", error_message: "Too many concurrent file exports" } };
     }
@@ -535,7 +627,11 @@ export class CatLinkMediaRoutes {
       ? Math.max(0, Math.min(DEFAULT_EXPORT_INLINE_MAX_BYTES, Math.floor(requestedInlineMax)))
       : DEFAULT_EXPORT_INLINE_MAX_BYTES;
 
-    this.#mediaStore.touchUploadedFile(fileId);
+    const refreshPinUntilMs =
+      meta.bytes > 64 * 1024 * 1024 || (meta.pinUntilMs ?? 0) > Date.now()
+        ? Date.now() + 30 * 60 * 1000
+        : 0;
+    this.#mediaStore.touchUploadedFile(fileId, refreshPinUntilMs > 0 ? { pinUntilMs: refreshPinUntilMs } : undefined);
     this.#mediaStore.pinUpload(fileId);
     try {
       const st = await fs.stat(meta.filePath).catch(() => null);
@@ -556,7 +652,19 @@ export class CatLinkMediaRoutes {
         return { status: 404, body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File missing on disk: ${fileId}` } };
       }
 
-      if (!forceBundle && st.size <= inlineMaxBytes) {
+      if (isRanged && rangeOffset >= st.size) {
+        return {
+          status: 416,
+          body: {
+            ok: false,
+            error_code: "RANGE_NOT_SATISFIABLE",
+            error_message: `range_offset (${rangeOffset}) out of bounds for file size ${st.size}`,
+            file_total_bytes: st.size,
+          },
+        };
+      }
+
+      if (!isRanged && !forceBundle && st.size <= inlineMaxBytes) {
         const rawBuf = await fs.readFile(meta.filePath);
         const ext = path.extname(meta.name).toLowerCase();
         let outBuf = rawBuf;
@@ -589,6 +697,47 @@ export class CatLinkMediaRoutes {
         };
       }
 
+      const explicitNs = typeof payload.namespace === "string" && payload.namespace.trim() ? payload.namespace.trim() : null;
+      if (explicitNs && explicitNs !== "tenant" && explicitNs !== "owner") {
+        return {
+          status: 403,
+          body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: `Disallowed bundle namespace: ${explicitNs}` },
+        };
+      }
+      if (explicitNs === "tenant" && !this.#pool.isTenantMode) {
+        return {
+          status: 403,
+          body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: "Owner host cannot export to tenant bundle namespace" },
+        };
+      }
+      if (explicitNs === "owner" && this.#pool.isTenantMode) {
+        return {
+          status: 403,
+          body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: "Tenant host cannot export to owner bundle namespace" },
+        };
+      }
+      const useCbinV2 = this.#pool.isTenantMode || Number(payload.cbin_version) === 2 || explicitNs === "tenant";
+      const bundleNamespace = this.#pool.isTenantMode ? "tenant" : null;
+      const singleBundleMaxPlain = useCbinV2
+        ? Math.min(this.#mediaStore.maxUploadBytes, 32 * 1024 * 1024)
+        : this.#mediaStore.maxUploadBytes;
+      if (!isRanged && st.size > singleBundleMaxPlain) {
+        const effectiveMaxRange = Math.min(CHUNKED_MAX_PART_BYTES, singleBundleMaxPlain);
+        const effectiveDefaultRange = Math.min(CHUNKED_DEFAULT_PART_BYTES, effectiveMaxRange);
+        return {
+          status: 413,
+          body: {
+            ok: false,
+            error_code: "FILE_TOO_LARGE_USE_RANGE",
+            error_message: `File (${st.size} bytes) exceeds single-bundle limit (${singleBundleMaxPlain} bytes); retry with range_offset and range_length (<= ${effectiveMaxRange})`,
+            file_total_bytes: st.size,
+            max_single_bundle_bytes: singleBundleMaxPlain,
+            max_range_bytes: effectiveMaxRange,
+            default_range_bytes: effectiveDefaultRange,
+          },
+        };
+      }
+
       if (this.#pool.getAuthenticatedNodeIds().length === 0) {
         return {
           status: 503,
@@ -605,35 +754,26 @@ export class CatLinkMediaRoutes {
         (typeof payload.receiver_peer === "string" && payload.receiver_peer.trim()) ||
         "P_owner_android";
       const preferredNodeId =
-        typeof payload.node_id === "string" && payload.node_id.trim() ? payload.node_id.trim() : null;
+        typeof payload.preferred_node_id === "string" && payload.preferred_node_id.trim()
+          ? payload.preferred_node_id.trim()
+          : typeof payload.node_id === "string" && payload.node_id.trim()
+            ? payload.node_id.trim()
+            : null;
       const bundleId = `cbin_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
       const tmpCbinPath = path.join(this.#mediaStore.bundleWorkDir, `exp_${bundleId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.cbin`);
       const normTmpCbin = normFsPath(tmpCbinPath);
       this.#mediaStore.addActiveTempPath(normTmpCbin);
       try {
         await fs.mkdir(this.#mediaStore.bundleWorkDir, { recursive: true });
-        const explicitNs = typeof payload.namespace === "string" && payload.namespace.trim() ? payload.namespace.trim() : null;
-        if (explicitNs && explicitNs !== "tenant" && explicitNs !== "owner") {
-          return {
-            status: 403,
-            body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: `Disallowed bundle namespace: ${explicitNs}` },
-          };
-        }
-        if (explicitNs === "tenant" && !this.#pool.isTenantMode) {
-          return {
-            status: 403,
-            body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: "Owner host cannot export to tenant bundle namespace" },
-          };
-        }
-        const useCbinV2 = this.#pool.isTenantMode || Number(payload.cbin_version) === 2 || explicitNs === "tenant";
-        const bundleNamespace = this.#pool.isTenantMode ? "tenant" : null;
         let enc;
+        const effectiveMaxPlain = isRanged ? Math.min(CHUNKED_MAX_PART_BYTES, singleBundleMaxPlain) : singleBundleMaxPlain;
         if (useCbinV2) {
           enc = await encryptFileToCbinV2({
             inputPath: meta.filePath,
             outputPath: tmpCbinPath,
             bundleId,
-            maxPlainBytes: Math.min(this.#mediaStore.maxUploadBytes, 32 * 1024 * 1024),
+            maxPlainBytes: effectiveMaxPlain,
+            ...(isRanged ? { rangeOffset, rangeLength } : {}),
           });
         } else {
           const key32 = this.#pool.deriveEntityKey(ownerEntity);
@@ -642,7 +782,8 @@ export class CatLinkMediaRoutes {
             outputPath: tmpCbinPath,
             key32,
             bundleId,
-            maxPlainBytes: this.#mediaStore.maxUploadBytes,
+            maxPlainBytes: effectiveMaxPlain,
+            ...(isRanged ? { rangeOffset, rangeLength } : {}),
           });
         }
         const uploaded = await this.#pool.uploadBundle({
@@ -684,6 +825,18 @@ export class CatLinkMediaRoutes {
               mime: meta.mime_type,
               name: meta.name,
               file_id: meta.file_id,
+              handled_machine: this.#pool.machineId,
+              handled_peer: this.#pool.peerId,
+              ...(isRanged
+                ? {
+                    is_partial: true,
+                    range_offset: rangeOffset,
+                    range_length: enc.plainBytes,
+                    file_total_bytes: st.size,
+                    file_sha256: meta.sha256,
+                    has_more: rangeOffset + enc.plainBytes < st.size,
+                  }
+                : {}),
             },
           },
         };
@@ -923,7 +1076,14 @@ export class CatLinkMediaRoutes {
       writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
       return;
     }
-    this.#mediaStore.touchUploadedFile(fileId);
+    const refreshGetPinUntilMs =
+      meta.bytes > 64 * 1024 * 1024 || (meta.pinUntilMs ?? 0) > Date.now()
+        ? Date.now() + 30 * 60 * 1000
+        : 0;
+    this.#mediaStore.touchUploadedFile(
+      fileId,
+      refreshGetPinUntilMs > 0 ? { pinUntilMs: refreshGetPinUntilMs } : undefined
+    );
     this.#mediaStore.pinUpload(fileId);
     try {
       await streamFileWithRange(req, res, meta.filePath, meta.name, meta.mime_type);

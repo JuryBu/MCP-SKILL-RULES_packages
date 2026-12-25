@@ -68,6 +68,19 @@ async function writeAll(handle, buf) {
   }
 }
 
+async function writeAllAt(handle, buf, position) {
+  let offset = 0;
+  let pos = position;
+  while (offset < buf.length) {
+    const { bytesWritten } = await handle.write(buf, offset, buf.length - offset, pos);
+    if (!bytesWritten) {
+      throw createRelayError("CBIN_WRITE_FAILED", "No progress writing CBIN plaintext at offset");
+    }
+    offset += bytesWritten;
+    pos += bytesWritten;
+  }
+}
+
 async function readExact(handle, buf, length) {
   let offset = 0;
   while (offset < length) {
@@ -76,6 +89,20 @@ async function readExact(handle, buf, length) {
       throw createRelayError("CBIN_FORMAT_INVALID", `Unexpected EOF reading CBIN-V1 stream (needed ${length}, got ${offset})`);
     }
     offset += bytesRead;
+  }
+  return offset;
+}
+
+async function readExactAt(handle, buf, length, position) {
+  let offset = 0;
+  let pos = position;
+  while (offset < length) {
+    const { bytesRead } = await handle.read(buf, offset, length - offset, pos);
+    if (bytesRead <= 0) {
+      throw createRelayError("CBIN_FORMAT_INVALID", `Unexpected EOF reading CBIN input at offset ${pos}`);
+    }
+    offset += bytesRead;
+    pos += bytesRead;
   }
   return offset;
 }
@@ -101,6 +128,8 @@ export async function encryptFileToCbinV2({
   chunkPlainSize = CBIN_V1_DEFAULT_CHUNK_PLAIN_BYTES,
   baseNonce = null,
   maxPlainBytes = 32 * 1024 * 1024,
+  rangeOffset = 0,
+  rangeLength = null,
 }) {
   const key32 = Buffer.isBuffer(fileKey32)
     ? fileKey32
@@ -115,6 +144,8 @@ export async function encryptFileToCbinV2({
     chunkPlainSize,
     baseNonce,
     maxPlainBytes,
+    rangeOffset,
+    rangeLength,
     version: 2,
   });
   return { ...res, fileKeyHex: key32.toString("hex") };
@@ -130,6 +161,8 @@ async function encryptFileToCbinVersioned({
   chunkPlainSize = CBIN_V1_DEFAULT_CHUNK_PLAIN_BYTES,
   baseNonce = null,
   maxPlainBytes = CBIN_V1_MAX_PLAIN_BYTES,
+  rangeOffset = 0,
+  rangeLength = null,
   version = 1,
 }) {
   const label = version === 2 ? "CBIN-V2" : "CBIN-V1";
@@ -149,7 +182,11 @@ async function encryptFileToCbinVersioned({
       `chunkPlainSize must be integer in [${CBIN_V1_MIN_CHUNK_PLAIN_BYTES}, ${CBIN_V1_MAX_CHUNK_PLAIN_BYTES}]`
     );
   }
-  const safeMaxPlain = Math.max(1, Math.min(CBIN_V1_MAX_PLAIN_BYTES, Number(maxPlainBytes) || CBIN_V1_MAX_PLAIN_BYTES));
+  const parsedMaxPlain = Number(maxPlainBytes);
+  const safeMaxPlain =
+    Number.isFinite(parsedMaxPlain) && parsedMaxPlain >= 1
+      ? Math.min(CBIN_V1_MAX_PLAIN_BYTES, Math.floor(parsedMaxPlain))
+      : CBIN_V1_MAX_PLAIN_BYTES;
   const key = version === 2 ? resolveKey32({ key32 }) : resolveKey32({ key32, clusterSecret, entity });
   const nonce12 = baseNonce
     ? Buffer.isBuffer(baseNonce)
@@ -171,9 +208,24 @@ async function encryptFileToCbinVersioned({
     if (!st.isFile()) {
       throw createRelayError("CBIN_INVALID", "Input path is not a regular file");
     }
-    const plainBytes = st.size;
-    if (plainBytes <= 0) {
+    const fileTotalBytes = st.size;
+    if (fileTotalBytes <= 0) {
       throw createRelayError("FILE_EMPTY", `Cannot encrypt empty file to ${label}`);
+    }
+    const safeOffset = Number(rangeOffset ?? 0);
+    if (!Number.isSafeInteger(safeOffset) || safeOffset < 0 || safeOffset >= fileTotalBytes) {
+      throw createRelayError("RANGE_NOT_SATISFIABLE", `rangeOffset (${safeOffset}) out of bounds for file size ${fileTotalBytes}`);
+    }
+    let plainBytes = fileTotalBytes - safeOffset;
+    if (rangeLength !== null && rangeLength !== undefined) {
+      const reqLen = Number(rangeLength);
+      if (!Number.isSafeInteger(reqLen) || reqLen <= 0) {
+        throw createRelayError("RANGE_INVALID", `rangeLength must be a positive integer (got ${rangeLength})`);
+      }
+      plainBytes = Math.min(plainBytes, reqLen);
+    }
+    if (plainBytes <= 0) {
+      throw createRelayError("FILE_EMPTY", `Cannot encrypt empty range to ${label}`);
     }
     if (plainBytes > safeMaxPlain) {
       throw createRelayError("CBIN_TOO_LARGE", `Plaintext size ${plainBytes} exceeds ${label} limit (${safeMaxPlain})`);
@@ -203,7 +255,7 @@ async function encryptFileToCbinVersioned({
     for (let i = 0; i < numChunks; i++) {
       const remaining = plainBytes - totalRead;
       const toRead = Math.min(safeChunkSize, remaining);
-      await readExact(inHandle, readBuf, toRead);
+      await readExactAt(inHandle, readBuf, toRead, safeOffset + totalRead);
       const plainChunk = readBuf.subarray(0, toRead);
       plainHasher.update(plainChunk);
 
@@ -321,7 +373,11 @@ async function decryptCbinVersionedToFile({
     throw createRelayError("CBIN_INVALID", `bundleId is required for ${label} decryption`);
   }
   const safeBundleId = bundleId.trim();
-  const safeMaxPlain = Math.max(1, Math.min(CBIN_V1_MAX_PLAIN_BYTES, Number(maxPlainBytes) || CBIN_V1_MAX_PLAIN_BYTES));
+  const parsedMaxPlain = Number(maxPlainBytes);
+  const safeMaxPlain =
+    Number.isFinite(parsedMaxPlain) && parsedMaxPlain >= 1
+      ? Math.min(CBIN_V1_MAX_PLAIN_BYTES, Math.floor(parsedMaxPlain))
+      : CBIN_V1_MAX_PLAIN_BYTES;
   const key = version === 2 ? resolveKey32({ key32 }) : resolveKey32({ key32, clusterSecret, entity });
 
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
@@ -458,6 +514,215 @@ async function decryptCbinVersionedToFile({
     if (inHandle) await inHandle.close().catch(() => {});
     await fs.unlink(tmpOutput).catch(() => {});
     throw err;
+  }
+}
+
+/**
+ * Streams & verifies a CBIN-V1/V2 bundle directly into an existing staging file at `targetOffset`
+ * using positioned `pwrite` (constant < 512 KiB heap, zero duplicate temp plaintext file on disk).
+ */
+export async function decryptCbinV1ToOffset(opts) {
+  return await decryptCbinVersionedToOffset({ ...opts, version: 1 });
+}
+
+export async function decryptCbinV2ToOffset({
+  inputPath,
+  targetPath,
+  targetOffset = 0,
+  expectedPlainBytes,
+  fileKey32 = null,
+  fileKeyHex = null,
+  bundleId,
+  expectedBaseNonceHex = null,
+  expectedBundleSha256 = null,
+  expectedPlainSha256 = null,
+  maxPlainBytes = 32 * 1024 * 1024,
+}) {
+  const key32 = Buffer.isBuffer(fileKey32)
+    ? fileKey32
+    : typeof fileKeyHex === "string" && /^[0-9a-f]{64}$/i.test(fileKeyHex)
+      ? Buffer.from(fileKeyHex, "hex")
+      : null;
+  if (!key32) throw createRelayError("CBIN_KEY_INVALID", "CBIN-V2 requires 32-byte fileKey32 or 64-hex fileKeyHex");
+  return await decryptCbinVersionedToOffset({
+    inputPath,
+    targetPath,
+    targetOffset,
+    expectedPlainBytes,
+    key32,
+    bundleId,
+    expectedBaseNonceHex,
+    expectedBundleSha256,
+    expectedPlainSha256,
+    maxPlainBytes,
+    version: 2,
+  });
+}
+
+async function decryptCbinVersionedToOffset({
+  inputPath,
+  targetPath,
+  targetOffset = 0,
+  expectedPlainBytes = null,
+  key32 = null,
+  clusterSecret = null,
+  entity = "P_owner",
+  bundleId,
+  expectedBaseNonceHex = null,
+  expectedBundleSha256 = null,
+  expectedPlainSha256 = null,
+  maxPlainBytes = CBIN_V1_MAX_PLAIN_BYTES,
+  version = 1,
+}) {
+  const label = version === 2 ? "CBIN-V2" : "CBIN-V1";
+  const magic = version === 2 ? CBIN_V2_MAGIC : CBIN_V1_MAGIC;
+  if (typeof bundleId !== "string" || !bundleId.trim()) {
+    throw createRelayError("CBIN_INVALID", `bundleId is required for ${label} decryption`);
+  }
+  if (!Number.isSafeInteger(targetOffset) || targetOffset < 0) {
+    throw createRelayError("CBIN_INVALID", `Invalid targetOffset: ${targetOffset}`);
+  }
+  const safeBundleId = bundleId.trim();
+  const parsedMaxPlain = Number(maxPlainBytes);
+  const safeMaxPlain =
+    Number.isFinite(parsedMaxPlain) && parsedMaxPlain >= 1
+      ? Math.min(CBIN_V1_MAX_PLAIN_BYTES, Math.floor(parsedMaxPlain))
+      : CBIN_V1_MAX_PLAIN_BYTES;
+  const key = version === 2 ? resolveKey32({ key32 }) : resolveKey32({ key32, clusterSecret, entity });
+
+  let inHandle = null;
+  let outHandle = null;
+  try {
+    inHandle = await fs.open(inputPath, "r");
+    const st = await inHandle.stat();
+    if (!st.isFile() || st.size < CBIN_V1_HEADER_BYTES + CBIN_V1_CHUNK_FRAMING_BYTES + 1) {
+      throw createRelayError("CBIN_FORMAT_INVALID", `${label} file too small (${st.size} bytes)`);
+    }
+
+    const bundleHasher = expectedBundleSha256 ? crypto.createHash("sha256") : null;
+    const header = Buffer.allocUnsafe(CBIN_V1_HEADER_BYTES);
+    await readExact(inHandle, header, CBIN_V1_HEADER_BYTES);
+    bundleHasher?.update(header);
+
+    if (!header.subarray(0, 5).equals(magic)) {
+      throw createRelayError("CBIN_FORMAT_INVALID", `Invalid ${label} magic header`);
+    }
+    const flags = header.readUInt8(5);
+    if (flags !== CBIN_V1_FLAGS_RAW) {
+      throw createRelayError("CBIN_FORMAT_INVALID", `Unsupported ${label} flags: 0x${flags.toString(16)}`);
+    }
+    const chunkPlainSize = header.readUInt32BE(6);
+    if (chunkPlainSize < CBIN_V1_MIN_CHUNK_PLAIN_BYTES || chunkPlainSize > CBIN_V1_MAX_CHUNK_PLAIN_BYTES) {
+      throw createRelayError("CBIN_FORMAT_INVALID", `${label} chunk_plain_size out of bounds: ${chunkPlainSize}`);
+    }
+    const plainTotalBig = header.readBigUInt64BE(10);
+    if (plainTotalBig < 1n || plainTotalBig > BigInt(safeMaxPlain)) {
+      throw createRelayError(
+        plainTotalBig > BigInt(safeMaxPlain) ? "CBIN_TOO_LARGE" : "CBIN_FORMAT_INVALID",
+        `${label} plain_total_bytes out of bounds: ${plainTotalBig.toString()}`
+      );
+    }
+    const plainTotalBytes = Number(plainTotalBig);
+    if (expectedPlainBytes !== null && expectedPlainBytes !== undefined && plainTotalBytes !== Number(expectedPlainBytes)) {
+      throw createRelayError(
+        "PART_SIZE_MISMATCH",
+        `${label} part plaintext size mismatch: actual=${plainTotalBytes}, expected=${expectedPlainBytes}`
+      );
+    }
+    const numChunks = Math.ceil(plainTotalBytes / chunkPlainSize);
+    const expectedStreamBytes = CBIN_V1_HEADER_BYTES + plainTotalBytes + numChunks * CBIN_V1_CHUNK_FRAMING_BYTES;
+    if (st.size !== expectedStreamBytes) {
+      throw createRelayError(
+        "CBIN_FORMAT_INVALID",
+        `${label} stream length mismatch: actual=${st.size}, expected=${expectedStreamBytes}`
+      );
+    }
+    const baseNonce = Buffer.from(header.subarray(18, 30));
+    if (expectedBaseNonceHex && !timingSafeEqualHex(baseNonce.toString("hex"), String(expectedBaseNonceHex).trim().toLowerCase())) {
+      throw createRelayError("CBIN_NONCE_INVALID", `${label} header base_nonce mismatch`);
+    }
+
+    outHandle = await fs.open(targetPath, "r+");
+    const plainHasher = crypto.createHash("sha256");
+    const lenPrefix = Buffer.allocUnsafe(4);
+    const cipherBuf = Buffer.allocUnsafe(chunkPlainSize + 16);
+    let plainWritten = 0;
+
+    for (let i = 0; i < numChunks; i++) {
+      const isLast = i === numChunks - 1;
+      const expectedPlainLen = isLast ? plainTotalBytes - i * chunkPlainSize : chunkPlainSize;
+      const expectedCipherLen = expectedPlainLen + 16;
+
+      await readExact(inHandle, lenPrefix, 4);
+      bundleHasher?.update(lenPrefix);
+      const declaredCipherLen = lenPrefix.readUInt32BE(0);
+      if (declaredCipherLen !== expectedCipherLen) {
+        throw createRelayError(
+          "CBIN_FORMAT_INVALID",
+          `${label} chunk ${i} length mismatch: declared=${declaredCipherLen}, expected=${expectedCipherLen}`
+        );
+      }
+
+      await readExact(inHandle, cipherBuf, declaredCipherLen);
+      bundleHasher?.update(cipherBuf.subarray(0, declaredCipherLen));
+      const ciphertext = cipherBuf.subarray(0, expectedPlainLen);
+      const authTag = cipherBuf.subarray(expectedPlainLen, declaredCipherLen);
+
+      const chunkNonce = deriveCbinChunkNonce(baseNonce, i);
+      const aad = buildCbinChunkAad(safeBundleId, i, isLast, version);
+      let plainChunk;
+      try {
+        const decipher = crypto.createDecipheriv("chacha20-poly1305", key, chunkNonce, { authTagLength: 16 });
+        decipher.setAAD(aad);
+        decipher.setAuthTag(authTag);
+        const p1 = decipher.update(ciphertext);
+        const p2 = decipher.final();
+        plainChunk = p2.length > 0 ? Buffer.concat([p1, p2]) : p1;
+      } catch (authErr) {
+        throw createRelayError(
+          "CBIN_DECRYPT_FAILED",
+          `${label} AEAD authentication failed on chunk ${i}: ${authErr.message}`
+        );
+      }
+
+      if (plainChunk.length !== expectedPlainLen) {
+        throw createRelayError("CBIN_DECRYPT_FAILED", `${label} chunk ${i} plaintext length mismatch`);
+      }
+
+      await writeAllAt(outHandle, plainChunk, targetOffset + plainWritten);
+      plainHasher.update(plainChunk);
+      plainWritten += plainChunk.length;
+    }
+
+    if (plainWritten !== plainTotalBytes) {
+      throw createRelayError("CBIN_FORMAT_INVALID", `${label} plaintext size mismatch: ${plainWritten} !== ${plainTotalBytes}`);
+    }
+    if (bundleHasher && !timingSafeEqualHex(bundleHasher.digest("hex"), String(expectedBundleSha256).trim().toLowerCase())) {
+      throw createRelayError("CBIN_SHA256_MISMATCH", `${label} bundle_sha256 mismatch`);
+    }
+    const actualPlainSha256 = plainHasher.digest("hex");
+    if (expectedPlainSha256 && !timingSafeEqualHex(actualPlainSha256, String(expectedPlainSha256).trim().toLowerCase())) {
+      throw createRelayError(
+        "CBIN_SHA256_MISMATCH",
+        `${label} decrypted plain_sha256 mismatch (expected ${expectedPlainSha256}, got ${actualPlainSha256})`
+      );
+    }
+
+    await outHandle.close();
+    outHandle = null;
+    await inHandle.close();
+    inHandle = null;
+
+    return {
+      plainBytes: plainWritten,
+      plainSha256: actualPlainSha256,
+      chunkPlainSize,
+      numChunks,
+      baseNonceHex: baseNonce.toString("hex"),
+    };
+  } finally {
+    if (outHandle) await outHandle.close().catch(() => {});
+    if (inHandle) await inHandle.close().catch(() => {});
   }
 }
 
