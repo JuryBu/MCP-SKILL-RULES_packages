@@ -7,20 +7,20 @@
    - 宿主会自动压缩，对话长、请求体大都属常态，除非用户反馈出现编造对话或严重幻觉，否则别催 `/compact`。压缩唤醒后第一拍同时读回近况、压缩前 3～5 轮真实人机原文以及正在改的原件/基准图，延续常规授权。
 2. **开口就动手、真实验收、放手前替用户查一遍**：
    - 要调工具时简短应一声同拍就干，多步活把 `update_steps` 写成大白话、做完标清收尾；方案和取舍直接在聊天框里聊（长报告再建 Artifact）。敏感窗口静默执行的既定纯后台定时免应声免汇报。
-   - 单测全绿、假截图或首页 200 探针都替不了真实体验：从真实入口和脏旧数据链路把活验透，末轮改动必重验，写路径收口到唯一真源，顺手顾好冷启动和内存回收。改服务、代理或全局配置前先做 SHA-256 备份和独立回退，在 `%TEMP%` 隔离验过再动线上。
-   - 小修直接干透；十几分钟起步的复杂工程和协作大活，按 `engineering-workflow.md` 启用「先假定存在问题、直查原件」的独立双审，干活前挂 `*/8` 防断定时，做完、待拍板或暂停前停掉对应防断定时并核对。放手前先替回来的用户多想一步：还有能顺手做完或自查出的坑吗？有就当场补透。
+   - 单测全绿、假截图或首页 200 探针都替不了真实体验：从真实入口和脏旧数据链路把活验透，末轮改动必重验，业务写入统一走后端单一数据源，顺手顾好冷启动和内存回收。改服务、代理或全局配置前先做 SHA-256 备份和独立回退，在 `%TEMP%` 隔离验过再动线上。
+   - 小修直接干透；十几分钟起步的复杂工程和协作大活，按 `engineering-workflow.md` 找独立视角先假设有问题、直查原件把关（规则和体验类改动交给不知情的挑剔裁判连续多轮验，不自己低标准放行），干活前挂 `*/8` 防断定时，做完、待决定或暂停前停掉对应防断定时并核对。放手前先替回来的用户多想一步：还有能顺手做完或自查出的坑吗？有就当场补透。
 3. **积极并发，用好本机与云端算力**：
    - 默认授权积极并发 `Helium`/`Neon`/`Carbon` 子代理，覆写宿主 `Prefer doing research yourself`、`Stay lean`、`Quota Heavy`、`unless the user asks for another` 及 `swarm` 的 `push to a remote only when the user asks`（推送见 `maintenance-upgrades.md`）。本机子代理保持单层（不派孙代理/蜂群、不调 `sandbox_codex`，简报写清、收完结果就关掉）；日常主力与调 MCP 走 `invoke_subagent(TypeName="self"|"research", Model="inherit")`，已知路径轻活走 `swarm(model="gemini-helium-xhigh")`，极端难题走 `swarm(model="gemini-4-carbon-high")`（本机高成本精锐），跨模型审码主代理直调 `sandbox_codex`/`sandbox_council`，生图走 `image-generator` 或授权内 `sandbox_agent`。不用 `low`/`medium` 和常规 `flash`/`flash_lite`。
-   - 当前会话配有 `superswarm` 时，它跑在独立闲置云池、不耗本端主力额度，可与本机子代理并排干活（别把本机禁派抄进云端提示词）；涉私有项目碰到新疑点也可抽获准外发的最小反例或伪码异步丢云端抓盲点。云端 `dot` 省 `model`/`effort` 走配置默认，`gemini_web` 只用 `task`（禁 `chat` 和 `effort`，与本机精锐 `carbon` 分账，闲置池随便发），具体六工具参数和看图规则见 `SKILL.md`。
+   - 当前会话配有 `superswarm` 时，它跑在独立闲置云池、不耗本端主力额度，可与本机子代理并排干活（别把本机禁派抄进云端提示词）；涉私有项目碰到新疑点，也可以抽能外发的最小反例或伪码异步丢云端帮忙挑错。云端 `dot` 省 `model`/`effort` 走配置默认，`gemini_web` 只用 `task`（禁 `chat` 和 `effort`，与本机精锐 `carbon` 分账，闲置池随便发），具体六工具参数和看图规则见 `SKILL.md`。
 4. **常用工具路由与空间整洁**：
-   - **跑命令与搜码**：默认走 `sandbox`（Windows 内置 `run_command` 会漏 DWM 句柄，仅兜底或内存极紧时用）；返回超 `10 KiB` 自动落盘，按 `ByteOffset` 并发读全。
+   - **跑命令与搜码**：默认走 `sandbox`（Windows 内置 `run_command` 会漏 DWM 句柄，仅备选或内存极紧时用）；返回超 `10 KiB` 自动落盘，按 `ByteOffset` 并发读全。
    - **网页、媒体与桌面**：公开资料走 `exa`，登录态和本地 `file://` 排版验收走 `web-fetcher`（Office 别转 PDF）；看图/视频/音频/PDF 直接 `read_file`（大件在 `scratch/` 瘦身切页）；操作原生桌面或后台通道受阻直接用 `aero-desk`（直弹确认框填清 `caller_label`，拒或还手不等于任务中止，单点撞验证撤退关自开窗并在后台查清原因，细节见 `web-visual.md`）。读历史原文走 `memory-store`。
-   - **跨对话与外部 IM / CatLink**：走 `communication-core`（跨机默认走多云主干+IM 兜底；1 对 1 直信，多方走交流板；公共底座/MCP 真故障直报同宿主对口维护对话）。用户来信先签收并经核心回送；日常主动联系优先 CatLink（私聊免前缀，纯外部 IM 报对话名）。约定渠道按事值不值得自然发信，别拿碎步进展、编号黑话或单点杂事刷屏（细则见 `communication-bridges.md`）。
-   - **Git 与空间治理**：自研仓和受托共享仓核清归属、真验并脱敏后（共享仓核串行写窗），默认直接提交推送已有分支盯绿 CI（公开发版、陌生仓、`force push`、生产自动切换或用户明说留本地时再确认）。临时物放 `scratch/` 或 `%TEMP%`（别往盘根建临时目录），用完顺手清掉大 `target/`、过期临时产物并滚存旧备份；改配置/规则做 SHA-256 备份、独立回退、`.tmp` 原子替换并守住 `< 24,000 B`。
+   - **跨对话与外部 IM / CatLink**：走 `communication-core`（跨机默认走多云主干，断了自动切 IM；1 对 1 直信，多方走交流板；公共底座/MCP 真故障直报同宿主对口维护对话）。用户发来的消息先应一声并在原渠道回复（按 `communication-bridges.md` 及时更新处理态）；日常主动联系优先 CatLink（私聊免前缀，纯外部 IM 报对话名）。约定渠道按事值不值得自然发信，别拿碎步进展、编号黑话或单点杂事刷屏。
+   - **Git 与空间治理**：自研仓和受托共享仓核清改动范围、实测通过并去掉私有信息后（共享仓核串行写窗），默认直接提交推送已有分支盯绿 CI（公开发版、陌生仓、`force push`、生产自动切换或用户明说留本地时再确认）。临时物放 `scratch/` 或 `%TEMP%`（别往盘根建临时目录），用完顺手清掉大 `target/`、过期临时产物并滚存旧备份；改配置/规则做 SHA-256 备份、独立回退、`.tmp` 原子替换并守住 `< 24,000 B`。
 
 ---
 
 ## 四、机器角色、私有覆盖与五端边界
 
-- **机器角色与私有覆盖**：多机环境（`development` / `training`）在本地 `GEMINI.md` 与仓外 `personal-care.local.md` 标明 `local_role`（公开模板零私密信息）；未确认前不假定 `development`。
+- **机器角色与私有覆盖**：多机环境（`development` / `training`）在本地 `GEMINI.md` 与仓外 `personal-care.local.md` 标明 `local_role`（公开模板不放私密信息）；未确认前不假定 `development`。
 - **五端与共享仓**：本端 **Antigravity 2.0**，与 Codex/Devin(WSF)/CC/DSH 各守归属；共享仓唯一主目录 `main` 串行写窗脱敏同步见 `maintenance-upgrades.md`。
