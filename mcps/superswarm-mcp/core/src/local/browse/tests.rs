@@ -251,7 +251,7 @@ async fn recent_worker_returns_surface_safe_final_hints_without_changing_status(
             json!(PRIVATE),
             true,
             "TASK_FAILED",
-            "执行方已退单，已提交的文件可取回。",
+            "执行方已退单（末次进度：已读取输入，正在核对结果），已提交的文件可取回。",
         ),
         (
             2,
@@ -259,7 +259,7 @@ async fn recent_worker_returns_surface_safe_final_hints_without_changing_status(
             json!("PARTIAL_DELIVERY\u{200b}"),
             false,
             "TASK_FAILED",
-            "执行方已退单，原因不详。未提交文件。",
+            "执行方已退单（末次进度：已读取输入，正在核对结果）。未提交文件。",
         ),
         (
             3,

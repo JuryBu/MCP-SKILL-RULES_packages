@@ -91,7 +91,7 @@ async fn reroute_is_atomic_and_preserves_deadline_and_notification() -> Result<(
     tick(&app, start + 269_999)?;
     let before = read(&app, "task:job")?;
     assert_eq!(before["slot_id"], "alpha");
-    assert_eq!(before["claim_reminders"], 2);
+    assert_eq!(before["claim_reminders"].as_u64().unwrap_or(0), 0);
     let healthy = list(&app, "alpha")?;
     assert_eq!(healthy["subscription_health"]["live"], true);
     assert_eq!(healthy["subscription_health"]["active_count"], 1);
@@ -150,10 +150,14 @@ fn late_second_bell_has_grace_and_each_hop_gets_fresh_bells_but_not_a_new_deadli
         account(&app, slot, true)?;
     }
     enqueue(&app, "job", "alpha", start)?;
-    tick(&app, start + 300_000)?;
-    tick(&app, start + 329_999)?;
+    // Deliver initial bell late at +260s -> 30s grace window protects alpha until +290s
+    assert_eq!(
+        crate::events::deliver_due_for_test(&app, start + 260_000, 200)?,
+        1
+    );
+    tick(&app, start + 289_999)?;
     assert_eq!(read(&app, "task:job")?["slot_id"], "alpha");
-    tick(&app, start + 330_000)?;
+    tick(&app, start + 290_000)?;
     assert_eq!(read(&app, "task:job")?["slot_id"], "beta");
     app.write(|tx| {
         let mut recovered = tx.require("acct:alpha")?;
@@ -161,11 +165,10 @@ fn late_second_bell_has_grace_and_each_hop_gets_fresh_bells_but_not_a_new_deadli
         tx.put("acct:alpha", &recovered)
     })?;
     account(&app, "gamma", true)?;
-    for (elapsed, tier) in [(419_999, 0), (420_000, 1), (570_000, 2)] {
-        tick(&app, start + elapsed)?;
-        assert_eq!(read(&app, "task:job")?["claim_reminders"], tier);
-    }
-    tick(&app, start + 600_000)?;
+    tick(&app, start + 290_000 + 269_999)?;
+    assert_eq!(read(&app, "task:job")?["slot_id"], "beta");
+    assert_eq!(read(&app, "task:job")?["claim_reminders"].as_u64().unwrap_or(0), 0);
+    tick(&app, start + 290_000 + 270_000)?;
     let moved = read(&app, "task:job")?;
     assert_eq!(moved["dot_previous_slots"], json!(["alpha", "beta"]));
     assert_eq!(moved["slot_id"], "gamma");
@@ -184,19 +187,18 @@ fn delayed_delivery_does_not_look_like_a_silent_worker() -> Result<()> {
         account(&app, slot, true)?;
     }
     enqueue(&app, "job", "alpha", start)?;
-    tick(&app, start + 90_000)?;
-    maintain_with_clock(&app, || start + 240_000)?;
+    // If initial bell is undelivered past MAX_INFLIGHT_WAIT_MS and rerouted to save the task, alpha is NOT penalized!
     maintain_with_clock(&app, || start + 270_000)?;
-    assert_eq!(read(&app, "task:job")?["slot_id"], "alpha");
+    assert_eq!(read(&app, "task:job")?["slot_id"], "beta");
+    assert!(!recommended(&read(&app, "acct:alpha")?, start + 270_000));
+    // And on beta, once beta's bell is delivered at +278s, beta enjoys the full 30s grace window
     assert_eq!(
-        crate::events::deliver_due_for_test(&app, start + 278_000, 200)?,
+        crate::events::deliver_due_for_test(&app, start + 538_000, 200)?,
         1
     );
-    tick(&app, start + 307_999)?;
-    assert_eq!(read(&app, "task:job")?["slot_id"], "alpha");
-    tick(&app, start + 308_000)?;
+    tick(&app, start + 567_999)?;
     assert_eq!(read(&app, "task:job")?["slot_id"], "beta");
-    claim(&app, "beta", "job", start + 308_001)?;
+    claim(&app, "beta", "job", start + 568_000)?;
     Ok(())
 }
 
@@ -247,7 +249,12 @@ fn no_swap_no_dead_subscription_no_overbooking_and_opt_out() -> Result<()> {
     tick(&app, start + 270_000)?;
     assert_eq!(read(&app, "task:alpha")?["slot_id"], "alpha");
     assert_eq!(read(&app, "task:beta")?["slot_id"], "beta");
-    assert!(!recommended(&read(&app, "acct:alpha")?, start + 270_000));
+    // V2.2.20: even with no alternative slot, silent overdue records suspicion once idempotently
+    assert!(recommended(&read(&app, "acct:alpha")?, start + 270_000));
+    let recorded_at = read(&app, "acct:alpha")?["dot_suspect_at"].as_u64();
+    tick(&app, start + 275_000)?;
+    assert_eq!(read(&app, "acct:alpha")?["dot_suspect_at"].as_u64(), recorded_at);
+    assert_eq!(super::reprobe_failures(&read(&app, "acct:alpha")?), 0);
     account(&app, "gamma", true)?;
     for delay in [0, 360] {
         Arc::make_mut(&mut app.config)["dot_reroute_after_sec"] = json!(delay);
@@ -413,13 +420,14 @@ fn ordinary_new_claim_clears_only_suspicion_and_late_batch_cannot_reflag() -> Re
     annotate(&mut view, &suspect, start + 1_170_000);
     assert_eq!(view["suspected"], false);
     assert_eq!(view["resubscribe_recommended"], true);
-    assert!(!recommended(&suspect, start + 270_000 + 86_400_000));
+    assert!(recommended(&suspect, start + 270_000 + 86_400_000));
+    assert!(!recommended(&suspect, start + 270_000 + 172_800_000));
     claim(&app, "alpha", "new", start + 271_000)?;
     let mut healthy = read(&app, "acct:alpha")?;
     assert!(!recommended(&healthy, start + 271_000));
     super::mark_suspect(
         &mut healthy,
-        &json!({"last_claim_reminder_at":start+240_000}),
+        &json!({"dot_bell_sent_at":start+240_000}),
         start + 271_001,
     );
     assert!(!recommended(&healthy, start + 271_001));
@@ -1578,12 +1586,12 @@ fn reprobe_backoff_ladder_24h_boundary_unclaimed_and_poll_wake() -> Result<()> {
     assert_eq!(super::reprobe_failures(&a2), 1);
     assert_eq!(avoid_until(&a2), t2 + 30 * 60_000);
 
-    // After 30m backoff but without new poll: awaiting poll, NO promotion
+    // V2.2.20: without 30m cron, once 30m backoff expires it unlocks half-open reprobe without waiting for a new poll!
     let t_after_30 = t2 + 30 * 60_000;
-    assert!(!super::reprobe_promote_ready(&a2, None, start, t_after_30));
+    assert!(super::reprobe_promote_ready(&a2, None, start, t_after_30));
     assert_eq!(
         super::diagnosis(&a2, true, None, start, t_after_30),
-        "suspect_awaiting_poll"
+        "suspect_reprobe_ready"
     );
 
     // 3rd failure: failures = 2, backoff = 60m
@@ -1598,8 +1606,8 @@ fn reprobe_backoff_ladder_24h_boundary_unclaimed_and_poll_wake() -> Result<()> {
     assert_eq!(super::reprobe_failures(&a3), 2);
     assert_eq!(avoid_until(&a3), t3 + 60 * 60_000);
 
-    // 4th failure near 23h59m: failures = 3, backoff = 120m -> extends recommend_until past 24h (no ghost lock!)
-    let t4_start = t1 + 23 * 60 * 60_000 + 54 * 60_000;
+    // 4th failure: failures = 3, backoff = 120m (ladder extends 240m/480m up to ~13.5h cooldown)
+    let t4_start = t3 + 60 * 60_000;
     let t4 = t4_start + 270_000;
     enqueue(&app, "j4", "alpha", t4_start)?;
     tick(&app, t4_start + 240_000)?;
@@ -1609,26 +1617,21 @@ fn reprobe_backoff_ladder_24h_boundary_unclaimed_and_poll_wake() -> Result<()> {
     let a4 = read(&app, "acct:alpha")?;
     assert_eq!(super::reprobe_failures(&a4), 3);
     assert_eq!(avoid_until(&a4), t4 + 120 * 60_000);
-    let t_24h05m = t1 + 24 * 60 * 60_000 + 5 * 60_000;
-    assert!(recommended(&a4, t_24h05m));
-    assert_eq!(super::recommend_until(&a4), avoid_until(&a4));
+    assert!(recommended(&a4, t4 + 60 * 60_000));
     assert_eq!(
-        super::diagnosis(&a4, true, None, start, t_24h05m),
-        "cloud_background_stalled"
+        super::diagnosis(&a4, true, None, start, t4 + 60 * 60_000),
+        "suspect_avoiding"
     );
-    assert!(!recommended(&a4, avoid_until(&a4)));
+    assert_eq!(
+        super::diagnosis(&a4, true, None, start, avoid_until(&a4)),
+        "suspect_reprobe_ready"
+    );
 
-    // Cold-restart guard: if started_at is only 10m before t_65m, must NOT falsely declare stalled
+    // V2.2.20: 65m quiet idle is NEVER mislabeled cloud_background_stalled
     let t_65m = t1 + 65 * 60_000;
-    assert!(super::is_cloud_background_stalled(&a2, None, start, t_65m));
-    assert!(!super::is_cloud_background_stalled(
-        &a2,
-        None,
-        t_65m - 10 * 60_000,
-        t_65m
-    ));
+    assert!(!super::is_cloud_background_stalled(&a2, None, start, t_65m));
 
-    // Once alpha actually polls list_tasks after t2, cloud_background_stalled clears and reprobe unlocks
+    // Polling list_tasks updates poll_ledger cleanly while keeping reprobe ready after backoff
     list_at_clock(&app, "alpha", t_65m + 1_000)?;
     let poll = app.dot_polls.snapshot_all().get("alpha").cloned();
     assert!(!super::is_cloud_background_stalled(

@@ -656,6 +656,7 @@ impl<'config> Pool<'config> {
         let candidates = [(provider, model.clone())];
         if slot.is_none() {
             let rotation = crate::sampling::rotation::SlotState::load(tx, provider, &model)?;
+            let require_live_dot = !gemini && self.require_live_dot();
             let mut ranked = Vec::new();
             for (is_loaded, group) in [(false, &self.accounts), (true, &loaded)] {
                 for account in group {
@@ -664,6 +665,7 @@ impl<'config> Pool<'config> {
                     };
                     if !can_work(account)
                         || !model_allowed(account, &model)
+                        || (require_live_dot && !self.has_live_doorbell(id))
                         || self.awaiting_reconciliation(account, id)
                         || unavailable_until(account) > self.time
                     {
@@ -941,6 +943,17 @@ impl<'config> Pool<'config> {
             .is_some_and(|state| state["live"] == true)
     }
 
+    fn require_live_dot(&self) -> bool {
+        self.config["dot_require_live_subscription"] == true
+            || self.accounts.iter().any(|acct| {
+                acct["provider"] == "dot"
+                    && can_work(acct)
+                    && acct["principal_id"]
+                        .as_str()
+                        .is_some_and(|s| self.has_live_doorbell(s))
+            })
+    }
+
     pub(super) fn choose_where(
         &self,
         candidates: &[(&str, String)],
@@ -956,6 +969,8 @@ impl<'config> Pool<'config> {
         let mut eligible_model = false;
         let mut awaiting_reconciliation = false;
         let mut missing_capability = false;
+        let mut no_live_subscription = false;
+        let require_live_dot = self.require_live_dot();
         let mut groups = BTreeMap::<_, stride::Cohort>::new();
         let mut budgeted_groups = BTreeSet::new();
         for (index, account) in self.accounts.iter().enumerate() {
@@ -974,6 +989,10 @@ impl<'config> Pool<'config> {
                 continue;
             }
             eligible_model = true;
+            if provider == "dot" && require_live_dot && !self.has_live_doorbell(slot) {
+                no_live_subscription = true;
+                continue;
+            }
             if self.awaiting_reconciliation(account, slot) {
                 awaiting_reconciliation = true;
                 continue;
@@ -1111,6 +1130,9 @@ impl<'config> Pool<'config> {
         if offline && !hot {
             bail!("RUNNER_OFFLINE 没有在线且绑定匹配槽位的执行器");
         }
+        if no_live_subscription && !hot && cooldown.is_none() {
+            bail!("NO_LIVE_SUBSCRIPTION 匹配 Dot 槽位当前无活动事件订阅");
+        }
         if !eligible_model
             && self.accounts.iter().any(|account| {
                 can_work(account)
@@ -1130,9 +1152,13 @@ impl<'config> Pool<'config> {
         let (soft, hard) = caps(account, self.config);
         let (eff_soft, eff_hard) = effective_caps(account, self.config, self.time);
         let until = account["cooldown_until"].as_u64().unwrap_or_default();
+        let require_live_dot = self.require_live_dot();
         let available = can_work(account)
             && !self.awaiting_reconciliation(account, slot)
             && unavailable_until(account) <= self.time
+            && (account["provider"] != "dot"
+                || !require_live_dot
+                || self.has_live_doorbell(slot))
             && (account["provider"] != "gemini_web"
                 || self.runners.iter().any(|runner| runner.ready(slot)));
         let mut view = json!({
@@ -1306,23 +1332,15 @@ pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Res
         if include_slots {
             response["slots"] = json!([]);
             let at = pool.time;
-            let dot_polls = &pool.dot_polls;
             let subscriptions = &pool.subscriptions;
-            let poll_started_at = pool.poll_started_at;
             pool.accounts.sort_by_key(|account| {
                 let slot = account["principal_id"].as_str().unwrap_or_default();
                 let live = subscriptions
                     .get(slot)
                     .is_some_and(|sub| sub["live"] == true);
-                let stalled = live
-                    && doorbell::is_cloud_background_stalled(
-                        account,
-                        dot_polls.get(slot),
-                        poll_started_at,
-                        at,
-                    );
+                let no_sub = account["provider"] == "dot" && !live;
                 (
-                    !stalled,
+                    !no_sub,
                     doorbell::avoid_until(account) <= at,
                     !doorbell::recommended(account, at),
                 )

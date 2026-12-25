@@ -132,9 +132,16 @@ async fn expired_same_suspect_callback_renewal_still_requires_new_callback_or_cl
     fresh["delivery"]["url"] = json!("https://fresh-trigger.example.com/events");
     let new_sub = subscribe(&app, &principal, &fresh, echo).await?;
     assert_ne!(new_sub["id"], old_id);
-    let recovered = app.read(|tx| tx.require("acct:dot-a"))?;
-    assert!(!doorbell::recommended(&recovered, now()));
-    assert!(recovered.get("dot_suspect_sub_ids").is_none());
+    // V2.2.20: new subscription unlocks immediate half-open reprobe without blindly clearing execution suspicion
+    let half_open = app.read(|tx| tx.require("acct:dot-a"))?;
+    assert!(doorbell::recommended(&half_open, now()));
+    assert_eq!(half_open["dot_reprobe_immediate"], true);
+    assert!(doorbell::reprobe_promote_ready(
+        &half_open,
+        None,
+        now(),
+        now()
+    ));
     Ok(())
 }
 
@@ -339,9 +346,16 @@ async fn verified_new_callback_survives_unsubscribing_old_callback() -> Result<(
     let new_reply = subscribe(&app, &principal, &new_request, echo).await?;
     let new_id = new_reply["id"].as_str().unwrap();
     assert_ne!(new_id, old_id);
+    // V2.2.20: verified new callback unlocks immediate half-open reprobe while keeping execution suspicion until real claim
     let recovered = app.read(|tx| tx.require("acct:dot-a"))?;
-    assert!(!doorbell::recommended(&recovered, now()));
-    assert_eq!(recovered["dot_suspect_at"].as_u64().unwrap_or_default(), 0);
+    assert!(doorbell::recommended(&recovered, now()));
+    assert_eq!(recovered["dot_reprobe_immediate"], true);
+    assert!(doorbell::reprobe_promote_ready(
+        &recovered,
+        None,
+        now(),
+        now()
+    ));
     let both = app.read(|tx| slot_subscription_health(tx, "dot-a", now()))?;
     assert_eq!(both["active_count"], 2);
 

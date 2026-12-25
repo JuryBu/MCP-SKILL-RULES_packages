@@ -13,6 +13,7 @@ use subtle::ConstantTimeEq;
 use url::Url;
 use zeroize::Zeroizing;
 
+pub(crate) mod budget;
 mod network;
 mod outbox;
 #[cfg(test)]
@@ -21,7 +22,7 @@ mod tests;
 pub use network::probe;
 #[cfg(test)]
 pub(crate) use outbox::deliver_due_for_test;
-pub(crate) use outbox::waiting_for_bell;
+pub(crate) use outbox::{BellWaitState, has_followup_due, pump_queue_followup, waiting_for_bell};
 pub use outbox::{enqueue, pump};
 
 const TENANT: &str = "default";
@@ -581,11 +582,45 @@ fn persist_verified(
             outbox::backfill(tx, &sub, stamp)?;
         }
         if recovered {
-            doorbell::mark_alive(&mut account, stamp);
+            doorbell::promote_reprobe_now(&mut account, stamp);
             tx.put(&format!("acct:{}", spec.principal_id), &account)?;
+            tx.dot_diag.record(
+                spec.principal_id,
+                "sub_verified",
+                None,
+                Some("new_sub_unlocked_reprobe"),
+                stamp,
+            );
+        } else if spec.is_dot_available() {
+            tx.dot_diag.record(
+                spec.principal_id,
+                "sub_verified",
+                None,
+                Some("verified"),
+                stamp,
+            );
         }
         Ok(response)
     })
+}
+
+fn effective_default_ttl(config: &Value, cap: u64) -> u64 {
+    let explicit = config.get("subscription_ttl_jitter_pct").and_then(Value::as_u64);
+    let jitter_pct = match explicit {
+        Some(pct) => pct.min(25),
+        None if cap >= 12 * 3_600_000 => 10,
+        None => 0,
+    };
+    if jitter_pct == 0 || cap < 60_000 {
+        return cap;
+    }
+    let span = cap.saturating_mul(jitter_pct) / 100;
+    if span == 0 {
+        return cap;
+    }
+    use rand::Rng;
+    let offset = rand::thread_rng().gen_range(0..=span);
+    cap.saturating_sub(offset).max(1000)
 }
 
 async fn subscribe<Verify, Response>(
@@ -616,12 +651,13 @@ where
         .as_u64()
         .unwrap_or(DEFAULT_TTL_MS)
         .max(1000);
-    let ttl = params
-        .get("ttlMs")
-        .map(|value| value.as_u64().ok_or_else(|| anyhow!("invalid_params")))
-        .transpose()?
-        .unwrap_or(cap)
-        .clamp(1000, cap);
+    let ttl = match params.get("ttlMs") {
+        None | Some(Value::Null) => effective_default_ttl(&app.config, cap),
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| anyhow!("invalid_params"))?
+            .clamp(1000, cap),
+    };
     let suspect_at = match refresh_or_verify(app, &spec, key.as_slice(), ttl)? {
         Renewal::Refreshed(response) => {
             if spec.is_dot_available() {
@@ -770,4 +806,13 @@ pub async fn rpc(app: &App, principal: &Value, method: &str, params: &Value) -> 
                 anyhow!("invalid_params")
             }
         })
+}
+
+#[cfg(test)]
+pub(crate) async fn subscribe_for_test(
+    app: &App,
+    principal: &Value,
+    params: &Value,
+) -> Result<Value> {
+    subscribe(app, principal, params, tests::echo).await
 }

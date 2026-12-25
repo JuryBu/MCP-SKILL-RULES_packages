@@ -90,22 +90,17 @@ fn queued_boundaries_and_running_reminder_use_distinct_revisions_and_counters() 
 
     tick(&app, START + 89_999)?;
     assert_eq!(task(&app, "single")?["revision"], 1);
+    // V2.2.20: queued 90s/240s blind claim reminders are disabled; running lease reminder remains intact
     tick(&app, START + 90_000)?;
-    let first = task(&app, "single")?;
-    assert_eq!(first["claim_reminders"], 1);
-    assert_eq!(first["last_claim_reminder_at"], START + 90_000);
-    assert_eq!(first["revision"], 2);
-    tick(&app, START + 239_999)?;
-    assert_eq!(task(&app, "single")?, first);
+    assert_eq!(task(&app, "single")?["revision"], 1);
+    assert_eq!(task(&app, "single")?["claim_reminders"].as_u64().unwrap_or(0), 0);
 
     let claimed_at = START + 240_000;
     tick(&app, claimed_at)?;
-    let second = task(&app, "single")?;
-    assert_eq!(second["claim_reminders"], 2);
-    assert_eq!(second["revision"], 3);
+    assert_eq!(task(&app, "single")?["revision"], 1);
     claim(&app, "single", claimed_at, 360)?;
     let claimed = task(&app, "single")?;
-    assert_eq!(claimed["revision"], 4);
+    assert_eq!(claimed["revision"], 2);
     assert_eq!(claimed["reminders"], 0);
 
     tick(&app, claimed_at + 250_000)?;
@@ -113,10 +108,9 @@ fn queued_boundaries_and_running_reminder_use_distinct_revisions_and_counters() 
     tick(&app, claimed_at + 301_000)?;
     let warned = task(&app, "single")?;
     assert_eq!(phase(&warned), "claimed_by_model");
-    assert_eq!(warned["revision"], 5);
+    assert_eq!(warned["revision"], 3);
     assert_eq!(warned["reminders"], 1);
-    assert_eq!(warned["claim_reminders"], 2);
-    assert_eq!(warned["last_claim_reminder_at"], claimed_at);
+    assert_eq!(warned["claim_reminders"].as_u64().unwrap_or(0), 0);
     Ok(())
 }
 
@@ -131,8 +125,8 @@ fn late_tick_combines_tiers_across_reopen_and_never_bells_expired_task() -> Resu
 
     tick(&app, START + 240_001)?;
     let rung = task(&app, "late")?;
-    assert_eq!(rung["claim_reminders"], 2);
-    assert_eq!(rung["revision"], 2);
+    assert_eq!(rung["claim_reminders"].as_u64().unwrap_or(0), 0);
+    assert_eq!(rung["revision"], 1);
     tick(&app, START + 240_002)?;
     assert_eq!(task(&app, "late")?, rung);
 
@@ -168,15 +162,15 @@ fn retry_has_fresh_bells_and_counts_without_moving_assignment_sequence() -> Resu
 
     let revision = queued["revision"].as_u64().unwrap();
     tick(&app, ready + 90_000)?;
-    let opened_and_rung = task(&app, "redo")?;
-    assert_eq!(opened_and_rung["available_at"], ready);
-    assert_eq!(opened_and_rung["defer_notify"], false);
-    assert_eq!(opened_and_rung["claim_reminders"], 1);
-    assert_eq!(opened_and_rung["revision"], revision + 1);
+    let opened = task(&app, "redo")?;
+    assert_eq!(opened["available_at"], ready);
+    assert_eq!(opened["defer_notify"], false);
+    assert_eq!(opened["claim_reminders"].as_u64().unwrap_or(0), 0);
+    assert_eq!(opened["revision"], revision + 1);
     tick(&app, ready + 90_001)?;
-    assert_eq!(task(&app, "redo")?, opened_and_rung);
+    assert_eq!(task(&app, "redo")?, opened);
     tick(&app, ready + 240_000)?;
-    assert_eq!(task(&app, "redo")?["claim_reminders"], 2);
+    assert_eq!(task(&app, "redo")?["claim_reminders"].as_u64().unwrap_or(0), 0);
 
     tick(&app, ready + TIMEOUT)?;
     assert_eq!(task(&app, "redo")?["error"]["code"], "DOT_UNCLAIMED");
@@ -290,9 +284,9 @@ async fn old_delayed_retries_get_bells_but_cannot_recool_the_recovered_slot() ->
         assert_eq!(opened["claim_reminders"], 0);
     }
     tick(&app, open + 90_000)?;
-    assert_eq!(task(&app, "retry_c")?["claim_reminders"], 1);
+    assert_eq!(task(&app, "retry_c")?["claim_reminders"].as_u64().unwrap_or(0), 0);
     tick(&app, open + 240_000)?;
-    assert_eq!(task(&app, "retry_d")?["claim_reminders"], 2);
+    assert_eq!(task(&app, "retry_d")?["claim_reminders"].as_u64().unwrap_or(0), 0);
     tick(&app, open + TIMEOUT)?;
     for id in ["retry_c", "retry_d"] {
         assert_eq!(task(&app, id)?["error"]["code"], "DOT_UNCLAIMED");

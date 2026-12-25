@@ -35,6 +35,7 @@ pub struct App {
     pub(crate) oauth_rate: Arc<crate::auth::RateLimiter>,
     pub(crate) workspace_reads: Arc<crate::lifecycle::ReadLedger>,
     pub(crate) dot_polls: Arc<crate::lifecycle::doorbell::PollLedger>,
+    pub(crate) dot_diag: Arc<crate::lifecycle::doorbell::DotDiagnostics>,
     pub(crate) sample_clock: Arc<crate::sampling::timing::Clock>,
     files: Arc<files::Lane>,
     browse_upgrade: Arc<Mutex<browse::Upgrade>>,
@@ -52,6 +53,8 @@ enum Scope<'db> {
 pub struct Tx<'db> {
     scope: Scope<'db>,
     pub(crate) recovery: &'db crate::lifecycle::web_recovery::Signer,
+    pub(crate) dot_polls: &'db crate::lifecycle::doorbell::PollLedger,
+    pub(crate) dot_diag: &'db crate::lifecycle::doorbell::DotDiagnostics,
     pub(crate) workspace_reads: Option<&'db mut dyn crate::lifecycle::ReadChanges>,
     blocked: Option<String>,
     staged: Option<files::Changes>,
@@ -101,6 +104,7 @@ impl App {
             oauth_rate: Arc::default(),
             workspace_reads: Arc::default(),
             dot_polls: Arc::default(),
+            dot_diag: Arc::default(),
             sample_clock: Arc::default(),
             files: Arc::default(),
             browse_upgrade: Arc::default(),
@@ -116,7 +120,8 @@ impl App {
                 tx.put("system:key_check", &json!(fingerprint))?;
             }
             usage::rebuild(tx)?;
-            app.dot_polls.init_from_tx(tx)
+            app.dot_polls.init_from_tx(tx)?;
+            app.dot_diag.init_from_tx(tx)
         })?;
         crate::workspace::prepare(&app)?;
         Ok(app)
@@ -141,6 +146,8 @@ impl App {
         let mut transaction = Tx {
             scope: Scope::Writer(&writer, snapshot.as_deref()),
             recovery: &self.recovery,
+            dot_polls: &self.dot_polls,
+            dot_diag: &self.dot_diag,
             workspace_reads: Some(&mut reports),
             blocked: snapshot.as_ref().and_then(|view| view.reserved.clone()),
             staged: None,
@@ -162,6 +169,8 @@ impl App {
             op(&mut Tx {
                 scope: Scope::Reader(&reader),
                 recovery: &self.recovery,
+                dot_polls: &self.dot_polls,
+                dot_diag: &self.dot_diag,
                 workspace_reads: None,
                 blocked: None,
                 staged: None,

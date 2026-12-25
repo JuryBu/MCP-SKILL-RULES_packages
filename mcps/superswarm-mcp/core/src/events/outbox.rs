@@ -1,13 +1,14 @@
 use super::{
-    EventKind, Subscription, TENANT, account_allows, deactivate, network, opened_key,
+    EventKind, Subscription, TENANT, account_allows, budget, deactivate, network, opened_key,
     read_subscription, route_prefix, signature_headers, timestamp,
 };
 use crate::notice::paging::DuePage;
+use crate::{App, Tx, ident, now, uid};
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::http::HeaderMap;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     io::Write,
     sync::{
@@ -23,7 +24,10 @@ use tokio::{
 };
 
 const DUE_PREFIX: &str = "event_due:";
+const QUEUE_BELL_PREFIX: &str = "queue_bell:";
 const LOCK_MS: u64 = 120_000;
+const COALESCE_GRACE_MS: u64 = 15_000;
+const MAX_INFLIGHT_WAIT_MS: u64 = 45_000;
 const MAX_ATTEMPTS: u32 = 8;
 const PAGE_SIZE: usize = 64;
 const MAX_LANES: usize = 4;
@@ -335,12 +339,71 @@ pub(super) fn preserve_running_bells(
     Ok(())
 }
 
-pub(crate) fn waiting_for_bell(tx: &Tx<'_>, task: &Value, at: u64, grace_ms: u64) -> Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BellWaitState {
+    ReadyForReroute,
+    InFlightGrace,
+    LocalBudgetDeferred { overdue_can_reroute: bool },
+    NoLiveSubscription,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct QueueBell {
+    sub_id: String,
+    principal_id: String,
+    queue: String,
+    generation: String,
+    #[serde(default)]
+    eligible_version: u64,
+    #[serde(default)]
+    sent_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inflight_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inflight_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivered_at: Option<u64>,
+    #[serde(default)]
+    needs_followup: bool,
+}
+
+fn queue_bell_key(sub_id: &str) -> String {
+    format!("{QUEUE_BELL_PREFIX}{sub_id}")
+}
+
+fn load_queue_bell(tx: &Tx<'_>, sub_id: &str) -> Result<Option<QueueBell>> {
+    tx.get(&queue_bell_key(sub_id))?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(Into::into)
+}
+
+fn save_queue_bell(tx: &mut Tx<'_>, bell: &QueueBell) -> Result<()> {
+    tx.put(&queue_bell_key(&bell.sub_id), &serde_json::to_value(bell)?)
+}
+
+fn is_queued_dot_bell(delivery: &Delivery) -> bool {
+    serde_json::from_str::<Value>(&delivery.body)
+        .ok()
+        .is_some_and(|event| {
+            event["name"] == "task.available" && event["data"]["status"] == "queued"
+        })
+}
+
+pub(crate) fn waiting_for_bell(
+    tx: &Tx<'_>,
+    task: &Value,
+    at: u64,
+    grace_ms: u64,
+    reroute_delay_ms: u64,
+) -> Result<BellWaitState> {
     let slot = crate::text(task, "slot_id")?;
     let id = crate::text(task, "id")?;
     let revision = task["revision"].as_u64().unwrap_or_default();
+    let slot_start = crate::lifecycle::doorbell::slot_start(task).unwrap_or(at);
     let prefix = route_prefix(slot, EventKind::Available);
-    let mut waiting = false;
+    let mut state = BellWaitState::ReadyForReroute;
+    let mut saw_live_sub = false;
     for (key, _) in tx.scan(&prefix)? {
         let Some(sub_id) = key.strip_prefix(&prefix) else {
             continue;
@@ -357,14 +420,20 @@ pub(crate) fn waiting_for_bell(tx: &Tx<'_>, task: &Value, at: u64, grace_ms: u64
         if !sub.authorized(tx)? {
             continue;
         }
+        saw_live_sub = true;
         let receipt = format!("event_once:{sub_id}:{}:{id}:{revision}", sub.generation);
-        let Some(event) = tx.get(&receipt)? else {
-            continue;
+        let delivery = if let Some(event_id) = tx.get(&receipt)?.and_then(|v| v.as_str().map(str::to_owned)) {
+            load(tx, &event_id)?
+        } else if let Some(batch_id) = task["dot_bell_batch_id"].as_str() {
+            load(tx, batch_id)?.filter(|d| d.sub_id == sub.id && d.generation == sub.generation)
+        } else if let Some(qb) = load_queue_bell(tx, &sub.id)?.filter(|qb| qb.generation == sub.generation) {
+            qb.inflight_event_id
+                .as_deref()
+                .and_then(|eid| load(tx, eid).ok().flatten())
+        } else {
+            None
         };
-        let Some(event_id) = event.as_str() else {
-            continue;
-        };
-        let Some(delivery) = load(tx, event_id)? else {
+        let Some(delivery) = delivery else {
             continue;
         };
         match delivery.state {
@@ -373,16 +442,208 @@ pub(crate) fn waiting_for_bell(tx: &Tx<'_>, task: &Value, at: u64, grace_ms: u64
                     .delivered_at
                     .is_none_or(|sent| at.saturating_sub(sent) >= grace_ms)
                 {
-                    return Ok(false);
+                    return Ok(BellWaitState::ReadyForReroute);
                 }
-                waiting = true;
+                state = BellWaitState::InFlightGrace;
             }
-            State::Pending if delivery.attempts == 0 => waiting = true,
-            State::Sending if delivery.attempts == 1 => waiting = true,
+            State::Pending if delivery.last_reason.as_deref() == Some("local_budget_deferred") => {
+                let overdue_can_reroute =
+                    at.saturating_sub(slot_start) >= reroute_delay_ms.saturating_add(grace_ms);
+                if matches!(state, BellWaitState::ReadyForReroute) {
+                    state = BellWaitState::LocalBudgetDeferred {
+                        overdue_can_reroute,
+                    };
+                }
+            }
+            State::Pending if delivery.attempts == 0 => {
+                if at.saturating_sub(delivery.due_at) < MAX_INFLIGHT_WAIT_MS {
+                    state = BellWaitState::InFlightGrace;
+                } else if matches!(state, BellWaitState::ReadyForReroute) {
+                    state = BellWaitState::LocalBudgetDeferred {
+                        overdue_can_reroute: true,
+                    };
+                }
+            }
+            State::Sending if delivery.attempts == 1 => {
+                if at.saturating_sub(delivery.due_at) < MAX_INFLIGHT_WAIT_MS {
+                    state = BellWaitState::InFlightGrace;
+                } else if matches!(state, BellWaitState::ReadyForReroute) {
+                    state = BellWaitState::LocalBudgetDeferred {
+                        overdue_can_reroute: true,
+                    };
+                }
+            }
             _ => {}
         }
     }
-    Ok(waiting)
+    if !saw_live_sub {
+        return Ok(BellWaitState::NoLiveSubscription);
+    }
+    Ok(state)
+}
+
+fn rep_task_progressed_on_slot(tx: &Tx<'_>, qb: &QueueBell) -> bool {
+    qb.inflight_task_id
+        .as_deref()
+        .and_then(|tid| tx.get(&format!("task:{tid}")).ok().flatten())
+        .is_some_and(|t| {
+            t["slot_id"] == qb.principal_id
+                && t["queue"] == qb.queue
+                && matches!(crate::phase(&t), "claimed_by_model" | "completed")
+        })
+}
+
+fn find_unnotified_queued(
+    tx: &Tx<'_>,
+    sub: &Subscription,
+    stamp: u64,
+) -> Result<(Option<Value>, usize)> {
+    let mut candidates = Vec::new();
+    for task in tx.active_tasks()? {
+        if task["slot_id"] != sub.principal_id
+            || task["queue"] != sub.queue
+            || task["provider"] != "dot"
+            || crate::phase(&task) != "queued"
+            || task["defer_notify"] == true
+            || task["available_at"].as_u64().unwrap_or_default() > stamp
+        {
+            continue;
+        }
+        let Some(task_id) = task["task_id"].as_str().or_else(|| task["id"].as_str()) else {
+            continue;
+        };
+        let revision = task["revision"].as_u64().unwrap_or_default();
+        let receipt = format!(
+            "event_once:{}:{}:{task_id}:{revision}",
+            sub.id, sub.generation
+        );
+        if tx.get(&receipt)?.is_some() {
+            continue;
+        }
+        candidates.push(task);
+    }
+    let count = candidates.len();
+    let earliest = candidates
+        .into_iter()
+        .min_by_key(|task| task["cursor"].as_u64().unwrap_or(u64::MAX));
+    Ok((earliest, count))
+}
+
+pub(crate) fn has_followup_due(tx: &Tx<'_>, stamp: u64) -> Result<bool> {
+    let polls = tx.dot_polls.snapshot_all();
+    for (_, value) in tx.scan(QUEUE_BELL_PREFIX)? {
+        let Ok(qb) = serde_json::from_value::<QueueBell>(value) else {
+            continue;
+        };
+        if !qb.needs_followup {
+            continue;
+        }
+        let Some(sub) = read_subscription(tx, &qb.sub_id)?.filter(|sub| {
+            sub.live(stamp)
+                && sub.generation == qb.generation
+                && sub.provider == "dot"
+                && sub.kind == EventKind::Available
+        }) else {
+            continue;
+        };
+        if !sub.authorized(tx)? {
+            continue;
+        }
+        let Some(event_id) = qb.inflight_event_id.as_deref() else {
+            return Ok(true);
+        };
+        let Some(delivery) = load(tx, event_id)? else {
+            return Ok(true);
+        };
+        match delivery.state {
+            State::Pending | State::Sending => continue,
+            State::Dead => return Ok(true),
+            State::Delivered => {
+                let delivered_at = delivery.delivered_at.unwrap_or(0);
+                if stamp.saturating_sub(delivered_at) < COALESCE_GRACE_MS {
+                    continue;
+                }
+                let polled_after = polls
+                    .get(&qb.principal_id)
+                    .and_then(|r| r.last_poll_at)
+                    .is_some_and(|p| p > delivered_at);
+                let rep_progressed = rep_task_progressed_on_slot(tx, &qb);
+                if polled_after || rep_progressed {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn pump_queue_followup(tx: &mut Tx<'_>, stamp: u64) -> Result<()> {
+    let polls = tx.dot_polls.snapshot_all();
+    let rows = tx.scan(QUEUE_BELL_PREFIX)?;
+    for (_, value) in rows {
+        let Ok(mut qb) = serde_json::from_value::<QueueBell>(value) else {
+            continue;
+        };
+        if !qb.needs_followup {
+            continue;
+        }
+        let Some(sub) = read_subscription(tx, &qb.sub_id)?.filter(|sub| {
+            sub.live(stamp)
+                && sub.generation == qb.generation
+                && sub.provider == "dot"
+                && sub.kind == EventKind::Available
+        }) else {
+            qb.needs_followup = false;
+            save_queue_bell(tx, &qb)?;
+            continue;
+        };
+        if !sub.authorized(tx)? {
+            continue;
+        }
+        let should_fire = match qb
+            .inflight_event_id
+            .as_deref()
+            .and_then(|eid| load(tx, eid).ok().flatten())
+        {
+            None => true,
+            Some(delivery) => match delivery.state {
+                State::Pending | State::Sending => false,
+                State::Dead => true,
+                State::Delivered => {
+                    let delivered_at = delivery.delivered_at.unwrap_or(0);
+                    if stamp.saturating_sub(delivered_at) < COALESCE_GRACE_MS {
+                        false
+                    } else {
+                        let polled_after = polls
+                            .get(&qb.principal_id)
+                            .and_then(|r| r.last_poll_at)
+                            .is_some_and(|p| p > delivered_at);
+                        let rep_progressed = rep_task_progressed_on_slot(tx, &qb);
+                        polled_after || rep_progressed
+                    }
+                }
+            },
+        };
+        if !should_fire {
+            continue;
+        }
+        let (earliest, remaining_count) = find_unnotified_queued(tx, &sub, stamp)?;
+        qb.needs_followup = false;
+        qb.inflight_event_id = None;
+        qb.inflight_task_id = None;
+        qb.delivered_at = None;
+        save_queue_bell(tx, &qb)?;
+        if let Some(task) = earliest {
+            enqueue_to(tx, &task, "task.available", Some(&sub.id))?;
+            if remaining_count > 1
+                && let Some(mut updated) = load_queue_bell(tx, &sub.id)?
+            {
+                updated.needs_followup = true;
+                save_queue_bell(tx, &updated)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn backfill(tx: &mut Tx<'_>, sub: &Subscription, stamp: u64) -> Result<()> {
@@ -426,6 +687,12 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
         .ok_or_else(|| anyhow!("EVENT_TASK_REVISION"))?;
     let stamp = now();
     let event_time = timestamp(stamp)?;
+    let is_queued_dot = provider == "dot" && kind == EventKind::Available && status == "queued";
+    let polls = if is_queued_dot {
+        Some(tx.dot_polls.snapshot_all())
+    } else {
+        None
+    };
     for (key, _) in targets {
         let Some(sub_id) = key.strip_prefix(&prefix) else {
             continue;
@@ -458,6 +725,66 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
         if tx.get(&receipt)?.is_some() {
             continue;
         }
+        let mut queue_bell_state = None;
+        if is_queued_dot {
+            let mut qb = load_queue_bell(tx, &sub.id)?
+                .filter(|existing| existing.generation == sub.generation)
+                .unwrap_or_else(|| QueueBell {
+                    sub_id: sub.id.clone(),
+                    principal_id: principal_id.to_owned(),
+                    queue: queue.to_owned(),
+                    generation: sub.generation.clone(),
+                    ..Default::default()
+                });
+            qb.eligible_version = qb.eligible_version.saturating_add(1);
+            let mut coalesced = false;
+            if let Some(inflight_id) = qb.inflight_event_id.clone()
+                && let Some(mut existing) = load(tx, &inflight_id)?
+            {
+                match existing.state {
+                    State::Pending => {
+                        if permitted(tx, &existing, stamp)?.is_some() {
+                            qb.needs_followup = true;
+                            coalesced = true;
+                        } else {
+                            let last_action = existing.next_action();
+                            existing.state = State::Dead;
+                            existing.last_reason = Some("superseded".into());
+                            save(tx, &existing, last_action)?;
+                        }
+                    }
+                    State::Sending => {
+                        qb.needs_followup = true;
+                        coalesced = true;
+                    }
+                    State::Delivered => {
+                        let delivered_at = existing.delivered_at.unwrap_or(0);
+                        let polled_after = polls
+                            .as_ref()
+                            .and_then(|map| map.get(principal_id))
+                            .and_then(|r| r.last_poll_at)
+                            .is_some_and(|p| p > delivered_at);
+                        if !polled_after && stamp.saturating_sub(delivered_at) < COALESCE_GRACE_MS {
+                            qb.needs_followup = true;
+                            coalesced = true;
+                        }
+                    }
+                    State::Dead => {}
+                }
+            }
+            if coalesced {
+                save_queue_bell(tx, &qb)?;
+                tx.dot_diag.record(
+                    principal_id,
+                    "bell_coalesced",
+                    Some(task_id),
+                    qb.inflight_event_id.as_deref(),
+                    stamp,
+                );
+                continue;
+            }
+            queue_bell_state = Some(qb);
+        }
         let id = uid("evt_");
         tx.put(&receipt, &serde_json::json!(id))?;
         let body = serde_json::to_string(&Event {
@@ -475,9 +802,9 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
         save(
             tx,
             &Delivery {
-                id,
-                sub_id: sub.id,
-                generation: sub.generation,
+                id: id.clone(),
+                sub_id: sub.id.clone(),
+                generation: sub.generation.clone(),
                 task_id: task_id.into(),
                 body,
                 state: State::Pending,
@@ -489,6 +816,16 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
             },
             None,
         )?;
+        if let Some(mut qb) = queue_bell_state {
+            qb.inflight_event_id = Some(id);
+            qb.inflight_task_id = Some(task_id.to_owned());
+            qb.sent_version = qb.eligible_version;
+            qb.delivered_at = None;
+            qb.needs_followup = false;
+            save_queue_bell(tx, &qb)?;
+            tx.dot_diag
+                .record(principal_id, "bell_enqueued", Some(task_id), None, stamp);
+        }
     }
     Ok(())
 }
@@ -541,7 +878,13 @@ fn permitted(
     Ok(Some((sub, task)))
 }
 
-fn reserve(tx: &mut Tx<'_>, id: &str, at: u64, stamp: u64) -> Result<Option<(Delivery, String)>> {
+fn reserve(
+    tx: &mut Tx<'_>,
+    config: &Value,
+    id: &str,
+    at: u64,
+    stamp: u64,
+) -> Result<Option<(Delivery, String)>> {
     let Some(mut delivery) = load(tx, id)? else {
         tx.del(&due_key(at, id))?;
         return Ok(None);
@@ -567,6 +910,13 @@ fn reserve(tx: &mut Tx<'_>, id: &str, at: u64, stamp: u64) -> Result<Option<(Del
             "authorization_changed".into()
         });
         save(tx, &delivery, Some(at))?;
+        if is_queued_dot_bell(&delivery)
+            && let Some(mut qb) = load_queue_bell(tx, &delivery.sub_id)?
+                .filter(|qb| qb.inflight_event_id.as_deref() == Some(delivery.id.as_str()))
+        {
+            qb.needs_followup = true;
+            save_queue_bell(tx, &qb)?;
+        }
         audit_dead_delivery(
             tx,
             stamp,
@@ -576,9 +926,34 @@ fn reserve(tx: &mut Tx<'_>, id: &str, at: u64, stamp: u64) -> Result<Option<(Del
         );
         return Ok(None);
     };
+    if sub.provider == "dot" && delivery.attempts == 0 {
+        let priority = if is_queued_dot_bell(&delivery) {
+            budget::Priority::Queued
+        } else {
+            budget::Priority::Critical
+        };
+        if let budget::Decision::DeferredUntil(next_at) =
+            budget::check_and_reserve(tx, config, &sub.principal_id, priority, stamp)?
+        {
+            delivery.state = State::Pending;
+            delivery.due_at = next_at;
+            delivery.lock_until = 0;
+            delivery.last_reason = Some("local_budget_deferred".into());
+            save(tx, &delivery, Some(at))?;
+            tx.dot_diag.record(
+                &sub.principal_id,
+                "bell_budget_deferred",
+                Some(&delivery.task_id),
+                Some(&format!("until={next_at}")),
+                stamp,
+            );
+            return Ok(None);
+        }
+    }
     delivery.state = State::Sending;
     delivery.attempts += 1;
     delivery.lock_until = stamp.saturating_add(LOCK_MS);
+    delivery.last_reason = None;
     save(tx, &delivery, Some(at))?;
     Ok(Some((delivery, sub.url)))
 }
@@ -640,7 +1015,9 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
     };
     let last_action = delivery.next_action();
     delivery.lock_until = 0;
+    let sub_meta = read_subscription(tx, &delivery.sub_id)?;
     let mut deactivated_principal = None::<String>;
+    let is_rate_limited = matches!(attempt, Attempt::Http(429));
     let (reason, retry) = match attempt {
         Attempt::Http(200..=299) => (None, false),
         Attempt::Http(410) => {
@@ -669,7 +1046,11 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
         && delivery.attempts < MAX_ATTEMPTS
         && permitted(tx, &delivery, stamp)?.is_some()
     {
-        let delay = (1_u64 << delivery.attempts).min(300) * 1000;
+        let delay = if is_rate_limited {
+            (60_u64 << delivery.attempts.saturating_sub(1).min(4)).min(600) * 1000
+        } else {
+            (1_u64 << delivery.attempts).min(300) * 1000
+        };
         let jitter = rand::thread_rng().gen_range(0..=1000_u64);
         delivery.due_at = stamp.saturating_add(delay).saturating_add(jitter);
         State::Pending
@@ -678,14 +1059,73 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
     };
     delivery.last_reason = reason;
     save(tx, &delivery, last_action)?;
+    if delivery.state == State::Delivered
+        && let Some(sub) = sub_meta.as_ref().filter(|s| s.provider == "dot")
+    {
+        tx.dot_diag.record(
+            &sub.principal_id,
+            "bell_sent_2xx",
+            Some(&delivery.task_id),
+            Some(&delivery.id),
+            stamp,
+        );
+        if is_queued_dot_bell(&delivery) {
+            if let Some(mut qb) = load_queue_bell(tx, &delivery.sub_id)?
+                .filter(|qb| qb.inflight_event_id.as_deref() == Some(delivery.id.as_str()))
+            {
+                qb.delivered_at = Some(stamp);
+                if qb.eligible_version > qb.sent_version {
+                    qb.needs_followup = true;
+                }
+                save_queue_bell(tx, &qb)?;
+            }
+            for mut queued_task in tx.active_tasks()? {
+                if queued_task["slot_id"] == sub.principal_id
+                    && queued_task["queue"] == sub.queue
+                    && queued_task["provider"] == "dot"
+                    && crate::phase(&queued_task) == "queued"
+                    && queued_task["defer_notify"] != true
+                    && queued_task["available_at"].as_u64().unwrap_or_default() <= stamp
+                    && !tx.file_busy(&queued_task)
+                {
+                    let slot_start = crate::lifecycle::doorbell::slot_start(&queued_task)
+                        .unwrap_or_default();
+                    let prev_sent = queued_task["dot_bell_sent_at"].as_u64().unwrap_or(0);
+                    if prev_sent < slot_start || prev_sent == 0 {
+                        if let Some(tid) = queued_task["id"].as_str().map(str::to_owned) {
+                            queued_task["dot_bell_sent_at"] = json!(stamp);
+                            queued_task["dot_bell_batch_id"] = json!(delivery.id);
+                            tx.put(&format!("task:{tid}"), &queued_task)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(principal_id) = deactivated_principal.as_deref() {
         audit_event(
             stamp,
             AuditTarget::Slot(principal_id),
             "deactivated_http_410",
         );
+        tx.dot_diag.record(
+            principal_id,
+            "sub_410",
+            Some(&delivery.task_id),
+            Some(&delivery.sub_id),
+            stamp,
+        );
     }
     if delivery.state == State::Dead {
+        if let Some(sub) = sub_meta.as_ref().filter(|s| s.provider == "dot") {
+            tx.dot_diag.record(
+                &sub.principal_id,
+                "bell_failed",
+                Some(&delivery.task_id),
+                delivery.last_reason.as_deref(),
+                stamp,
+            );
+        }
         audit_dead_delivery(
             tx,
             stamp,
@@ -785,10 +1225,12 @@ where
         jobs.spawn(async move {
             for (at, id) in lane.ready {
                 let writer = app.clone();
-                let Some((reserved, raw_url)) =
-                    spawn_blocking(move || writer.write(|tx| reserve(tx, &id, at, now())))
-                        .await
-                        .context("EVENT_RESERVE_WORKER_FAILED")??
+                let Some((reserved, raw_url)) = spawn_blocking(move || {
+                    let config = writer.config.clone();
+                    writer.write(|tx| reserve(tx, &config, &id, at, now()))
+                })
+                .await
+                .context("EVENT_RESERVE_WORKER_FAILED")??
                 else {
                     continue;
                 };
@@ -823,13 +1265,14 @@ pub async fn pump(app: &App) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn deliver_due_for_test(app: &App, at: u64, code: u16) -> Result<usize> {
+    let config = app.config.clone();
     app.write(|tx| {
         let mut sent = 0;
         for (_, value) in tx.scan("event_outbox:")? {
             let row = serde_json::from_value::<Delivery>(value)?;
             if row.state == State::Pending
                 && row.due_at <= at
-                && let Some((reserved, _)) = reserve(tx, &row.id, row.due_at, at)?
+                && let Some((reserved, _)) = reserve(tx, &config, &row.id, row.due_at, at)?
             {
                 settle(tx, &reserved, Attempt::Http(code), at)?;
                 sent += 1;
@@ -857,8 +1300,9 @@ pub(super) fn delayed_http_410_for_test(app: &App) -> Result<impl FnOnce() -> Re
         .find(|row| row.state == State::Pending)
         .ok_or_else(|| anyhow!("NO_PENDING_DELIVERY"))?;
     let stamp = now().max(first.due_at);
+    let config = app.config.clone();
     let (reserved, _) = app
-        .write(|tx| reserve(tx, &first.id, first.due_at, stamp))?
+        .write(|tx| reserve(tx, &config, &first.id, first.due_at, stamp))?
         .ok_or_else(|| anyhow!("RESERVE_FAILED"))?;
     Ok(move || app.write(|tx| settle(tx, &reserved, Attempt::Http(410), stamp)))
 }
@@ -1043,9 +1487,10 @@ mod tests {
             rows.iter()
                 .any(|row| row.task_id == "fast_one" && row.state == State::Delivered)
         );
+        // V2.2.20: slow_one & slow_two share one subscription queue, so they coalesce into a single bell
         assert_eq!(
             rows.iter()
-                .filter(|row| row.task_id.starts_with("slow_") && row.attempts == 0)
+                .filter(|row| row.task_id.starts_with("slow_"))
                 .count(),
             1
         );
@@ -1075,7 +1520,8 @@ mod tests {
         drop(app);
         let app = App::open(directory.path(), config)?;
         crate::lifecycle::maintain(&app)?;
-        assert_eq!(records(&app)?.len(), 4);
+        // V2.2.20: queue-level single pending bell coalesces normal & missed into 1 bell and disables 90s/240s reminders
+        assert_eq!(records(&app)?.len(), 1);
         app.write(|tx| {
             let mut pending = tx.require("task:normal")?;
             pending["created_at"] = json!(now() - 245_000);
@@ -1083,19 +1529,12 @@ mod tests {
         })?;
         crate::lifecycle::maintain(&app)?;
         crate::lifecycle::maintain(&app)?;
-        for (name, expected) in [("normal", vec![1, 2, 3]), ("missed", vec![1, 2])] {
-            let mut revisions = Vec::new();
-            for row in records(&app)?.iter().filter(|entry| entry.task_id == name) {
-                let body: Value = serde_json::from_str(&row.body)?;
-                assert_eq!(body["name"], "task.available");
-                assert_eq!(body["data"]["status"], "queued");
-                assert_eq!(body["data"]["task_id"], name);
-                assert!(!row.body.contains("not-in-doorbell"));
-                revisions.push(body["data"]["revision"].as_u64().unwrap());
-            }
-            revisions.sort_unstable();
-            assert_eq!(revisions, expected);
-        }
+        let rows = records(&app)?;
+        assert_eq!(rows.len(), 1);
+        let body: Value = serde_json::from_str(&rows[0].body)?;
+        assert_eq!(body["name"], "task.available");
+        assert_eq!(body["data"]["status"], "queued");
+        assert!(!rows[0].body.contains("not-in-doorbell"));
         Ok(())
     }
 
@@ -1109,7 +1548,7 @@ mod tests {
         app.write(|tx| tx.save_task(&overdue))?;
         let pending = records(&app)?.pop().unwrap();
         let (reserved, url) = app
-            .write(|tx| reserve(tx, &pending.id, pending.due_at, now()))?
+            .write(|tx| reserve(tx, &app.config, &pending.id, pending.due_at, now()))?
             .unwrap();
         assert!(prepare(&app, &reserved, &url)?.is_none());
         Ok(())
@@ -1129,15 +1568,23 @@ mod tests {
             enqueue(tx, &reminder, "task.available")?;
             tx.save_task(&reminder)
         })?;
-        let records = records(&app)?;
-        assert_eq!(records.len(), 2);
+        // V2.2.20: while initial bell is still Pending, same-queue enqueue coalesces into the existing single bell
+        let rows = records(&app)?;
+        assert_eq!(rows.len(), 1);
+        // Existing initial bell had revision=1 while task moved to revision=2 -> reserve detects stale revision and drops it
         assert!(
-            app.write(|tx| reserve(tx, &initial.id, initial.due_at, now()))?
+            app.write(|tx| reserve(tx, &app.config, &initial.id, initial.due_at, now()))?
                 .is_none()
         );
-        let current = records.iter().find(|row| row.id != initial.id).unwrap();
+        // Enqueue fresh bell after previous was dropped
+        app.write(|tx| {
+            let current_task = tx.require("task:pending")?;
+            enqueue(tx, &current_task, "task.available")
+        })?;
+        let rows = records(&app)?;
+        let current = rows.iter().find(|row| row.id != initial.id).unwrap();
         let (reserved, url) = app
-            .write(|tx| reserve(tx, &current.id, current.due_at, now()))?
+            .write(|tx| reserve(tx, &app.config, &current.id, current.due_at, now()))?
             .unwrap();
         assert!(prepare(&app, &reserved, &url)?.is_some());
         app.write(|tx| {
@@ -1242,7 +1689,7 @@ mod tests {
         app.write(|tx| tx.save_task(&task("task_one", "dot-a", 1)))?;
         let pending = records(&app)?.pop().unwrap();
         let (first, _) = app
-            .write(|tx| reserve(tx, &pending.id, pending.due_at, pending.due_at))?
+            .write(|tx| reserve(tx, &app.config, &pending.id, pending.due_at, pending.due_at))?
             .unwrap();
         assert_eq!(first.attempts, 1);
         assert_eq!(first.lock_until - pending.due_at, LOCK_MS);
@@ -1250,12 +1697,12 @@ mod tests {
         drop(app);
         let app = App::open(directory.path(), config)?;
         assert!(
-            app.write(|tx| reserve(tx, &first.id, first.lock_until, first.lock_until - 1))?
+            app.write(|tx| reserve(tx, &app.config, &first.id, first.lock_until, first.lock_until - 1))?
                 .is_none()
         );
         let stamp = first.lock_until;
         let (second, _) = app
-            .write(|tx| reserve(tx, &first.id, stamp, stamp))?
+            .write(|tx| reserve(tx, &app.config, &first.id, stamp, stamp))?
             .unwrap();
         app.write(|tx| settle(tx, &first, Attempt::Http(200), stamp))?;
         assert!(records(&app)?.pop().unwrap().state == State::Sending);
@@ -1265,11 +1712,12 @@ mod tests {
         app.write(|tx| settle(tx, &second, Attempt::Http(429), stamp))?;
         let mut retry = records(&app)?.pop().unwrap();
         assert!(retry.state == State::Pending);
-        assert!((stamp + 4_000..=stamp + 5_000).contains(&retry.due_at));
+        // attempts == 2 -> 429 backoff = (60 << 1) = 120s + 0..=1s jitter
+        assert!((stamp + 120_000..=stamp + 121_000).contains(&retry.due_at));
         while retry.state == State::Pending {
             let due_at = retry.due_at;
             let (reserved, _) = app
-                .write(|tx| reserve(tx, &retry.id, due_at, due_at))?
+                .write(|tx| reserve(tx, &app.config, &retry.id, due_at, due_at))?
                 .unwrap();
             assert_eq!(reserved.body, pending.body);
             app.write(|tx| {
@@ -1299,7 +1747,7 @@ mod tests {
         app.write(|tx| tx.save_task(&task("task_one", "dot-a", 1)))?;
         let queued = records(&app)?.pop().unwrap();
         let (reserved, url) = app
-            .write(|tx| reserve(tx, &queued.id, queued.due_at, now()))?
+            .write(|tx| reserve(tx, &app.config, &queued.id, queued.due_at, now()))?
             .unwrap();
         let (headers, body) = prepare(&app, &reserved, &url)?.unwrap();
         let signed = headers["webhook-signature"].to_str()?;
@@ -1339,7 +1787,7 @@ mod tests {
         })?;
         let pending = records(&app)?.pop().unwrap();
         let (reserved, _) = app
-            .write(|tx| reserve(tx, &pending.id, pending.due_at, now()))?
+            .write(|tx| reserve(tx, &app.config, &pending.id, pending.due_at, now()))?
             .unwrap();
         app.write(|tx| settle(tx, &reserved, Attempt::Http(410), now()))?;
         let subscription = app.read(|tx| read_subscription(tx, id))?.unwrap();
@@ -1364,7 +1812,7 @@ mod tests {
         let first_bell = records(&app)?.pop().unwrap();
         app.write(|tx| tx.save_task(&task("task_one", "dot-b", 2)))?;
         assert!(
-            app.write(|tx| reserve(tx, &first_bell.id, first_bell.due_at, now()))?
+            app.write(|tx| reserve(tx, &app.config, &first_bell.id, first_bell.due_at, now()))?
                 .is_none()
         );
         let records = records(&app)?;
@@ -1375,7 +1823,7 @@ mod tests {
             .unwrap();
         assert_eq!(queued.sub_id, response["id"].as_str().unwrap());
         let (reserved, _) = app
-            .write(|tx| reserve(tx, &queued.id, queued.due_at, now()))?
+            .write(|tx| reserve(tx, &app.config, &queued.id, queued.due_at, now()))?
             .unwrap();
         app.write(|tx| settle(tx, &reserved, Attempt::Http(302), now()))?;
         assert!(app.read(|tx| tx.scan(DUE_PREFIX))?.is_empty());
@@ -1513,4 +1961,3 @@ mod tests {
         Ok(())
     }
 }
-use crate::{App, Tx, ident, now, uid};

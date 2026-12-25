@@ -117,6 +117,7 @@ fn list_at(
     if account["provider"] == "dot" {
         if let Some(ledger) = polls {
             ledger.record_poll(slot, at);
+            tx.dot_diag.record(slot, "list_polled", None, None, at);
         }
         let mut health = crate::events::slot_subscription_health(tx, slot, at)?;
         health["remaining_sec"] = health["expires_at"]
@@ -894,6 +895,7 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
             || tx
                 .get("speed:pending")?
                 .is_some_and(|pending| crate::sampling::pending_expired(&pending, at))
+            || events::has_followup_due(tx, at)?
             || crate::local::reroute::can_redistribute(app, tx, &tasks, at)?;
         let mut check_files = Vec::new();
         for task in &tasks {
@@ -907,7 +909,8 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
         Ok((due, check_files))
     })?;
     let needs_poll_flush = app.dot_polls.needs_flush(at);
-    if !due && check_files.is_empty() && !needs_poll_flush {
+    let needs_diag_flush = app.dot_diag.needs_flush(at);
+    if !due && check_files.is_empty() && !needs_poll_flush && !needs_diag_flush {
         return Ok(());
     }
     let mut partial = std::collections::HashMap::new();
@@ -928,8 +931,11 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
         None
     };
     let dirty_polls = app.dot_polls.dirty_snapshot(at, false);
+    let dirty_diag = app.dot_diag.dirty_snapshot(at, false);
     let mut flushed_polls = Vec::new();
     let mut wrote_poll_meta = false;
+    let mut flushed_diag_version = None::<u64>;
+    let mut wake_commands = Vec::new();
     let flush_epoch = app.write(|tx| {
         let epoch = clock();
         if !dirty_polls.is_empty() || app.dot_polls.needs_meta_flush(epoch) {
@@ -939,12 +945,17 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
             flushed_polls = outcomes;
             wrote_poll_meta = meta_written;
         }
+        if let Some((ver, ref slots, ref evs)) = dirty_diag {
+            doorbell::DotDiagnostics::write_snapshot_in_tx(tx, slots, evs)?;
+            flushed_diag_version = Some(ver);
+        }
         if !due && check_files.is_empty() {
             return Ok(epoch);
         }
         let mut tasks = tx.active_tasks()?;
         runner::tick_with_tasks(app, tx, &mut tasks, epoch)?;
         crate::sampling::expire(tx, epoch)?;
+        events::pump_queue_followup(tx, epoch)?;
         for task in &mut tasks {
             if tx.file_busy(task) {
                 continue;
@@ -955,19 +966,76 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                 task["completed_at"] = json!(epoch);
                 task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
                 if !crate::sampling::is_sample(&task) {
-                    queued::record_unclaimed(tx, &task, epoch)?;
+                    let budget_protected = task["provider"] == "dot"
+                        && task["dot_bell_sent_at"].is_null()
+                        && matches!(
+                            events::waiting_for_bell(
+                                tx,
+                                &task,
+                                epoch,
+                                doorbell::AFTER_REMINDER_MS,
+                                app.config["dot_reroute_after_sec"]
+                                    .as_u64()
+                                    .unwrap_or(270)
+                                    .saturating_mul(1000),
+                            )?,
+                            events::BellWaitState::LocalBudgetDeferred { .. }
+                        );
+                    if !budget_protected {
+                        queued::record_unclaimed(tx, &task, epoch)?;
+                    }
                     if task["provider"] == "dot"
-                        && let Some(slot) = task["slot_id"].as_str().filter(|slot| ident(slot))
+                        && let Some(slot) = task["slot_id"]
+                            .as_str()
+                            .filter(|slot| ident(slot))
+                            .map(str::to_owned)
                     {
+                        tx.dot_diag.record(
+                            &slot,
+                            "expired_unclaimed",
+                            task["id"].as_str(),
+                            if budget_protected {
+                                Some("budget_deferred")
+                            } else {
+                                None
+                            },
+                            epoch,
+                        );
                         let key = format!("acct:{slot}");
-                        if let Some(mut account) = tx.get(&key)?.filter(|acct| {
-                            acct["provider"] == "dot"
-                                && acct["enabled"] == true
-                                && doorbell::recommended(acct, epoch)
-                        }) {
-                            let sub_ids = events::slot_available_sub_ids(tx, slot)?;
-                            doorbell::mark_suspect_with_subs(&mut account, &task, epoch, sub_ids);
-                            tx.put(&key, &account)?;
+                        if !budget_protected
+                            && task["dot_suspect_recorded_slot"] != slot.as_str()
+                            && let Some(mut account) = tx.get(&key)?.filter(|acct| {
+                                acct["provider"] == "dot" && acct["enabled"] == true
+                            })
+                        {
+                            let sub_ids = events::slot_available_sub_ids(tx, &slot)?;
+                            if (!sub_ids.is_empty() || doorbell::recommended(&account, epoch))
+                                && doorbell::mark_suspect_with_subs(
+                                    &mut account,
+                                    &task,
+                                    epoch,
+                                    sub_ids,
+                                )
+                            {
+                                task["dot_suspect_recorded_slot"] = json!(&slot);
+                                tx.put(&key, &account)?;
+                                tx.dot_diag.record(
+                                    &slot,
+                                    "suspect_marked",
+                                    task["id"].as_str(),
+                                    Some("expired_unclaimed"),
+                                    epoch,
+                                );
+                                if let Some(cmd) = doorbell::wake::claim_if_due(
+                                    tx,
+                                    &app.config,
+                                    &slot,
+                                    "expired_unclaimed",
+                                    epoch,
+                                )? {
+                                    wake_commands.push(cmd);
+                                }
+                            }
                         }
                     }
                 }
@@ -1001,14 +1069,33 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                         .filter(|acct| acct["provider"] == "dot" && acct["enabled"] == true)
                     {
                         let sub_ids = events::slot_available_sub_ids(tx, slot)?;
-                        doorbell::mark_stalled_suspect_with_subs(
+                        if doorbell::mark_stalled_suspect_with_subs(
                             &mut account,
                             text(task, "id")?,
                             claim_start,
                             epoch,
                             sub_ids,
-                        );
-                        tx.put(&key, &account)?;
+                        ) {
+                            tx.put(&key, &account)?;
+                            tx.dot_diag.record(
+                                slot,
+                                "suspect_marked",
+                                task["id"].as_str(),
+                                Some("lease_expired_stalled"),
+                                epoch,
+                            );
+                            if let Some(cmd) = doorbell::wake::claim_if_due(
+                                tx,
+                                &app.config,
+                                slot,
+                                "lease_expired_stalled",
+                                epoch,
+                            )? {
+                                wake_commands.push(cmd);
+                            }
+                        } else {
+                            tx.put(&key, &account)?;
+                        }
                     }
                 } else if task["provider"] == "dot"
                     && !crate::sampling::is_sample(task)
@@ -1039,13 +1126,20 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
             tx.save_task(&task)?;
         }
         if assignment_lane.is_some() {
-            crate::local::reroute::redistribute(app, tx, &mut tasks, epoch)?;
+            let mut cmds = crate::local::reroute::redistribute(app, tx, &mut tasks, epoch)?;
+            wake_commands.append(&mut cmds);
         }
         Ok(epoch)
     })?;
     if !flushed_polls.is_empty() || wrote_poll_meta {
         app.dot_polls
             .mark_flushed(&flushed_polls, wrote_poll_meta, flush_epoch);
+    }
+    if let Some(ver) = flushed_diag_version {
+        app.dot_diag.mark_flushed(ver, flush_epoch);
+    }
+    for cmd in wake_commands {
+        doorbell::wake::spawn_async(app.clone(), cmd);
     }
     Ok(())
 }

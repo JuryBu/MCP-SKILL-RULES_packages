@@ -154,7 +154,7 @@ fn deadline_too_close(app: &App, task: &Value, at: u64) -> bool {
 }
 
 enum CandidateKind {
-    Queued { silent: bool },
+    Queued { silent: bool, penalize_source: bool },
     StalledFirstReport { claim_start: u64 },
 }
 
@@ -166,7 +166,7 @@ struct Candidate {
 impl Candidate {
     fn requires_live_doorbell(&self) -> bool {
         match self.kind {
-            CandidateKind::Queued { silent } => silent,
+            CandidateKind::Queued { silent, .. } => silent,
             CandidateKind::StalledFirstReport { .. } => true,
         }
     }
@@ -192,6 +192,10 @@ fn waiting(
     at: u64,
 ) -> Result<Vec<Candidate>> {
     let blocked: BTreeSet<_> = tasks.iter().filter_map(blocked_slot).collect();
+    let reroute_delay_ms = app.config["dot_reroute_after_sec"]
+        .as_u64()
+        .unwrap_or(270)
+        .saturating_mul(1000);
     let mut accounts = BTreeMap::<&str, Option<Value>>::new();
     let mut rows = Vec::new();
     for (index, task) in tasks.iter().enumerate() {
@@ -222,14 +226,48 @@ fn waiting(
                 continue;
             }
             let silent = !account_closed(account, at) && !blocked.contains(slot);
-            if !silent
-                || (doorbell::overdue(app, task, at)
-                    && !crate::events::waiting_for_bell(tx, task, at, doorbell::AFTER_REMINDER_MS)?)
-            {
+            if !silent {
                 rows.push(Candidate {
                     index,
-                    kind: CandidateKind::Queued { silent },
+                    kind: CandidateKind::Queued {
+                        silent: false,
+                        penalize_source: false,
+                    },
                 });
+            } else if doorbell::overdue(app, task, at) {
+                match crate::events::waiting_for_bell(
+                    tx,
+                    task,
+                    at,
+                    doorbell::AFTER_REMINDER_MS,
+                    reroute_delay_ms,
+                )? {
+                    crate::events::BellWaitState::ReadyForReroute => {
+                        rows.push(Candidate {
+                            index,
+                            kind: CandidateKind::Queued {
+                                silent: true,
+                                penalize_source: true,
+                            },
+                        });
+                    }
+                    crate::events::BellWaitState::LocalBudgetDeferred {
+                        overdue_can_reroute: true,
+                    }
+                    | crate::events::BellWaitState::NoLiveSubscription => {
+                        rows.push(Candidate {
+                            index,
+                            kind: CandidateKind::Queued {
+                                silent: true,
+                                penalize_source: false,
+                            },
+                        });
+                    }
+                    crate::events::BellWaitState::InFlightGrace
+                    | crate::events::BellWaitState::LocalBudgetDeferred {
+                        overdue_can_reroute: false,
+                    } => {}
+                }
             }
             continue;
         }
@@ -296,6 +334,18 @@ pub(crate) fn can_redistribute(app: &App, tx: &Tx<'_>, tasks: &[Value], at: u64)
     let pool = routing_pool(app, tx, tasks, &waiting, at)?;
     for candidate in waiting {
         let task = &tasks[candidate.index];
+        if (matches!(
+            candidate.kind,
+            CandidateKind::Queued {
+                silent: true,
+                penalize_source: true
+            }
+        ) || matches!(candidate.kind, CandidateKind::StalledFirstReport { .. }))
+            && task["provider"] == "dot"
+            && task["dot_suspect_recorded_slot"] != task["slot_id"]
+        {
+            return Ok(true);
+        }
         let (route, units) = route(task)?;
         if pool
             .choose_where(&route, units, task["effort"].as_str(), false, |slot| {
@@ -318,10 +368,16 @@ pub(super) fn redistribute_slot(app: &App, tx: &mut Tx<'_>, slot: &str) -> Resul
             tasks.push(task);
         }
     }
-    redistribute_waiting(app, tx, &mut tasks, Some(slot), now())
+    let _ = redistribute_waiting(app, tx, &mut tasks, Some(slot), now())?;
+    Ok(())
 }
 
-pub(crate) fn redistribute(app: &App, tx: &mut Tx<'_>, tasks: &mut [Value], at: u64) -> Result<()> {
+pub(crate) fn redistribute(
+    app: &App,
+    tx: &mut Tx<'_>,
+    tasks: &mut [Value],
+    at: u64,
+) -> Result<Vec<doorbell::wake::WakeCommand>> {
     redistribute_waiting(app, tx, tasks, None, at)
 }
 
@@ -331,10 +387,10 @@ fn redistribute_waiting(
     tasks: &mut [Value],
     only: Option<&str>,
     at: u64,
-) -> Result<()> {
+) -> Result<Vec<doorbell::wake::WakeCommand>> {
     let mut waiting = waiting(app, tx, tasks, only, at)?;
     if waiting.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     waiting.sort_unstable_by_key(|candidate| {
         tasks[candidate.index]["cursor"]
@@ -346,6 +402,7 @@ fn redistribute_waiting(
         .get(ASSIGNMENT_COUNTER)?
         .and_then(|value| value.as_u64())
         .unwrap_or_default();
+    let mut wake_commands = Vec::new();
     for candidate in waiting {
         let task = &mut tasks[candidate.index];
         if deadline_too_close(app, task, at) {
@@ -368,6 +425,79 @@ fn redistribute_waiting(
                 candidate.accepts(&pool, task, slot)
             })
         else {
+            if let CandidateKind::Queued {
+                silent: true,
+                penalize_source: true,
+            } = candidate.kind
+                && route[0].0 == "dot"
+                && let Some(source) = task["slot_id"].as_str().map(str::to_owned)
+                && task["dot_suspect_recorded_slot"].as_str() != Some(source.as_str())
+            {
+                let key = format!("acct:{source}");
+                let mut account = tx.require(&key)?;
+                let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                if doorbell::mark_suspect_with_subs(&mut account, task, at, sub_ids) {
+                    tx.put(&key, &account)?;
+                    tx.dot_diag.record(
+                        &source,
+                        "suspect_marked",
+                        task["id"].as_str(),
+                        Some("no_reroute_target"),
+                        at,
+                    );
+                    if let Some(cmd) = doorbell::wake::claim_if_due(
+                        tx,
+                        &app.config,
+                        &source,
+                        "unclaimed_no_target",
+                        at,
+                    )? {
+                        wake_commands.push(cmd);
+                    }
+                }
+                task["dot_suspect_recorded_slot"] = json!(source);
+                if let Some(tid) = task["id"].as_str().map(str::to_owned) {
+                    tx.put(&format!("task:{tid}"), task)?;
+                }
+            } else if let CandidateKind::StalledFirstReport { claim_start } = candidate.kind
+                && route[0].0 == "dot"
+                && let Some(source) = task["slot_id"].as_str().map(str::to_owned)
+                && task["dot_suspect_recorded_slot"].as_str() != Some(source.as_str())
+                && !stalled_activity_after(tx, &source, claim_start)?
+            {
+                let key = format!("acct:{source}");
+                let mut account = tx.require(&key)?;
+                let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                if doorbell::mark_stalled_suspect_with_subs(
+                    &mut account,
+                    text(task, "id")?,
+                    claim_start,
+                    at,
+                    sub_ids,
+                ) {
+                    tx.put(&key, &account)?;
+                    tx.dot_diag.record(
+                        &source,
+                        "suspect_marked",
+                        task["id"].as_str(),
+                        Some("stalled_no_reroute_target"),
+                        at,
+                    );
+                    if let Some(cmd) = doorbell::wake::claim_if_due(
+                        tx,
+                        &app.config,
+                        &source,
+                        "stalled_no_target",
+                        at,
+                    )? {
+                        wake_commands.push(cmd);
+                    }
+                }
+                task["dot_suspect_recorded_slot"] = json!(source);
+                if let Some(tid) = task["id"].as_str().map(str::to_owned) {
+                    tx.put(&format!("task:{tid}"), task)?;
+                }
+            }
             continue;
         };
         let slot = text(&target, "principal_id")?;
@@ -379,12 +509,43 @@ fn redistribute_waiting(
         if is_dot {
             let source = text(task, "slot_id")?.to_owned();
             match candidate.kind {
-                CandidateKind::Queued { silent } if silent => {
-                    let key = format!("acct:{source}");
-                    let mut account = tx.require(&key)?;
-                    let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
-                    doorbell::mark_suspect_with_subs(&mut account, task, at, sub_ids);
-                    tx.put(&key, &account)?;
+                CandidateKind::Queued {
+                    silent: true,
+                    penalize_source,
+                } => {
+                    if penalize_source
+                        && task["dot_suspect_recorded_slot"].as_str() != Some(source.as_str())
+                    {
+                        let key = format!("acct:{source}");
+                        let mut account = tx.require(&key)?;
+                        let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                        if doorbell::mark_suspect_with_subs(&mut account, task, at, sub_ids) {
+                            tx.put(&key, &account)?;
+                            tx.dot_diag.record(
+                                &source,
+                                "suspect_marked",
+                                task["id"].as_str(),
+                                Some("rerouted_unclaimed"),
+                                at,
+                            );
+                            if let Some(cmd) = doorbell::wake::claim_if_due(
+                                tx,
+                                &app.config,
+                                &source,
+                                "rerouted_unclaimed",
+                                at,
+                            )? {
+                                wake_commands.push(cmd);
+                            }
+                        }
+                    }
+                    tx.dot_diag.record(
+                        &source,
+                        "rerouted_unclaimed",
+                        task["id"].as_str(),
+                        Some(&format!("to={slot} penalized={penalize_source}")),
+                        at,
+                    );
                 }
                 CandidateKind::StalledFirstReport { claim_start } => {
                     let key = format!("acct:{source}");
@@ -402,14 +563,33 @@ fn redistribute_waiting(
                         if !stalled_activity_after(tx, &source, claim_start)? {
                             let mut account = tx.require(&key)?;
                             let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
-                            doorbell::mark_stalled_suspect_with_subs(
+                            if doorbell::mark_stalled_suspect_with_subs(
                                 &mut account,
                                 &task_id,
                                 claim_start,
                                 at,
                                 sub_ids,
-                            );
-                            tx.put(&key, &account)?;
+                            ) {
+                                tx.put(&key, &account)?;
+                                tx.dot_diag.record(
+                                    &source,
+                                    "suspect_marked",
+                                    Some(&task_id),
+                                    Some("stalled_first_report"),
+                                    at,
+                                );
+                                if let Some(cmd) = doorbell::wake::claim_if_due(
+                                    tx,
+                                    &app.config,
+                                    &source,
+                                    "stalled_first_report",
+                                    at,
+                                )? {
+                                    wake_commands.push(cmd);
+                                }
+                            } else {
+                                tx.put(&key, &account)?;
+                            }
                             marked = true;
                         }
                     }
@@ -419,6 +599,13 @@ fn redistribute_waiting(
                             tx.put(&key, &account)?;
                         }
                     }
+                    tx.dot_diag.record(
+                        &source,
+                        "rerouted_stalled",
+                        Some(&task_id),
+                        Some(&format!("to={slot}")),
+                        at,
+                    );
                     task["internal_phase"] = json!("queued");
                     task["status"] = json!("queued");
                     task["lease_hash"] = Value::Null;
@@ -471,6 +658,11 @@ fn redistribute_waiting(
             task["defer_notify"] = json!(false);
             task["claim_reminders"] = json!(0);
             task["last_claim_reminder_at"] = Value::Null;
+            if let Some(fields) = task.as_object_mut() {
+                fields.remove("dot_bell_sent_at");
+                fields.remove("dot_bell_batch_id");
+                fields.remove("dot_suspect_recorded_slot");
+            }
         }
         assigned = assigned
             .checked_add(1)
@@ -484,7 +676,7 @@ fn redistribute_waiting(
         tx.save_task(task)?;
         pool.record_assignment(tx, task, cohort)?;
     }
-    Ok(())
+    Ok(wake_commands)
 }
 
 #[derive(Default)]

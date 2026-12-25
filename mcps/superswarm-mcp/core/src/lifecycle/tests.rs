@@ -384,12 +384,11 @@ fn notification_preflight_agrees_with_delay_and_dot_reminder_boundaries() {
     task["available_at"] = json!(start + 1_000);
     assert!(!queued::notification_due(&task, start + 999));
     assert!(queued::notification_due(&task, start + 1_000));
+    // V2.2.20: once defer_notify is cleared, no 90s/240s blind claim reminders are emitted
     task["defer_notify"] = json!(false);
     assert!(!queued::notification_due(&task, start + 90_999));
-    assert!(queued::notification_due(&task, start + 91_000));
-    task["claim_reminders"] = json!(1);
     assert!(!queued::notification_due(&task, start + 91_000));
-    assert!(queued::notification_due(&task, start + 241_000));
+    assert!(!queued::notification_due(&task, start + 241_000));
 }
 
 #[test]

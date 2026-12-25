@@ -16,6 +16,11 @@ pub fn scope(principal: &Value, requested: &str) -> bool {
 fn description(code: &str) -> (&'static str, &'static str, bool) {
     match code {
         "NO_FREE_SLOTS" => ("可用位置已占满", "等已有任务交卷后再发新任务。", true),
+        "NO_LIVE_SUBSCRIPTION" => (
+            "没有活跃的事件订阅槽位",
+            "当前可用 Dot 槽位均缺少有效事件订阅，请先恢复至少一个账号的 task.available 订阅后再派单。",
+            true,
+        ),
         "RUNNER_CAPABILITY_MISSING" => (
             "在线执行器不支持所选模型或对话思考等级",
             "查看 pool_status 中执行器的 capabilities，核对版本和账号绑定后再派单。",

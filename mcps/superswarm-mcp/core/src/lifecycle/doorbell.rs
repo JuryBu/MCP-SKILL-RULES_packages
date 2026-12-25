@@ -2,18 +2,26 @@ use super::recovery::claimable_at;
 use crate::App;
 use serde_json::{Value, json};
 
+pub(crate) mod diagnostics;
 pub(crate) mod poll_ledger;
+pub(crate) mod wake;
+pub(crate) use diagnostics::DotDiagnostics;
 pub(crate) use poll_ledger::{PollLedger, PollRecord};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v2220_tests;
 
 const AVOID_MS: u64 = 15 * 60_000;
 const REPROBE_BACKOFF_1_MS: u64 = 30 * 60_000;
 const REPROBE_BACKOFF_2_MS: u64 = 60 * 60_000;
-const REPROBE_BACKOFF_MAX_MS: u64 = 120 * 60_000;
+const REPROBE_BACKOFF_3_MS: u64 = 120 * 60_000;
+const REPROBE_BACKOFF_4_MS: u64 = 240 * 60_000;
+const REPROBE_BACKOFF_MAX_MS: u64 = 480 * 60_000;
+#[cfg(test)]
 pub(crate) const POLL_STALLED_MS: u64 = 65 * 60_000;
-const RECOMMEND_MS: u64 = 24 * 60 * 60_000;
+const RECOMMEND_MS: u64 = 48 * 60 * 60_000;
 pub(crate) const AFTER_REMINDER_MS: u64 = 30_000;
 const DEFAULT_FIRST_REPORT_TIMEOUT_SEC: u64 = 300;
 const MIN_FIRST_REPORT_TIMEOUT_SEC: u64 = 60;
@@ -28,8 +36,11 @@ fn since(account: &Value) -> Option<u64> {
 
 pub(crate) fn avoid_until(account: &Value) -> u64 {
     since(account).map_or(0, |start| {
-        let base = start.saturating_add(AVOID_MS);
         let reprobe = account["dot_reprobe_next_at"].as_u64().unwrap_or_default();
+        if account["dot_reprobe_immediate"] == true {
+            return reprobe;
+        }
+        let base = start.saturating_add(AVOID_MS);
         base.max(reprobe)
     })
 }
@@ -64,57 +75,30 @@ pub(crate) fn has_pending_reprobe(account: &Value, at: u64) -> bool {
         && at < orig_start.saturating_add(RECOMMEND_MS)
 }
 
+#[cfg(test)]
 pub(crate) fn is_cloud_background_stalled(
-    account: &Value,
-    poll: Option<&PollRecord>,
-    started_at: u64,
-    at: u64,
+    _account: &Value,
+    _poll: Option<&PollRecord>,
+    _started_at: u64,
+    _at: u64,
 ) -> bool {
-    let Some(start) = since(account) else {
-        return false;
-    };
-    if !recommended(account, at)
-        || at.saturating_sub(start) < POLL_STALLED_MS
-        || at.saturating_sub(started_at) < POLL_STALLED_MS
-    {
-        return false;
-    }
-    poll.and_then(|record| record.last_poll_at)
-        .is_none_or(|last| last < start || at.saturating_sub(last) >= POLL_STALLED_MS)
+    false
 }
 
 pub(crate) fn reprobe_promote_ready(
     account: &Value,
-    poll: Option<&PollRecord>,
-    started_at: u64,
+    _poll: Option<&PollRecord>,
+    _started_at: u64,
     at: u64,
 ) -> bool {
-    let Some(start) = since(account) else {
-        return false;
-    };
-    if !recommended(account, at) || avoid_until(account) > at {
-        return false;
-    }
-    let failures = reprobe_failures(account);
-    if failures == 0 {
-        return true;
-    }
-    if is_cloud_background_stalled(account, poll, started_at, at) {
-        return false;
-    }
-    let updated_at = account["dot_suspect_updated_at"]
-        .as_u64()
-        .unwrap_or(start)
-        .max(start);
-    poll.and_then(|record| record.last_poll_at)
-        .is_some_and(|last| last > updated_at && at.saturating_sub(last) < POLL_STALLED_MS)
+    since(account).is_some() && recommended(account, at) && avoid_until(account) <= at
 }
 
 pub(crate) fn diagnosis(
     account: &Value,
     live: bool,
-    poll: Option<&PollRecord>,
-    started_at: u64,
+    _poll: Option<&PollRecord>,
+    _started_at: u64,
     at: u64,
 ) -> &'static str {
     if !live {
@@ -123,16 +107,10 @@ pub(crate) fn diagnosis(
     if !recommended(account, at) {
         return "healthy";
     }
-    if is_cloud_background_stalled(account, poll, started_at, at) {
-        return "cloud_background_stalled";
-    }
     if avoid_until(account) > at {
         return "suspect_avoiding";
     }
-    if reprobe_promote_ready(account, poll, started_at, at) {
-        return "suspect_reprobe_ready";
-    }
-    "suspect_awaiting_poll"
+    "suspect_reprobe_ready"
 }
 
 pub(crate) fn annotate(view: &mut Value, account: &Value, at: u64) {
@@ -232,8 +210,19 @@ pub(crate) fn mark_alive(account: &mut Value, at: u64) {
         fields.remove("dot_suspect_sub_ids");
         fields.remove("dot_reprobe_failures");
         fields.remove("dot_reprobe_next_at");
+        fields.remove("dot_reprobe_immediate");
         fields.insert("dot_last_live_at".into(), json!(at));
     }
+}
+
+pub(crate) fn promote_reprobe_now(account: &mut Value, at: u64) {
+    if !recommended(account, at) {
+        return;
+    }
+    clear_pending_reprobe(account);
+    account["dot_reprobe_next_at"] = json!(at);
+    account["dot_reprobe_immediate"] = json!(true);
+    account["dot_suspect_updated_at"] = json!(at);
 }
 
 pub(crate) fn mark_alive_on_claim(account: &mut Value, task_id: &str, at: u64) {
@@ -262,8 +251,8 @@ pub(crate) fn mark_alive_on_claim(account: &mut Value, task_id: &str, at: u64) {
 }
 
 #[cfg(test)]
-pub(crate) fn mark_suspect(account: &mut Value, task: &Value, at: u64) {
-    mark_suspect_with_subs(account, task, at, Vec::new());
+pub(crate) fn mark_suspect(account: &mut Value, task: &Value, at: u64) -> bool {
+    mark_suspect_with_subs(account, task, at, Vec::new())
 }
 
 fn reprobe_backoff_ms(failures: u64) -> u64 {
@@ -271,6 +260,8 @@ fn reprobe_backoff_ms(failures: u64) -> u64 {
         0 => AVOID_MS,
         1 => REPROBE_BACKOFF_1_MS,
         2 => REPROBE_BACKOFF_2_MS,
+        3 => REPROBE_BACKOFF_3_MS,
+        4 => REPROBE_BACKOFF_4_MS,
         _ => REPROBE_BACKOFF_MAX_MS,
     }
 }
@@ -288,6 +279,9 @@ fn take_pending_reprobe(account: &mut Value, at: u64) -> Option<(u64, u64, Vec<S
 }
 
 fn apply_suspect(account: &mut Value, at: u64, sub_ids: Vec<String>) {
+    if let Some(fields) = account.as_object_mut() {
+        fields.remove("dot_reprobe_immediate");
+    }
     let continuing = recommended(account, at);
     let merged = if continuing {
         let failures = reprobe_failures(account).saturating_add(1);
@@ -321,15 +315,21 @@ pub(crate) fn mark_suspect_with_subs(
     task: &Value,
     at: u64,
     sub_ids: Vec<String>,
-) {
+) -> bool {
+    let bell_ref = task["dot_bell_sent_at"]
+        .as_u64()
+        .or_else(|| task["last_claim_reminder_at"].as_u64())
+        .or_else(|| slot_start(task))
+        .unwrap_or(at);
     if avoid_until(account) > at
-        || account["dot_last_live_at"].as_u64().is_some_and(|alive| {
-            alive >= task["last_claim_reminder_at"].as_u64().unwrap_or_default()
-        })
+        || account["dot_last_live_at"]
+            .as_u64()
+            .is_some_and(|alive| alive > bell_ref)
     {
-        return;
+        return false;
     }
     apply_suspect(account, at, sub_ids);
+    true
 }
 
 pub(crate) fn mark_stalled_suspect_with_subs(
@@ -338,7 +338,7 @@ pub(crate) fn mark_stalled_suspect_with_subs(
     claim_start: u64,
     at: u64,
     sub_ids: Vec<String>,
-) {
+) -> bool {
     let matches_pending = account["dot_reprobe_pending_task_id"].as_str() == Some(task_id)
         && has_pending_reprobe(account, at);
     if avoid_until(account) > at
@@ -348,9 +348,10 @@ pub(crate) fn mark_stalled_suspect_with_subs(
                 .is_some_and(|alive| alive > claim_start))
     {
         clear_pending_reprobe_for_task(account, task_id);
-        return;
+        return false;
     }
     apply_suspect(account, at, sub_ids);
+    true
 }
 
 pub(crate) fn first_report_timeout_ms(app: &App) -> Option<u64> {
@@ -373,12 +374,6 @@ pub(crate) fn overdue(app: &App, task: &Value, at: u64) -> bool {
     delay > 0
         && task["provider"] == "dot"
         && task["defer_notify"] != true
-        && task["claim_reminders"]
-            .as_u64()
-            .is_some_and(|tier| tier >= 2)
-        && task["last_claim_reminder_at"]
-            .as_u64()
-            .is_some_and(|last| at.saturating_sub(last) >= AFTER_REMINDER_MS)
         && slot_start(task)
             .is_some_and(|start| at.saturating_sub(start) >= delay.saturating_mul(1000))
 }

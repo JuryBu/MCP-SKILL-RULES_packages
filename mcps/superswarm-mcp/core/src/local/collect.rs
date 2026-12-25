@@ -235,10 +235,21 @@ pub(super) fn task_error(task: &Value) -> Value {
                 let submitted = task["manifest"]
                     .as_array()
                     .is_some_and(|items| !items.is_empty());
-                error["message"] = json!(if submitted {
-                    "执行方已退单，已提交的文件可取回。"
-                } else {
-                    "执行方已退单，原因不详。未提交文件。"
+                let summary_hint = task["progress"]["summary"]
+                    .as_str()
+                    .map(|raw| {
+                        let stripped: String = raw
+                            .chars()
+                            .filter(|&c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
+                            .collect();
+                        excerpt(&stripped, 140, false).to_owned()
+                    })
+                    .filter(|s| !s.is_empty());
+                error["message"] = json!(match (submitted, summary_hint) {
+                    (true, Some(hint)) => format!("执行方已退单（末次进度：{hint}），已提交的文件可取回。"),
+                    (true, None) => "执行方已退单，已提交的文件可取回。".into(),
+                    (false, Some(hint)) => format!("执行方已退单（末次进度：{hint}）。未提交文件。"),
+                    (false, None) => "执行方已退单，原因不详。未提交文件。".into(),
                 });
             }
         } else if code == "TASK_FAILED" {

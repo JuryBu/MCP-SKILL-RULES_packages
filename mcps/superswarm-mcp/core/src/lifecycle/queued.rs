@@ -3,8 +3,6 @@ use crate::{App, Tx, events, ident, text};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-const FIRST_REMINDER_MS: u64 = 90_000;
-const SECOND_REMINDER_MS: u64 = 240_000;
 const AUTO_COOLDOWN_MS: u64 = 900_000;
 const AUTO_COOLDOWN_REASON: &str = "auto_unclaimed_cooldown";
 const UNCLAIMED_LIMIT: u64 = 2;
@@ -52,11 +50,26 @@ pub(crate) fn record_cooldown(account: &mut Value, until: u64) {
 }
 
 pub(super) fn record_claim(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Result<()> {
-    let key = format!("acct:{}", text(task, "slot_id")?);
+    let slot = text(task, "slot_id")?;
+    let task_id = text(task, "id")?;
+    let key = format!("acct:{slot}");
     let mut account = tx.require(&key)?;
-    doorbell::mark_alive_on_claim(&mut account, text(task, "id")?, epoch);
+    doorbell::mark_alive_on_claim(&mut account, task_id, epoch);
     reset_unclaimed(&mut account, epoch);
-    tx.put(&key, &account)
+    tx.put(&key, &account)?;
+    if task["provider"] == "dot" {
+        let wait_sec = doorbell::slot_start(task)
+            .map(|start| epoch.saturating_sub(start) / 1000)
+            .unwrap_or(0);
+        tx.dot_diag.record(
+            slot,
+            "task_claimed",
+            Some(task_id),
+            Some(&format!("wait_sec={wait_sec}")),
+            epoch,
+        );
+    }
+    Ok(())
 }
 
 fn stalled_slot(task: &Value) -> Option<&str> {
@@ -139,7 +152,22 @@ pub(crate) fn reset_stalled_on_activity(tx: &mut Tx<'_>, task: &Value, epoch: u6
     {
         doorbell::clear_pending_reprobe(&mut account);
         tx.put(&acct_key, &account)?;
+        tx.dot_diag.record(
+            slot,
+            "reprobe_recovered",
+            task["id"].as_str(),
+            Some("first_activity_verified"),
+            epoch,
+        );
     }
+    let lease_gen = task["lease_generation"].as_u64().unwrap_or(0).to_string();
+    tx.dot_diag.record(
+        slot,
+        "first_report",
+        task["id"].as_str(),
+        Some(&lease_gen),
+        epoch,
+    );
     Ok(())
 }
 
@@ -321,41 +349,15 @@ pub(super) fn record_unclaimed(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Res
     tx.put(&key, &account)
 }
 
-fn reminder_tier(task: &Value, epoch: u64) -> u64 {
-    if task["provider"] != "dot" {
-        return 0;
-    }
-    let elapsed = doorbell::slot_start(task).map_or(0, |ready| epoch.saturating_sub(ready));
-    if elapsed >= SECOND_REMINDER_MS {
-        2
-    } else if elapsed >= FIRST_REMINDER_MS {
-        1
-    } else {
-        0
-    }
-}
-
 pub(super) fn notification_due(task: &Value, epoch: u64) -> bool {
-    if task["defer_notify"] == true {
-        return task["available_at"].as_u64().unwrap_or_default() <= epoch;
-    }
-    reminder_tier(task, epoch) > task["claim_reminders"].as_u64().unwrap_or_default()
+    task["defer_notify"] == true && task["available_at"].as_u64().unwrap_or_default() <= epoch
 }
 
 pub(super) fn notify_if_due(tx: &mut Tx<'_>, task: &mut Value, epoch: u64) -> Result<()> {
     if !notification_due(task, epoch) {
         return Ok(());
     }
-    let deferred = task["defer_notify"] == true;
-    let tier = reminder_tier(task, epoch);
-    let previous = task["claim_reminders"].as_u64().unwrap_or_default();
-    if deferred {
-        task["defer_notify"] = json!(false);
-    }
-    if tier > previous {
-        task["claim_reminders"] = json!(tier);
-        task["last_claim_reminder_at"] = json!(epoch);
-    }
+    task["defer_notify"] = json!(false);
     task["revision"] = json!(task["revision"].as_u64().unwrap_or_default() + 1);
     events::enqueue(tx, task, "task.available")?;
     tx.save_task(task)

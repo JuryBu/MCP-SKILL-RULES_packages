@@ -345,11 +345,30 @@ async fn status(State(app): State<App>) -> Response {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct DotDiagQuery {
+    hours: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn dot_diagnostics(
+    State(app): State<App>,
+    axum::extract::Query(query): axum::extract::Query<DotDiagQuery>,
+) -> Response {
+    let hours = query.hours.unwrap_or(24);
+    let limit = query.limit.unwrap_or(80);
+    match tokio::task::spawn_blocking(move || app.dot_diag.report(&app, hours, limit)).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 pub fn private(app: App, key: String) -> Router {
     Router::new()
         .merge(crate::sampling::control::router())
         .route("/v1/mcp", post(local_rpc))
         .route("/v1/status", get(status))
+        .route("/v1/dot-diagnostics", get(dot_diagnostics))
         .route(
             "/v1/health",
             get(|| async { Json(json!({"ok":true,"version":env!("CARGO_PKG_VERSION")})) }),
@@ -493,6 +512,20 @@ async fn serve(app: App) -> Result<()> {
         result=axum::serve(management,private)=>result,
         result=tokio::signal::ctrl_c()=>result,
     };
+    let flush_at = crate::now();
+    let dirty_polls = app.dot_polls.dirty_snapshot(flush_at, true);
+    let dirty_diag = app.dot_diag.dirty_snapshot(flush_at, true);
+    if !dirty_polls.is_empty() || dirty_diag.is_some() {
+        let _ = app.write(|tx| {
+            if !dirty_polls.is_empty() {
+                let _ = app.dot_polls.write_dirty_in_tx(tx, &dirty_polls, flush_at)?;
+            }
+            if let Some((_, ref slots, ref evs)) = dirty_diag {
+                lifecycle::doorbell::DotDiagnostics::write_snapshot_in_tx(tx, slots, evs)?;
+            }
+            Ok(())
+        });
+    }
     let _ = fs::remove_file(marker);
     Ok(result?)
 }
