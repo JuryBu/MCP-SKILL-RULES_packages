@@ -26,7 +26,8 @@ Antigravity 2.0（`oneharness` 架构）对规则文件有两道硬性限制：
 | `guidance/design-writing.template.md` | `%USERPROFILE%\.gemini\guidance\design-writing.md` | 前端、3D、海报、PPT、正式文书创作前按需读取（中性底稿） |
 | `guidance/web-visual.template.md` | `%USERPROFILE%\.gemini\guidance\web-visual.md` | 多模态原生直读（图/视频/音频/大 PDF 切页）、浏览器交互、登录墙与 `file://` 预览前按需读取 |
 | `guidance/maintenance-upgrades.template.md` | `%USERPROFILE%\.gemini\guidance\maintenance-upgrades.md` | 改配置、写回退脚本、本地 Git 提交与共享仓脱敏同步前按需读取 |
-| `skills/tools-reference/SKILL.template.md` | `%USERPROFILE%\.gemini\antigravity\skills\tools-reference\SKILL.md` | 调 Lazy MCP、`sandbox_launch`、`10 KiB` 落盘、跨端读原文、`swarm` 覆盖与 `512k/5m0s` 压缩前按需读取（`< 24,000 bytes`） |
+| `skills/tools-reference/SKILL.template.md` | `%USERPROFILE%\.gemini\antigravity\skills\tools-reference\SKILL.md` | 调 Lazy MCP、`sandbox_launch`、`10 KiB` 落盘、跨端读原文、`swarm` 覆盖、`workflow_gate.py` 与 `512k/5m0s` 压缩前按需读取（`< 24,000 bytes`） |
+| `scripts/workflow_gate.py` | `%USERPROFILE%\.gemini\antigravity\skills\tools-reference\scripts\workflow_gate.py` | 纯 Python 3.9 标准库长程抗压缩体检与交付硬验票工具（四变体均自动分发，零三方依赖） |
 | `local-care.example.md` | `%USERPROFILE%\.gemini\guidance\personal-care.local.md`（可选） | **仅在仓库外自建**；存放个人偏好、通知路由、作息与私有素材库路径，严禁入 Git（构建/安装脚本拒收直接传入示例原件） |
 | *(仓库外可选自建，无公开模板)* | `%USERPROFILE%\.gemini\guidance\account-status.local.md`（可选） | 若本机装有本地只读账号/步数监控 CLI，可在仓库外自建私有专题供 `GEMINI.md` 入口按需引用，严禁入 Git |
 

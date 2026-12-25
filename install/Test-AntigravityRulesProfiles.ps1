@@ -29,7 +29,8 @@ $expectedUniversalRelativePaths = @(
     "guidance\design-writing.md",
     "guidance\web-visual.md",
     "guidance\maintenance-upgrades.md",
-    "antigravity\skills\tools-reference\SKILL.md"
+    "antigravity\skills\tools-reference\SKILL.md",
+    "antigravity\skills\tools-reference\scripts\workflow_gate.py"
 )
 $expectedTrainingRelativePaths = @(
     "GEMINI.md",
@@ -39,7 +40,8 @@ $expectedTrainingRelativePaths = @(
     "guidance\design-writing.md",
     "guidance\web-visual.md",
     "guidance\maintenance-upgrades.md",
-    "antigravity\skills\tools-reference\SKILL.md"
+    "antigravity\skills\tools-reference\SKILL.md",
+    "antigravity\skills\tools-reference\scripts\workflow_gate.py"
 )
 function Get-ExpectedRelativePathsForProfile {
     param([Parameter(Mandatory = $true)][string]$Profile)
@@ -112,13 +114,16 @@ function Assert-BuiltProfileBundle {
     $fileMap = @{}
     foreach ($rel in $expectedPaths) {
         $fullPath = Join-Path $Root $rel
-        $content = Assert-FileFormatAndBudget -Path $fullPath -Context "$Profile ($rel)"
-        if ($ExpectPlaceholders) {
-            if ($rel -eq "GEMINI.md") {
-                Assert-Contains $content "C:/Users/<USER>" "$Profile ($rel) template placeholder"
+        $isScript = $rel.ToLowerInvariant().EndsWith(".py")
+        $content = Assert-FileFormatAndBudget -Path $fullPath -Context "$Profile ($rel)" -SkipSizeLimit:$isScript
+        if (-not $isScript) {
+            if ($ExpectPlaceholders) {
+                if ($rel -eq "GEMINI.md") {
+                    Assert-Contains $content "C:/Users/<USER>" "$Profile ($rel) template placeholder"
+                }
+            } else {
+                Assert-NotContains $content "<USER>" "$Profile ($rel) unresolved placeholder"
             }
-        } else {
-            Assert-NotContains $content "<USER>" "$Profile ($rel) unresolved placeholder"
         }
         $fileMap[$rel] = $content
     }
@@ -208,6 +213,7 @@ function Assert-BuiltProfileBundle {
         )
         $bareRecentRegex = '(?<!' + [regex]::Escape($ownerWord) + ')' + [regex]::Unescape('\u4ea4\u6d41\u8fd1\u51b5(_agy)?\.md')
         foreach ($rel in $expectedPaths) {
+            if ($rel.ToLowerInvariant().EndsWith(".py")) { continue }
             foreach ($bad in $badReplacements) {
                 Assert-NotContains $fileMap[$rel] $bad "$Profile ($rel) audience conversion integrity"
             }
@@ -343,6 +349,7 @@ try {
                 }
             }
             foreach ($rel in (Get-ExpectedRelativePathsForProfile -Profile $profileId)) {
+                if ($rel.ToLowerInvariant().EndsWith(".py")) { continue }
                 $bLen = ([System.IO.File]::ReadAllBytes((Join-Path $sDir $rel))).Length
                 if (($maxRuleBytes - $bLen) -lt 500) {
                     throw "$profileId $($sc.Dir) headroom < 500 B for ${rel}: $bLen B"
@@ -445,7 +452,7 @@ try {
     $backupDirsAfterCatgirl = @(Get-ChildItem -LiteralPath (Join-Path $fakeGeminiHome "backups") -Directory | Sort-Object Name)
     if ($backupDirsAfterCatgirl.Count -ne 2) { throw "Expected 2 backup dirs after catgirl install, got $($backupDirsAfterCatgirl.Count)" }
     $secondManifest = (Assert-FileFormatAndBudget -Path (Join-Path $backupDirsAfterCatgirl[1].FullName "manifest.json") -Context "Second backup manifest.json" -SkipSizeLimit) | ConvertFrom-Json
-    if ($secondManifest.fileCount -ne 7 -or @($secondManifest.files).Count -ne 7) { throw "Expected 7 backed-up managed files in second manifest, got $($secondManifest.fileCount)" }
+    if ($secondManifest.fileCount -ne 8 -or @($secondManifest.files).Count -ne 8) { throw "Expected 8 backed-up managed files in second manifest, got $($secondManifest.fileCount)" }
 
     $customCareSource = Join-Path $testRoot "custom-personal-care.md"
     $customCareContent = "# Custom Private Care`ncustom-care-installed-marker`n"
@@ -494,8 +501,8 @@ try {
     $tBackupDirs1 = @(Get-ChildItem -LiteralPath (Join-Path $fakeTrainingHome "backups") -Directory | Sort-Object Name)
     if ($tBackupDirs1.Count -ne 2) { throw "Expected 2 backup dirs after training upgrade, got $($tBackupDirs1.Count)" }
     $tUpgradeManifest = (Assert-FileFormatAndBudget -Path (Join-Path $tBackupDirs1[1].FullName "manifest.json") -Context "Training upgrade manifest.json" -SkipSizeLimit) | ConvertFrom-Json
-    if ($tUpgradeManifest.fileCount -ne 7 -or @($tUpgradeManifest.files).Count -ne 7) {
-        throw "Expected 7 backed-up files on neutral->training upgrade, got $($tUpgradeManifest.fileCount)"
+    if ($tUpgradeManifest.fileCount -ne 8 -or @($tUpgradeManifest.files).Count -ne 8) {
+        throw "Expected 8 backed-up files on neutral->training upgrade, got $($tUpgradeManifest.fileCount)"
     }
     $expectedCreatedTm = Join-Path $fakeTrainingGuidance "training-machine.md"
     if (@($tUpgradeManifest.createdFiles).Count -ne 1 -or @($tUpgradeManifest.createdFiles)[0] -ine $expectedCreatedTm) {
@@ -507,8 +514,8 @@ try {
     $tBackupDirs2 = @(Get-ChildItem -LiteralPath (Join-Path $fakeTrainingHome "backups") -Directory | Sort-Object Name)
     if ($tBackupDirs2.Count -ne 3) { throw "Expected 3 backup dirs after training-neutral switch, got $($tBackupDirs2.Count)" }
     $tSwitchManifest = (Assert-FileFormatAndBudget -Path (Join-Path $tBackupDirs2[2].FullName "manifest.json") -Context "Training-neutral switch manifest.json" -SkipSizeLimit) | ConvertFrom-Json
-    if ($tSwitchManifest.fileCount -ne 8 -or @($tSwitchManifest.files).Count -ne 8) {
-        throw "Expected 8 backed-up files on training->training-neutral switch, got $($tSwitchManifest.fileCount)"
+    if ($tSwitchManifest.fileCount -ne 9 -or @($tSwitchManifest.files).Count -ne 9) {
+        throw "Expected 9 backed-up files on training->training-neutral switch, got $($tSwitchManifest.fileCount)"
     }
     if ([System.IO.File]::ReadAllText((Join-Path $fakeTrainingGuidance "personal-care.local.md"), $strictUtf8) -cne $privateCareContent) {
         throw "Training/training-neutral install altered personal-care.local.md"
@@ -539,8 +546,16 @@ try {
         throw "Leftover .tmp.* found after training atomic install"
     }
 
-    # 5. Strict 3-layer sanitization scan
+    # 5. Strict 3-layer sanitization scan + bundled workflow_gate.py selftest
     Assert-Sanitization -RulesDirectory $rulesRoot -InstallDirectory $installRoot
+    $bundledGate = Join-Path $buildRoot "catgirl\antigravity\skills\tools-reference\scripts\workflow_gate.py"
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($pyCmd) {
+        $gateOut = & $pyCmd.Source -S $bundledGate selftest 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "Bundled workflow_gate.py selftest failed (exit $LASTEXITCODE): $($gateOut -join '; ')"
+        }
+    }
 
     Write-Output "Antigravity Rules engineering checks passed (structural + breathing cap <= $maxHealthyGeminiBytes B + toxic-regression block + 4-profile[catgirl/neutral/training/training-neutral] + rollback + sanitization). Note: model behavior must be verified via real-scenario regression, not static text checks."
 } finally {

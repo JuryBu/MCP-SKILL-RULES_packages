@@ -172,13 +172,18 @@ function Resolve-SafeOutputPath {
 }
 
 function Write-AntigravityRuleFile {
-    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Content, [Parameter(Mandatory = $true)][System.Text.UTF8Encoding]$Encoding)
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content,
+        [Parameter(Mandatory = $true)][System.Text.UTF8Encoding]$Encoding,
+        [switch]$SkipSizeLimit
+    )
     $normalized = $Content.Replace("`r`n", "`n").Replace("`r", "`n")
     $byteCount = $Encoding.GetByteCount($normalized)
     if ($byteCount -eq 0 -or [string]::IsNullOrWhiteSpace($normalized)) {
         throw "Generated Antigravity rule file is empty: $Path"
     }
-    if ($byteCount -ge $maxRuleBytes) {
+    if (-not $SkipSizeLimit -and $byteCount -ge $maxRuleBytes) {
         throw "Generated Antigravity rule file reaches or exceeds $maxRuleBytes UTF-8 bytes ($byteCount bytes): $Path"
     }
     $parentDir = Split-Path -Parent $Path
@@ -267,6 +272,22 @@ foreach ($item in $skillsRaw) {
     $skillCopies.Add([pscustomobject]@{ Source = $sourcePath; Target = $targetPath })
 }
 
+$scriptCopies = New-Object System.Collections.Generic.List[object]
+$scriptsRaw = @(Get-JsonPropertyValue -Object $profileData -Name "scripts" -Default @())
+foreach ($item in $scriptsRaw) {
+    if ($null -eq $item) { continue }
+    $sourceRel = [string](Get-JsonPropertyValue -Object $item -Name "source" -Default "")
+    $rawTarget = [string](Get-JsonPropertyValue -Object $item -Name "target" -Default "")
+    $sourcePath = Resolve-SafeRuleSourcePath -RelativePath $sourceRel -Label "Script source"
+    if ([string]::IsNullOrWhiteSpace($rawTarget)) { throw "Script target is empty for source: $sourceRel" }
+    $normTarget = ($rawTarget -replace '/', '\').TrimStart('\')
+    if ($normTarget.ToLowerInvariant().EndsWith(".local.md")) {
+        throw "Script target cannot target protected .local.md: $normTarget"
+    }
+    $targetPath = Resolve-SafeOutputPath -BaseDirectory $outputRoot -RelativeTarget $normTarget -Label "Script"
+    $scriptCopies.Add([pscustomobject]@{ Source = $sourcePath; Target = $targetPath })
+}
+
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
 $parts = New-Object System.Collections.Generic.List[string]
@@ -297,6 +318,12 @@ foreach ($copy in $skillCopies) {
     $null = Write-AntigravityRuleFile -Path $copy.Target -Content $renderedText -Encoding $utf8NoBom
 }
 
+foreach ($copy in $scriptCopies) {
+    $rawText = ([string](Get-Content -LiteralPath $copy.Source -Raw -Encoding UTF8)).Replace("`r`n", "`n").Replace("`r", "`n")
+    $rawText = $rawText.TrimEnd("`n") + "`n"
+    $null = Write-AntigravityRuleFile -Path $copy.Target -Content $rawText -Encoding $utf8NoBom -SkipSizeLimit
+}
+
 $localCareInstalled = $false
 if ($resolvedLocalCare) {
     $rawLocalCare = ([string](Get-Content -LiteralPath $resolvedLocalCare -Raw -Encoding UTF8)).Replace("`r`n", "`n").Replace("`r", "`n")
@@ -311,6 +338,7 @@ Write-Output "Antigravity Rules profile built: $Profile (audience=$audienceMode)
 Write-Output "GEMINI: $geminiPath ($geminiBytes bytes)"
 Write-Output "Guidance files: $($guidanceCopies.Count)"
 Write-Output "Skill files: $($skillCopies.Count)"
+Write-Output "Script files: $($scriptCopies.Count)"
 if ($localCareInstalled) {
     Write-Output "Local care file included: guidance\personal-care.local.md"
 }

@@ -34,5 +34,11 @@
       "source": "skills/tools-reference/SKILL.template.md",
       "target": "antigravity/skills/tools-reference/SKILL.md"
     }
+  ],
+  "scripts": [
+    {
+      "source": "scripts/workflow_gate.py",
+      "target": "antigravity/skills/tools-reference/scripts/workflow_gate.py"
+    }
   ]
 }
