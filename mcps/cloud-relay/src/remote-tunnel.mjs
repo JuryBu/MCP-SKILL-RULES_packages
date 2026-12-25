@@ -28,13 +28,53 @@ export const DEFAULT_ALLOWED_TCP_PORTS = Object.freeze([47984, 47989, 48010]);
 export const DEFAULT_ALLOWED_UDP_PORTS = Object.freeze([47998, 47999, 48000, 48002, 48010]);
 export const DEFAULT_VIDEO_UDP_PORT = 47998;
 
-const SENDER_HIGH_WATER_BYTES = 256 * 1024;
-const SENDER_MAX_VIDEO_FRAMES = 64;
-const SENDER_MAX_VIDEO_BYTES = 256 * 1024;
+export const UDP_SOCKET_BUFFER_TIERS = Object.freeze([
+  4 * 1024 * 1024,
+  2 * 1024 * 1024,
+  1 * 1024 * 1024,
+  512 * 1024,
+]);
+export const TLS_SOCKET_WRITE_HIGH_WATER_BYTES = 64 * 1024;
+export const TLS_SOCKET_READ_HIGH_WATER_BYTES = 256 * 1024;
+export const SENDER_MAX_VIDEO_FRAMES = 512;
+export const SENDER_MAX_VIDEO_BYTES = 1536 * 1024; // 1.5 MiB (~7.5x full 2K IDR burst)
+
 const SENDER_MAX_HIGH_FRAMES = 256;
+const SENDER_FLUSH_BATCH_FRAMES = 32;
+const SENDER_FLUSH_BATCH_BYTES = 32 * 1024;
+const SENDER_VIDEO_MICROBATCH_BYTES = 16 * 1024;
+const MAX_UDP_PREBIND_QUEUE = 64;
 const KEEPALIVE_PING_MS = 25_000;
 const DEFAULT_INBOUND_TIMEOUT_MS = 60_000;
 const UDP_IDLE_REAP_MS = 15 * 60 * 1000; // 15m (never kills silent audio streams during pauses)
+
+/**
+ * Enlarges UDP SO_RCVBUF / SO_SNDBUF on an already-bound dgram socket using graceful tier fallback.
+ * Must be called strictly AFTER bind/listening completes (Windows throws EBADF on unbound sockets).
+ */
+export function applyUdpSocketBuffers(sock, tiers = UDP_SOCKET_BUFFER_TIERS) {
+  let recvBytes = 0;
+  let sendBytes = 0;
+  for (const size of tiers) {
+    try {
+      sock.setRecvBufferSize(size);
+      break;
+    } catch {}
+  }
+  for (const size of tiers) {
+    try {
+      sock.setSendBufferSize(size);
+      break;
+    } catch {}
+  }
+  try {
+    recvBytes = sock.getRecvBufferSize();
+  } catch {}
+  try {
+    sendBytes = sock.getSendBufferSize();
+  } catch {}
+  return { recvBytes, sendBytes };
+}
 
 function filterValidPorts(ports) {
   const out = new Set();
@@ -166,19 +206,28 @@ class RelayFrameDecoder {
 /**
  * Dual-priority outbound writer matching Rust `PriorityQueue` semantics on Node.js side:
  * - Prevents Node TLSSocket FIFO write buffer bloat / OOM under 5G congestion.
- * - Drops oldest droppable video frames immediately when congested so control/input/TCP never stall.
+ * - Preserves full 2K@120fps IDR bursts (512 frames / 1.5 MiB) while still evicting stale video under real congestion.
+ * - Coalesces burst video frames via cork()/uncork() & microbatching so each TLS 1.3 record carries up to 16-32 KiB.
  * - Applies pause/resume backpressure to local TCP producers when high-priority queue fills.
  */
-class DualPrioritySender {
+export class DualPrioritySender {
   #socket;
   #highQueue = [];
+  #highHead = 0;
   #videoQueue = [];
+  #videoHead = 0;
   #videoBytes = 0;
   #draining = false;
+  #flushImmediateId = null;
   #closed = false;
   #onBackpressureChange;
   #backpressured = false;
   #droppedVideoCount = 0;
+  #sentVideoCount = 0;
+  #sentHighCount = 0;
+  #corkBatches = 0;
+  #peakVideoQueueLen = 0;
+  #peakVideoQueueBytes = 0;
   #onDrainBound;
 
   constructor(socket, { onBackpressureChange = null } = {}) {
@@ -191,6 +240,42 @@ class DualPrioritySender {
     socket.on("drain", this.#onDrainBound);
   }
 
+  get #highLen() {
+    return this.#highQueue.length - this.#highHead;
+  }
+
+  get #videoLen() {
+    return this.#videoQueue.length - this.#videoHead;
+  }
+
+  #shiftHigh() {
+    const item = this.#highQueue[this.#highHead];
+    this.#highQueue[this.#highHead] = undefined;
+    this.#highHead += 1;
+    if (this.#highHead === this.#highQueue.length) {
+      this.#highQueue.length = 0;
+      this.#highHead = 0;
+    } else if (this.#highHead >= 64 && this.#highHead * 2 >= this.#highQueue.length) {
+      this.#highQueue = this.#highQueue.slice(this.#highHead);
+      this.#highHead = 0;
+    }
+    return item;
+  }
+
+  #shiftVideo() {
+    const buf = this.#videoQueue[this.#videoHead];
+    this.#videoQueue[this.#videoHead] = undefined;
+    this.#videoHead += 1;
+    if (this.#videoHead === this.#videoQueue.length) {
+      this.#videoQueue.length = 0;
+      this.#videoHead = 0;
+    } else if (this.#videoHead >= 64 && this.#videoHead * 2 >= this.#videoQueue.length) {
+      this.#videoQueue = this.#videoQueue.slice(this.#videoHead);
+      this.#videoHead = 0;
+    }
+    return buf;
+  }
+
   get droppedVideoCount() {
     return this.#droppedVideoCount;
   }
@@ -199,85 +284,161 @@ class DualPrioritySender {
     return this.#backpressured;
   }
 
+  getStats() {
+    return {
+      droppedVideoCount: this.#droppedVideoCount,
+      sentVideoCount: this.#sentVideoCount,
+      sentHighCount: this.#sentHighCount,
+      corkBatches: this.#corkBatches,
+      peakVideoQueueLen: this.#peakVideoQueueLen,
+      peakVideoQueueBytes: this.#peakVideoQueueBytes,
+    };
+  }
+
   #setBackpressure(active) {
     if (this.#backpressured === active) return;
     this.#backpressured = active;
     try { this.#onBackpressureChange?.(active); } catch {}
   }
 
+  #cancelMicrobatchFlush() {
+    if (this.#flushImmediateId !== null) {
+      clearImmediate(this.#flushImmediateId);
+      this.#flushImmediateId = null;
+    }
+  }
+
+  #scheduleMicrobatchFlush() {
+    if (this.#flushImmediateId !== null || this.#closed || this.#draining) return;
+    // Use setImmediate (libuv check phase) rather than queueMicrotask so all UDP datagrams
+    // drained in the same I/O poll cycle coalesce into one cork()/uncork() TLS batch (~0.05ms overhead).
+    this.#flushImmediateId = setImmediate(() => {
+      this.#flushImmediateId = null;
+      this.#flush();
+    });
+    this.#flushImmediateId.unref?.();
+  }
+
   enqueue(flags, encodedFrameBuf, dropStreamId = null) {
     if (this.#closed || !this.#socket || this.#socket.destroyed) return false;
     if (flags === FLAG_VIDEO_DROPPABLE) {
-      // If socket write buffer is already saturated and video queue is backing up, evict oldest stale video frame
       const len = encodedFrameBuf.length;
       while (
-        this.#videoQueue.length >= SENDER_MAX_VIDEO_FRAMES ||
-        (this.#videoBytes + len > SENDER_MAX_VIDEO_BYTES && this.#videoQueue.length > 0)
+        this.#videoLen >= SENDER_MAX_VIDEO_FRAMES ||
+        (this.#videoBytes + len > SENDER_MAX_VIDEO_BYTES && this.#videoLen > 0)
       ) {
-        const evicted = this.#videoQueue.shift();
+        const evicted = this.#shiftVideo();
         this.#videoBytes = Math.max(0, this.#videoBytes - evicted.length);
         this.#droppedVideoCount += 1;
       }
       this.#videoQueue.push(encodedFrameBuf);
       this.#videoBytes += len;
-    } else {
-      this.#highQueue.push({ buf: encodedFrameBuf, dropStreamId });
-      if (this.#highQueue.length >= SENDER_MAX_HIGH_FRAMES) {
-        this.#setBackpressure(true);
+      if (this.#videoLen > this.#peakVideoQueueLen) this.#peakVideoQueueLen = this.#videoLen;
+      if (this.#videoBytes > this.#peakVideoQueueBytes) this.#peakVideoQueueBytes = this.#videoBytes;
+      if (!this.#draining) {
+        if (this.#videoBytes >= SENDER_VIDEO_MICROBATCH_BYTES || this.#videoLen >= SENDER_FLUSH_BATCH_FRAMES) {
+          this.#flush();
+        } else {
+          this.#scheduleMicrobatchFlush();
+        }
       }
+      return true;
+    }
+
+    this.#highQueue.push({ buf: encodedFrameBuf, dropStreamId });
+    if (this.#highLen >= SENDER_MAX_HIGH_FRAMES) {
+      this.#setBackpressure(true);
     }
     this.#flush();
     return true;
   }
 
   dropStreamData(streamId) {
-    if (this.#closed || streamId == null || this.#highQueue.length === 0) return 0;
+    if (this.#closed || streamId == null || this.#highLen === 0) return 0;
     let dropped = 0;
-    let writeIdx = 0;
-    for (let i = 0; i < this.#highQueue.length; i += 1) {
+    const kept = [];
+    for (let i = this.#highHead; i < this.#highQueue.length; i += 1) {
       const item = this.#highQueue[i];
       if (item.dropStreamId === streamId) {
         dropped += 1;
       } else {
-        this.#highQueue[writeIdx] = item;
-        writeIdx += 1;
+        kept.push(item);
       }
     }
-    this.#highQueue.length = writeIdx;
-    if (this.#backpressured && this.#highQueue.length < Math.floor(SENDER_MAX_HIGH_FRAMES / 4)) {
+    this.#highQueue = kept;
+    this.#highHead = 0;
+    if (this.#backpressured && this.#highLen < Math.floor(SENDER_MAX_HIGH_FRAMES / 4)) {
       this.#setBackpressure(false);
     }
     return dropped;
   }
 
   #flush() {
+    this.#cancelMicrobatchFlush();
     if (this.#closed || this.#draining || !this.#socket || this.#socket.destroyed) return;
-    while (this.#highQueue.length > 0 || this.#videoQueue.length > 0) {
-      if (this.#socket.writableNeedDrain || this.#socket.writableLength >= SENDER_HIGH_WATER_BYTES) {
+    const canCork = typeof this.#socket.cork === "function" && typeof this.#socket.uncork === "function";
+    while (this.#highLen > 0 || this.#videoLen > 0) {
+      if (this.#socket.writableNeedDrain) {
         this.#draining = true;
-        if (this.#highQueue.length >= Math.floor(SENDER_MAX_HIGH_FRAMES / 2)) {
+        if (this.#highLen >= Math.floor(SENDER_MAX_HIGH_FRAMES / 2)) {
           this.#setBackpressure(true);
         }
         return;
       }
-      let nextBuf;
-      if (this.#highQueue.length > 0) {
-        nextBuf = this.#highQueue.shift().buf;
-      } else {
-        nextBuf = this.#videoQueue.shift();
-        this.#videoBytes = Math.max(0, this.#videoBytes - nextBuf.length);
+      // Never mix high-priority control/audio/PONG frames into a large video TLS record
+      const batchIsHigh = this.#highLen > 0;
+      const eligibleCount = batchIsHigh ? this.#highLen : this.#videoLen;
+      const useCork = canCork && eligibleCount >= 2;
+      let batchFrames = 0;
+      let batchBytes = 0;
+      let hitBackpressure = false;
+      let failed = false;
+
+      if (useCork) {
+        this.#socket.cork();
+        this.#corkBatches += 1;
       }
       try {
-        const ok = this.#socket.write(nextBuf);
-        if (!ok) {
-          this.#draining = true;
-          if (this.#highQueue.length >= Math.floor(SENDER_MAX_HIGH_FRAMES / 2)) {
-            this.#setBackpressure(true);
+        while (
+          (batchIsHigh ? this.#highLen > 0 : this.#videoLen > 0 && this.#highLen === 0) &&
+          batchFrames < SENDER_FLUSH_BATCH_FRAMES &&
+          batchBytes < SENDER_FLUSH_BATCH_BYTES
+        ) {
+          let nextBuf;
+          if (batchIsHigh) {
+            nextBuf = this.#shiftHigh().buf;
+            this.#sentHighCount += 1;
+          } else {
+            nextBuf = this.#shiftVideo();
+            this.#videoBytes = Math.max(0, this.#videoBytes - nextBuf.length);
+            this.#sentVideoCount += 1;
           }
-          return;
+          batchFrames += 1;
+          batchBytes += nextBuf.length;
+          const ok = this.#socket.write(nextBuf);
+          if (!ok || this.#socket.writableNeedDrain) {
+            hitBackpressure = true;
+            break;
+          }
+          if (!useCork) break;
         }
       } catch {
+        failed = true;
+      } finally {
+        if (useCork && this.#socket && !this.#socket.destroyed) {
+          try { this.#socket.uncork(); } catch {}
+        }
+      }
+
+      if (failed) {
         this.close();
+        return;
+      }
+      if (hitBackpressure && this.#socket.writableNeedDrain) {
+        this.#draining = true;
+        if (this.#highLen >= Math.floor(SENDER_MAX_HIGH_FRAMES / 2)) {
+          this.#setBackpressure(true);
+        }
         return;
       }
     }
@@ -287,9 +448,12 @@ class DualPrioritySender {
   close() {
     if (this.#closed) return;
     this.#closed = true;
+    this.#cancelMicrobatchFlush();
     this.#socket?.off?.("drain", this.#onDrainBound);
     this.#highQueue.length = 0;
+    this.#highHead = 0;
     this.#videoQueue.length = 0;
+    this.#videoHead = 0;
     this.#videoBytes = 0;
     this.#setBackpressure(false);
   }
@@ -359,6 +523,8 @@ export async function connectRemoteRelay({
       minVersion: "TLSv1.3",
       rejectUnauthorized: false, // Enforced below via strict leaf certificate SHA-256 pin before any I/O
       ALPNProtocols: [],
+      writableHighWaterMark: TLS_SOCKET_WRITE_HIGH_WATER_BYTES,
+      readableHighWaterMark: TLS_SOCKET_READ_HIGH_WATER_BYTES,
     });
 
     activeTimer = setTimeout(
@@ -471,7 +637,9 @@ export class RemoteTunnelHost extends EventEmitter {
   #tcpStreams = new Map(); // streamId -> net.Socket
   #pausedStreams = new Map(); // streamId -> { sock, onDrain } (ref-counted backpressure on #socket)
   #closingTcp = new Set(); // half-closed sockets tracked until full close
-  #udpSockets = new Map(); // `${targetPort}:${streamId}` -> { sock, targetPort, streamId, lastActiveMs }
+  #udpSockets = new Map(); // `${targetPort}:${streamId}` -> { sock, targetPort, streamId, lastActiveMs, bound, pendingSends, udpBuffers }
+  #udpBufferStats = { recvBytes: 0, sendBytes: 0 };
+  #lastSenderStats = { droppedVideoCount: 0, sentVideoCount: 0, sentHighCount: 0, corkBatches: 0, peakVideoQueueLen: 0, peakVideoQueueBytes: 0 };
   #udpSweepTimer = null;
   #keepaliveTimer = null;
   #watchdogTimer = null;
@@ -509,7 +677,16 @@ export class RemoteTunnelHost extends EventEmitter {
   }
 
   get droppedVideoCount() {
-    return this.#sender?.droppedVideoCount ?? 0;
+    return this.#sender?.droppedVideoCount ?? this.#lastSenderStats.droppedVideoCount;
+  }
+
+  getTelemetry() {
+    const s = this.#sender ? this.#sender.getStats() : this.#lastSenderStats;
+    return {
+      ...s,
+      udpRecvBufferBytes: this.#udpBufferStats.recvBytes,
+      udpSendBufferBytes: this.#udpBufferStats.sendBytes,
+    };
   }
 
   get isClosed() {
@@ -638,6 +815,7 @@ export class RemoteTunnelHost extends EventEmitter {
       return;
     }
     for (const f of frames) {
+      if (this.#closed) break;
       if (f.flags === FLAG_PONG) {
         this.emit("pong", f.payload);
         continue;
@@ -713,7 +891,7 @@ export class RemoteTunnelHost extends EventEmitter {
   }
 
   #handleUdpFromClient(targetPort, streamId, body) {
-    if (!this.#allowedUdpPorts.has(targetPort) || body.length === 0 || body.length > MAX_UDP_PAYLOAD_BYTES) return;
+    if (this.#closed || !this.#allowedUdpPorts.has(targetPort) || body.length === 0 || body.length > MAX_UDP_PAYLOAD_BYTES) return;
     const key = `${targetPort}:${streamId}`;
     let entry = this.#udpSockets.get(key);
     if (!entry) {
@@ -734,7 +912,15 @@ export class RemoteTunnelHost extends EventEmitter {
         }
       }
       const sock = dgram.createSocket("udp4");
-      entry = { sock, targetPort, streamId, lastActiveMs: Date.now() };
+      entry = {
+        sock,
+        targetPort,
+        streamId,
+        lastActiveMs: Date.now(),
+        bound: false,
+        pendingSends: [],
+        udpBuffers: null,
+      };
       this.#udpSockets.set(key, entry);
       const outFlags = targetPort === this.#videoUdpPort ? FLAG_VIDEO_DROPPABLE : FLAG_HIGH_PRIO;
       sock.on("message", (msg) => {
@@ -746,12 +932,42 @@ export class RemoteTunnelHost extends EventEmitter {
       sock.on("error", (err) => {
         // Ignore transient Windows ICMP Port Unreachable ECONNRESET without killing stream socket
         if (err?.code === "ECONNRESET") return;
-        this.#udpSockets.delete(key);
+        entry.pendingSends.length = 0;
+        if (this.#udpSockets.get(key) === entry) {
+          this.#udpSockets.delete(key);
+        }
         try { sock.close(); } catch {}
       });
-      sock.bind(0, "127.0.0.1");
+      sock.bind(0, "127.0.0.1", () => {
+        if (this.#closed || this.#udpSockets.get(key) !== entry) {
+          entry.pendingSends.length = 0;
+          if (this.#udpSockets.get(key) === entry) {
+            this.#udpSockets.delete(key);
+          }
+          try { sock.close(); } catch {}
+          return;
+        }
+        const bufInfo = applyUdpSocketBuffers(sock);
+        entry.udpBuffers = bufInfo;
+        if (bufInfo.recvBytes > this.#udpBufferStats.recvBytes) this.#udpBufferStats.recvBytes = bufInfo.recvBytes;
+        if (bufInfo.sendBytes > this.#udpBufferStats.sendBytes) this.#udpBufferStats.sendBytes = bufInfo.sendBytes;
+        entry.bound = true;
+        const queued = entry.pendingSends;
+        entry.pendingSends = [];
+        for (const pkt of queued) {
+          try {
+            sock.send(pkt, targetPort, "127.0.0.1", () => {});
+          } catch {}
+        }
+      });
     }
     entry.lastActiveMs = Date.now();
+    if (!entry.bound) {
+      if (entry.pendingSends.length < MAX_UDP_PREBIND_QUEUE) {
+        entry.pendingSends.push(Buffer.from(body));
+      }
+      return;
+    }
     try {
       entry.sock.send(body, targetPort, "127.0.0.1", () => {});
     } catch {}
@@ -774,8 +990,11 @@ export class RemoteTunnelHost extends EventEmitter {
       try { paused.sock?.off?.("drain", paused.onDrain); } catch {}
     }
     this.#pausedStreams.clear();
-    this.#sender?.close();
-    this.#sender = null;
+    if (this.#sender) {
+      this.#lastSenderStats = this.#sender.getStats();
+      this.#sender.close();
+      this.#sender = null;
+    }
     for (const s of this.#tcpStreams.values()) {
       try { s.destroy(); } catch {}
     }
@@ -821,7 +1040,9 @@ export class RemoteTunnelClient extends EventEmitter {
   #pausedStreams = new Map(); // streamId -> { sock, onDrain } (ref-counted backpressure on #socket)
   #closingTcp = new Set();
   #nextStreamId = 1;
-  #udpListeners = new Map(); // targetPort -> { sock, peerToStream: Map, streamToPeer: Map }
+  #udpListeners = new Map(); // targetPort -> { sock, peerToStream: Map, streamToPeer: Map, udpBuffers }
+  #udpBufferStats = { recvBytes: 0, sendBytes: 0 };
+  #lastSenderStats = { droppedVideoCount: 0, sentVideoCount: 0, sentHighCount: 0, corkBatches: 0, peakVideoQueueLen: 0, peakVideoQueueBytes: 0 };
   #pendingPings = new Map(); // nonce -> { resolve, reject, timer }
   #keepaliveTimer = null;
   #watchdogTimer = null;
@@ -857,7 +1078,16 @@ export class RemoteTunnelClient extends EventEmitter {
   }
 
   get droppedVideoCount() {
-    return this.#sender?.droppedVideoCount ?? 0;
+    return this.#sender?.droppedVideoCount ?? this.#lastSenderStats.droppedVideoCount;
+  }
+
+  getTelemetry() {
+    const s = this.#sender ? this.#sender.getStats() : this.#lastSenderStats;
+    return {
+      ...s,
+      udpRecvBufferBytes: this.#udpBufferStats.recvBytes,
+      udpSendBufferBytes: this.#udpBufferStats.sendBytes,
+    };
   }
 
   get isClosed() {
@@ -1060,7 +1290,13 @@ export class RemoteTunnelClient extends EventEmitter {
             finish(createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during UDP bind"));
           sock.once("error", onErr);
           sock.once("close", onClose);
-          sock.bind(m.localPort ?? 0, "127.0.0.1", () => finish(null));
+          sock.bind(m.localPort ?? 0, "127.0.0.1", () => {
+            const bufInfo = applyUdpSocketBuffers(sock);
+            entry.udpBuffers = bufInfo;
+            if (bufInfo.recvBytes > this.#udpBufferStats.recvBytes) this.#udpBufferStats.recvBytes = bufInfo.recvBytes;
+            if (bufInfo.sendBytes > this.#udpBufferStats.sendBytes) this.#udpBufferStats.sendBytes = bufInfo.sendBytes;
+            finish(null);
+          });
         });
         if (this.#closed) {
           try { sock.close(); } catch {}
@@ -1153,6 +1389,7 @@ export class RemoteTunnelClient extends EventEmitter {
       return;
     }
     for (const f of frames) {
+      if (this.#closed) break;
       if (f.flags === FLAG_PONG) {
         const key = f.payload.toString("utf8");
         const pending = this.#pendingPings.get(key);
@@ -1214,8 +1451,11 @@ export class RemoteTunnelClient extends EventEmitter {
       try { paused.sock?.off?.("drain", paused.onDrain); } catch {}
     }
     this.#pausedStreams.clear();
-    this.#sender?.close();
-    this.#sender = null;
+    if (this.#sender) {
+      this.#lastSenderStats = this.#sender.getStats();
+      this.#sender.close();
+      this.#sender = null;
+    }
     for (const pending of this.#pendingPings.values()) {
       pending.reject(createRelayError("RELAY_CLOSED", "RemoteTunnelClient closed before pong arrived"));
     }
@@ -1358,7 +1598,45 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       allowedUdpPorts,
       videoUdpPort,
     });
-    tunnel.on("close", () => process.exit(0));
+    let lastReportedDropped = 0;
+    const telemetryTimer = setInterval(() => {
+      if (tunnel.isClosed) return;
+      const stats = tunnel.getTelemetry();
+      if (stats.droppedVideoCount > lastReportedDropped) {
+        const delta = stats.droppedVideoCount - lastReportedDropped;
+        lastReportedDropped = stats.droppedVideoCount;
+        console.error(
+          JSON.stringify({
+            event: "telemetry",
+            dropped_video: stats.droppedVideoCount,
+            delta_dropped: delta,
+            peak_q_len: stats.peakVideoQueueLen,
+            peak_q_bytes: stats.peakVideoQueueBytes,
+            udp_recv_bytes: stats.udpRecvBufferBytes,
+            udp_send_bytes: stats.udpSendBufferBytes,
+          })
+        );
+      }
+    }, 10_000);
+    telemetryTimer.unref?.();
+
+    tunnel.on("close", () => {
+      clearInterval(telemetryTimer);
+      const stats = tunnel.getTelemetry();
+      console.error(
+        JSON.stringify({
+          event: "closed",
+          dropped_video: stats.droppedVideoCount,
+          sent_video: stats.sentVideoCount,
+          sent_high: stats.sentHighCount,
+          cork_batches: stats.corkBatches,
+          peak_q_len: stats.peakVideoQueueLen,
+          udp_recv_bytes: stats.udpRecvBufferBytes,
+          udp_send_bytes: stats.udpSendBufferBytes,
+        })
+      );
+      process.exit(0);
+    });
     // Parent-death guard: closing stdin pipe immediately tears down orphan tunnel child!
     // Keep stdin actively draining in flowing mode so Windows anonymous pipe EOF/close always fires
     // even after readTicketFromStdinOrEnv() detaches its data listener.

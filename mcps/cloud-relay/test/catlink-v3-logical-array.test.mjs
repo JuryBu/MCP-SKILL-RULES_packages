@@ -228,7 +228,7 @@ test("CatLink v3.0.0 Full Dual-Cloud E2E: init_domain, secretless tenant a1# joi
     const bootRes = await apiReq(ownerBridge.gateway.baseUrl, ownerAuthToken, "GET", "/api/v1/bootstrap");
     assert.equal(bootRes.status, 200);
     assert.equal(bootRes.body.data.protocol_version, "3.0");
-    assert.equal(bootRes.body.data.bridge_version, "3.1.7");
+    assert.equal(bootRes.body.data.bridge_version, "3.1.8");
     assert.equal(Object.keys(bootRes.body.data.capabilities).length, 23);
     assert.equal(bootRes.body.data.capabilities.profile_avatars_v1, true);
     assert.equal(bootRes.body.data.capabilities.logical_array_v3, true);

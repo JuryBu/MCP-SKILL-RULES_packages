@@ -409,7 +409,7 @@ test("v3.1.7 wallpaper cache: single-flight deduplication, extended ETag-validat
   assert.equal(wpRpcCount, 4, "without peer wallpaper_etag, short fallback TTL must expire");
 });
 
-test("v3.1.7 handleGetDevices inline wallpaper short budget: slow remote wallpaper degrades without blocking device list, background single-flight warms cache, and bootstrap reports 3.1.7", async (t) => {
+test("v3.1.7 handleGetDevices inline wallpaper short budget: slow remote wallpaper degrades without blocking device list, background single-flight warms cache, and bootstrap reports 3.1.8", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v317-devices-"));
   const { ring, pool } = makeFakePool(dir);
 
@@ -458,10 +458,10 @@ test("v3.1.7 handleGetDevices inline wallpaper short budget: slow remote wallpap
   await gw.start();
   const headers = { Authorization: `Bearer ${AUTH_TOKEN}` };
 
-  // Check bootstrap version 3.1.7 with 23 capabilities
+  // Check bootstrap version 3.1.8 with 23 capabilities
   const bootRes = await (await fetch(`${gw.baseUrl}/api/v1/bootstrap`, { headers })).json();
   assert.equal(bootRes.ok, true);
-  assert.equal(bootRes.data.bridge_version, "3.1.7");
+  assert.equal(bootRes.data.bridge_version, "3.1.8");
   assert.equal(Object.keys(bootRes.data.capabilities).length, 23);
 
   const peerSync = gw.peerSync;

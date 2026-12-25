@@ -811,10 +811,12 @@ export class CatLinkRemoteControl {
         env: this.#buildMinimalChildEnv(),
       }
     );
-    let stderrBytes = 0;
+    // Continuously drain stderr without pausing so periodic telemetry never deadlocks child pipe on Windows
+    let stderrTail = "";
+    child.stderr?.on("error", () => {});
     child.stderr?.on("data", (d) => {
-      stderrBytes += d.length;
-      if (stderrBytes > 4096) child.stderr?.pause();
+      const s = d.toString("utf8");
+      stderrTail = s.length >= 1024 ? s.slice(-1024) : (stderrTail + s).slice(-1024);
     });
     child.stdin?.on("error", () => {});
     // Write single-line host ticket to stdin (keep pipe open as parent-death signal until stop/close)
@@ -832,6 +834,12 @@ export class CatLinkRemoteControl {
         this.#tunnelProcs.delete(sessionId);
         const sess = this.#sessions.get(sessionId);
         if (sess && !sess.tunnel_exited_at_ms) sess.tunnel_exited_at_ms = Date.now();
+      }
+    });
+    child.once("close", (code) => {
+      const compact = stderrTail.replace(/\s+/g, " ").trim().slice(-512);
+      if (compact) {
+        console.warn(`[remote-tunnel] sid=${sessionId} node=${targetNode.node_id} exit=${code ?? "null"} ${compact}`);
       }
     });
     this.#tunnelProcs.set(sessionId, child);

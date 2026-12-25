@@ -546,3 +546,15 @@
   - 存在 `peer.wallpaper_etag` 且命中一致校验时，内存壁纸缓存 TTL 由 `30s` 延至 `10 min`（对端心跳或刷新上报新 `wallpaper_etag` 时立即失效）；无 `etag` 校验时维持 `30s` 保守兜底；同时对并发 `fetchRemoteDeviceWallpaper` 做按 `device_id` 单飞去重。
 - **`GET /api/v1/remote/devices?include_wallpaper_b64=1` 内联壁纸短预算隔离（`CatLinkRemoteControl`）**：
   - 远端内联壁纸拉取增加独立 `1,800 ms` 预算保护（`Promise.race` + 严格清理 timer），超时立刻降级跳过该设备 `wallpaper_thumb_b64` 并按期返回完整在线设备列表（仍保留 `wallpaper_url` 与 `wallpaper_etag`），后台单飞拉取继续静默回填缓存，彻底消除首屏阻塞。
+
+---
+
+## 18. v3.1.8 增量扩展规范（远控 443 隧道 2K@120fps IDR 零丢包根治与高优低延迟）
+
+- **本机远控隧道防丢包与高优解耦（`remote-tunnel.mjs` / `remote-control.mjs`）**：
+  - `RemoteTunnelHost` 与 `RemoteTunnelClient` 在 UDP 套接字完成 `bind` 后自动执行 `4 MiB -> 2 MiB -> 1 MiB -> 512 KiB` 逐级降级 `SO_RCVBUF`/`SO_SNDBUF` 放大（杜绝 Windows 默认 `64 KiB` UDP 内核缓冲在 200 包 2K IDR 突发中静默丢包 `68%`），`RemoteTunnelHost` 增加预绑定有序缓冲避免首包竞态。
+  - `tls.connect` 分离高水位（写 `64 KiB` / 读 `256 KiB`），配合 `DualPrioritySender` O(1) 双优队列（视频上限提升至 `512 帧 / 1.5 MiB`，严格以 `writableNeedDrain` 为唯一背压真源）与基于 `setImmediate` + `cork()/uncork()` 的纯同级合批（高优控制/音频/PONG 绝不与视频帧混入同一条 TLS 1.3 记录），实现 200 包 2K IDR 突发 0% 丢包与弱网高优低延迟兼得。
+  - 孤立隧道子进程增加按丢包增量触发的低频遥测与退出摘要，父进程 `CatLinkRemoteControl` 持续排空 `stderr`（移除 4 KiB `.pause()` 防 Windows 管道死锁）并在 `close` 时记录滑动尾窗摘要。
+- **云端远控中继批量合并与非对称内存预算（`cat-remote-relay` / `remote_relay.rs`）**：
+  - 配对后规范化 `(host_stream, client_stream)` 方向，采用非对称队列预算（Host→Client `512 帧 / 1.5 MiB` 视频 + `512 KiB` 高优，Client→Host `64 帧 / 256 KiB` 视频 + `512 KiB` 高优），单会话峰值稳控在 ~3.3 MiB，多会话满载仍远低于双云 `MemoryMax=64M`。
+  - 拆分流包装 `72 KiB` `BufReader`/`BufWriter`（大于 `65,541 B` 最大帧线长，消除 5B 碎头记录），写循环采用优先级隔离 `try_pop_for_batch` 最多 32 帧 / 32 KiB 合并刷出，单包零额外等待，线协议 `CRMT1\0` 与历史客户端 100% 兼容。

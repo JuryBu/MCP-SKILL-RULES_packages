@@ -12,7 +12,7 @@ use base64::Engine;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
@@ -31,11 +31,17 @@ pub const FLAG_VIDEO_DROPPABLE: u8 = 0x01;
 pub const FLAG_PING: u8 = 0x80;
 pub const FLAG_PONG: u8 = 0x81;
 
-// Strict bounded memory budgets per direction so co-hosted 2 GiB cloud nodes never OOM
+// Strict bounded asymmetric memory budgets so co-hosted 2 GiB cloud nodes stay well under MemoryMax=64M
+// Worst-case per session (host->client 2.0 MiB + client->host 0.75 MiB + 4x72 KiB IO + TLS) ~3.3 MiB (< 36 MiB at 8 sessions)
 const MAX_HIGH_QUEUE_FRAMES: usize = 64;
-const MAX_HIGH_QUEUE_BYTES: usize = 1024 * 1024; // 1 MiB per direction
-const MAX_VIDEO_QUEUE_FRAMES: usize = 64;
-const MAX_VIDEO_QUEUE_BYTES: usize = 512 * 1024; // 512 KiB per direction
+const MAX_HIGH_QUEUE_BYTES: usize = 512 * 1024; // 512 KiB per direction
+const MAX_VIDEO_QUEUE_FRAMES: usize = 512; // Host -> Client primary video stream (~7.5x 2K IDR burst)
+const MAX_VIDEO_QUEUE_BYTES: usize = 1536 * 1024; // 1.5 MiB Host -> Client
+const MAX_REVERSE_VIDEO_QUEUE_FRAMES: usize = 64; // Client -> Host carries no video stream
+const MAX_REVERSE_VIDEO_QUEUE_BYTES: usize = 256 * 1024; // 256 KiB Client -> Host
+const IO_BUFFER_CAPACITY: usize = 72 * 1024; // > 65541B max frame wire length (avoids 5B split header records)
+const WRITE_BATCH_MAX_FRAMES: usize = 32;
+const WRITE_BATCH_MAX_BYTES: usize = 32 * 1024;
 const MAX_CONSUMED_SIDS: usize = 4_096;
 const HANDSHAKE_TOTAL_TIMEOUT_SECS: u64 = 10;
 const HANDSHAKE_WRITE_TIMEOUT_SECS: u64 = 2;
@@ -246,6 +252,10 @@ pub struct PriorityQueue {
     notify_rx: Notify,
     notify_high_space: Notify,
     dropped_video_frames: AtomicU64,
+    max_high_frames: usize,
+    max_high_bytes: usize,
+    max_video_frames: usize,
+    max_video_bytes: usize,
 }
 
 struct PriorityQueueInner {
@@ -258,17 +268,35 @@ struct PriorityQueueInner {
 
 impl PriorityQueue {
     pub fn new() -> Arc<Self> {
+        Self::with_limits(
+            MAX_HIGH_QUEUE_FRAMES,
+            MAX_HIGH_QUEUE_BYTES,
+            MAX_VIDEO_QUEUE_FRAMES,
+            MAX_VIDEO_QUEUE_BYTES,
+        )
+    }
+
+    pub fn with_limits(
+        max_high_frames: usize,
+        max_high_bytes: usize,
+        max_video_frames: usize,
+        max_video_bytes: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(PriorityQueueInner {
                 high: VecDeque::with_capacity(16),
                 high_bytes: 0,
-                video: VecDeque::with_capacity(16),
+                video: VecDeque::with_capacity(max_video_frames.min(64)),
                 video_bytes: 0,
                 closed: false,
             }),
             notify_rx: Notify::new(),
             notify_high_space: Notify::new(),
             dropped_video_frames: AtomicU64::new(0),
+            max_high_frames: max_high_frames.max(1),
+            max_high_bytes: max_high_bytes.max(1),
+            max_video_frames: max_video_frames.max(1),
+            max_video_bytes: max_video_bytes.max(1),
         })
     }
 
@@ -291,8 +319,8 @@ impl PriorityQueue {
             return false;
         }
         let flen = frame.payload.len();
-        while g.video.len() >= MAX_VIDEO_QUEUE_FRAMES
-            || (g.video_bytes + flen > MAX_VIDEO_QUEUE_BYTES && !g.video.is_empty())
+        while g.video.len() >= self.max_video_frames
+            || (g.video_bytes + flen > self.max_video_bytes && !g.video.is_empty())
         {
             if let Some(evicted) = g.video.pop_front() {
                 g.video_bytes = g.video_bytes.saturating_sub(evicted.payload.len());
@@ -313,8 +341,8 @@ impl PriorityQueue {
             return false;
         }
         let flen = frame.payload.len();
-        if g.high.len() >= MAX_HIGH_QUEUE_FRAMES
-            || (g.high_bytes + flen > MAX_HIGH_QUEUE_BYTES && !g.high.is_empty())
+        if g.high.len() >= self.max_high_frames
+            || (g.high_bytes + flen > self.max_high_bytes && !g.high.is_empty())
         {
             return false;
         }
@@ -336,8 +364,8 @@ impl PriorityQueue {
                 if g.closed {
                     return false;
                 }
-                let has_room = g.high.len() < MAX_HIGH_QUEUE_FRAMES
-                    && (g.high_bytes + flen <= MAX_HIGH_QUEUE_BYTES || g.high.is_empty());
+                let has_room = g.high.len() < self.max_high_frames
+                    && (g.high_bytes + flen <= self.max_high_bytes || g.high.is_empty());
                 if has_room {
                     g.high_bytes += flen;
                     g.high.push_back(frame);
@@ -349,6 +377,46 @@ impl PriorityQueue {
             }
             notified.await;
         }
+    }
+
+    /// Non-blocking priority dequeue for writer batch coalescing (high-priority always preempts video).
+    pub fn try_pop_next(&self) -> Option<PriorityFrame> {
+        let mut g = self.state.lock().unwrap();
+        if let Some(f) = g.high.pop_front() {
+            g.high_bytes = g.high_bytes.saturating_sub(f.payload.len());
+            drop(g);
+            self.notify_high_space.notify_one();
+            return Some(f);
+        }
+        if let Some(f) = g.video.pop_front() {
+            g.video_bytes = g.video_bytes.saturating_sub(f.payload.len());
+            return Some(f);
+        }
+        None
+    }
+
+    /// Priority-isolated batch dequeue:
+    /// - High-priority batches only coalesce high-priority frames (never delayed behind video records).
+    /// - Video batches stop immediately when any high-priority frame arrives so control/audio preempts fast.
+    pub fn try_pop_for_batch(&self, batch_is_high: bool) -> Option<PriorityFrame> {
+        let mut g = self.state.lock().unwrap();
+        if batch_is_high {
+            if let Some(f) = g.high.pop_front() {
+                g.high_bytes = g.high_bytes.saturating_sub(f.payload.len());
+                drop(g);
+                self.notify_high_space.notify_one();
+                return Some(f);
+            }
+            return None;
+        }
+        if !g.high.is_empty() {
+            return None;
+        }
+        if let Some(f) = g.video.pop_front() {
+            g.video_bytes = g.video_bytes.saturating_sub(f.payload.len());
+            return Some(f);
+        }
+        None
     }
 
     /// Pop next frame with strict priority: high-priority queue always preempts video (deadlock-free via `enable()`).
@@ -619,7 +687,12 @@ async fn handle_connection(
                     Ok(permit) => {
                         let _ = peer.reply_tx.send(true);
                         guard.consumed_sids.insert(payload.sid.clone(), payload.exp);
-                        PairOutcome::Paired(peer.stream, tls, permit)
+                        // Canonical ordering: (host_stream, client_stream) so asymmetric video budget targets Host -> Client
+                        if peer.role == "host" {
+                            PairOutcome::Paired(peer.stream, tls, permit)
+                        } else {
+                            PairOutcome::Paired(tls, peer.stream, permit)
+                        }
                     }
                     Err(_) => {
                         let _ = peer.reply_tx.send(false);
@@ -776,23 +849,25 @@ async fn read_frame<R: AsyncRead + Unpin>(
     Some(PriorityFrame { flags, payload })
 }
 
-async fn write_frame<W: AsyncWrite + Unpin>(
+async fn write_frames_batch<W: AsyncWrite + Unpin>(
     w: &mut W,
-    frame: &PriorityFrame,
+    batch: &[PriorityFrame],
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), ()> {
     if *cancel_rx.borrow() {
         return Err(());
     }
-    let len = (frame.payload.len() as u32).to_be_bytes();
-    let hdr = [frame.flags, len[0], len[1], len[2], len[3]];
     tokio::select! {
         biased;
         _ = cancel_rx.changed() => Err(()),
         res = timeout(Duration::from_secs(DATA_WRITE_TIMEOUT_SECS), async {
-            w.write_all(&hdr).await?;
-            if !frame.payload.is_empty() {
-                w.write_all(&frame.payload).await?;
+            for frame in batch {
+                let len = (frame.payload.len() as u32).to_be_bytes();
+                let hdr = [frame.flags, len[0], len[1], len[2], len[3]];
+                w.write_all(&hdr).await?;
+                if !frame.payload.is_empty() {
+                    w.write_all(&frame.payload).await?;
+                }
             }
             w.flush().await
         }) => res.map_err(|_| ())?.map_err(|_| ()),
@@ -807,10 +882,24 @@ pub async fn bridge_paired_streams<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     idle_timeout: Duration,
     mut server_shutdown: watch::Receiver<bool>,
 ) -> BridgeStats {
-    let (mut ra, mut wa) = tokio::io::split(stream_a);
-    let (mut rb, mut wb) = tokio::io::split(stream_b);
-    let q_to_b = PriorityQueue::new();
-    let q_to_a = PriorityQueue::new();
+    let (ra_raw, wa_raw) = tokio::io::split(stream_a);
+    let (rb_raw, wb_raw) = tokio::io::split(stream_b);
+    let mut ra = BufReader::with_capacity(IO_BUFFER_CAPACITY, ra_raw);
+    let mut wa = BufWriter::with_capacity(IO_BUFFER_CAPACITY, wa_raw);
+    let mut rb = BufReader::with_capacity(IO_BUFFER_CAPACITY, rb_raw);
+    let mut wb = BufWriter::with_capacity(IO_BUFFER_CAPACITY, wb_raw);
+    let q_to_b = PriorityQueue::with_limits(
+        MAX_HIGH_QUEUE_FRAMES,
+        MAX_HIGH_QUEUE_BYTES,
+        MAX_VIDEO_QUEUE_FRAMES,
+        MAX_VIDEO_QUEUE_BYTES,
+    );
+    let q_to_a = PriorityQueue::with_limits(
+        MAX_HIGH_QUEUE_FRAMES,
+        MAX_HIGH_QUEUE_BYTES,
+        MAX_REVERSE_VIDEO_QUEUE_FRAMES,
+        MAX_REVERSE_VIDEO_QUEUE_BYTES,
+    );
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
     // Propagate global server shutdown into this session's cancel channel
@@ -898,8 +987,23 @@ pub async fn bridge_paired_streams<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     let ctx_wb = cancel_tx.clone();
     let mut crx_wb = cancel_rx.clone();
     let writer_b = tokio::spawn(async move {
-        while let Some(frame) = qb_out.pop_next().await {
-            if write_frame(&mut wb, &frame, &mut crx_wb).await.is_err() {
+        let mut batch: Vec<PriorityFrame> = Vec::with_capacity(WRITE_BATCH_MAX_FRAMES);
+        while let Some(first) = qb_out.pop_next().await {
+            let batch_is_high = first.flags != FLAG_VIDEO_DROPPABLE;
+            let mut batch_bytes = 5 + first.payload.len();
+            batch.push(first);
+            while batch.len() < WRITE_BATCH_MAX_FRAMES && batch_bytes < WRITE_BATCH_MAX_BYTES {
+                match qb_out.try_pop_for_batch(batch_is_high) {
+                    Some(next) => {
+                        batch_bytes += 5 + next.payload.len();
+                        batch.push(next);
+                    }
+                    None => break,
+                }
+            }
+            let write_res = write_frames_batch(&mut wb, &batch, &mut crx_wb).await;
+            batch.clear();
+            if write_res.is_err() {
                 break;
             }
         }
@@ -914,8 +1018,23 @@ pub async fn bridge_paired_streams<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     let ctx_wa = cancel_tx.clone();
     let mut crx_wa = cancel_rx.clone();
     let writer_a = tokio::spawn(async move {
-        while let Some(frame) = qa_out.pop_next().await {
-            if write_frame(&mut wa, &frame, &mut crx_wa).await.is_err() {
+        let mut batch: Vec<PriorityFrame> = Vec::with_capacity(WRITE_BATCH_MAX_FRAMES);
+        while let Some(first) = qa_out.pop_next().await {
+            let batch_is_high = first.flags != FLAG_VIDEO_DROPPABLE;
+            let mut batch_bytes = 5 + first.payload.len();
+            batch.push(first);
+            while batch.len() < WRITE_BATCH_MAX_FRAMES && batch_bytes < WRITE_BATCH_MAX_BYTES {
+                match qa_out.try_pop_for_batch(batch_is_high) {
+                    Some(next) => {
+                        batch_bytes += 5 + next.payload.len();
+                        batch.push(next);
+                    }
+                    None => break,
+                }
+            }
+            let write_res = write_frames_batch(&mut wa, &batch, &mut crx_wa).await;
+            batch.clear();
+            if write_res.is_err() {
                 break;
             }
         }
@@ -992,8 +1111,22 @@ mod tests {
     #[tokio::test]
     async fn priority_queue_drops_oldest_video_enforces_high_byte_cap_and_closes_without_deadlock() {
         let q = PriorityQueue::new();
-        // Push 100 video frames (exceeds MAX_VIDEO_QUEUE_FRAMES=64) -> oldest 36 dropped!
-        for i in 0..100u32 {
+        // 200-packet 2K IDR burst MUST survive with 0 drops inside the 512-frame / 1.5 MiB budget
+        for i in 0..200u32 {
+            assert!(q.push_video_droppable(PriorityFrame {
+                flags: FLAG_VIDEO_DROPPABLE,
+                payload: vec![(i & 0xff) as u8; 1040],
+            }));
+        }
+        assert_eq!(q.dropped_video_count(), 0);
+        for _ in 0..200 {
+            assert!(q.try_pop_next().is_some());
+        }
+        assert!(q.try_pop_next().is_none());
+
+        // Push MAX_VIDEO_QUEUE_FRAMES + 36 frames -> oldest 36 evicted!
+        let total = (MAX_VIDEO_QUEUE_FRAMES + 36) as u32;
+        for i in 0..total {
             assert!(q.push_video_droppable(PriorityFrame {
                 flags: FLAG_VIDEO_DROPPABLE,
                 payload: i.to_be_bytes().to_vec(),
@@ -1001,19 +1134,29 @@ mod tests {
         }
         assert_eq!(q.dropped_video_count(), 36);
 
-        // Push high-priority control frame -> MUST dequeue ahead of all queued video frames!
+        // Push high-priority control frame -> MUST dequeue ahead of all queued video frames (both pop_next & try_pop_next)!
         assert!(q
             .push_high_reliable(PriorityFrame {
                 flags: FLAG_HIGH_PRIO,
-                payload: b"CTRL".to_vec(),
+                payload: b"CTRL1".to_vec(),
+            })
+            .await);
+        assert!(q
+            .push_high_reliable(PriorityFrame {
+                flags: FLAG_HIGH_PRIO,
+                payload: b"CTRL2".to_vec(),
             })
             .await);
 
         let first = q.pop_next().await.unwrap();
         assert_eq!(first.flags, FLAG_HIGH_PRIO);
-        assert_eq!(first.payload, b"CTRL");
+        assert_eq!(first.payload, b"CTRL1");
 
-        let next_vid = q.pop_next().await.unwrap();
+        let second = q.try_pop_next().unwrap();
+        assert_eq!(second.flags, FLAG_HIGH_PRIO);
+        assert_eq!(second.payload, b"CTRL2");
+
+        let next_vid = q.try_pop_next().unwrap();
         assert_eq!(next_vid.flags, FLAG_VIDEO_DROPPABLE);
         assert_eq!(u32::from_be_bytes(next_vid.payload.try_into().unwrap()), 36);
 
@@ -1029,6 +1172,86 @@ mod tests {
         });
         while q.pop_next().await.is_some() {}
         closer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bridge_batched_writer_delivers_250_packet_idr_burst_and_preempts_high_under_backpressure() {
+        // Small duplex buffer on B forces real writer backpressure so queue fills & priority preemption is genuinely exercised
+        let (mut a_client, a_srv) = tokio::io::duplex(256 * 1024);
+        let (mut b_client, b_srv) = tokio::io::duplex(8 * 1024);
+        let (_tx, rx) = watch::channel(false);
+        let bridge = tokio::spawn(bridge_paired_streams(a_srv, b_srv, Duration::from_secs(30), rx));
+
+        let sender = tokio::spawn(async move {
+            let mut pkt = vec![0u8; 5 + 1040];
+            for i in 0..250u32 {
+                pkt[0] = FLAG_VIDEO_DROPPABLE;
+                pkt[1..5].copy_from_slice(&1040u32.to_be_bytes());
+                pkt[5..9].copy_from_slice(&i.to_be_bytes());
+                a_client.write_all(&pkt).await.unwrap();
+            }
+            // Inject high-priority control frame right after 250 video packets while B is still stalled!
+            let mut ctrl_pkt = [0u8; 9];
+            ctrl_pkt[0] = FLAG_HIGH_PRIO;
+            ctrl_pkt[1..5].copy_from_slice(&4u32.to_be_bytes());
+            ctrl_pkt[5..9].copy_from_slice(b"CTRL");
+            a_client.write_all(&ctrl_pkt).await.unwrap();
+            // Trailing video sentinel preserves FIFO order behind all 250 video packets
+            let mut end_pkt = [0u8; 9];
+            end_pkt[0] = FLAG_VIDEO_DROPPABLE;
+            end_pkt[1..5].copy_from_slice(&4u32.to_be_bytes());
+            end_pkt[5..9].copy_from_slice(b"DONE");
+            a_client.write_all(&end_pkt).await.unwrap();
+            a_client.flush().await.unwrap();
+            a_client
+        });
+
+        // Give reader_a time to ingest all 250 video + CTRL into q_to_b while b_client is NOT reading yet
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let mut video_seen = 0u32;
+        let mut ctrl_seen_at_video_index: Option<u32> = None;
+        let mut saw_done = false;
+        let mut hdr = [0u8; 5];
+        while !saw_done {
+            b_client.read_exact(&mut hdr).await.unwrap();
+            let flags = hdr[0];
+            let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            let mut body = vec![0u8; len];
+            b_client.read_exact(&mut body).await.unwrap();
+            if flags == FLAG_HIGH_PRIO && body == b"CTRL" {
+                ctrl_seen_at_video_index = Some(video_seen);
+            } else if flags == FLAG_VIDEO_DROPPABLE && body == b"DONE" {
+                saw_done = true;
+            } else if flags == FLAG_VIDEO_DROPPABLE {
+                assert_eq!(u32::from_be_bytes(body[0..4].try_into().unwrap()), video_seen);
+                video_seen += 1;
+            }
+        }
+        assert_eq!(video_seen, 250);
+        let ctrl_pos = ctrl_seen_at_video_index.expect("CTRL frame must arrive");
+        assert!(
+            ctrl_pos < 200,
+            "CTRL frame must preempt queued video frames under backpressure, arrived at video_idx={ctrl_pos}"
+        );
+        let a_client = sender.await.unwrap();
+        drop(a_client);
+        drop(b_client);
+        let stats = timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("bridge teardown")
+            .expect("bridge join");
+        assert_eq!(stats.dropped_video_a_to_b, 0);
+        assert_eq!(stats.dropped_video_b_to_a, 0);
+
+        // Verify priority isolation helper directly: high batch never mixes video, video batch yields when high exists
+        let q = PriorityQueue::new();
+        assert!(q.push_video_droppable(PriorityFrame { flags: FLAG_VIDEO_DROPPABLE, payload: b"V1".to_vec() }));
+        assert!(q.push_high_reliable(PriorityFrame { flags: FLAG_HIGH_PRIO, payload: b"H1".to_vec() }).await);
+        assert!(q.try_pop_for_batch(false).is_none(), "video batch must yield immediately when high-prio exists");
+        assert_eq!(q.try_pop_for_batch(true).unwrap().payload, b"H1");
+        assert!(q.try_pop_for_batch(true).is_none(), "high batch must never pull video frames");
+        assert_eq!(q.try_pop_for_batch(false).unwrap().payload, b"V1");
     }
 
     #[tokio::test]
