@@ -3,7 +3,8 @@ use comm_core::serve::store::{
     EventDeliveryPolicy, EventDeliveryResult, EventDeliverySettlement, EventDeliveryStatus,
     EventIdentity, EventInput, EventNotifyMode, EventProvider, EventRecordBatch,
     EventRecordBatchResult, EventSubscription, EventSubscriptionCreate, EventSubscriptionOptions,
-    EventSubscriptionPatch, EventSubscriptionStatus, EventTarget, StoreError, StoreResult,
+    EventSubscriptionPatch, EventSubscriptionStatus, EventTarget, EventTime, StoreError,
+    StoreResult,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -1170,4 +1171,113 @@ fn legacy_subscription_without_owner_principal_survives_open_and_preserves_confi
     let json: Value = serde_json::to_value(&updated).unwrap();
     assert!(json.get("owner_json").is_none());
     assert_eq!(json["owner"]["conversation_id"], "owner");
+}
+
+#[test]
+fn recurring_timer_anchors_on_time_ttl_to_nominal_schedule_and_preserves_misfire_ttl() {
+    let fixture = Fixture::new();
+    let mut store = CoreStore::open(&fixture.path).unwrap();
+    let mut input = subscription_input("cron-30m-ttl");
+    input.provider = EventProvider::Timer;
+    input.source = json!({"kind": "cron", "expr": "*/30 * * * *"});
+    input.options = EventSubscriptionOptions {
+        delivery_policy: Some(EventDeliveryPolicy::WhenIdle),
+        ttl_ms: Some(Some(30 * 60_000)),
+        ..Default::default()
+    };
+    let sub = store.create_event_subscription(input, START).unwrap().subscription;
+    let sched1 = START + 60_000;
+    let sched2 = sched1 + 30 * 60_000;
+
+    // 1) Cycle 1 fires 460ms late after nominal schedule -> expires_at anchors to sched1 + 30m (= sched2).
+    let mut ev1 = event("timer:cycle-1");
+    ev1.occurred_at = Some(EventTime::UnixMillis(sched1));
+    let r1 = store
+        .record_matched_events_and_advance_cursor(batch(&sub, vec![ev1]), sched1 + 460)
+        .unwrap();
+    assert_eq!(r1.deliveries, 1);
+
+    // 2) Cycle 2 fires 317ms after sched2 (143ms earlier than sched1+460+30m) -> cycle 1 MUST expire
+    //    and cycle 2 MUST enqueue cleanly instead of being falsely suppressed!
+    let mut ev2 = event("timer:cycle-2");
+    ev2.occurred_at = Some(EventTime::UnixMillis(sched2));
+    let r2 = store
+        .record_matched_events_and_advance_cursor(batch(&sub, vec![ev2]), sched2 + 317)
+        .unwrap();
+    assert_eq!(r2.deliveries, 1, "cycle 2 must not be suppressed by 143ms jitter");
+    assert_eq!(r2.coalesced_pending, Some(0));
+
+    // 3) Misfire recovery (>60s late after offline gap) MUST still anchor TTL to now_ms (not expire immediately).
+    let misfire_sched = sched2 + 30 * 60_000;
+    let misfire_now = misfire_sched + 2 * 60 * 60_000;
+    let mut ev3 = event("timer:misfire");
+    ev3.occurred_at = Some(EventTime::UnixMillis(misfire_sched));
+    let r3 = store
+        .record_matched_events_and_advance_cursor(batch(&sub, vec![ev3]), misfire_now)
+        .unwrap();
+    assert_eq!(r3.deliveries, 1);
+    let claims = store.claim_ready_event_deliveries(misfire_now + 10_000, 8).unwrap();
+    assert_eq!(claims.len(), 1, "misfire delivery must remain live for full TTL from now_ms");
+    assert_eq!(claims[0].delivery.expires_at, Some(misfire_now + 30 * 60_000));
+
+    // 4) Short TTL with coalesce_ms where `occ + ttl <= due` MUST fall back to `now_ms + ttl`
+    //    (never creating a stillborn delivery that expires before it becomes claimable).
+    let mut short_in = subscription_input("cron-short-ttl-coalesce");
+    short_in.provider = EventProvider::Timer;
+    short_in.source = json!({"kind": "interval", "interval_sec": 10});
+    short_in.options = EventSubscriptionOptions {
+        delivery_policy: Some(EventDeliveryPolicy::WhenIdle),
+        coalesce_ms: Some(4_000),
+        ttl_ms: Some(Some(5_000)),
+        ..Default::default()
+    };
+    let short_sub = store
+        .create_event_subscription(short_in, START)
+        .unwrap()
+        .subscription;
+    let short_sched = START + 10_000;
+    let short_now = short_sched + 2_000; // due = short_now + 4_000 = short_sched + 6_000 > short_sched + 5_000
+    let mut ev4 = event("timer:short-coalesce");
+    ev4.occurred_at = Some(EventTime::UnixMillis(short_sched));
+    let r4 = store
+        .record_matched_events_and_advance_cursor(batch(&short_sub, vec![ev4]), short_now)
+        .unwrap();
+    assert_eq!(r4.deliveries, 1);
+    let claims4 = store
+        .claim_ready_event_deliveries(short_now + 4_100, 8)
+        .unwrap();
+    assert_eq!(
+        claims4.len(),
+        1,
+        "short TTL with coalesce_ms must not produce a stillborn delivery"
+    );
+    assert_eq!(claims4[0].delivery.expires_at, Some(short_now + 5_000));
+
+    // 5) Clock step-back (`occ > now_ms`) MUST fall back to `now_ms + ttl`.
+    let mut stepback_in = subscription_input("cron-clock-stepback");
+    stepback_in.provider = EventProvider::Timer;
+    stepback_in.source = json!({"kind": "interval", "interval_sec": 10});
+    stepback_in.options = EventSubscriptionOptions {
+        delivery_policy: Some(EventDeliveryPolicy::WhenIdle),
+        coalesce_ms: Some(4_000),
+        ttl_ms: Some(Some(5_000)),
+        ..Default::default()
+    };
+    let stepback_sub = store
+        .create_event_subscription(stepback_in, START)
+        .unwrap()
+        .subscription;
+    let mut ev5 = event("timer:clock-stepback");
+    let future_occ = short_now + 100_000;
+    let stepback_now = future_occ - 500;
+    ev5.occurred_at = Some(EventTime::UnixMillis(future_occ));
+    let r5 = store
+        .record_matched_events_and_advance_cursor(batch(&stepback_sub, vec![ev5]), stepback_now)
+        .unwrap();
+    assert_eq!(r5.deliveries, 1);
+    let claims5 = store
+        .claim_ready_event_deliveries(stepback_now + 4_100, 8)
+        .unwrap();
+    assert_eq!(claims5.len(), 1);
+    assert_eq!(claims5[0].delivery.expires_at, Some(stepback_now + 5_000));
 }

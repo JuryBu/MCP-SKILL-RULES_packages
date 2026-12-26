@@ -1193,6 +1193,7 @@ struct NormalizedEvent<'input> {
     trace_id: Option<&'input str>,
     hop_count: i64,
     occurred_at: String,
+    occurred_at_ms: Option<i64>,
 }
 
 impl<'input> NormalizedEvent<'input> {
@@ -1201,9 +1202,9 @@ impl<'input> NormalizedEvent<'input> {
         if id.starts_with("internal:") {
             return Err(StoreError::Invalid("reserved external_event_id"));
         }
-        let occurred_at = match event.occurred_at.as_ref() {
-            None => timestamp.to_owned(),
-            Some(EventTime::UnixMillis(value)) => iso_time(*value)?,
+        let (occurred_at, occurred_at_ms) = match event.occurred_at.as_ref() {
+            None => (timestamp.to_owned(), None),
+            Some(EventTime::UnixMillis(value)) => (iso_time(*value)?, Some(*value)),
             Some(EventTime::Iso8601(value)) => {
                 let millis = if let Ok(time) = DateTime::parse_from_rfc3339(value) {
                     time.timestamp_millis()
@@ -1214,7 +1215,7 @@ impl<'input> NormalizedEvent<'input> {
                 } else {
                     return Err(StoreError::Invalid("event occurred_at"));
                 };
-                iso_time(millis)?
+                (iso_time(millis)?, Some(millis))
             }
         };
         let payload_json = if event.payload.is_null() {
@@ -1235,6 +1236,7 @@ impl<'input> NormalizedEvent<'input> {
                 .transpose()?,
             hop_count: in_range(event.hop_count, 0, 4, "hop_count")?,
             occurred_at,
+            occurred_at_ms,
         })
     }
 }
@@ -1394,15 +1396,16 @@ impl CoreStore {
                     regular_count != 0 && index + 1 == fresh.len()
                 } else { index < regular_count };
                 event_uids.push(insert_event(conn, &subscription, event, &timestamp, now_ms,
-                    if notify { &targets } else { &[] })?);
+                    if notify { &targets } else { &[] }, recurring_timer)?);
             }
             if overflow != 0 {
                 let overflow_id = event_id("internal:overflow:");
                 let summary = format!("本轮另有 {overflow} 条事件，详情可用 read_events 查阅。");
                 insert_event(conn, &subscription, &NormalizedEvent {
                     id: &overflow_id, topic: "event_queue_overflow", title: "事件积压摘要", summary: &summary,
-                    payload_json: json!({"count": overflow}).to_string(), trace_id: None, hop_count: 0, occurred_at: timestamp.clone(),
-                }, &timestamp, now_ms, &targets)?;
+                    payload_json: json!({"count": overflow}).to_string(), trace_id: None, hop_count: 0,
+                    occurred_at: timestamp.clone(), occurred_at_ms: None,
+                }, &timestamp, now_ms, &targets, false)?;
             }
             let deliveries = (regular_count + usize::from(overflow != 0)) * targets.len();
             // Compute final match_state, next_poll_at, and optional silent auto-completion.
@@ -1578,6 +1581,7 @@ fn insert_event(
     timestamp: &str,
     now_ms: i64,
     targets: &[PreparedTarget],
+    recurring_timer: bool,
 ) -> StoreResult<String> {
     let uid = event_id("evt-");
     require_one(conn.execute(
@@ -1595,10 +1599,29 @@ fn insert_event(
         let due = now_ms
             .checked_add(window)
             .ok_or(StoreError::Invalid("event delivery time"))?;
+        // For on-time recurring timers (e.g. `*/30` with `ttl_ms = 30m`), anchor TTL to the
+        // nominal scheduled `occurred_at` so sub-second tick jitter (e.g. +460ms vs +317ms) cannot
+        // keep the prior delivery alive 143ms into the next cycle and falsely suppress it.
+        // Require `occ + ttl > due` (accounting for coalesce/digest window) and `now - occ <= 60s`
+        // so short TTLs, Digest mode, clock rollbacks, or misfires never expire before claimable.
+        let ttl_base_ms = if recurring_timer {
+            match (event.occurred_at_ms, subscription.ttl_ms) {
+                (Some(occ), Some(ttl))
+                    if occ <= now_ms
+                        && now_ms.saturating_sub(occ) <= 60_000
+                        && occ.saturating_add(ttl) > due =>
+                {
+                    occ
+                }
+                _ => now_ms,
+            }
+        } else {
+            now_ms
+        };
         let expires_at = subscription
             .ttl_ms
             .map(|ttl| {
-                now_ms
+                ttl_base_ms
                     .checked_add(ttl)
                     .ok_or(StoreError::Invalid("event expiry time"))
             })

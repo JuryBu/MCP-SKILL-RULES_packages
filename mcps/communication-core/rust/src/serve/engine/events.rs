@@ -2466,6 +2466,7 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                         while next <= now_ms {
                             next += step;
                         }
+                        let nominal_slot_ms = next.saturating_sub(step);
                         next_poll_ms = next;
                         events_to_record.push(EventInput {
                             external_event_id: format!("timer-{}-{}", sub.subscription_id, sub.next_poll_at),
@@ -2475,7 +2476,7 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                             payload: base_payload,
                             trace_id: None,
                             hop_count: 0,
-                            occurred_at: Some(EventTime::UnixMillis(now_ms)),
+                            occurred_at: Some(EventTime::UnixMillis(nominal_slot_ms)),
                         });
                     }
                 }

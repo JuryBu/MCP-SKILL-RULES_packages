@@ -12,6 +12,7 @@ use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
 use http::Method;
 use serde_json::{json, Value};
+use tokio::time::{timeout, Instant};
 
 use crate::serve::config::{PrincipalConfig, ScopeConfig};
 use crate::serve::engine::auth::{
@@ -31,7 +32,7 @@ use crate::serve::hosts::antigravity_catalog::{
     extract_workspace_labels_from_ls_summary, is_root_live_summary_for_listing,
     normalize_antigravity_timestamp, CatalogLookupResult,
 };
-use crate::serve::hosts::codex::CodexProxyClient;
+use crate::serve::hosts::codex::{CodexProxyClient, CodexProxyError};
 use crate::serve::store::{
     identity_key, ActivityScope, ActivityWindow, ContactTarget, StoreIdentity,
 };
@@ -837,22 +838,23 @@ async fn probe_local_host_online(engine: &CoreEngine, host: &str) -> Value {
             Value::Null
         }
         "codex" => {
-            let cached = engine.first_codex_client();
-            if let Some(ref client) = cached {
-                if client
+            let probe_once = |client: CodexProxyClient| async move {
+                match client
                     .request_json(Method::POST, "/v1/threads/list", Some(&json!({ "limit": 1 })), true)
                     .await
-                    .is_ok()
                 {
+                    Ok(_) => true,
+                    Err(ref err) => codex_error_proves_proxy_online(err),
+                }
+            };
+            let cached = engine.first_codex_client();
+            if let Some(ref client) = cached {
+                if probe_once(client.as_ref().clone()).await {
                     return Value::Bool(true);
                 }
             }
             if let Some(fresh) = engine.reload_codex_client_if_changed(None, cached.as_deref()) {
-                let ok = fresh
-                    .request_json(Method::POST, "/v1/threads/list", Some(&json!({ "limit": 1 })), true)
-                    .await
-                    .is_ok();
-                return Value::Bool(ok);
+                return Value::Bool(probe_once(fresh.as_ref().clone()).await);
             }
             if engine.has_codex_adapter() {
                 Value::Bool(false)
@@ -1039,7 +1041,11 @@ async fn observe_antigravity_status(
             "next_model_boundary": resolved.capabilities.next_model_boundary,
             "when_idle": resolved.capabilities.when_idle,
         },
-        "consumption_activity": build_activity_json("conversation", activity),
+        "consumption_activity": build_activity_json_with_failure(
+            "conversation",
+            activity,
+            execution_failure.as_ref(),
+        ),
     });
     if let Some(ef) = execution_failure {
         payload["execution_failure"] = ef;
@@ -1084,50 +1090,156 @@ async fn probe_ls_persisted_steps_exist(
     }
 }
 
+/// Specific HTTP responses from the local Codex proxy (`403`, `429`, `502`, `503`, `504`)
+/// prove the proxy process itself is online and answering requests, whereas `401` (rotated
+/// token), `404`/`405` (port reassigned to another loopback service), and `ProxyUnavailable`
+/// must still trigger credential/endpoint hot-reload.
+fn codex_error_proves_proxy_online(err: &CodexProxyError) -> bool {
+    match err {
+        CodexProxyError::HttpError(status) => matches!(status, 403 | 429 | 502 | 503 | 504),
+        CodexProxyError::PreSendRejection { http_status, .. } => {
+            matches!(http_status, 403 | 429 | 502 | 503 | 504)
+        }
+        _ => false,
+    }
+}
+
+/// Errors that indicate endpoint/auth mismatch or unreachable proxy so probing should
+/// short-circuit immediately and let the caller hot-reload config instead of retrying.
+fn codex_error_requires_short_circuit(err: &CodexProxyError) -> bool {
+    match err {
+        CodexProxyError::ProxyUnavailable(_) | CodexProxyError::InvalidConfig(_) => true,
+        CodexProxyError::HttpError(status) => matches!(status, 401 | 404 | 405),
+        CodexProxyError::PreSendRejection { http_status, .. } => {
+            matches!(http_status, 401 | 404 | 405)
+        }
+        CodexProxyError::Unconfirmed(msg) => msg == "host_content_unavailable",
+    }
+}
+
+fn codex_list_error_is_retryable_small_page(err: &CodexProxyError) -> bool {
+    match err {
+        CodexProxyError::HttpError(status) => matches!(status, 429 | 502 | 503 | 504),
+        CodexProxyError::PreSendRejection { http_status, .. } => {
+            matches!(http_status, 429 | 502 | 503 | 504)
+        }
+        CodexProxyError::Unconfirmed(msg) => msg != "host_content_unavailable",
+        _ => false,
+    }
+}
+
+fn codex_list_is_partial(resp: &Value) -> bool {
+    resp.pointer("/coverage/partial").and_then(Value::as_bool) == Some(true)
+        || resp.get("partial").and_then(Value::as_bool) == Some(true)
+}
+
+fn map_codex_running_state(st: &str) -> Value {
+    match st {
+        "active" | "inProgress" | "running" => Value::Bool(true),
+        "idle" | "completed" | "notLoaded" | "not_loaded" | "interrupted" => Value::Bool(false),
+        _ => Value::Null,
+    }
+}
+
+fn extract_codex_thread_match(resp: &Value, thread_id: &str) -> Option<(bool, Value, Value, Value)> {
+    let threads = resp.get("threads").and_then(Value::as_array)?;
+    let found = threads
+        .iter()
+        .find(|t| t.get("thread_id").and_then(Value::as_str) == Some(thread_id))?;
+    let st = found
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    Some((
+        true,
+        Value::Bool(true),
+        map_codex_running_state(st),
+        Value::String(st.to_string()),
+    ))
+}
+
+async fn codex_probe_request(
+    client: &CodexProxyClient,
+    path: &str,
+    body: &Value,
+    overall_deadline: Instant,
+    step_cap_ms: u64,
+) -> Result<Value, CodexProxyError> {
+    let remaining = overall_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(CodexProxyError::Unconfirmed(
+            "probe_budget_exhausted".to_string(),
+        ));
+    }
+    let step_budget = remaining.min(Duration::from_millis(step_cap_ms));
+    match timeout(
+        step_budget,
+        client.request_json(Method::POST, path, Some(body), true),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(CodexProxyError::Unconfirmed(
+            "probe_step_timeout".to_string(),
+        )),
+    }
+}
+
 async fn probe_codex_thread(
     client: &CodexProxyClient,
     thread_id: &str,
 ) -> (bool, Value, Value, Value) {
+    // Cap total probe latency within 10s so cross-machine 12s status queries never starve,
+    // while giving page-1 list (4.8s) enough room to receive the proxy's 4s read_deadline
+    // response and still leaving dedicated budget for snapshot (2.8s) + limit=1 liveness (2.4s).
+    let overall_deadline = Instant::now() + Duration::from_millis(10_000);
+
     // 1) Prefer `/v1/threads/list` (live Codex Proxy grants 200 on list while `/v1/threads/snapshot`
-    //    may return 403 unless explicit snapshot permission is configured). Paginate up to 3 pages.
+    //    may return 403 unless explicit snapshot permission is configured). Paginate up to 5 pages.
     let mut cursor: Option<String> = None;
     let mut host_reachable = false;
     let mut list_exhausted = false;
-    for _ in 0..5 {
+    let mut saw_partial = false;
+    for page_idx in 0..5 {
         let mut req = json!({ "limit": 20 });
         if let Some(ref c) = cursor {
             req["cursor"] = json!(c);
         }
-        let Ok(resp) = client
-            .request_json(Method::POST, "/v1/threads/list", Some(&req), true)
-            .await
-        else {
-            break;
+        let step_cap = if page_idx == 0 { 4_800 } else { 2_000 };
+        let resp = match codex_probe_request(
+            client,
+            "/v1/threads/list",
+            &req,
+            overall_deadline,
+            step_cap,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if !host_reachable && codex_error_requires_short_circuit(&err) {
+                    return (
+                        false,
+                        Value::Null,
+                        Value::Null,
+                        Value::String("unknown".to_string()),
+                    );
+                }
+                if codex_error_proves_proxy_online(&err) {
+                    host_reachable = true;
+                }
+                break;
+            }
         };
         host_reachable = true;
-        if let Some(threads) = resp.get("threads").and_then(Value::as_array) {
-            if let Some(found) = threads
-                .iter()
-                .find(|t| t.get("thread_id").and_then(Value::as_str) == Some(thread_id))
-            {
-                let st = found
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let running = match st {
-                    "active" | "inProgress" | "running" => Value::Bool(true),
-                    "idle" | "completed" | "notLoaded" | "not_loaded" | "interrupted" => {
-                        Value::Bool(false)
-                    }
-                    _ => Value::Null,
-                };
-                return (
-                    true,
-                    Value::Bool(true),
-                    running,
-                    Value::String(st.to_string()),
-                );
-            }
+        if let Some(matched) = extract_codex_thread_match(&resp, thread_id) {
+            return matched;
+        }
+        if codex_list_is_partial(&resp) {
+            // Proxy hit `read_deadline` / partial scan: NEVER treat missing `next_cursor` as
+            // exhaustive `not_found`; break immediately to single-thread snapshot fallback.
+            saw_partial = true;
+            break;
         }
         match resp
             .get("next_cursor")
@@ -1142,7 +1254,7 @@ async fn probe_codex_thread(
         }
     }
 
-    if list_exhausted {
+    if list_exhausted && !saw_partial {
         return (
             true,
             Value::Bool(false),
@@ -1151,31 +1263,90 @@ async fn probe_codex_thread(
         );
     }
 
-    // 2) Fallback to `/v1/threads/snapshot` (e.g. older threads beyond 150 or authorized snapshot proxy)
+    // 2) Fallback to `/v1/threads/snapshot` (e.g. older threads beyond 100, partial list timeout,
+    //    or authorized snapshot proxy).
     let body = json!({
         "thread_id": thread_id,
         "last_rounds": 1,
     });
-    if let Ok(resp) = client
-        .request_json(Method::POST, "/v1/threads/snapshot", Some(&body), true)
-        .await
+    match codex_probe_request(
+        client,
+        "/v1/threads/snapshot",
+        &body,
+        overall_deadline,
+        2_800,
+    )
+    .await
     {
-        let exists = Value::Bool(resp.get("thread_id").and_then(Value::as_str) == Some(thread_id));
-        let mut raw_status = Value::String("unknown".to_string());
-        let mut running = Value::Null;
-        if let Some(last_turn) = resp
-            .get("turns")
-            .and_then(Value::as_array)
-            .and_then(|a| a.last())
-        {
-            let st = last_turn
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            raw_status = Value::String(st.to_string());
-            running = Value::Bool(matches!(st, "active" | "inProgress" | "running"));
+        Ok(resp) => {
+            let id_matches = resp.get("thread_id").and_then(Value::as_str) == Some(thread_id);
+            let turns = resp.get("turns").and_then(Value::as_array);
+            let has_turns = turns.is_some_and(|a| !a.is_empty());
+            let is_partial = codex_list_is_partial(&resp);
+            // `codex-thread-read.mjs` echoes `thread_id` with `turns: []` and
+            // `coverage.partial: true` on `read_deadline` / `native_read_unavailable` (including
+            // non-existent threads). Never fabricate `exists=true` or `exists=false` from that shell.
+            if !id_matches || (is_partial && !has_turns) {
+                return (
+                    true,
+                    Value::Null,
+                    Value::Null,
+                    Value::String("unknown".to_string()),
+                );
+            }
+            let mut raw_status = Value::String("unknown".to_string());
+            let mut running = Value::Null;
+            if let Some(last_turn) = turns.and_then(|a| a.last()) {
+                let st = last_turn
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                raw_status = Value::String(st.to_string());
+                running = map_codex_running_state(st);
+            } else if let Some(st) = resp.get("status").and_then(Value::as_str) {
+                raw_status = Value::String(st.to_string());
+                running = map_codex_running_state(st);
+            }
+            return (true, Value::Bool(true), running, raw_status);
         }
-        return (true, exists, running, raw_status);
+        Err(err) => {
+            if !host_reachable && codex_error_requires_short_circuit(&err) {
+                return (
+                    false,
+                    Value::Null,
+                    Value::Null,
+                    Value::String("unknown".to_string()),
+                );
+            }
+            if codex_error_proves_proxy_online(&err) {
+                host_reachable = true;
+            }
+        }
+    }
+
+    // 3) Lightweight liveness fallback (`limit=1`) when larger list & snapshot both timed out
+    //    without returning HTTP headers, avoiding false `host_online=false` on a healthy proxy.
+    if !host_reachable {
+        match codex_probe_request(
+            client,
+            "/v1/threads/list",
+            &json!({ "limit": 1 }),
+            overall_deadline,
+            2_400,
+        )
+        .await
+        {
+            Ok(resp) => {
+                if let Some(matched) = extract_codex_thread_match(&resp, thread_id) {
+                    return matched;
+                }
+                host_reachable = true;
+            }
+            Err(err) if codex_error_proves_proxy_online(&err) => {
+                host_reachable = true;
+            }
+            Err(_) => {}
+        }
     }
 
     if host_reachable {
@@ -1223,7 +1394,14 @@ async fn observe_codex_status(
         }
     }
 
-    let can_deliver = host_online && exists.as_bool().unwrap_or(false);
+    let can_deliver = if !host_online {
+        Value::Bool(false)
+    } else {
+        match exists.as_bool() {
+            Some(b) => Value::Bool(b),
+            None => Value::Null,
+        }
+    };
     let mut payload = json!({
         "target": resolved.to_snapshot_json(),
         "observed_at": now_iso(),
@@ -1580,31 +1758,19 @@ pub async fn handle_list_conversations(
             });
         }
         "codex" => {
-            let mut req_body = json!({ "limit": limit });
-            if let Some(cur) = cursor {
-                req_body["cursor"] = json!(cur);
-            }
-            let mut resp_opt: Option<Value> = None;
-            let cached = engine.first_codex_client();
-            if let Some(ref client) = cached {
-                if let Ok(resp) = client
-                    .request_json(Method::POST, "/v1/threads/list", Some(&req_body), true)
-                    .await
-                {
-                    resp_opt = Some(resp);
-                }
-            }
-            if resp_opt.is_none() {
-                if let Some(fresh) = engine.reload_codex_client_if_changed(None, cached.as_deref()) {
-                    if let Ok(resp) = fresh
-                        .request_json(Method::POST, "/v1/threads/list", Some(&req_body), true)
-                        .await
-                    {
-                        resp_opt = Some(resp);
-                    }
-                }
-            }
+            let (resp_opt, codex_degraded) = fetch_codex_list_with_fallback(
+                engine.first_codex_client(),
+                |prev| engine.reload_codex_client_if_changed(None, prev),
+                limit,
+                cursor,
+            )
+            .await;
             if let Some(resp) = resp_opt {
+                let resp_partial = codex_list_is_partial(&resp);
+                if resp_partial || codex_degraded {
+                    partial_opt = Some(true);
+                    coverage_source_opt = Some("codex_proxy_partial");
+                }
                 next_cursor = resp.get("next_cursor").cloned().unwrap_or(Value::Null);
                 if let Some(arr) = resp
                     .get("threads")
@@ -1635,6 +1801,9 @@ pub async fn handle_list_conversations(
                         }));
                     }
                 }
+            } else if codex_degraded {
+                partial_opt = Some(true);
+                coverage_source_opt = Some("codex_proxy_degraded");
             }
         }
         _ => {}
@@ -1659,6 +1828,125 @@ pub async fn handle_list_conversations(
         out["coverage_source"] = Value::String(cs.to_string());
     }
     Ok(out)
+}
+
+async fn fetch_codex_list_with_fallback<F>(
+    initial_client: Option<Arc<CodexProxyClient>>,
+    mut reload_client: F,
+    limit: usize,
+    cursor: Option<&str>,
+) -> (Option<Value>, bool)
+where
+    F: FnMut(Option<&CodexProxyClient>) -> Option<Arc<CodexProxyClient>>,
+{
+    let mut req_body = json!({ "limit": limit });
+    if let Some(cur) = cursor {
+        req_body["cursor"] = json!(cur);
+    }
+    let mut resp_opt: Option<Value> = None;
+    let mut codex_degraded = false;
+    let mut small_page_retryable = false;
+    let mut did_reload = false;
+    let mut active_client = initial_client;
+
+    if let Some(ref client) = active_client {
+        match client
+            .request_json(Method::POST, "/v1/threads/list", Some(&req_body), true)
+            .await
+        {
+            Ok(resp) => resp_opt = Some(resp),
+            Err(ref err) if codex_list_error_is_retryable_small_page(err) => {
+                codex_degraded = true;
+                small_page_retryable = true;
+            }
+            Err(ref err) if codex_error_proves_proxy_online(err) => {
+                codex_degraded = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    if resp_opt.is_none() && !codex_degraded {
+        if let Some(fresh) = reload_client(active_client.as_deref()) {
+            did_reload = true;
+            match fresh
+                .request_json(Method::POST, "/v1/threads/list", Some(&req_body), true)
+                .await
+            {
+                Ok(resp) => {
+                    resp_opt = Some(resp);
+                    active_client = Some(fresh);
+                }
+                Err(ref err) if codex_list_error_is_retryable_small_page(err) => {
+                    codex_degraded = true;
+                    small_page_retryable = true;
+                    active_client = Some(fresh);
+                }
+                Err(ref err) if codex_error_proves_proxy_online(err) => {
+                    codex_degraded = true;
+                    active_client = Some(fresh);
+                }
+                Err(_) => active_client = Some(fresh),
+            }
+        }
+    }
+
+    // When the first page returned an empty partial page or hit proxy busy/read_deadline/timeout
+    // on a large SQLite store, retry once with a smaller page (`limit<=5`) so callers still get
+    // the freshest conversations with `partial: true`. Never shrink-retry on 401/403/404/refused.
+    let empty_partial = resp_opt.as_ref().is_some_and(|r| {
+        codex_list_is_partial(r)
+            && r.get("threads")
+                .or_else(|| r.get("conversations"))
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty())
+    });
+    let needs_small_retry = cursor.is_none()
+        && limit > 5
+        && (empty_partial || (resp_opt.is_none() && small_page_retryable));
+    if needs_small_retry {
+        if let Some(ref client) = active_client {
+            let small_req = json!({ "limit": limit.min(5) });
+            match client
+                .request_json(Method::POST, "/v1/threads/list", Some(&small_req), true)
+                .await
+            {
+                Ok(small_resp) => {
+                    resp_opt = Some(small_resp);
+                    codex_degraded = true;
+                }
+                Err(ref err)
+                    if codex_list_error_is_retryable_small_page(err)
+                        || codex_error_proves_proxy_online(err) =>
+                {
+                    codex_degraded = true;
+                }
+                Err(ref err) if codex_error_requires_short_circuit(err) && !did_reload => {
+                    if let Some(fresh) = reload_client(Some(client.as_ref())) {
+                        match fresh
+                            .request_json(Method::POST, "/v1/threads/list", Some(&small_req), true)
+                            .await
+                        {
+                            Ok(small_resp) => {
+                                resp_opt = Some(small_resp);
+                                codex_degraded = true;
+                            }
+                            Err(ref e2)
+                                if codex_list_error_is_retryable_small_page(e2)
+                                    || codex_error_proves_proxy_online(e2) =>
+                            {
+                                codex_degraded = true;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    (resp_opt, codex_degraded)
 }
 
 #[derive(Debug, Clone)]
@@ -1948,12 +2236,43 @@ fn build_activity_json(
     scope: &str,
     a: &crate::serve::store::ConsumptionActivity,
 ) -> Value {
-    let (health_hint, hint_reason) = if a.stalled_reply_required_count > 0 {
-        ("stalled", "存在超期未回应的需回信消息")
+    build_activity_json_with_failure(scope, a, None)
+}
+
+fn build_activity_json_with_failure(
+    scope: &str,
+    a: &crate::serve::store::ConsumptionActivity,
+    execution_failure: Option<&Value>,
+) -> Value {
+    let active_failure = execution_failure.filter(|ef| ef.get("current").and_then(Value::as_bool) == Some(true));
+    let (health_hint, hint_reason): (&str, String) = if let Some(ef) = active_failure {
+        let detail = ef
+            .get("detail_code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ef.get("code").and_then(Value::as_str))
+            .unwrap_or("unknown");
+        if ef.get("retryable").and_then(Value::as_bool) != Some(true) {
+            (
+                "execution_failed",
+                format!("目标对话当前存在不可重试执行失败（{detail}），请查看 execution_failure"),
+            )
+        } else if a.stalled_reply_required_count > 0 {
+            ("stalled", "存在超期未回应的需回信消息".to_string())
+        } else if a.done_without_reply_count > 0 {
+            ("done_without_reply", "存在已标完成但未回信的需回信消息".to_string())
+        } else {
+            (
+                "degraded",
+                format!("目标对话尾部存在可重试执行错误（{detail}），请查看 execution_failure 或等待自动恢复"),
+            )
+        }
+    } else if a.stalled_reply_required_count > 0 {
+        ("stalled", "存在超期未回应的需回信消息".to_string())
     } else if a.done_without_reply_count > 0 {
-        ("done_without_reply", "存在已标完成但未回信的需回信消息")
+        ("done_without_reply", "存在已标完成但未回信的需回信消息".to_string())
     } else {
-        ("healthy", "近期消费正常，无超期未回应或卡滞积压")
+        ("healthy", "近期消费正常，无超期未回应或卡滞积压".to_string())
     };
     json!({
         "scope": scope,
@@ -1970,4 +2289,335 @@ fn build_activity_json(
         "health_hint": health_hint,
         "hint_reason": hint_reason,
     })
+}
+
+#[cfg(test)]
+mod plan20_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_codex(
+        handler: impl Fn(String, Value) -> (u16, Value) + Send + Sync + 'static,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_line = hdr.lines().next().unwrap_or("");
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body: Value =
+                        serde_json::from_slice(&buf[header_end..header_end + content_len])
+                            .unwrap_or(Value::Null);
+                    let (status, resp_val) = handler(path, body);
+                    let resp_body = resp_val.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn probe_codex_partial_list_never_reports_not_found_and_falls_back_to_snapshot() {
+        let snapshot_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&snapshot_hits);
+        let (port, srv) = spawn_mock_codex(move |path, _body| match path.as_str() {
+            "/v1/threads/list" => (
+                200,
+                json!({
+                    "threads": [],
+                    "next_cursor": null,
+                    "coverage": { "partial": true, "reasons": ["read_deadline"] }
+                }),
+            ),
+            "/v1/threads/snapshot" => {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                (403, json!({ "ok": false, "error": { "code": "forbidden" } }))
+            }
+            _ => (404, json!({})),
+        })
+        .await;
+        let client = CodexProxyClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "tok-main",
+            Some("tok-read"),
+            3000,
+        )
+        .unwrap();
+        let (online, exists, running, raw) =
+            probe_codex_thread(&client, "synthetic-thread-live").await;
+        assert!(online, "partial list response proves host is online");
+        assert!(exists.is_null(), "partial list must NOT fabricate exists=false");
+        assert!(running.is_null());
+        assert_eq!(raw, json!("unknown"));
+        assert_eq!(snapshot_hits.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_codex_snapshot_partial_empty_echo_never_fabricates_exists_true() {
+        // Real `codex-thread-read.mjs` echoes `thread_id` + `turns: []` + `coverage.partial: true`
+        // with HTTP 200 on `read_deadline` / `native_read_unavailable` (even for missing threads).
+        let (port_echo, srv_echo) = spawn_mock_codex(|path, _body| match path.as_str() {
+            "/v1/threads/list" => (
+                200,
+                json!({
+                    "threads": [],
+                    "next_cursor": null,
+                    "coverage": { "partial": true, "reasons": ["read_deadline"] }
+                }),
+            ),
+            "/v1/threads/snapshot" => (
+                200,
+                json!({
+                    "thread_id": "synthetic-thread-missing",
+                    "turns": [],
+                    "coverage": { "partial": true, "reasons": ["native_read_unavailable"] }
+                }),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+        let client_echo = CodexProxyClient::new(
+            &format!("http://127.0.0.1:{port_echo}"),
+            "tok-main",
+            Some("tok-read"),
+            3000,
+        )
+        .unwrap();
+        let (online, exists, running, raw) =
+            probe_codex_thread(&client_echo, "synthetic-thread-missing").await;
+        assert!(online);
+        assert!(
+            exists.is_null(),
+            "partial empty snapshot echo must return exists=null, never false positive true"
+        );
+        assert!(running.is_null());
+        assert_eq!(raw, json!("unknown"));
+        srv_echo.abort();
+
+        // When snapshot has concrete turns (even with partial=true), exists=true and status maps
+        // consistently (`unknown` -> running=null, `inProgress` -> running=true).
+        let (port_real, srv_real) = spawn_mock_codex(|path, _body| match path.as_str() {
+            "/v1/threads/list" => (504, json!({ "error": { "code": "read_deadline" } })),
+            "/v1/threads/snapshot" => (
+                200,
+                json!({
+                    "thread_id": "synthetic-thread-live",
+                    "turns": [{ "status": "unknown" }],
+                    "coverage": { "partial": true, "reasons": ["truncated"] }
+                }),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+        let client_real = CodexProxyClient::new(
+            &format!("http://127.0.0.1:{port_real}"),
+            "tok-main",
+            Some("tok-read"),
+            3000,
+        )
+        .unwrap();
+        let (online2, exists2, running2, raw2) =
+            probe_codex_thread(&client_real, "synthetic-thread-live").await;
+        assert!(online2);
+        assert_eq!(exists2, json!(true));
+        assert!(running2.is_null(), "unknown turn status must map to running=null");
+        assert_eq!(raw2, json!("unknown"));
+        srv_real.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_codex_504_and_429_stay_online_while_401_404_and_refused_short_circuit() {
+        let (port_504, srv_504) = spawn_mock_codex(|path, _body| match path.as_str() {
+            "/v1/threads/list" => (504, json!({ "error": { "code": "read_deadline" } })),
+            "/v1/threads/snapshot" => (429, json!({ "error": { "code": "thread_read_busy" } })),
+            _ => (404, json!({})),
+        })
+        .await;
+        let client_504 = CodexProxyClient::new(
+            &format!("http://127.0.0.1:{port_504}"),
+            "tok-main",
+            Some("tok-read"),
+            3000,
+        )
+        .unwrap();
+        let (online, exists, _, raw) =
+            probe_codex_thread(&client_504, "synthetic-thread-live").await;
+        assert!(online, "HTTP 504/429 from proxy must NOT report host_online=false");
+        assert!(exists.is_null());
+        assert_eq!(raw, json!("unknown"));
+        srv_504.abort();
+
+        // 401 and 404 (wrong service on recycled port) MUST short-circuit on the first request
+        // and return host_online=false so outer observe_codex_status hot-reloads port/token!
+        for code in [401u16, 404u16] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&hits);
+            let (port_err, srv_err) = spawn_mock_codex(move |_, _| {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                (code, json!({ "ok": false }))
+            })
+            .await;
+            let client_err = CodexProxyClient::new(
+                &format!("http://127.0.0.1:{port_err}"),
+                "tok-stale",
+                Some("tok-read-stale"),
+                3000,
+            )
+            .unwrap();
+            let (online_err, _, _, _) =
+                probe_codex_thread(&client_err, "synthetic-thread-live").await;
+            assert!(
+                !online_err,
+                "HTTP {code} must return host_online=false to trigger reload"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "HTTP {code} must short-circuit immediately without hitting snapshot/limit=1"
+            );
+            srv_err.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_list_retries_smaller_page_on_504_and_marks_degraded_when_both_fail() {
+        let seen_limits = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let limits_c = Arc::clone(&seen_limits);
+        let (port_recover, srv_recover) = spawn_mock_codex(move |_path, body| {
+            let lim = body.get("limit").and_then(Value::as_u64).unwrap_or(0);
+            limits_c.lock().unwrap().push(lim);
+            if lim > 5 {
+                (504, json!({ "error": { "code": "read_deadline" } }))
+            } else {
+                (
+                    200,
+                    json!({
+                        "threads": [{ "thread_id": "synthetic-thread-1", "title": "Latest", "status": "idle" }],
+                        "next_cursor": null
+                    }),
+                )
+            }
+        })
+        .await;
+        let client_recover = Arc::new(
+            CodexProxyClient::new(
+                &format!("http://127.0.0.1:{port_recover}"),
+                "tok-main",
+                Some("tok-read"),
+                3000,
+            )
+            .unwrap(),
+        );
+        let (resp, degraded) =
+            fetch_codex_list_with_fallback(Some(client_recover), |_| None, 20, None).await;
+        assert!(degraded, "recovered small-page fallback must flag partial/degraded");
+        let resp = resp.expect("small page retry should return newest threads");
+        assert_eq!(resp["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(*seen_limits.lock().unwrap(), vec![20, 5]);
+        srv_recover.abort();
+
+        // Double 504 -> still marks degraded so caller sees `partial: true, coverage_source: codex_proxy_degraded`.
+        let (port_fail, srv_fail) =
+            spawn_mock_codex(|_, _| (504, json!({ "error": { "code": "read_deadline" } }))).await;
+        let client_fail = Arc::new(
+            CodexProxyClient::new(
+                &format!("http://127.0.0.1:{port_fail}"),
+                "tok-main",
+                Some("tok-read"),
+                3000,
+            )
+            .unwrap(),
+        );
+        let (resp2, degraded2) =
+            fetch_codex_list_with_fallback(Some(client_fail), |_| None, 20, None).await;
+        assert!(resp2.is_none());
+        assert!(degraded2, "double 504 must keep degraded=true for partial output");
+        srv_fail.abort();
+    }
+
+    #[test]
+    fn activity_health_hint_downgrades_on_current_execution_failure() {
+        let clean = crate::serve::store::ConsumptionActivity::default();
+        let healthy = build_activity_json_with_failure("conversation", &clean, None);
+        assert_eq!(healthy["health_hint"], "healthy");
+
+        let hist = json!({ "current": false, "code": "api_error", "detail_code": "auth_forbidden", "retryable": false });
+        assert_eq!(
+            build_activity_json_with_failure("conversation", &clean, Some(&hist))["health_hint"],
+            "healthy"
+        );
+
+        let fatal = json!({ "current": true, "code": "api_error", "detail_code": "auth_forbidden", "retryable": false });
+        let out_fatal = build_activity_json_with_failure("conversation", &clean, Some(&fatal));
+        assert_eq!(out_fatal["health_hint"], "execution_failed");
+        assert!(out_fatal["hint_reason"].as_str().unwrap().contains("auth_forbidden"));
+
+        let missing_retryable = json!({ "current": true, "code": "executor_model_not_found" });
+        assert_eq!(
+            build_activity_json_with_failure("conversation", &clean, Some(&missing_retryable))
+                ["health_hint"],
+            "execution_failed"
+        );
+
+        let transient = json!({ "current": true, "code": "api_error", "detail_code": "rate_limited", "retryable": true });
+        let out_tr = build_activity_json_with_failure("conversation", &clean, Some(&transient));
+        assert_eq!(out_tr["health_hint"], "degraded");
+        assert!(out_tr["hint_reason"].as_str().unwrap().contains("rate_limited"));
+
+        let mut stalled = crate::serve::store::ConsumptionActivity::default();
+        stalled.stalled_reply_required_count = 1;
+        assert_eq!(
+            build_activity_json_with_failure("conversation", &stalled, Some(&transient))
+                ["health_hint"],
+            "stalled",
+            "stalled queue outranks retryable transient error"
+        );
+        assert_eq!(
+            build_activity_json_with_failure("conversation", &stalled, Some(&fatal))
+                ["health_hint"],
+            "execution_failed",
+            "non-retryable fatal execution failure outranks stalled queue"
+        );
+    }
 }
