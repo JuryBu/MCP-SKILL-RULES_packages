@@ -285,6 +285,19 @@ test("v3.1.9 bootstrap capabilities, CORS X-Part-Sha256, RPC allowlist & status 
   assert.equal(preflight.status, 204);
   const allowHeaders = preflight.headers.get("access-control-allow-headers") || "";
   assert.match(allowHeaders, /\bX-Part-Sha256\b/i);
+  assert.match(allowHeaders, /\bX-CatLink-Client-Upload-Id\b/i);
+
+  const tauriPreflight = await fetch(`${gw.baseUrl}/api/v1/files/upload`, {
+    method: "OPTIONS",
+    headers: {
+      Origin: "http://tauri.localhost",
+      "Access-Control-Request-Method": "POST",
+      "Access-Control-Request-Headers": "authorization,x-catlink-client-upload-id,x-filename",
+    },
+  });
+  assert.equal(tauriPreflight.status, 204);
+  assert.equal(tauriPreflight.headers.get("access-control-allow-origin"), "http://tauri.localhost");
+  assert.match(tauriPreflight.headers.get("access-control-allow-headers") || "", /\bX-CatLink-Client-Upload-Id\b/i);
 
   assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/files/uploads/init"), true);
   assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/files/uploads/cu_abc12345/import-part"), true);

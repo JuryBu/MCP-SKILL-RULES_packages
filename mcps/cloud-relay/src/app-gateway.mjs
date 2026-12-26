@@ -1245,7 +1245,7 @@ export class LocalAppGateway {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, X-CatLink-Target-Machine, X-Clipboard-Origin, X-Clipboard-Sha256, X-Part-Sha256, Range"
+        "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, X-CatLink-Target-Machine, X-CatLink-Client-Upload-Id, X-Clipboard-Origin, X-Clipboard-Sha256, X-Part-Sha256, Range"
       );
       res.setHeader(
         "Access-Control-Expose-Headers",

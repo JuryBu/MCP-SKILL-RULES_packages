@@ -564,7 +564,7 @@
 ## 19. v3.1.9 增量扩展规范（无上限自动并发分片流式上传/下载，零云端改动）
 
 - **能力声明与 CORS（`routes-social.mjs` / `app-gateway.mjs`）**：
-  - `GET /api/v1/bootstrap` 上报 `bridge_version: "3.1.9"`、24 项能力位新增 `capabilities.chunked_transfer_v1: true`，并在 `data` 顶层附带 `chunked_max_total_bytes`（`4 GiB`）、`chunked_default_part_bytes`（`8 MiB`）、`chunked_max_part_bytes`（`16 MiB`）与 `chunked_transfer` 汇总对象；`Access-Control-Allow-Headers` 补充 `X-Part-Sha256`。
+  - `GET /api/v1/bootstrap` 上报 `bridge_version: "3.1.9"`、24 项能力位新增 `capabilities.chunked_transfer_v1: true`，并在 `data` 顶层附带 `chunked_max_total_bytes`（`4 GiB`）、`chunked_default_part_bytes`（`8 MiB`）、`chunked_max_part_bytes`（`16 MiB`）与 `chunked_transfer` 汇总对象；`Access-Control-Allow-Headers` 补充 `X-Part-Sha256` 与 `X-CatLink-Client-Upload-Id`（兼容桌面端 `http://tauri.localhost` 预检）。
 - **5 组分片流式上传接口（`chunked-upload-manager.mjs` / `catlink-rpc.mjs`）**：
   - `POST /api/v1/files/uploads/init`（入 5G RPC 白名单）：校验 `total_bytes <= 4 GiB`、`part_size`（多片 `1..16 MiB`）与 `total_parts`，经 `fs.statfs` 校验本机剩余盘空间预留至少 `512 MiB` 安全余量（不足返 `507 INSUFFICIENT_STORAGE`）；同 `client_upload_id` 且关键参数一致时幂等续传并返回 `received_parts`（参数冲突返 `409 UPLOAD_CONFLICT`）；会话采用 2 小时滑动 TTL 自动 GC。
   - `PUT /api/v1/files/uploads/:upload_id/parts/:part_index`（LAN/桌面直传流式 HTTP）：按偏移 `part_index * part_size` 流式 `pwrite` 支持乱序并发写与恒定低 V8 堆内存，支持可选头 `X-Part-Sha256` 校验与同片幂等去重（哈希冲突返 `409 PART_CONFLICT`）。
