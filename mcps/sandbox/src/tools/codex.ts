@@ -5,7 +5,7 @@ import os from "os";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { killProcessTree } from "../executor.js";
-import { touchActivity, appendTiming, ensureModelVisibleToolResult, formatElapsed } from "../lifecycle.js";
+import { touchActivity, appendTiming, ensureModelVisibleToolResult, buildBusinessToolError, formatElapsed } from "../lifecycle.js";
 import pidusage from "pidusage";
 import { hasOwnerAccess, newUuid, normalizeOwnerId, ownerMismatchText } from "../owner.js";
 import { acquireResourceLease, serializeResourceAdmissionError, type ManagedResourceLease } from "../resource-admission-runtime.js";
@@ -1053,15 +1053,17 @@ v1.8 新增参数：
                 const admissionError = serializeResourceAdmissionError(error);
                 if (admissionError) {
                     return ensureModelVisibleToolResult({
-                        isError: true,
-                        structuredContent: { error: admissionError },
+                        structuredContent: { ok: false, error: admissionError },
                         content: [{ type: "text" as const, text: `❌ ${admissionError.type}: Codex 尚未启动；等待 ${admissionError.queueWaitMs}ms 后仍无资源，建议 ${admissionError.retryAfterMs}ms 后重试` }],
                     });
                 }
-                return {
-                    isError: true,
-                    content: [{ type: "text" as const, text: `❌ Codex 启动失败: ${error instanceof Error ? error.message : String(error)}` }],
-                };
+                const message = error instanceof Error ? error.message : String(error);
+                return ensureModelVisibleToolResult(buildBusinessToolError({
+                    code: "codex_start_failed",
+                    message,
+                    retryable: false,
+                    text: `❌ Codex 启动失败: ${message}`,
+                }));
             }
 
             // ── 后台模式：立刻返回 taskId ──

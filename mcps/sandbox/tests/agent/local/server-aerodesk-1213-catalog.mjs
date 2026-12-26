@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { AgentFault } from '../../../src/agent-server/protocol.ts';
+import { AgentFault, describeMethodSpec } from '../../../src/agent-server/protocol.ts';
 import { SharedMcpCatalog, isSharedToolName } from '../../../src/agent-server/tools/catalog.ts';
 import { ToolRouter } from '../../../src/agent-server/tools/router.ts';
 import { requiresToolOutcomeReconciliation } from '../../../src/agent-server/tools/remote-outcome.ts';
@@ -150,6 +150,59 @@ test('ordinary refusals keep their next step and evidence, user takeover also st
     assert.equal((await call('desktop_act_batch', click)).ok, false);
     assert.equal(calls.length, count);
     assert.equal((await call('desktop_control', { action: 'release' })).ok, true);
+});
+
+test('user_declined ends desktop work for this run without blocking status, release or another run', async testCase => {
+    const denied = feedback({ ok: false, code: 'user_declined', phase: 'rejected', effect: 'none' });
+    const { load, call, calls, context } = createFixture(testCase, { invoke: name =>
+        name === 'desktop_observe' ? denied : feedback() });
+    await load();
+    const receipt = await call('desktop_observe', { view: 'both' });
+    assert.equal(receipt.ok, true);
+    assert.deepEqual(receipt.data.structuredContent, denied.structuredContent);
+    assert.match(receipt.data.content.at(-1).text, /本轮.*桌面.*后台.*汇报/);
+    await load();
+    const forced = { ...context, approvalRequiredTools: [qualified('desktop_act_batch')] };
+    const blocked = await call('desktop_act_batch', click, forced);
+    assert.equal(blocked.error.code, 'TOOL_NOT_ALLOWED');
+    assert.equal(blocked.error.mayHaveStarted, false);
+    assert.equal(blocked.approval, undefined);
+    for (const [tool, args] of [['desktop_act_batch', click], ['desktop_windows', {}],
+        ['desktop_observe', { view: 'both' }], ['desktop_control', { action: 'resume' }]]) {
+        const result = await call(tool, args);
+        assert.equal(result.ok, false, tool);
+        assert.equal(result.error.code, 'TOOL_NOT_ALLOWED');
+        assert.match(result.error.message, /本轮.*桌面.*后台.*汇报/);
+    }
+    assert.equal((await call('desktop_status')).ok, true);
+    assert.equal((await call('desktop_control', { action: 'release' })).ok, true);
+    assert.deepEqual(calls.map(call => call.name), ['desktop_observe', 'desktop_status', 'desktop_control']);
+    const next = { ...context, runId: randomUUID() };
+    await load(next);
+    assert.equal((await call('desktop_act_batch', click, next)).ok, true);
+    assert.equal(calls.at(-1).runId, next.runId);
+});
+
+test('local tool discovery describes the installed set without assuming an MCP count', () => {
+    assert.match(describeMethodSpec('server.tools.list').description, /本机已接入工具/);
+});
+
+test('a restored desktop refusal is checked before approval and cannot spend an approval ticket', async testCase => {
+    const { calls, load, catalog, context, call, router } = createFixture(testCase);
+    const resumed = { ...context, runEpoch: 2, desktopDeclined: true, approvalRequiredTools: [qualified('desktop_act_batch')] };
+    await load(resumed);
+    const name = fullName('desktop_act_batch');
+    const result = await call('desktop_act_batch', click, resumed);
+    assert.equal(result.error.code, 'TOOL_NOT_ALLOWED');
+    assert.equal(result.approval, undefined);
+    let consumed = false;
+    await assert.rejects(catalog.execute(name, click, { ...resumed, approvalId: 'old',
+        pendingExecution: { pendingToolId: 'old', claimToken: 'old' }, toolSchemaHash: router.modelSchemaHashesFor(resumed)[name] },
+    async () => { consumed = true; }), { code: 'TOOL_NOT_ALLOWED' });
+    assert.equal(consumed, false);
+    assert.equal(calls.length, 0);
+    assert.equal((await call('desktop_status', {}, resumed)).ok, true);
+    assert.equal((await call('desktop_control', { action: 'release' }, resumed)).ok, true);
 });
 
 test('structured unknown keeps the original operation and image available for inspection, never for replay', async testCase => {

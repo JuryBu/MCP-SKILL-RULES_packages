@@ -73,6 +73,7 @@ export type ResultStatus = 'success' | 'partial' | 'failed' | 'cancelled' | 'unk
 export interface RunSnapshot {
     conversationId: string;
     runId: string;
+    desktopDeclined?: true;
     kind: 'task' | 'maintenance';
     runEpoch: number;
     state: RunState;
@@ -209,7 +210,7 @@ export const METHOD_SPECS: Record<string, MethodSpec> = {
     'server.releaseControl': spec({ ...commandFields, ...controlFields, scope: z.enum(['server', 'conversation']), conversationId: identifier.optional() }, true, 'none', '释放原控制租约'),
     'server.getReceipt': spec({ conversationId: identifier.optional(), targetClientCommandId: identifier }, false, 'none', '按原命令ID查询回执；查会话级写命令务必同时传 conversationId，漏传时若命中同客户端会话将返回 scopeMismatch 防双花提示'),
     'server.readCommandResult': spec({ targetClientCommandId: identifier, offset: z.number().int().min(0).optional(), maxBytes: z.number().int().min(1).max(32768).optional() }, false, 'none', '按原命令ID分片读取完整大结果'),
-    'server.tools.list': spec({ cursor: z.string().max(128).optional(), limit: z.number().int().min(1).max(100).optional() }, false, 'none', '分页查看基础工具与本机五个MCP白名单摘要'),
+    'server.tools.list': spec({ cursor: z.string().max(128).optional(), limit: z.number().int().min(1).max(100).optional() }, false, 'none', '分页查看基础工具与本机已接入工具的摘要'),
     'server.tools.describe': spec({ toolId: identifier }, false, 'none', '按需加载一个工具的完整参数定义'),
     'server.shutdown': spec({ ...commandFields, ...controlFields, mode: z.enum(['drain', 'cancel']).default('drain'), graceMs: z.number().int().min(0).max(30_000).optional() }, true, 'server', '停止本核心并核资源清理'),
     'conversations.prepareTemporaryCreate': spec({}, false, 'none', '为一次明确的临时新建签发五分钟有效的原命令号；未知结果只查原号'),

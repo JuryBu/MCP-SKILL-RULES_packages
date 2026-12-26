@@ -8,6 +8,7 @@ export type EffectKind = 'read' | 'write' | 'network' | 'process' | 'delete' | '
 export type ModelEffect = 'none' | 'invokes_model' | 'unknown';
 
 export interface TrustedToolContext {
+    desktopDeclined?: true;
     runId: string;
     conversationId: string;
     roots: readonly string[];

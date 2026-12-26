@@ -23,7 +23,9 @@ const action = 'mcp_aero_desk__desktop_act_batch';
 
 async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, recovery = false, approval = false } = {}) {
     const inspect = receipt === 'unknown';
-    const hardStop = !inspect && receipt !== 'submitted';
+    const approvalFirst = receipt === 'declined-after-approval';
+    const declined = receipt === 'declined' || approvalFirst;
+    const hardStop = !inspect && !declined && receipt !== 'submitted';
     const directory = await mkdtemp(join(tmpdir(), 'agent-stdio-fixture-'));
     const requests = [];
     const interrupted = [];
@@ -31,7 +33,10 @@ async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, reco
     const releases = [];
     const observed = { view: 'both' };
     const clicked = { operation_id: 'test-op-2', steps: [{ action: 'click', target: { ref: '@s1:e2' } }], post_observe: 'both' };
-    const plan = inspect ? [
+    const plan = declined ? [
+        [observe, observed], [action, clicked], ['mcp_aero_desk__desktop_status', {}],
+        [observe, observed], ['mcp_aero_desk__desktop_control', { action: 'release' }],
+    ] : inspect ? [
         [observe, observed], [action, clicked], ['mcp_aero_desk__desktop_status', { operation_id: clicked.operation_id }],
         [observe, observed], ['mcp_aero_desk__desktop_control', { action: 'release' }],
     ] : Array.from({ length: steps }, (_, index) => index === 1 ? [action, clicked] : [observe, observed]);
@@ -85,6 +90,8 @@ async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, reco
         async invoke(name, args, binding) {
             await binding.assertCurrent();
             calls.push({ name, args, runId: binding.runId });
+            if (declined && calls.length === 1) return { isError: false, content: [],
+                structuredContent: { ok: false, phase: 'rejected', effect: 'none', code: 'user_declined' } };
             if (name === 'desktop_status' || name === 'desktop_control') {
                 return { isError: false, structuredContent: { ok: true, phase: 'completed' }, content: [] };
             }
@@ -111,6 +118,7 @@ async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, reco
         onConversationClosed: conversation => services.onConversationClosed(conversation) });
     const workspace = createAgentWorkspacePorts(store);
     const router = new ToolRouter({ shared, pendingTools: workspace.pendingTools, journal: workspace.journal,
+        protectedPaths: [join(dataDir, 'store')],
         approvals: new ApprovalLedger(workspace.approvalStore) });
     services = await createAgentServices({ store, runtime, catalogPort: new MemoryCatalogPort(), tools: router,
         authority: { dataDir, runtimeDir: join(dataDir, 'runtime'), principalId: client.principalId,
@@ -130,10 +138,11 @@ async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, reco
         profileRevision: profile.revision, observedAt: new Date().toISOString(), expiresAt, entries: [entry] }, null);
     const command = mode === 'temporary'
         ? (await services.dispatch('conversations.prepareTemporaryCreate', {}, client)).data.clientCommandId : randomUUID();
+    const required = approvalFirst ? 'desktop_observe' : declined ? 'desktop_status' : 'desktop_act_batch';
     const created = await services.dispatch('conversations.create', { clientCommandId: command, retention: { mode },
         options: { profileId: profile.profileId, modelId: 'own-service-model', tools: tools.map(name =>
             name === observe ? 'aero-desk.desktop_observe' : name),
-            ...(approval ? { approvalRequiredTools: ['aero-desk.desktop_act_batch'] } : {}) } }, client);
+            ...(approval ? { approvalRequiredTools: ['aero-desk.' + required] } : {}) } }, client);
     assert.equal(created.ok, true, JSON.stringify(created.error));
     const control = { conversationId: created.data.conversationId, controlLeaseId: created.data.controlLeaseId, controlEpoch: created.data.controlEpoch };
     const started = await services.dispatch('runs.startInteractive', { ...control, clientCommandId: randomUUID(),
@@ -147,7 +156,8 @@ async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, reco
         assert.equal(result.ok, true, JSON.stringify(result.error));
         ended = result.data;
         if (approval && !approved && ended.state === 'waiting') {
-            assert.deepEqual(calls.map(item => item.name), ['desktop_observe']);
+            if (declined) assert.equal(requests.length, approvalFirst ? 1 : 3);
+            assert.deepEqual(calls.map(item => item.name), approvalFirst ? [] : ['desktop_observe']);
             const listed = await services.dispatch('interactions.list', { conversationId: control.conversationId,
                 runId: started.data.runId }, client);
             assert.equal(listed.ok, true, JSON.stringify(listed.error));
@@ -161,6 +171,8 @@ async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, reco
             const replay = await services.dispatch('interactions.respond', answer, client);
             assert.deepEqual(replay.data, receipt.data);
             approved = true;
+        } else if (declined && approved && ended.state === 'waiting') {
+            assert.fail('unexpected second approval request after user_declined');
         }
         if (['succeeded', 'failed', 'cancelled', 'paused', 'outcome_unknown'].includes(ended.state)) break;
         await delay(25);
@@ -185,6 +197,19 @@ async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, reco
         assert.ok(waits.every(item => item.operation === 'resubmit' && item.previousAcceptanceUnknown === true));
     }
     assert.deepEqual(requests[0].tools.map(tool => tool.function.name).sort(), [...tools].sort());
+    if (declined) {
+        assert.deepEqual(calls.map(call => call.name), ['desktop_observe', 'desktop_status', 'desktop_control']);
+        assert.equal(calls[2].args.action, 'release');
+        assert.ok(ended.runEpoch > started.data.runEpoch);
+        const reply = index => requests[index].messages.find(message => message.tool_call_id === 'image-' + index)?.content;
+        assert.match(reply(1), /user_declined/);
+        assert.match(reply(2), /TOOL_NOT_ALLOWED/);
+        assert.match(reply(4), /TOOL_NOT_ALLOWED/);
+        assert.ok(releases.includes(started.data.runId));
+        const closed = await services.dispatch('conversations.close', { ...control, clientCommandId: randomUUID() }, client);
+        assert.equal(closed.ok, true, JSON.stringify(closed.error));
+        return;
+    }
     assert.deepEqual(calls.map(item => item.name), plan.map(([name]) => name.slice('mcp_aero_desk__'.length)));
     if (inspect) {
         assert.equal(calls[2].args.operation_id, clicked.operation_id);
@@ -239,6 +264,10 @@ async function exercise(testCase, mode, { receipt = 'submitted', steps = 2, reco
 test('the real temporary runtime preserves chat tool pairs and both synthetic snapshots', context => exercise(context, 'temporary'));
 test('structured unknown permits same-run status, observation and release without replay', context =>
     exercise(context, 'archive', { receipt: 'unknown' }));
+test('user_declined survives approval of a status check and still allows release and a final reply', context =>
+    exercise(context, 'archive', { receipt: 'declined', approval: true }));
+test('user_declined after approval blocks ordinary calls and new prompts despite repeated protected paths', context =>
+    exercise(context, 'temporary', { receipt: 'declined-after-approval', approval: true }));
 for (const receipt of ['error', 'missing', 'no-state', 'disconnect']) {
     test(receipt + ': unusable receipt stops before the next model call', context => exercise(context, 'archive', { receipt }));
 }

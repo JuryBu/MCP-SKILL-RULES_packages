@@ -167,10 +167,15 @@ function finiteNonNegInt(value: unknown): number | null {
 
 const COMPACTION_STATE_LABELS: Record<string, string> = {
     pending: '等待中',
+    snapshotting: '正在准备对话内容',
+    generating: '分块压缩中',
+    publishing: '正在应用摘要',
+    discarded: '摘要未采用',
+    unknown: '压缩结果待核实',
     running: '压缩进行中',
     summarizing: '正在摘要分块',
-    draining: '正在等待在途分块收尾',
-    ready: '已就绪待发布',
+    draining: '正在收尾',
+    ready: '摘要已就绪，等待应用',
     published: '已发布',
     completed: '已完成',
     cancelled: '已取消',
@@ -187,19 +192,20 @@ const COMPACTION_REASON_LABELS: Record<string, string> = {
 export function formatRunCompactionLines(compaction: unknown): string[] {
     const rec = object(compaction);
     if (typeof rec.candidateId !== 'string' || !rec.candidateId) return [];
-    const state = typeof rec.state === 'string' ? (COMPACTION_STATE_LABELS[rec.state] ?? rec.state) : '状态未知';
+    const state = rec.stopNewChunks === true && (rec.state === 'generating' || rec.state === 'snapshotting')
+        ? '正在收尾' : typeof rec.state === 'string' ? (COMPACTION_STATE_LABELS[rec.state] ?? rec.state) : '状态未知';
     const reason = typeof rec.reason === 'string' ? (COMPACTION_REASON_LABELS[rec.reason] ?? rec.reason) : '上下文整理';
     const completed = finiteNonNegInt(rec.completedChunks);
     const inFlightNum = finiteNonNegInt(rec.inFlight);
     const inFlightText = inFlightNum !== null
         ? `进行中 ${inFlightNum} 块`
         : rec.inFlight === true
-            ? '有分块在途'
+            ? '进行中 1 块'
             : null;
     const progressParts = [
         completed !== null ? `已完成 ${completed} 块` : null,
         inFlightText,
-        rec.stopNewChunks === true ? '已停止派发新分块' : null,
+        rec.stopNewChunks === true ? '不再开始新分块' : null,
     ].filter(Boolean);
     return [
         `压缩进度：${state}（${reason}）${progressParts.length ? ` · ${progressParts.join(' / ')}` : ''} · 候选 \`${rec.candidateId}\``,

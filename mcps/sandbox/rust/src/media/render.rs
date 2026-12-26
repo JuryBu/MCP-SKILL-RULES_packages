@@ -50,7 +50,10 @@ pub(super) fn render(
             mime,
             raw_budget(ENCODED_LIMIT),
         )?
-        .map(|image| vec![image])
+        .map(|mut image| {
+            image["staticImage"] = json!(true);
+            vec![image]
+        })
         .ok_or_else(|| "无法在输出大小限制内读取这张图片".into());
     }
 

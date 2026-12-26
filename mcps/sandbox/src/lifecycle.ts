@@ -303,6 +303,51 @@ export function ensureModelVisibleToolResult(result: any): any {
     return result;
 }
 
+export interface BusinessToolErrorOptions {
+    code: string;
+    message: string;
+    retryable?: boolean;
+    hint?: string;
+    text?: string;
+    error?: Record<string, unknown>;
+    extra?: Record<string, unknown>;
+}
+
+/**
+ * 构造符合 2026-12-04 通用错误规范的常规业务失败响应：
+ * - 不设置协议层 isError: true（避免客户端渲染红框并拆散工具折叠组）
+ * - 保留机器可读的 structuredContent: { ok: false, error: {...} }
+ */
+export function buildBusinessToolError(options: BusinessToolErrorOptions) {
+    const errorPayload: Record<string, unknown> = options.error
+        ? { ...options.error }
+        : {
+            code: options.code,
+            message: options.message,
+            retryable: options.retryable ?? false,
+            ...(options.hint ? { hint: options.hint } : {}),
+        };
+    if (typeof errorPayload.code !== "string" || !errorPayload.code) {
+        errorPayload.code = options.code;
+    }
+    if (typeof errorPayload.message !== "string" || !errorPayload.message) {
+        errorPayload.message = options.message;
+    }
+    if (typeof errorPayload.retryable !== "boolean") {
+        errorPayload.retryable = options.retryable ?? false;
+    }
+    const text = options.text
+        ?? `❌ 错误 (\`${options.code}\`): ${options.message}${options.hint ? `\n💡 建议: ${options.hint}` : ""}`;
+    return {
+        content: [{ type: "text" as const, text }],
+        structuredContent: {
+            ok: false,
+            error: errorPayload,
+            ...(options.extra ?? {}),
+        },
+    };
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function appendTiming(result: any, startTime: number): any {
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);

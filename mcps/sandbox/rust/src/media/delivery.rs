@@ -19,8 +19,18 @@ struct Preview {
     source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    #[serde(default, skip_serializing)]
+    static_image: bool,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     task_index: Option<usize>,
+}
+
+fn has_static_image_ext(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
 }
 
 impl Preview {
@@ -48,22 +58,28 @@ impl Preview {
 
     fn summary(&self) -> String {
         let task = self.task_index.map(|index| format!("#{index} ")).unwrap_or_default();
+        let is_static_image = self.kind == "image"
+            && self.start == 0.0
+            && self.end == 0.0
+            && (self.static_image || has_static_image_ext(&self.source));
         let kind = if self.kind == "audio" { "音频" } else { "画面" };
-        let time = if self.start == self.end {
-            format!("{:.3}s", self.start)
+        let time = if is_static_image {
+            String::new()
+        } else if self.start == self.end {
+            format!(" {:.3}s", self.start)
         } else if self.kind == "audio" {
             let dur = self.end - self.start;
             if dur < 0.01 {
-                format!("{:.3}–{:.3}s（共 {:.3}s）", self.start, self.end, dur)
+                format!(" {:.3}–{:.3}s（共 {:.3}s）", self.start, self.end, dur)
             } else {
-                format!("{:.3}–{:.3}s（共 {:.2}s）", self.start, self.end, dur)
+                format!(" {:.3}–{:.3}s（共 {:.2}s）", self.start, self.end, dur)
             }
         } else {
-            format!("{:.3}–{:.3}s", self.start, self.end)
+            format!(" {:.3}–{:.3}s", self.start, self.end)
         };
         let suffix = if self.truncated { "（已截短）" } else { "" };
         let note = self.note.as_deref().unwrap_or("");
-        format!("{task}{kind} {} {time}{suffix} {note}", self.source).trim_end().to_string()
+        format!("{task}{kind} {}{time}{suffix} {note}", self.source).trim_end().to_string()
     }
 }
 
@@ -351,5 +367,95 @@ mod tests {
         assert!(sc_text.contains("0.650–1.350s（共 0.70s）"));
         assert_eq!(res["structuredContent"]["media"][0]["durationSeconds"], json!(0.7));
         assert_eq!(res["structuredContent"]["mediaComplete"], json!(true));
+    }
+
+    fn minimal_png_b64() -> String {
+        let png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+        ];
+        base64::engine::general_purpose::STANDARD.encode(png)
+    }
+
+    #[test]
+    fn static_image_summary_omits_zero_timestamp_while_keeping_structured_fields() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let line = serde_json::to_vec(&vec![json!({
+            "type": "image",
+            "mimeType": "image/png",
+            "data": minimal_png_b64(),
+            "origin": root.join("shot.png"),
+            "start": 0.0,
+            "end": 0.0,
+            "truncated": false,
+            "source": "shot.png"
+        })])
+        .unwrap();
+        let media = Media::parse(&line, root);
+        let base = json!({
+            "content": [{ "type": "text", "text": "✅ 成功 | 执行 10ms" }],
+            "structuredContent": { "ok": true, "exitCode": 0, "text": "✅ 成功 | 执行 10ms" }
+        });
+        let res = attach(base, media, 1024 * 1024);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("画面 shot.png"), "expected static image label: {text}");
+        assert!(!text.contains("0.000s"), "static image summary should omit 0.000s: {text}");
+        assert_eq!(res["structuredContent"]["media"][0]["type"], json!("image"));
+        assert_eq!(res["structuredContent"]["media"][0]["start"], json!(0.0));
+        assert_eq!(res["structuredContent"]["media"][0]["end"], json!(0.0));
+        assert_eq!(res["structuredContent"]["media"][0]["truncated"], json!(false));
+    }
+
+    #[test]
+    fn video_frame_summary_retains_frame_label_and_timestamp() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let line = serde_json::to_vec(&vec![json!({
+            "type": "image",
+            "mimeType": "image/png",
+            "data": minimal_png_b64(),
+            "origin": root.join("demo.mp4"),
+            "start": 1.25,
+            "end": 1.25,
+            "truncated": false,
+            "source": "demo.mp4"
+        })])
+        .unwrap();
+        let media = Media::parse(&line, root);
+        let base = json!({
+            "content": [{ "type": "text", "text": "✅ 成功 | 执行 10ms" }],
+            "structuredContent": { "ok": true, "exitCode": 0, "text": "✅ 成功 | 执行 10ms" }
+        });
+        let res = attach(base, media, 1024 * 1024);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("画面 demo.mp4 1.250s"), "video frame should keep timestamp: {text}");
+    }
+
+    #[test]
+    fn video_zero_second_frame_still_retains_zero_timestamp() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let line = serde_json::to_vec(&vec![json!({
+            "type": "image",
+            "mimeType": "image/png",
+            "data": minimal_png_b64(),
+            "origin": root.join("demo.mp4"),
+            "start": 0.0,
+            "end": 0.0,
+            "truncated": false,
+            "source": "demo.mp4"
+        })])
+        .unwrap();
+        let media = Media::parse(&line, root);
+        let base = json!({
+            "content": [{ "type": "text", "text": "✅ 成功 | 执行 10ms" }],
+            "structuredContent": { "ok": true, "exitCode": 0, "text": "✅ 成功 | 执行 10ms" }
+        });
+        let res = attach(base, media, 1024 * 1024);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("画面 demo.mp4 0.000s"),
+            "video frame at t=0.0s must still show 0.000s: {text}"
+        );
     }
 }

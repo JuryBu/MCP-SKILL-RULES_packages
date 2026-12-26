@@ -612,6 +612,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
             throw new AgentFault('INVALID_PARAMS', 'taskPlanWorkKind可选multi_step、simple_qa或single_image，未指定时由主体按实际任务判断');
         }
         return { conversationId: context.snapshot.conversationId, runId: context.snapshot.runId,
+            ...(context.snapshot.desktopDeclined === true ? { desktopDeclined: true as const } : {}),
             rootRunId: String(context.snapshot.rootRunId ?? context.snapshot.runId), runEpoch: context.snapshot.runEpoch,
             roundId: context.snapshot.activeRoundId ?? context.snapshot.runId, principalId: conversation.value.principalId,
             roots: configuredRoots as string[], signal: context.signal, retention: conversation.value.retention,

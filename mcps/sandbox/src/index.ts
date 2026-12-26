@@ -106,7 +106,7 @@ sandbox_agent显式传callerHost/callerConversationId/action/params，前两项�
 
 费用默认hard，旧累计额度省略amountMode时保持原定义和回执。只有新累计额度definition.amountMode=estimated与本次根budget.costMode=estimated同时显式时才按估计运行；单次实际费用可能超过估计，完整入账并按累计阈值停止新增。在estimated累计额度下，费用未知或未结算时，原预留保留，其它根任务也停止新增预留和派发。CLI用budget configure-limit --amount-mode estimated设置新额度；已有额度ID切换模式须另建ID。Progrok的max_tokens约束可见输出，完整计费上界缺失时hard会在发送前返回具体缺项。
 
-断连或结果未知时沿原clientCommandId、conversationId、runId、expectedRunEpoch及预算查回，停止自动重发收费动作。原outcome_unknown执行的本地工作和所属资源确认释放后，主调用方可显式runs.cancel(acknowledgeUnknown=true)结束本地等待。waitEnded=true时CLI仍返回7，原结果、副作用与费用未知状态及预留继续保留；旧error回执保持，新确认使用独立稳定命令号，新任务另行明确提交。
+模型请求断线后，核心按条件查单或在预算内有限重连；仍未知时沿原clientCommandId、conversationId、runId、expectedRunEpoch及预算查回，不重复提交收费或副作用动作。原outcome_unknown执行的本地工作和所属资源确认释放后，主调用方可显式runs.cancel(acknowledgeUnknown=true)结束本地等待。waitEnded=true时CLI仍返回7，原结果、副作用与费用未知状态及预留继续保留；旧error回执保持，新确认使用独立稳定命令号，新任务另行明确提交。
 
 保存方式为temporary、ttl（显式时长）与archive。保存策略变更先预览再确认，普通权限更新按当前版本及空闲资源检查执行。BPC（后台渐进压缩）依次取会话压缩模型、API全局压缩模型、当前任务模型，未另配时自动降思考档并收窄摘要输出以兼顾质量与速度；也可通过conversations.create/update的options.compressionModelSelection与contextPolicy.localContextWindowTokens按单对话精细定制，并用conversations.context查看生效参数与调优提示。服务端已配event-hooks.json时，MCP发起的runs.start/startInteractive默认自动发射6态事件sandbox.run.<state>（无需每次手开，关闭传onTerminalEvent:{enabled:false}；订阅local_event匹配直接写顶层callerHost/callerConversationId，勿加payload.前缀）。查进度与结果首选runs.observe(view="summary"或"tail")（稳控10KiB内且含run.metrics与run.compaction），查近期对话首选conversations.export(format="markdown",lastRounds=5)（默认omit省略思考、fold折叠工具输出，支持thoughtMode/toolOutputMode/jsonl）。完整原文、图片及原生响应引用在所选保存生命周期内保留，用history和artifact命令查回原件。
 

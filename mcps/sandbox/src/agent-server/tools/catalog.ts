@@ -563,7 +563,8 @@ export class SharedMcpCatalog {
     private scopeKey(context: BoundToolContext): string {
         return canonicalJson({ conversationId: context.conversationId, principalId: context.principalId, runId: context.runId,
             rootRunId: context.rootRunId, runEpoch: context.runEpoch, policyRevision: context.policyRevision,
-            roots: context.roots.map(pathIdentity).sort(), protectedPaths: (context.protectedPaths ?? []).map(pathIdentity).sort(), retention: context.retention });
+            roots: context.roots.map(pathIdentity).sort(),
+            protectedPaths: [...new Set((context.protectedPaths ?? []).map(pathIdentity))].sort(), retention: context.retention });
     }
 
     private ensureScope(context: BoundToolContext) {
@@ -700,15 +701,16 @@ export class SharedMcpCatalog {
             if (!pending && published?.schemaHash !== context.toolSchemaHash) {
                 throw new AgentFault('TOOL_SCHEMA_STALE', '桌面工具需由当前执行加载，请勿沿用其它会话或旧轮的定义。');
             }
-            if (forced) {
-                if (!pending) throw new AgentFault('APPROVAL_REQUIRED', '本次任务要求可信调用方批准这次桌面操作。');
-                await consumeDesktopApproval!();
-                await context.assertCurrent?.();
-                if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '桌面操作发出前已取消。');
-            }
             if (this.closed) throw new AgentFault('TOOL_CANCELLED', '桌面工具已关闭。');
             const scope = this.ensureScope(context);
             scope.desktop ??= new DesktopRun();
+            if (forced) {
+                scope.desktop.assertAllowed(spec.name, bound, context);
+                if (!pending) throw new AgentFault('APPROVAL_REQUIRED', '本次任务要求可信调用方批准这次桌面操作。');
+                await consumeDesktopApproval!();
+                await context.assertCurrent?.();
+                if (this.closed || context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '桌面操作发出前已取消。');
+            }
             return scope.desktop.call(this.desktop!, spec.name, bound, { ...context, approvalId: undefined, pendingExecution: undefined });
         }
         const meta = { serviceId: spec.serviceId, toolName: spec.name, toolId: descriptor.toolId, effects: spec.effects };

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { touchActivity, appendTiming, ensureModelVisibleToolResult } from "../lifecycle.js";
+import { touchActivity, appendTiming, ensureModelVisibleToolResult, buildBusinessToolError } from "../lifecycle.js";
 import { execute } from "../executor.js";
 import { serializeResourceAdmissionError } from "../resource-admission-runtime.js";
 import { PROCESS_TREE_MAX_MEMORY_MB } from "../memory-limits.js";
@@ -207,17 +207,19 @@ admission_timeout表示尚未启动，先看错误正文和admissionDecision.blo
                 const admissionError = serializeResourceAdmissionError(err);
                 if (admissionError) {
                     return ensureModelVisibleToolResult({
-                        isError: true,
-                        structuredContent: { error: admissionError },
+                        structuredContent: { ok: false, error: admissionError },
                         content: [{
                             type: "text" as const,
                             text: `❌ ${admissionError.type}: 命令尚未启动；资源调度等待 ${admissionError.queueWaitMs}ms 后失败，建议 ${admissionError.retryAfterMs}ms 后随机重试`,
                         }],
                     });
                 }
-                return {
-                    content: [{ type: "text" as const, text: `❌ 执行异常: ${err instanceof Error ? err.message : String(err)}` }],
-                };
+                const message = err instanceof Error ? err.message : String(err);
+                return ensureModelVisibleToolResult(buildBusinessToolError({
+                    code: "exec_failed",
+                    message,
+                    text: `❌ 执行异常: ${message}`,
+                }));
             }
         }
     );

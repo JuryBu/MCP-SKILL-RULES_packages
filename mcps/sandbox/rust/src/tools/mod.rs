@@ -36,17 +36,8 @@ impl ToolCallContext {
     }
 }
 
-/// 统一转发冷桥并将 MCP 响应规范化为 12-04 通用错误口径（常规业务错误不打协议层 `isError: true`）。
-pub async fn call_cold_bridge(
-    ctx: &Arc<AppContext>,
-    tool_name: &str,
-    arguments: Value,
-    call_ctx: &ToolCallContext,
-) -> ToolCallOutput {
-    let result = ctx
-        .cold_bridge
-        .call(tool_name, arguments, call_ctx.cold_context())
-        .await;
+/// 将冷桥返回的原始 MCP 响应规范化为 12-04 通用错误口径（常规业务错误不打协议层 `isError: true`）。
+pub(crate) fn normalize_cold_bridge_result(tool_name: &str, result: Value) -> ToolCallOutput {
     let display = result["content"]
         .as_array()
         .into_iter()
@@ -89,6 +80,20 @@ pub async fn call_cold_bridge(
     }
 }
 
+/// 统一转发冷桥并将 MCP 响应规范化为 12-04 通用错误口径（常规业务错误不打协议层 `isError: true`）。
+pub async fn call_cold_bridge(
+    ctx: &Arc<AppContext>,
+    tool_name: &str,
+    arguments: Value,
+    call_ctx: &ToolCallContext,
+) -> ToolCallOutput {
+    let result = ctx
+        .cold_bridge
+        .call(tool_name, arguments, call_ctx.cold_context())
+        .await;
+    normalize_cold_bridge_result(tool_name, result)
+}
+
 pub async fn dispatch_tool_call(
     ctx: &Arc<AppContext>,
     name: &str,
@@ -128,5 +133,65 @@ pub async fn dispatch_tool_call(
             Some("请通过 tools/list 查询当前可用的 10 个 Sandbox 工具"),
             None,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_bridge_is_error_true_normalizes_without_protocol_flag() {
+        let raw = json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": "❌ 外部调用失败：参数缺失" }]
+        });
+        let out = normalize_cold_bridge_result("sandbox_council", raw).into_mcp_result();
+        assert!(out.get("isError").is_none(), "protocol isError must be stripped: {out}");
+        assert_eq!(out["structuredContent"]["ok"], json!(false));
+        assert_eq!(out["structuredContent"]["error"]["code"], json!("cold_tool_failed"));
+        assert!(out["structuredContent"]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("参数缺失")));
+    }
+
+    #[test]
+    fn cold_bridge_structured_business_error_preserves_custom_fields() {
+        let raw = json!({
+            "content": [{ "type": "text", "text": "❌ 错误 (`council_failed`): 主持模型未返回" }],
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "council_failed",
+                    "message": "主持模型未返回",
+                    "retryable": false
+                }
+            }
+        });
+        let out = normalize_cold_bridge_result("sandbox_council", raw).into_mcp_result();
+        assert!(out.get("isError").is_none());
+        assert_eq!(out["structuredContent"]["ok"], json!(false));
+        assert_eq!(out["structuredContent"]["error"]["code"], json!("council_failed"));
+        assert!(out["structuredContent"]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("主持模型未返回")));
+    }
+
+    #[test]
+    fn cold_bridge_native_agent_success_skips_redundant_text_mirror() {
+        let raw = json!({
+            "content": [{ "type": "text", "text": "Agent OK" }],
+            "structuredContent": {
+                "ok": true,
+                "data": { "serverVersion": "1.21.7" }
+            }
+        });
+        let out = normalize_cold_bridge_result("sandbox_agent", raw).into_mcp_result();
+        assert!(out.get("isError").is_none());
+        assert_eq!(out["structuredContent"]["ok"], json!(true));
+        assert!(
+            out["structuredContent"].get("text").is_none(),
+            "native sandbox_agent success must not mirror text redundantly: {out}"
+        );
     }
 }

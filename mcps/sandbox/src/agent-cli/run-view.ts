@@ -18,6 +18,12 @@ export function modelRetryNotice(progress: Record<string, unknown>): string {
     return `${reason} · ${wait}${count}`;
 }
 
+const compactionBadges = new Map([
+    ['snapshotting', '正在准备压缩'], ['generating', '后台压缩中'], ['ready', '压缩已就绪'],
+    ['publishing', '正在应用摘要'], ['published', '压缩已生效'], ['discarded', '摘要未采用'],
+    ['unknown', '压缩结果待核实'], ['failed', '压缩失败'], ['cancelled', '压缩已取消'],
+]);
+
 export function runCompactionStatusBadge(compaction: unknown): string | undefined {
     const rec = record(compaction);
     if (typeof rec.candidateId !== 'string' || !rec.candidateId) return undefined;
@@ -25,13 +31,14 @@ export function runCompactionStatusBadge(compaction: unknown): string | undefine
     const completed = typeof rec.completedChunks === 'number' && Number.isFinite(rec.completedChunks) ? Math.round(rec.completedChunks) : null;
     const inFlightNum = typeof rec.inFlight === 'number' && Number.isFinite(rec.inFlight) ? Math.round(rec.inFlight) : null;
     const hasInFlight = (inFlightNum !== null && inFlightNum > 0) || rec.inFlight === true;
-    const active = ['pending', 'running', 'summarizing', 'draining'].includes(state) || hasInFlight;
-    if (!active && !['ready', 'published'].includes(state)) return undefined;
+    const draining = state === 'draining' || rec.stopNewChunks === true && ['snapshotting', 'generating', 'running', 'summarizing'].includes(state);
+    const label = draining ? '压缩收尾中' : compactionBadges.get(state)
+        ?? (['pending', 'running', 'summarizing'].includes(state) || hasInFlight ? '后台压缩中' : undefined);
+    if (!label) return undefined;
     const parts = [
         completed !== null ? `已完${completed}块` : null,
-        inFlightNum !== null && inFlightNum > 0 ? `在途${inFlightNum}块` : rec.inFlight === true ? '分块在途' : null,
+        inFlightNum !== null && inFlightNum > 0 ? `在途${inFlightNum}块` : rec.inFlight === true ? '进行中1块' : null,
     ].filter(Boolean);
-    const label = state === 'ready' ? '压缩已就绪' : state === 'published' ? '压缩已生效' : '后台压缩中';
     return terminalSafeText(`${label}${parts.length ? `（${parts.join('/')}）` : ''}`);
 }
 

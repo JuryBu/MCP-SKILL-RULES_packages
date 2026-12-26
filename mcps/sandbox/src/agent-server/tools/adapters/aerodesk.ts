@@ -13,6 +13,7 @@ export class UnknownDesktopReceipt extends AgentFault {
 
 const receiptHint = '每次新动作使用唯一 operation_id。submitted/unverified 表示已提交，先看返回画面或查原单，不能重新点击。';
 export const noDesktopReason = '本机未安装 AeroDesk，其他工具仍可使用。';
+const desktopStoppedHint = '本轮不再请求桌面操作。可以用 desktop_status 查询状态或用 desktop_control(action="release") 交还控制权。其他后台工作和汇报照常继续。';
 
 export const aeroDeskFields: Readonly<Record<string, readonly string[]>> = {
     desktop_status: ['operation_id'],
@@ -44,7 +45,7 @@ export const aeroDeskSpecs = [
     desktop('desktop_zoom', '按原截图像素裁剪局部。复制到剪贴板用最新 snapshot_id 和 copy_to_clipboard=true。', ['read', 'external']),
     desktop('desktop_act_batch', '对当前窗口执行获准操作，建议 post_observe=both 核实结果。' + receiptHint, ['external']),
     desktop('desktop_launch_app', '启动或唤醒指定应用。' + receiptHint, ['process', 'external']),
-    desktop('desktop_control', '完成时用 release 交回桌面，用户接管后停止操作。', ['external']),
+    desktop('desktop_control', '完成时用 release 交回桌面。用户点「暂不」或接管后，本轮停止桌面操作，其他后台工作和汇报继续。', ['external']),
     desktop('desktop_skill', '管理桌面操作经验，临时对话限 list/get。', ['configuration', 'external']),
 ];
 
@@ -69,14 +70,28 @@ function object(value: unknown): Record<string, unknown> | undefined {
     return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+export function isDesktopDeclined(value: unknown): boolean {
+    const reply = object(value);
+    return reply?.isError !== true && object(reply?.structuredContent)?.code === 'user_declined';
+}
+
 export class DesktopRun {
     private stopped = false;
     private released = false;
     private active = false;
     private readonly submitted = new Set<string>();
 
-    async call(port: AeroDeskPort, name: string, args: Record<string, unknown>, context: BoundToolContext): Promise<unknown> {
+    assertAllowed(name: string, args: Record<string, unknown>, context: BoundToolContext): void {
         if (this.active) throw new AgentFault('TOOL_SERVICE_BUSY', '请先核实同一轮在途的桌面操作。');
+        const release = name === 'desktop_control' && args.action === 'release';
+        if (name !== 'desktop_status' && (this.released || (this.stopped || context.desktopDeclined) && !release)) {
+            throw new AgentFault('TOOL_NOT_ALLOWED', this.released
+                ? '本轮已交还桌面，只能查询桌面状态，其他后台工作和汇报可以继续。' : desktopStoppedHint);
+        }
+    }
+
+    async call(port: AeroDeskPort, name: string, args: Record<string, unknown>, context: BoundToolContext): Promise<unknown> {
+        this.assertAllowed(name, args, context);
         this.active = true;
         try { return await this.dispatch(port, name, args, context); }
         finally { this.active = false; }
@@ -84,9 +99,6 @@ export class DesktopRun {
 
     private async dispatch(port: AeroDeskPort, name: string, args: Record<string, unknown>, context: BoundToolContext): Promise<unknown> {
         const release = name === 'desktop_control' && args.action === 'release';
-        if ((this.released || this.stopped && !release) && name !== 'desktop_status') {
-            throw new AgentFault('TOOL_NOT_ALLOWED', '桌面操作已停止，请交回控制权，等待用户重新授权。');
-        }
         const operationId = typeof args.operation_id === 'string' ? args.operation_id : undefined;
         const action = name === 'desktop_act_batch' || name === 'desktop_launch_app';
         if (action && !operationId?.trim()) throw new AgentFault('INVALID_PARAMS', '桌面动作需要非空 operation_id。');
@@ -116,6 +128,10 @@ export class DesktopRun {
             this.stopped = true;
             if (reply) throw new UnknownDesktopReceipt(receipt, reply);
             throw new AgentFault('TOOL_RESULT_UNKNOWN', '缺少桌面操作回执，请按原操作号核对，不要重发。', receipt, true);
+        }
+        if (isDesktopDeclined(reply)) {
+            this.stopped = true;
+            return { ...reply, content: [...(Array.isArray(reply.content) ? reply.content : []), { type: 'text', text: desktopStoppedHint }] };
         }
         if (state.code === 'user_control' || state.phase === 'user_control'
             || name === 'desktop_control' && args.action === 'stop' && state.ok === true) this.stopped = true;

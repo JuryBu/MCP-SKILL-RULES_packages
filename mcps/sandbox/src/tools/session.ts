@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { touchActivity, appendTiming, ensureModelVisibleToolResult } from "../lifecycle.js";
+import { touchActivity, appendTiming, ensureModelVisibleToolResult, buildBusinessToolError } from "../lifecycle.js";
 import {
     createSession,
     execInSession,
@@ -240,22 +240,26 @@ action:
                     }
 
                     default:
-                        return {
-                            content: [{ type: "text" as const, text: `❌ 未知操作: ${action}` }],
-                        };
+                        return ensureModelVisibleToolResult(buildBusinessToolError({
+                            code: "invalid_action",
+                            message: `未知操作: ${action}`,
+                            text: `❌ 未知操作: ${action}`,
+                        }));
                 }
             } catch (err) {
                 const admissionError = serializeResourceAdmissionError(err);
                 if (admissionError) {
                     return ensureModelVisibleToolResult({
-                        isError: true,
-                        structuredContent: { error: admissionError },
+                        structuredContent: { ok: false, error: admissionError },
                         content: [{ type: "text" as const, text: `❌ ${admissionError.type}: Session 尚未启动；等待 ${admissionError.queueWaitMs}ms 后仍无资源，建议 ${admissionError.retryAfterMs}ms 后重试` }],
                     });
                 }
-                return {
-                    content: [{ type: "text" as const, text: `❌ 异常: ${err instanceof Error ? err.message : String(err)}` }],
-                };
+                const message = err instanceof Error ? err.message : String(err);
+                return ensureModelVisibleToolResult(buildBusinessToolError({
+                    code: "session_error",
+                    message,
+                    text: `❌ 异常: ${message}`,
+                }));
             }
         }
     );

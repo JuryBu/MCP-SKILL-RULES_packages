@@ -17,6 +17,7 @@ import type { Acceptance, NormalizedResponse, ProviderProtocol, ToolCall, ToolRe
 import type { HistoryPage, HistoryQuery } from './storage/port.js';
 import type { ApprovalLedger, ApprovalTicket } from './security/approvals.js';
 import type { BoundToolContext } from './tools/types.js';
+import { isAeroDeskToolName, isDesktopDeclined } from './tools/adapters/aerodesk.js';
 import { matchesToolActionId } from './tool-action-identity.js';
 import type { PendingToolCoordinator } from './tools/pending.js';
 import type { AccountingPort, BudgetView } from './accounting/budget-ledger.js';
@@ -1373,6 +1374,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                 run.recordedToolCount = (run.recordedToolCount ?? 0) + 1;
                 const reply = activeStep.result.result;
                 const data = reply && typeof reply === 'object' && !Array.isArray(reply) && reply.ok === true ? reply.data : null;
+                if (typeof activeStep.result.name === 'string' && isAeroDeskToolName(activeStep.result.name) && isDesktopDeclined(data)) {
+                    run.desktopDeclined = true;
+                }
                 if (activeStep.result.name === 'run_command' && data && typeof data === 'object' && !Array.isArray(data)
                     && data.commandStarted === true && data.terminalConfirmed === true && data.cleanupState === 'released') {
                     run.lastCommand = { actionId: activeStep.actionId, contentId, exitCode: typeof data.childExitCode === 'number' ? data.childExitCode : null };

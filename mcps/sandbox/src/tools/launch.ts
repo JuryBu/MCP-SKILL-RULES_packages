@@ -9,7 +9,7 @@ import { decodeFileText } from "../agent-server/workspace/diff.js";
 import { isPreviousBootZeroRecord } from "./launch-record-compat.js";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { touchActivity, ensureModelVisibleToolResult, formatElapsed } from "../lifecycle.js";
+import { touchActivity, ensureModelVisibleToolResult, buildBusinessToolError, formatElapsed } from "../lifecycle.js";
 import { killProcessTree } from "../executor.js";
 import { hasOwnerAccess, newUuid, normalizeOwnerId, ownerMismatchText } from "../owner.js";
 import { acquireResourceLease, adoptResourceLease, resourceAdmission, serializeResourceAdmissionError, type ManagedResourceLease } from "../resource-admission-runtime.js";
@@ -1529,14 +1529,16 @@ export function registerLaunch(server: McpServer): void {
                 const admissionError = serializeResourceAdmissionError(err);
                 if (admissionError) {
                     return ensureModelVisibleToolResult({
-                        isError: true,
-                        structuredContent: { error: admissionError },
+                        structuredContent: { ok: false, error: admissionError },
                         content: [{ type: "text" as const, text: `❌ ${admissionError.type}: launch 尚未启动；等待 ${admissionError.queueWaitMs}ms 后仍无资源，建议 ${admissionError.retryAfterMs}ms 后重试` }],
                     });
                 }
-                return appendTiming({
-                    content: [{ type: "text" as const, text: `❌ 启动失败: ${err}\n` }],
-                });
+                return appendTiming(buildBusinessToolError({
+                    code: "launch_start_failed",
+                    message: err instanceof Error ? err.message : String(err),
+                    retryable: false,
+                    text: `❌ 启动失败: ${err}\n`,
+                }));
             }
         }
     );
