@@ -5,7 +5,7 @@ import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { sampleManagedWorkerActivity } from "./managed-worker-activity.js";
+import { retireIdleReaders, sampleManagedWorkerActivity } from "./managed-worker-activity.js";
 
 const WorkerStatus = z.object({ method: z.literal("memory-store/workerStatus") });
 const OwnerParams = z.object({ expectedOwnerGeneration: z.string().min(1).optional() });
@@ -100,6 +100,7 @@ export function registerManagedWorkerControl(
         assertOwner(request.params?.expectedOwnerGeneration);
         const revision = ++controlRevision;
         acceptingNewWork = false;
+        void retireIdleReaders().catch(error => console.error("[memory-store] idle reader retirement failed", error));
         const deadline = performance.now() + (request.params?.drainTimeoutMs ?? 5_000);
         let status = snapshot();
         while (!status.canDrain && revision === controlRevision && performance.now() < deadline) {

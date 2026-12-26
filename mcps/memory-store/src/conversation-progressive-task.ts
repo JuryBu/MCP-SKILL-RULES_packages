@@ -5,6 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { DATA_ROOT } from "./store.js";
 import { registerManagedWorkerProbe } from "./managed-worker-activity.js";
 import { ToolBusinessError } from "./tool-business-error.js";
+import { logWindowFields, readLimit } from "./conversation-read-guidance.js";
 import {
     cancelBackgroundTask, getBackgroundTask, registerBackgroundTaskRecoveryHandler,
     checkpointBackgroundTaskResumePayload, suspendBackgroundTask,
@@ -233,6 +234,7 @@ export async function getProgressiveTaskStatus(identity: ProgressiveTaskIdentity
         const cancellationPending = task?.status === "cancelled" && running.has(identity.taskId);
         const rangeAvailable = Boolean(status?.blocks.length);
         const partialFailure = rangeAvailable && task?.status === "error";
+        const limit = readLimit(task?.error) ?? ready?.warnings.map(readLimit).find(value => value !== undefined);
         const updatedAt = [ready?.updatedAt, task?.updatedAt].filter((value): value is string => Boolean(value))
             .sort((left, right) => Date.parse(right) - Date.parse(left))[0];
         const revision = hash(JSON.stringify({ backgroundTaskId: record.backgroundTaskId, task, ready, version: status?.version, sourceKey: status?.sourceKey, running: running.has(identity.taskId) }));
@@ -254,6 +256,9 @@ export async function getProgressiveTaskStatus(identity: ProgressiveTaskIdentity
                     dataChain: record.payload.request.dataChain, source: "cache", cacheGeneration: ready.fullFetchCache.cacheGeneration,
                     link: record.payload.request.link || "reference", startRound: 1, endRound: Math.min(3, ready.fullFetchCache.roundCount) || 1 } } } : {}),
             rangeAvailable, cancellationPending,
+            ...logWindowFields(status?.source),
+            ...(limit ? { readLimit: { ...limit, ...(rangeAvailable
+                ? { nextStep: "已固定的正文可以直接用原 taskId 调用 read_ready，不用重新准备。" } : {}) } } : {}),
             warnings: [...(ready?.warnings || []), ...(partialFailure ? [`PREPARATION_FAILED_WITH_READABLE_RANGE: ${task?.error}`] : [])],
             historicalWarnings: ready?.historicalWarnings,
             next: rangeAvailable

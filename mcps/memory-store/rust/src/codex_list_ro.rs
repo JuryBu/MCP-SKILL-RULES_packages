@@ -64,7 +64,7 @@ impl CodexReadOnlyCache {
         {
             let guard = self.session_index.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref cached) = *guard {
-                if cached.path == path && cached.stamp == stamp_before {
+                if cached.path == path && cached.stamp.matches_cached(&stamp_before) {
                     return Ok(Arc::clone(&cached.entries));
                 }
             }
@@ -90,7 +90,7 @@ impl CodexReadOnlyCache {
         let entries = Arc::new(entries);
         if stamp_before.size <= MAX_SESSION_INDEX_CACHE_BYTES {
             if let Ok(stamp_after) = stamp_path(path) {
-                if stamp_after == stamp_before {
+                if stamp_before.matches_cached(&stamp_after) {
                     *self.session_index.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedSessionIndex {
                         path: path.to_path_buf(),
                         stamp: stamp_after,
@@ -375,30 +375,6 @@ fn split_conversation_query_terms(input: &str) -> Vec<String> {
         }
     }
     terms
-}
-
-fn conversation_title_matches_fuzzy_query(title_input: &str, query_input: &str) -> bool {
-    let needle_str = normalize_conversation_query(query_input);
-    let title_str = normalize_conversation_query(title_input);
-    let needle_u16 = utf16_len(&needle_str);
-    let title_u16 = utf16_len(&title_str);
-    let needle: Vec<char> = needle_str.chars().collect();
-    if needle_u16 < 4 || !needle.iter().any(|&c| is_han(c)) || title_u16 < needle_u16 {
-        return false;
-    }
-    if (needle_u16 as f64) / (title_u16 as f64) < 0.65 {
-        return false;
-    }
-    let mut matched = 0usize;
-    for ch in title_str.chars() {
-        if ch == needle[matched] {
-            matched += 1;
-            if matched == needle.len() {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn is_uuid_36(s: &str) -> bool {
@@ -901,13 +877,13 @@ fn map_thread_row_no_parent(
     session_index: &HashMap<String, SessionIndexEntry>,
 ) -> Result<CodexThreadRow, rusqlite::Error> {
     let id: String = row.get(0)?;
-    let cwd: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
-    let sqlite_title: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
-    let model: Option<String> = row.get(5)?;
-    let reasoning_effort: Option<String> = row.get(6)?;
-    let agent_nickname: Option<String> = row.get(7)?;
-    let agent_role: Option<String> = row.get(8)?;
-    let sqlite_updated_ms: Option<i64> = row.get(9)?;
+    let cwd: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+    let sqlite_title: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+    let model: Option<String> = row.get(3)?;
+    let reasoning_effort: Option<String> = row.get(4)?;
+    let agent_nickname: Option<String> = row.get(5)?;
+    let agent_role: Option<String> = row.get(6)?;
+    let sqlite_updated_ms: Option<i64> = row.get(7)?;
 
     let (title, updated_at_ms) = if let Some(entry) = session_index.get(&id) {
         (
@@ -939,13 +915,13 @@ fn query_threads_in_txn(
 ) -> Result<Vec<CodexThreadRow>, rusqlite::Error> {
     let safe_limit = limit.clamp(1, MAX_METADATA_THREAD_LIMIT) as i64;
     // 小 limit（<=500）用 CAST(archived AS INTEGER)=0 抑制低选择度 idx_threads_archived，走 idx_threads_updated_at_ms 倒序早停（~5-30ms），同时兼容 TEXT archived 列；
-    // 大 limit（全库定位）用 archived=0 走顺序页扫描避免随机回表抖动。
+    // 大 limit（全库定位）用 archived=0 走顺序页扫描避免随机回表抖动；精简 SQL 列省去未使用的 rollout_path/source 读取。
     let sql = if limit <= 500 {
-        "SELECT id, rollout_path, cwd, title, source, model, reasoning_effort, \
+        "SELECT id, cwd, title, model, reasoning_effort, \
                 agent_nickname, agent_role, updated_at_ms \
          FROM threads WHERE CAST(archived AS INTEGER) = 0 ORDER BY updated_at_ms DESC LIMIT ?1"
     } else {
-        "SELECT id, rollout_path, cwd, title, source, model, reasoning_effort, \
+        "SELECT id, cwd, title, model, reasoning_effort, \
                 agent_nickname, agent_role, updated_at_ms \
          FROM threads WHERE archived = 0 ORDER BY updated_at_ms DESC LIMIT ?1"
     };
@@ -977,7 +953,7 @@ fn query_threads_by_ids_in_txn(
     session_index: &HashMap<String, SessionIndexEntry>,
 ) -> Result<Option<Vec<CodexThreadRow>>, rusqlite::Error> {
     let mut exact_stmt = conn.prepare(
-        "SELECT id, rollout_path, cwd, title, source, model, reasoning_effort, \
+        "SELECT id, cwd, title, model, reasoning_effort, \
                 agent_nickname, agent_role, updated_at_ms \
          FROM threads WHERE id = ?1 LIMIT 1",
     )?;
@@ -1142,16 +1118,76 @@ fn candidate_from_row(row: &CodexThreadRow) -> CodexCandidate {
     }
 }
 
-fn candidate_haystack(item: &CodexCandidate) -> String {
-    let joined = format!(
-        "{}\n{}\n{}\n{}\n{}",
-        item.id,
-        item.title,
-        item.workspace,
-        item.agent_role.as_deref().unwrap_or(""),
-        item.agent_nickname.as_deref().unwrap_or(""),
+/// 单次列表请求内有效的工作区与规范化去重缓存（用完即释放，零跨请求脏读）。
+#[derive(Default)]
+struct QueryNormMemo {
+    canonical_ws: HashMap<String, String>,
+    norm_ws: HashMap<String, String>,
+    norm_fields_by_id: HashMap<String, PrecomputedNorm>,
+}
+
+#[derive(Clone)]
+struct PrecomputedNorm {
+    id: String,
+    title: String,
+    workspace: String,
+    agent: String,
+}
+
+impl QueryNormMemo {
+    fn canonical_workspace<'a>(&'a mut self, raw: &str) -> &'a str {
+        if !self.canonical_ws.contains_key(raw) {
+            let val = canonical_workspace_path(raw);
+            self.canonical_ws.insert(raw.to_string(), val);
+        }
+        self.canonical_ws.get(raw).map(|s| s.as_str()).unwrap_or("")
+    }
+
+    fn normalized_workspace(&mut self, raw: &str) -> String {
+        if let Some(existing) = self.norm_ws.get(raw) {
+            return existing.clone();
+        }
+        let val = normalize_conversation_query(raw);
+        self.norm_ws.insert(raw.to_string(), val.clone());
+        val
+    }
+
+    fn precompute_candidate(&mut self, item: &CodexCandidate) -> PrecomputedNorm {
+        if let Some(existing) = self.norm_fields_by_id.get(&item.id) {
+            return existing.clone();
+        }
+        let id = normalize_conversation_query(&item.id);
+        let title = normalize_conversation_query(&item.title);
+        let workspace = self.normalized_workspace(&item.workspace);
+        let agent = if item.agent_role.is_none() && item.agent_nickname.is_none() {
+            String::new()
+        } else {
+            normalize_conversation_query(&format!(
+                "{}\n{}",
+                item.agent_role.as_deref().unwrap_or(""),
+                item.agent_nickname.as_deref().unwrap_or("")
+            ))
+        };
+        let norm = PrecomputedNorm {
+            id,
+            title,
+            workspace,
+            agent,
+        };
+        self.norm_fields_by_id.insert(item.id.clone(), norm.clone());
+        norm
+    }
+}
+
+fn precomputed_haystack_contains(norm: &PrecomputedNorm, nq: &str, terms: &[String]) -> bool {
+    let mut joined = String::with_capacity(
+        norm.id.len() + norm.title.len() + norm.workspace.len() + norm.agent.len(),
     );
-    normalize_conversation_query(&joined)
+    joined.push_str(&norm.id);
+    joined.push_str(&norm.title);
+    joined.push_str(&norm.workspace);
+    joined.push_str(&norm.agent);
+    joined.contains(nq) || query_terms_match(&joined, terms)
 }
 
 fn query_terms_match(haystack: &str, terms: &[String]) -> bool {
@@ -1161,67 +1197,93 @@ fn query_terms_match(haystack: &str, terms: &[String]) -> bool {
 fn candidate_matches_query_path_a(
     item: &CodexCandidate,
     nq: &str,
+    fuzzy_nq: &str,
     terms: &[String],
     mode: &str,
+    memo: &mut QueryNormMemo,
 ) -> bool {
     if nq.is_empty() {
         return true;
     }
-    let haystack = candidate_haystack(item);
-    haystack.contains(nq)
-        || query_terms_match(&haystack, terms)
+    let norm = memo.precompute_candidate(item);
+    precomputed_haystack_contains(&norm, nq, terms)
         || ((mode == "auto" || mode == "fuzzy")
-            && conversation_title_matches_fuzzy_query(&item.title, nq))
+            && conversation_title_matches_fuzzy_norm(&norm.title, fuzzy_nq))
 }
 
-fn candidate_matches_query_direct(item: &CodexCandidate, nq: &str, terms: &[String]) -> bool {
+fn candidate_matches_query_direct(
+    item: &CodexCandidate,
+    nq: &str,
+    terms: &[String],
+    memo: &mut QueryNormMemo,
+) -> bool {
     if nq.is_empty() {
         return true;
     }
-    let haystack = candidate_haystack(item);
-    haystack.contains(nq) || query_terms_match(&haystack, terms)
+    let norm = memo.precompute_candidate(item);
+    precomputed_haystack_contains(&norm, nq, terms)
 }
 
-fn candidate_query_priority(item: &CodexCandidate, nq: &str, terms: &[String]) -> u8 {
+fn conversation_title_matches_fuzzy_norm(title_norm: &str, needle_norm: &str) -> bool {
+    let needle_u16 = utf16_len(needle_norm);
+    let title_u16 = utf16_len(title_norm);
+    let needle: Vec<char> = needle_norm.chars().collect();
+    if needle_u16 < 4 || !needle.iter().any(|&c| is_han(c)) || title_u16 < needle_u16 {
+        return false;
+    }
+    if (needle_u16 as f64) / (title_u16 as f64) < 0.65 {
+        return false;
+    }
+    let mut matched = 0usize;
+    for ch in title_norm.chars() {
+        if ch == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn candidate_query_priority_from_norm(norm: &PrecomputedNorm, nq: &str, terms: &[String]) -> u8 {
     if nq.is_empty() {
         return 9;
     }
-    let id = normalize_conversation_query(&item.id);
-    let title = normalize_conversation_query(&item.title);
-    let workspace = normalize_conversation_query(&item.workspace);
-    let agent = normalize_conversation_query(&format!(
-        "{}\n{}",
-        item.agent_role.as_deref().unwrap_or(""),
-        item.agent_nickname.as_deref().unwrap_or("")
-    ));
-    let haystack = format!("{id}\n{title}\n\n{workspace}\n\n{agent}");
-
-    if id == nq {
+    if norm.id == nq {
         return 0;
     }
-    if utf16_len(nq) >= 8 && id.starts_with(nq) {
+    if utf16_len(nq) >= 8 && norm.id.starts_with(nq) {
         return 1;
     }
-    if title == nq {
+    if norm.title == nq {
         return 2;
     }
-    if title.contains(nq) {
+    if norm.title.contains(nq) {
         return 3;
     }
     // aliases (4, 5) 在 Codex 上始终为空
-    if workspace.contains(nq) {
+    if norm.workspace.contains(nq) {
         return 6;
     }
-    if query_terms_match(&title, terms) {
+    if query_terms_match(&norm.title, terms) {
         return 7;
     }
-    if query_terms_match(&workspace, terms) {
+    if query_terms_match(&norm.workspace, terms) {
         return 8;
     }
-    if query_terms_match(&agent, terms) {
+    if query_terms_match(&norm.agent, terms) {
         return 9;
     }
-    if query_terms_match(&haystack, terms) {
+    // 原 haystack = "{id}\n{title}\n\n{workspace}\n\n{agent}"，terms 均不含 \n，逐字段匹配完全等价
+    if terms.len() > 1
+        && terms.iter().any(|t| {
+            norm.id.contains(t.as_str())
+                || norm.title.contains(t.as_str())
+                || norm.workspace.contains(t.as_str())
+                || norm.agent.contains(t.as_str())
+        })
+    {
         return 10;
     }
     11
@@ -1241,31 +1303,32 @@ fn workspace_single_match(cand: &str, req: &str, mode: &str) -> bool {
         || req.starts_with(&format!("{cand}\\"))
 }
 
-fn workspace_matches(candidate_ws: &str, requested: &[String], mode: &str) -> bool {
-    if requested.is_empty() {
+fn workspace_matches_precomputed(
+    candidate_ws: &str,
+    has_requested: bool,
+    canonical_reqs: &[String],
+    mode: &str,
+    memo: &mut QueryNormMemo,
+) -> bool {
+    if !has_requested {
         return true;
     }
-    let cand = canonical_workspace_path(candidate_ws);
+    let cand = memo.canonical_workspace(candidate_ws);
     if cand.is_empty() {
         return false;
+    }
+    if canonical_reqs.is_empty() {
+        return true;
     }
     let single_mode = if mode == "any" || mode == "all" {
         "contains"
     } else {
         mode
     };
-    let reqs: Vec<String> = requested
-        .iter()
-        .map(|r| canonical_workspace_path(r))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if reqs.is_empty() {
-        return true;
-    }
     if mode == "all" {
-        reqs.iter().all(|r| workspace_single_match(&cand, r, single_mode))
+        canonical_reqs.iter().all(|r| workspace_single_match(cand, r, single_mode))
     } else {
-        reqs.iter().any(|r| workspace_single_match(&cand, r, single_mode))
+        canonical_reqs.iter().any(|r| workspace_single_match(cand, r, single_mode))
     }
 }
 
@@ -1443,11 +1506,26 @@ fn run_path_a(
         .as_deref()
         .map(normalize_conversation_query)
         .unwrap_or_default();
+    let fuzzy_nq = if nq.is_empty() {
+        String::new()
+    } else {
+        // 严格对齐旧路径 conversation_title_matches_fuzzy_query(title, nq) 对 nq 的二次规范化
+        // （如 Windows NFKC 将 ℡ 展开为大写 TEL 后二次小写化为 tel）
+        normalize_conversation_query(&nq)
+    };
     let query_terms = parsed
         .query
         .as_deref()
         .map(split_conversation_query_terms)
         .unwrap_or_default();
+    let has_requested_workspaces = !parsed.workspaces.is_empty();
+    let canonical_reqs: Vec<String> = parsed
+        .workspaces
+        .iter()
+        .map(|r| canonical_workspace_path(r))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut memo = QueryNormMemo::default();
 
     let mut filtered: Vec<CodexCandidate> = raw
         .iter()
@@ -1457,16 +1535,29 @@ fn run_path_a(
                     return false;
                 }
             }
-            candidate_matches_query_path_a(item, &nq, &query_terms, &parsed.mode)
-                && workspace_matches(&item.workspace, &parsed.workspaces, &parsed.workspace_mode)
+            workspace_matches_precomputed(
+                &item.workspace,
+                has_requested_workspaces,
+                &canonical_reqs,
+                &parsed.workspace_mode,
+                &mut memo,
+            ) && candidate_matches_query_path_a(
+                item,
+                &nq,
+                &fuzzy_nq,
+                &query_terms,
+                &parsed.mode,
+                &mut memo,
+            )
         })
         .cloned()
         .collect();
 
     if !nq.is_empty() {
         filtered.sort_by_cached_key(|item| {
+            let norm = memo.precompute_candidate(item);
             (
-                candidate_query_priority(item, &nq, &query_terms),
+                candidate_query_priority_from_norm(&norm, &nq, &query_terms),
                 Reverse(item.updated_at_ms),
             )
         });
@@ -1517,9 +1608,14 @@ fn run_path_a(
                         .iter()
                         .filter(|i| !i.is_child_thread)
                         // 对齐 conversation-filter.ts:752：parentQuery 不传 mode，禁止 fuzzy 标题匹配
-                        .filter(|i| candidate_matches_query_direct(i, &npq, &pq_terms))
                         .filter(|i| {
-                            workspace_matches(&i.workspace, &parsed.workspaces, &parsed.workspace_mode)
+                            workspace_matches_precomputed(
+                                &i.workspace,
+                                has_requested_workspaces,
+                                &canonical_reqs,
+                                &parsed.workspace_mode,
+                                &mut memo,
+                            ) && candidate_matches_query_direct(i, &npq, &pq_terms, &mut memo)
                         })
                         .collect();
                     if matches.len() == 1 {
@@ -1541,9 +1637,21 @@ fn run_path_a(
                 filtered
                     .into_iter()
                     .filter(|i| i.is_child_thread && i.parent_conversation_id.as_deref() == Some(pid.as_str()))
-                    .filter(|i| candidate_matches_query_path_a(i, &nq, &query_terms, &parsed.mode))
                     .filter(|i| {
-                        workspace_matches(&i.workspace, &parsed.workspaces, &parsed.workspace_mode)
+                        workspace_matches_precomputed(
+                            &i.workspace,
+                            has_requested_workspaces,
+                            &canonical_reqs,
+                            &parsed.workspace_mode,
+                            &mut memo,
+                        ) && candidate_matches_query_path_a(
+                            i,
+                            &nq,
+                            &fuzzy_nq,
+                            &query_terms,
+                            &parsed.mode,
+                            &mut memo,
+                        )
                     })
                     .collect()
             } else {
@@ -1571,7 +1679,13 @@ fn run_path_a(
                     if parent.is_child_thread {
                         continue;
                     }
-                    if !workspace_matches(&parent.workspace, &parsed.workspaces, &parsed.workspace_mode) {
+                    if !workspace_matches_precomputed(
+                        &parent.workspace,
+                        has_requested_workspaces,
+                        &canonical_reqs,
+                        &parsed.workspace_mode,
+                        &mut memo,
+                    ) {
                         continue;
                     }
                     let promoted = clone_with_child_match_path_a(parent, child);
@@ -1587,8 +1701,9 @@ fn run_path_a(
     // 精确对齐 conversation-filter.ts:1041 snapshot() 最终排序（不传 queryTerms）
     if !nq.is_empty() {
         after_thread_mode.sort_by_cached_key(|item| {
+            let norm = memo.precompute_candidate(item);
             (
-                candidate_query_priority(item, &nq, &[]),
+                candidate_query_priority_from_norm(&norm, &nq, &[]),
                 Reverse(item.updated_at_ms),
             )
         });
@@ -1720,14 +1835,16 @@ fn run_path_b(
 
     let candidates: Vec<CodexCandidate> = rows.iter().map(candidate_from_row).collect();
     let query_terms = split_conversation_query_terms(list_query);
+    let mut memo = QueryNormMemo::default();
     let mut direct_matches: Vec<CodexCandidate> = candidates
         .iter()
-        .filter(|i| candidate_matches_query_direct(i, &nq, &query_terms))
+        .filter(|i| candidate_matches_query_direct(i, &nq, &query_terms, &mut memo))
         .cloned()
         .collect();
     direct_matches.sort_by_cached_key(|item| {
+        let norm = memo.precompute_candidate(item);
         (
-            candidate_query_priority(item, &nq, &query_terms),
+            candidate_query_priority_from_norm(&norm, &nq, &query_terms),
             Reverse(item.updated_at_ms),
         )
     });
@@ -1765,9 +1882,13 @@ fn run_path_b(
     };
 
     if filtered.is_empty() && (parsed.mode == "auto" || parsed.mode == "fuzzy") {
+        let fuzzy_nq = normalize_conversation_query(&nq);
         let fuzzy_raw: Vec<CodexCandidate> = candidates
             .iter()
-            .filter(|i| conversation_title_matches_fuzzy_query(&i.title, &nq))
+            .filter(|i| {
+                let norm = memo.precompute_candidate(i);
+                conversation_title_matches_fuzzy_norm(&norm.title, &fuzzy_nq)
+            })
             .cloned()
             .collect();
         filtered = apply_main_path_b(&fuzzy_raw);
@@ -2241,5 +2362,130 @@ mod tests {
             "m2x1PCKem21fiabc123"
         );
         assert_eq!(normalize_conversation_query("Memory_store 维护对话2"), "memorystore维护对话2");
+    }
+
+    #[test]
+    fn fuzzy_secondary_normalization_and_blank_workspace_match_legacy_semantics() {
+        // 1. 旧路径对已规范化的 nq 再规范化一次：Windows 上「甲乙丙℡」首遍 NFKC 展开为「甲乙丙TEL」，
+        //    模糊分支二次规范化为「甲乙丙tel」，可在 Path A 与 Path B 命中标题「甲乙丁丙tel」。
+        let d = env::temp_dir().join(format!("ms-m2-compat-1340-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        let db = d.join("state_5.sqlite");
+        let idx = d.join("session_index.jsonl");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT NOT NULL, title TEXT NOT NULL,
+                source TEXT NOT NULL, model TEXT, reasoning_effort TEXT, agent_nickname TEXT, agent_role TEXT,
+                updated_at_ms INTEGER, archived INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL, status TEXT NOT NULL);
+            INSERT INTO threads VALUES
+                ('019f0000-0000-7000-8000-000000001001', 'r1.jsonl', 'C:\\Work\\ProjA', '甲乙丁丙tel', 'vscode', NULL, NULL, NULL, NULL, 1796738246000, 0),
+                ('019f0000-0000-7000-8000-000000001002', 'r2.jsonl', '', '空工作区候选', 'vscode', NULL, NULL, NULL, NULL, 1796738245000, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let cache = CodexReadOnlyCache::new();
+        // Path A (fuzzy / auto)
+        let parsed_a = parse_native_codex_list_args(&json!({
+            "action": "list",
+            "dataChain": "codex",
+            "query": "甲乙丙℡",
+            "mode": "fuzzy",
+            "workspaces": ["C:\\Work\\ProjA"]
+        }))
+        .unwrap();
+        let ReadOnlyOutcome::Handled(res_a) = run_path_a(&cache, &db, &idx, &parsed_a, 0) else {
+            panic!("Path A 应命中甲乙丁丙tel");
+        };
+        let txt_a = res_a["content"][0]["text"].as_str().unwrap();
+        assert!(txt_a.contains("019f0000-0000-7000-8000-000000001001"), "Path A 未命中: {txt_a}");
+
+        // Path B (auto -> fuzzy-title)
+        let parsed_b = parse_native_codex_list_args(&json!({
+            "action": "list",
+            "dataChain": "codex",
+            "query": "甲乙丙℡",
+            "mode": "auto"
+        }))
+        .unwrap();
+        let ReadOnlyOutcome::Handled(res_b) = run_path_b(&cache, &db, &idx, &parsed_b, 0) else {
+            panic!("Path B 应通过 fuzzy-title 命中甲乙丁丙tel");
+        };
+        let txt_b = res_b["content"][0]["text"].as_str().unwrap();
+        assert!(txt_b.contains("019f0000-0000-7000-8000-000000001001"), "Path B 未命中: {txt_b}");
+        assert!(txt_b.contains("fuzzy-title"), "Path B 应标注 fuzzy-title: {txt_b}");
+
+        // 2. workspaces 未传 vs workspaces=[" "] 旧新语义严格对照
+        let legacy_workspace_matches = |candidate_ws: &str, requested: &[String], mode: &str| -> bool {
+            if requested.is_empty() {
+                return true;
+            }
+            let cand = canonical_workspace_path(candidate_ws);
+            if cand.is_empty() {
+                return false;
+            }
+            let single_mode = if mode == "any" || mode == "all" { "contains" } else { mode };
+            let reqs: Vec<String> = requested
+                .iter()
+                .map(|r| canonical_workspace_path(r))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if reqs.is_empty() {
+                return true;
+            }
+            if mode == "all" {
+                reqs.iter().all(|r| workspace_single_match(&cand, r, single_mode))
+            } else {
+                reqs.iter().any(|r| workspace_single_match(&cand, r, single_mode))
+            }
+        };
+        let mut memo = QueryNormMemo::default();
+        for mode in ["any", "all", "exact", "under"] {
+            for cand in ["", "   ", "C:\\Work\\ProjA"] {
+                let empty_req: Vec<String> = vec![];
+                let blank_req: Vec<String> = vec![" ".to_string()];
+                assert_eq!(
+                    workspace_matches_precomputed(cand, false, &[], mode, &mut memo),
+                    legacy_workspace_matches(cand, &empty_req, mode),
+                    "empty workspaces mismatch mode={mode} cand={cand:?}"
+                );
+                assert_eq!(
+                    workspace_matches_precomputed(cand, true, &[], mode, &mut memo),
+                    legacy_workspace_matches(cand, &blank_req, mode),
+                    "blank workspaces mismatch mode={mode} cand={cand:?}"
+                );
+            }
+        }
+        // 端到端 Path A 验证：workspaces=[" "] 必须拒收空工作区候选 1002，保留非空候选 1001
+        let parsed_ws_blank = parse_native_codex_list_args(&json!({
+            "action": "list",
+            "dataChain": "codex",
+            "workspaces": [" "]
+        }))
+        .unwrap();
+        let ReadOnlyOutcome::Handled(res_blank) = run_path_a(&cache, &db, &idx, &parsed_ws_blank, 0) else {
+            panic!("expected Handled for blank workspaces");
+        };
+        let txt_blank = res_blank["content"][0]["text"].as_str().unwrap();
+        assert!(txt_blank.contains("019f0000-0000-7000-8000-000000001001"), "非空候选应保留: {txt_blank}");
+        assert!(!txt_blank.contains("019f0000-0000-7000-8000-000000001002"), "workspaces=[' '] 必须拒收空工作区候选: {txt_blank}");
+
+        // 对照：完全未传 workspaces 时，两个候选都保留
+        let parsed_ws_none = parse_native_codex_list_args(&json!({
+            "action": "list",
+            "dataChain": "codex"
+        }))
+        .unwrap();
+        let ReadOnlyOutcome::Handled(res_none) = run_path_a(&cache, &db, &idx, &parsed_ws_none, 0) else {
+            panic!("expected Handled for omitted workspaces");
+        };
+        let txt_none = res_none["content"][0]["text"].as_str().unwrap();
+        assert!(txt_none.contains("019f0000-0000-7000-8000-000000001001"));
+        assert!(txt_none.contains("019f0000-0000-7000-8000-000000001002"));
+
+        let _ = fs::remove_dir_all(&d);
     }
 }

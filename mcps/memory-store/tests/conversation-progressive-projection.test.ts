@@ -229,7 +229,11 @@ class FixtureChild extends EventEmitter {
     connected = true;
     stderr = new PassThrough();
     payload?: ProgressiveTaskPayload;
-    send(message: { type: string; payload?: ProgressiveTaskPayload }, callback?: (error: Error | null) => void) { if (message.type === "run") this.payload = message.payload; callback?.(null); return true; }
+    send(message: { type: string; payload?: ProgressiveTaskPayload }, callback?: (error: Error | null) => void) {
+        if (message.type === "run") this.payload = JSON.parse(JSON.stringify(message)).payload;
+        callback?.(null);
+        return true;
+    }
     kill() { return true; }
     complete() { this.emit("message", { type: "result", result: "fictional result" }); this.connected = false; this.emit("exit", 0, null); this.emit("close", 0, null); }
 }
@@ -247,7 +251,10 @@ test("tool entry persists normalized roles for dedupe and refuses unbuilt roles 
         assert.deepEqual(payload.request.messageRoles, ["user", "assistant"]);
         assert.equal(payload.request.depth, "normal");
         assert.deepEqual(JSON.parse(await fs.readFile(path.join(payload.directory, "request.json"), "utf8")).payload.request, payload.request);
-        assert.equal((await runProgressiveAction({ ...params, messageRoles: ["model", "user", "user"] }) as any).taskId, started.taskId);
+        assert.equal((await runProgressiveAction(params) as any).taskId, started.taskId);
+        const explicit = await runProgressiveAction({ ...params, messageRoles: ["user", "assistant"] }) as any;
+        assert.notEqual(explicit.taskId, started.taskId);
+        assert.equal((await runProgressiveAction({ ...params, messageRoles: ["model", "user", "user"] }) as any).taskId, explicit.taskId);
         assert.notEqual((await runProgressiveAction({ ...params, messageRoles: ["tool"] }) as any).taskId, started.taskId);
         const projectedSource = projectProgressiveSource(source, payload.request);
         const root = path.join(payload.directory, "ranges", "fictional-body");

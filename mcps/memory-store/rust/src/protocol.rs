@@ -228,8 +228,10 @@ pub struct ConcurrencyGate {
 
 impl ConcurrencyGate {
     pub fn from_env() -> Self {
-        let light_limit = env_usize(&["MEMORY_STORE_TOOL_LIGHT_LIMIT", "MEMORY_STORE_LIGHT_CONCURRENCY"], 8);
-        let mixed_limit = env_usize(&["MEMORY_STORE_TOOL_MIXED_LIMIT", "MEMORY_STORE_MIXED_CONCURRENCY"], 6);
+        let explicit_light = env_usize_opt(&["MEMORY_STORE_TOOL_LIGHT_LIMIT", "MEMORY_STORE_LIGHT_CONCURRENCY"]);
+        let explicit_mixed = env_usize_opt(&["MEMORY_STORE_TOOL_MIXED_LIMIT", "MEMORY_STORE_MIXED_CONCURRENCY"]);
+        let native_ro_override = env_usize_opt(&["MEMORY_STORE_NATIVE_RO_CONCURRENCY"]);
+        let (light_limit, mixed_limit) = resolve_gate_limits(explicit_light, explicit_mixed, native_ro_override);
         let queue_timeout_ms = env_usize(&["MEMORY_STORE_TOOL_QUEUE_TIMEOUT_MS", "MEMORY_STORE_QUEUE_TIMEOUT_MS"], 30_000) as u64;
         Self {
             light: Arc::new(Semaphore::new(light_limit)),
@@ -241,17 +243,33 @@ impl ConcurrencyGate {
     }
 }
 
-fn env_usize(names: &[&str], fallback: usize) -> usize {
+/// 纯 Rust 0-Node 只读通道默认有界放宽至 light=16 / mixed=12，
+/// 显式设置 MEMORY_STORE_TOOL_{LIGHT,MIXED}_LIMIT 时严格服从人工/测试限流。
+fn resolve_gate_limits(
+    explicit_light: Option<usize>,
+    explicit_mixed: Option<usize>,
+    native_ro_override: Option<usize>,
+) -> (usize, usize) {
+    let light_limit = explicit_light.unwrap_or_else(|| native_ro_override.unwrap_or(16).max(8));
+    let mixed_limit = explicit_mixed.unwrap_or_else(|| native_ro_override.unwrap_or(12));
+    (light_limit, mixed_limit)
+}
+
+fn env_usize_opt(names: &[&str]) -> Option<usize> {
     for name in names {
         if let Ok(raw) = env::var(name) {
             if let Ok(v) = raw.trim().parse::<usize>() {
                 if v > 0 {
-                    return v;
+                    return Some(v);
                 }
             }
         }
     }
-    fallback
+    None
+}
+
+fn env_usize(names: &[&str], fallback: usize) -> usize {
+    env_usize_opt(names).unwrap_or(fallback)
 }
 
 pub struct McpApp {
@@ -653,4 +671,16 @@ pub fn json_rpc_error(id: Value, code: i64, message: String, data: Option<Value>
         "id": id,
         "error": Value::Object(err),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_gate_limits;
+
+    #[test]
+    fn concurrency_gate_resolves_bounded_defaults_and_respects_explicit_env() {
+        assert_eq!(resolve_gate_limits(None, None, None), (16, 12));
+        assert_eq!(resolve_gate_limits(None, None, Some(6)), (8, 6));
+        assert_eq!(resolve_gate_limits(Some(2), Some(1), Some(12)), (2, 1));
+    }
 }

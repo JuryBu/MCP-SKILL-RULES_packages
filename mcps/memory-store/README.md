@@ -1,4 +1,4 @@
-# MCP Memory Store v1.33.0
+# MCP Memory Store v1.34.0
 
 原文各入口统一使用`conversationId`记录调用者、`conversationIds`选择目标。单条`fetch/search/read/recall/export`接受一个目标，旧调用省略目标数组时仍按`conversationId`读取；批量导出显式使用`exportBatch=true`。历史范围先准备所需内容，再把完整构建沿原任务排入后台，已发布引用继续可读。
 
@@ -14,7 +14,11 @@ Codex采用明文追加段时，近期窗口可先返回局部正文，旧压缩
 
 `conversation_read_original(action="search_all")` 在Codex、Claude Code、Windsurf/Devin、Antigravity和DeepSeek Harness的本地对话正文中组合关键词，支持工作区、对话、角色范围，以及交集、并集和排除条件。单端显式传入具体 `dataChain`，多端显式使用 `dataChains`；调用者应填写当前端，工具按选择范围查找。返回持久任务，使用同一调用者 `conversationId` 与原 `taskId` 查询动态结果、取消或恢复；命中附带来源、次数、轮次和来源版本，可继续 `read_hit` 定点读取。[五端搜索与范围读取](docs/five-host-search.md)说明了参数、覆盖和来源差异。
 
-五端的末N轮 `read_fast` 和 `prepare` 支持先返回分段准备任务，Codex适用的大型 `fetch` 继续使用这一路线。`conversationId` 表示调用者，`conversationIds` 指定一个目标，并显式填写目标 `dataChain`；`buildOrder="latest"` 优先最新内容，`oldest` 优先最早内容，`lastRounds` 设置优先准备的轮数。`prepareCache=false` 只准备所需窗口；默认继续补齐完整缓存。
+五端的末N轮 `read_fast` 和 `prepare` 支持先返回分段准备任务，Codex适用的大型 `fetch` 继续使用这一路线。`conversationId` 表示调用者，`conversationIds` 指定一个目标，并显式填写目标 `dataChain`；`buildOrder="latest"` 优先最新内容，`oldest` 优先最早内容，`lastRounds` 设置优先准备的轮数。`prepareCache=false` 只准备所需窗口；除下述本人交流快读外，默认继续补齐完整缓存。
+
+要找 Codex 里本人最近的交代，可用 `read_fast` 配 `interactionView="personal"`，默认只准备近期范围。省略视图仍按原轮次读取。Antigravity 的长日志支持先读已固定的近期正文，未结束的轮次和未合并来源会单独说明。[查看用法、上限与来源说明](docs/five-host-search.md#各端的读取与复用)。
+
+`MEMORY_STORE_ANTIGRAVITY_WINDOW_BURST` 默认值为 `1`；设为 `0` 可恢复每次都新开读取进程。只在读取 Antigravity 最近 1～25 轮、未要求完整缓存且运行条件允许时，短暂复用读取进程。不在调用者之间复用正文或引用。
 
 有范围就绪后，即可用同一 `taskId` 执行 `read_ready`、`search_ready`、`locate_ready` 和 `extract_ready`，其余范围继续准备。`search_ready`的`hits[].next`可直接展开固定引用，`cacheRevision`单独标识缓存视图，有原始来源版本时另给`originRevision`与命中的`sourceRevision`。`prepare_status` 返回真实覆盖、任务状态与不透明 `revision`；把它原样传入 `afterProgressRevision` 并设置 `waitSeconds=30`，可等待新结果。`prepare_cancel` 保留已发布范围，`prepare_resume` 在原worker退出后沿原task恢复。
 
@@ -62,7 +66,7 @@ Codex 继承历史按记录自身的显式 `ordinal` 校验，允许严格递增
 
 Guard 输入预算支持合法的上下调，必需模板超预算时在模型调用前报错；输出预留只是提示词预算说明，不代表供应方硬输出 token 上限。Claude Code 的 stdout/stderr 限制按 UTF-8 字节计数，跨数据块字符保持完整，超限返回明确失败而不是截断成功。模型桥从调用入口计算总期限，AGY 的可用性预检、接纳排队与内部候选共用剩余时间，到期不再启动后续模型；确定的快速失败仍可按既有顺序回退，执行结果未知时不自动重复付费调用。Guard 后台状态记录定位、证据、模型与解析阶段，便于区分等待与执行。供应方本身的上下文或输出限制仍然有效。
 
-Windows 下 AGY、其 `--help` 预检及 Claude Code 执行通过专用 Job Object 启动，进程恢复运行前就加入受控范围，取消或结束时确认成员清空。父进程先退出但仍有后代时，即使已有输出也返回不完整失败，不当成成功答案。原生启动器源码随包提供，首次使用借助系统 .NET Framework C# 编译器在临时目录建立校验缓存；编译或清理无法验证时明确失败，不降级成不受控启动，不自动安装系统组件。首次编译也计入调用期限，POSIX 保留进程组清理。
+Windows 下，内置历史隔离作业、AGY 及其 `--help` 预检、Claude Code 执行通过专用 Job Object 启动，进程恢复运行前就加入受控范围，取消或结束时确认成员清空。父进程先退出但仍有后代时，即使已有输出也返回不完整失败，不当成成功答案。原生启动器源码随包提供，首次使用借助系统 .NET Framework C# 编译器在临时目录建立校验缓存；编译或清理无法验证时明确失败，不降级成不受控启动，不自动安装系统组件。首次编译也计入调用期限，POSIX 保留进程组清理。
 
 部署前应在服务账号与相同临时目录中预编译、校验并试运行启动器。首次编译若崩溃遗留该版本的 `.lock`，调用会失败关闭；不要按文件年龄自动抢锁，应先协调停止该版本的编译请求，核实没有相关编译进程，再仅隔离对应锁并重新校验。已校验的有效缓存不受残留编译锁影响。LS 旧接口尚不支持外部取消信号，取消返回可能等到已有请求期限，不保证远端模型已停止；任何结果未知的请求均不自动追加模型调用。
 

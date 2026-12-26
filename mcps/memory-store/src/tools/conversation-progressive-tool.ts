@@ -1,4 +1,4 @@
-import type { CorpusConversation, CorpusMessage, CorpusMessageRole, CorpusSearchExpression } from "../conversation-corpus-types.js";
+import type { CodexInteractionView, CodexPersonalCoverage, CorpusConversation, CorpusMessage, CorpusMessageRole, CorpusSearchExpression } from "../conversation-corpus-types.js";
 import { formatCorpusReadProjection } from "../conversation-corpus-output.js";
 import type { Depth, ExtraType } from "../trajectory.js";
 import type { ConversationLinkMode } from "../chain.js";
@@ -9,8 +9,11 @@ import { selectedProgressiveStatus } from "../conversation-progressive-presentat
 import { isRequestHeadingAttachment } from "../conversation-attachments.js";
 import { normalizeCodexCorpusConversationId } from "../conversation-corpus-search.js";
 import { getCodexThreadMetadataByIdAsync } from "../codex-client.js";
+import { logWindowFields } from "../conversation-read-guidance.js";
 import { resolveCorpusSources } from "../conversation-corpus-sources.js";
 import type { ProgressiveSelection, ProgressiveReadResult } from "../conversation-progressive-types.js";
+import { codexPersonalCoverage, projectCodexPersonalRow } from "../codex-interaction-window.js";
+import { ToolBusinessError } from "../tool-business-error.js";
 import {
     cancelProgressivePreparation, getProgressiveTaskStatus, openProgressiveTaskCache,
     resumeProgressivePreparation, startProgressivePreparation,
@@ -26,9 +29,14 @@ export interface ProgressiveToolParams {
     blockId?: string;
     rangeRef?: string;
     lastRounds?: number;
+    interactionView?: CodexInteractionView;
     startRound?: number;
     endRound?: number;
     prepareCache?: boolean;
+    progressive?: boolean;
+    forceRefresh?: boolean;
+    source?: string;
+    sourceRevision?: string;
     waitSeconds?: number;
     afterProgressRevision?: string;
     query?: string;
@@ -52,8 +60,14 @@ export interface ProgressiveToolParams {
     forceRawCacheRebuild?: boolean;
 }
 
+interface ProgressiveToolPreparation {
+    request: ProgressiveRequest;
+    rangeAvailable?: boolean;
+    ready?: { source: ProgressiveSource };
+}
+
 export function isProgressiveAction(params: ProgressiveToolParams): boolean {
-    return ["prepare", "prepare_status", "prepare_cancel", "prepare_resume", "read_ready", "search_ready", "locate_ready", "extract_ready"].includes(params.action)
+    return params.interactionView === "personal" || ["prepare", "prepare_status", "prepare_cancel", "prepare_resume", "read_ready", "search_ready", "locate_ready", "extract_ready"].includes(params.action)
         || (Boolean(params.progressiveTaskId) && ["read", "search"].includes(params.action));
 }
 
@@ -92,7 +106,7 @@ export function formatProgressiveReadRows(result: Pick<ProgressiveReadResult, "r
         }
         const details = formatted.rounds[index];
         const visibleMessages = presentedMessages.filter(message => message.round === item.round.roundIndex && selectedRoles.includes(message.role));
-        const visibleSteps = new Set(visibleMessages.flatMap(message => [message.position?.ordinal,
+        const visibleSteps = new Set(visibleMessages.flatMap(message => [message.position?.ordinal, message.interactionStep,
             ...(message.attachments || []).map(attachment => attachment.stepIndex)]).filter((step): step is number => typeof step === "number"));
         const visibleReferences = new Set(visibleMessages.flatMap(message => [...(message.mediaAttachments || []),
             ...(message.attachments || []).flatMap(attachment => [attachment.reference, attachment.originalPath, attachment.tempPath].filter((value): value is string => Boolean(value)))]).map(value => value.replace(/\\/gu, "/")));
@@ -105,38 +119,70 @@ export function formatProgressiveReadRows(result: Pick<ProgressiveReadResult, "r
             ...(showToolSummary ? { toolSummary: [...counts].map(([name, count]) => ({ name, count })),
                 toolSummaryAvailable: item.round.toolSummary !== undefined || availableProgressiveRoles(source).includes("tool") || counts.size > 0 } : {}) };
     });
-    return { rounds, messages: formatted.messages };
+    const messages = !codexPersonalCoverage(source) ? formatted.messages : formatted.messages.map(message => {
+        if (message.interactionStep === undefined) return message;
+        const { interactionStep: _step, interactionOrigin, interactionContext, ...body } = message;
+        return params.interactionView === "personal" && !params.rangeRef ? { ...body,
+            ...(interactionOrigin ? { interactionOrigin } : {}), ...(interactionContext ? { interactionContext } : {}) } : body;
+    });
+    return { rounds, messages };
 }
 
 function verifiedSourceRange(source: ProgressiveSource): boolean {
     return (source.snapshot as { source?: { sourceRangeVerified?: boolean } })?.source?.sourceRangeVerified !== false;
 }
 
+function personalCoverageWarning(coverage: CodexPersonalCoverage): string {
+    const limit = coverage.stopReason === "scan-limit" ? `达到本次向前查找上限（${{ bytes: "字节", records: "记录数", "record-size": "单条记录体积" }[coverage.limit!] || "读取预算"}）`
+        : coverage.stopReason === "history-start" ? "已查到该来源开头"
+            : coverage.stopReason === "ancestry-unverified" ? "较早的来源尚未核实" : "已找到请求数量的可辨认交流";
+    const unknown = coverage.coveredUnknownRounds > 0 ? `；另保留 ${coverage.coveredUnknownRounds} 轮来源未知的原文，不计作本人${coverage.unknownRows.length <= 8 ? `（相对轮次 ${coverage.unknownRows.join("、")}）` : ""}` : "";
+    return `本人交流：请求 ${coverage.requested} 次，找到 ${coverage.matched} 次${unknown}。检查了 ${coverage.inspectedRounds} 轮，${limit}。${!coverage.snapshotEndReached ? "末尾未能取齐；这不是完整的最近范围。" : coverage.openAtSnapshot ? "记录末尾的交流尚未结束。" : ""}`;
+}
+
 function withAvailableRoles(value: unknown): unknown {
-    const status = value as { request?: ProgressiveRequest; ready?: { source: ProgressiveSource }; next?: { action?: string } };
+    const status = value as { taskId?: string; request?: ProgressiveRequest; ready?: { source: ProgressiveSource }; next?: { action?: string };
+        warnings?: string[]; fullCacheGeneration?: string };
     const projection = normalizeProgressiveProjection(status.request?.messageRoles, status.request?.depth);
     const availableMessageRoles = status.ready?.source ? availableProgressiveRoles(status.ready.source) : undefined;
+    const request = status.request;
+    const coverage = request?.interactionView === "personal" ? codexPersonalCoverage(status.ready?.source) : undefined;
+    const personalNext = coverage && request && status.taskId ? { action: "read_ready", conversationId: request.ownerId, taskId: status.taskId,
+        dataChain: "codex", interactionView: "personal", lastRounds: request.initialRounds, messageRoles: availableMessageRoles, depth: projection.depth } : undefined;
     return { ...status, requestedMessageRoles: projection.messageRoles, availableMessageRoles,
         messageRolesVerified: availableMessageRoles !== undefined,
-        next: status.next?.action === "read_ready" && availableMessageRoles
-            ? { ...status.next, messageRoles: availableMessageRoles, depth: projection.depth } : status.next,
+        ...(coverage ? { interactionCoverage: coverage, rangeAvailable: true,
+            fullSourceComplete: Boolean(status.fullCacheGeneration), warnings: [...(status.warnings || []), personalCoverageWarning(coverage)] } : {}),
+        next: personalNext ?? (status.next?.action === "read_ready" && availableMessageRoles
+            ? { ...status.next, messageRoles: availableMessageRoles, depth: projection.depth } : status.next),
         preparedDepth: projection.depth };
 }
 
 export async function runProgressiveAction(params: ProgressiveToolParams): Promise<unknown> {
     const ownerId = params.conversationId?.trim();
     if (!ownerId) throw new Error("Progressive operations require conversationId for the caller");
+    const personalOption = params.interactionView === "personal";
+    if (personalOption && !["read_fast", "prepare", "read_ready"].includes(params.action)) {
+        throw new ToolBusinessError("CODEX_PERSONAL_VIEW_ONLY", "本人交流视图只用于 Codex 最近范围。", "请用 read_fast 或 prepare 准备，再沿 taskId 用 read_ready 阅读。");
+    }
     if (params.action === "prepare" || params.action === "read_fast") {
         if (params.action === "prepare" && (params.startRound !== undefined || params.endRound !== undefined)) throw new Error("prepare按lastRounds与buildOrder准备近期或早期范围；指定绝对startRound/endRound请用read_fast，同样可返回后续缓存准备入口");
         const sources = resolveCorpusSources(params);
         if (sources.length !== 1) throw new Error("prepare/read_fast一次准备一个来源的一个对话，请给具体dataChain");
         const dataChain = sources[0]!;
+        if (personalOption && (dataChain !== "codex" || params.buildOrder === "oldest" || params.startRound !== undefined || params.endRound !== undefined
+            || params.rangeRef !== undefined || params.blockId !== undefined || params.progressive === false || params.forceRefresh
+            || params.source === "cache" || params.source === "ls" || params.sourceRevision !== undefined || params.fullFetchCache)) {
+            throw new ToolBusinessError("CODEX_PERSONAL_VIEW_ONLY", "本人交流只支持 Codex 本地最近范围。", "请用 lastRounds，不指定固定轮次、块、旧缓存或非渐进读取。");
+        }
         if (params.conversationIds && params.conversationIds.length !== 1) throw new Error("Preparation accepts exactly one target conversationIds entry");
         const target = params.conversationIds?.[0] || ownerId;
-        const request = {
+        const request: ProgressiveRequest = {
             ownerId, conversationId: dataChain === "codex" ? normalizeCodexCorpusConversationId(target) : target.trim(),
-            direction: params.buildOrder || "latest", initialRounds: params.lastRounds ?? 100,
-            buildFull: params.prepareCache !== false, dataChain, link: params.link || "reference", deadlineMs: params.deadlineMs,
+            direction: params.buildOrder || "latest", initialRounds: params.lastRounds ?? (personalOption ? 3 : 100),
+            ...(personalOption ? { interactionView: "personal" } : {}),
+            buildFull: params.prepareCache ?? !(personalOption && params.action === "read_fast"),
+            dataChain, link: params.link || "reference", deadlineMs: params.deadlineMs,
             messageRolesExplicit: params.messageRoles !== undefined,
             ...(params.fullFetchCache ? { fullFetchCache: true, forceRawCacheRebuild: params.forceRawCacheRebuild === true } : {}),
             ...normalizeProgressiveProjection(params.messageRoles, params.depth),
@@ -144,32 +190,44 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
         const started = await startProgressivePreparation(request) as { taskId: string };
         const status = await getProgressiveTaskStatus({ ownerId, taskId: started.taskId,
             waitMs: Math.min(45000, Math.max(0, (params.waitSeconds ?? (params.action === "read_fast" ? 1 : 0)) * 1000)) });
+        const available = withAvailableRoles(status) as { rangeAvailable?: boolean; next?: object; revision?: string };
         const readySource = (status as { ready?: { source?: ProgressiveSource } }).ready?.source;
         const effectiveRoles = params.messageRoles === undefined && readySource?.conversation?.isChildThread
             ? availableProgressiveRoles(readySource) : request.messageRoles;
-        return { ...(withAvailableRoles(status) as object), next: (status as { rangeAvailable?: boolean }).rangeAvailable ? {
+        return { ...available, next: available.rangeAvailable ? {
             status: { action: "prepare_status", conversationId: ownerId, dataChain, taskId: started.taskId, waitSeconds: 30,
-                afterProgressRevision: (status as { revision?: string }).revision },
-            read: { ...(status as { next?: object }).next, action: "read_ready", conversationId: ownerId, dataChain, taskId: started.taskId, lastRounds: request.initialRounds,
+                afterProgressRevision: available.revision },
+            read: { ...available.next, action: "read_ready", conversationId: ownerId, dataChain, taskId: started.taskId, lastRounds: request.initialRounds,
                 ...(request.direction === "oldest" ? { buildOrder: "oldest" } : {}), messageRoles: effectiveRoles, depth: request.depth },
-            search: { action: "search_ready", conversationId: ownerId, dataChain, taskId: started.taskId, query: "<word>", messageRoles: effectiveRoles, depth: request.depth },
-        } : (status as { next?: unknown }).next };
+            ...(personalOption ? {} : { search: { action: "search_ready", conversationId: ownerId, dataChain, taskId: started.taskId, query: "<word>", messageRoles: effectiveRoles, depth: request.depth } }),
+        } : available.next };
     }
     const taskId = params.progressiveTaskId || params.taskId;
     if (!taskId) throw new Error("Use the original progressive taskId");
     const identity = { ownerId, taskId };
-    let preparation: { request: ProgressiveRequest; rangeAvailable?: boolean } | undefined;
+    let preparation: ProgressiveToolPreparation | undefined;
     if (params.dataChain !== undefined || params.dataChains !== undefined || (params.chain !== undefined && params.chain !== "auto")) {
         const sources = resolveCorpusSources(params);
-        preparation = await getProgressiveTaskStatus({ ...identity, waitMs: 0 }) as { request: ProgressiveRequest; rangeAvailable?: boolean };
+        preparation = await getProgressiveTaskStatus({ ...identity, waitMs: 0 }) as ProgressiveToolPreparation;
         if (sources.length !== 1 || sources[0] !== preparation.request.dataChain) throw new Error("请求来源与原渐进taskId不同，请沿用原任务的dataChain");
     }
     if (params.action === "prepare_status") return withAvailableRoles(await getProgressiveTaskStatus({ ...identity, afterRevision: params.afterProgressRevision,
         waitMs: Math.min(45000, Math.max(0, (params.waitSeconds || 0) * 1000)) }));
     if (params.action === "prepare_cancel") return cancelProgressivePreparation(identity);
     if (params.action === "prepare_resume") return resumeProgressivePreparation({ ...identity, deadlineMs: params.deadlineMs });
-    preparation ??= await getProgressiveTaskStatus({ ...identity, waitMs: 0 }) as { request: ProgressiveRequest; rangeAvailable?: boolean };
-    if (!preparation.rangeAvailable && !params.rangeRef) return withAvailableRoles(preparation);
+    preparation ??= await getProgressiveTaskStatus({ ...identity, waitMs: 0 }) as ProgressiveToolPreparation;
+    if (preparation.request.interactionView === "personal" && ["search", "search_ready", "extract_ready"].includes(params.action)) {
+        throw new ToolBusinessError("CODEX_PERSONAL_VIEW_ONLY", "此任务准备的是本人交流，不能对未筛选的原始轮次检索或提取。",
+            "用 read_ready 读本人交流，或用 interactionView=all 新建原样任务。");
+    }
+    const personal = (params.action === "read_ready" || params.action === "read") && !params.rangeRef && preparation.request.interactionView === "personal";
+    if (!params.rangeRef && personalOption && !personal) throw new ToolBusinessError("CODEX_PERSONAL_VIEW_ONLY",
+        "原任务不是按本人交流准备的。", "请用 interactionView=personal 新建 Codex read_fast 或 prepare。");
+    if (personal && (params.interactionView === "all" || params.buildOrder === "oldest" || params.blockId
+        || params.startRound !== undefined || params.endRound !== undefined)) {
+        throw new ToolBusinessError("CODEX_PERSONAL_VIEW_ONLY", "此任务准备的是 Codex 最近本人交流。", "原样读取请使用原固定 rangeRef，或用 interactionView=all 新建任务。");
+    }
+    if (!preparation.rangeAvailable && !params.rangeRef && !(personal && codexPersonalCoverage(preparation.ready?.source))) return withAvailableRoles(preparation);
     const { cache, ready, row } = await openProgressiveTaskCache(identity, params.rangeRef);
     const status = await cache.status();
     const availableMessageRoles = availableProgressiveRoles(status.source);
@@ -187,7 +245,8 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
                 depth: "full", messageRoles: selectedRoles, extraTypes: params.extraTypes, prepareCache: false }
             : { action: "prepare", conversationId: ownerId, conversationIds: [preparation.request.conversationId],
                 dataChain: preparation.request.dataChain, lastRounds: params.lastRounds ?? preparation.request.initialRounds,
-                buildOrder: params.buildOrder || preparation.request.direction, depth: "full", messageRoles: selectedRoles, prepareCache: false };
+                buildOrder: params.buildOrder || preparation.request.direction, depth: "full", messageRoles: selectedRoles, prepareCache: false,
+                ...(personal ? { interactionView: "personal" } : {}) };
         return { taskId, status: "needs_preparation", phase: "details-not-prepared", rangeAvailable: true,
             preparedDepth: preparation.request.depth || "normal", requestedDepth: "full",
             detail: "已有正文仍可读取；完整思考和工具详情需要补充准备，请按下一步参数继续。原任务和固定引用保留。",
@@ -202,10 +261,11 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
             ? { action: "read_ready", conversationId: ownerId, taskId, dataChain: status.source.host,
                 lastRounds: params.lastRounds ?? 5, messageRoles: availableMessageRoles, depth: preparation.request.depth || "normal" }
             : { action: "prepare", conversationId: ownerId, conversationIds: [status.source.conversationId],
-                lastRounds: params.lastRounds ?? 5, prepareCache: false, dataChain: status.source.host, messageRoles: selectedRoles, depth: params.depth || "normal" }));
+                lastRounds: params.lastRounds ?? (personal ? preparation.request.initialRounds : 5), prepareCache: false, dataChain: status.source.host, messageRoles: selectedRoles, depth: params.depth || "normal",
+                ...(personal ? { interactionView: "personal" } : {}) }));
     if (params.action === "locate_ready") {
         if (!params.rangeRef || !row) throw new Error("locate_ready requires a previously returned rangeRef");
-        return { taskId, source: status.source, availableMessageRoles, ref: row.ref, blockId: row.blockId,
+        return { taskId, source: status.source, ...logWindowFields(status.source), availableMessageRoles, ref: row.ref, blockId: row.blockId,
             publishedRangeComplete: true, sourceRangeVerified: verifiedSourceRange(status.source),
             requestedRangeComplete: verifiedSourceRange(status.source), warnings: ready.warnings,
             round: row.round.roundIndex, roundNumbering: row.kind, messages: row.messages.filter(message => selectedRoles.includes(message.role)) };
@@ -241,7 +301,28 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
     }
     if (params.lastRounds !== undefined && (params.startRound !== undefined || params.endRound !== undefined)) throw new Error("lastRounds and explicit round bounds are mutually exclusive");
     let result: ProgressiveReadResult;
+    let interactionCoverage: CodexPersonalCoverage | undefined;
     if (row) result = { rows: [row], rounds: [row.round], messages: row.messages, status, requestedRangeComplete: true };
+    else if (personal) {
+        const prepared = codexPersonalCoverage(status.source);
+        if (!prepared) throw new Error("本人交流的范围尚未就绪；请沿用原 taskId 查询 prepare_status");
+        const amount = params.lastRounds ?? preparation.request.initialRounds;
+        if (!Number.isSafeInteger(amount) || amount < 1 || amount > 100000) throw new Error("lastRounds must be a positive bounded integer");
+        if (amount > prepared.requested) return { taskId, status: "needs_preparation", rangeAvailable: true,
+            requestedRangeComplete: false, detail: "原任务准备的本人交流次数更少；需要扩大范围时按下一步重新准备，原范围仍可读。",
+            next: { action: "prepare", conversationId: ownerId, conversationIds: [preparation.request.conversationId], dataChain: "codex",
+                interactionView: "personal", lastRounds: amount, messageRoles: selectedRoles, depth: params.depth || preparation.request.depth || "normal", prepareCache: false } };
+        const firstRow = prepared.personalRows.at(-amount) ?? 1;
+        const personalRows = prepared.personalRows.filter(index => index >= firstRow);
+        const unknownRows = prepared.unknownRows.filter(index => index >= firstRow);
+        interactionCoverage = { ...prepared, requested: amount, matched: personalRows.length, coveredUnknownRounds: unknownRows.length, personalRows, unknownRows };
+        const count = status.relativeReadyRounds - firstRow + 1;
+        const reads = count > 0 ? await cache.readLatest({ ...selection, direction: "latest",
+            ...(selection.blockIds ? { blockIds: [...selection.blockIds].reverse() } : {}) }, count) : undefined;
+        const rows = reads?.rows.slice().reverse().map(projectCodexPersonalRow) ?? [];
+        result = { rows, rounds: rows.map(item => item.round), messages: rows.flatMap(item => item.messages), status,
+            requestedRangeComplete: personalRows.length >= amount && unknownRows.length === 0 && prepared.snapshotEndReached };
+    }
     else if (params.lastRounds !== undefined || (params.startRound === undefined && params.endRound === undefined)) {
         const amount = params.lastRounds ?? preparation.request.initialRounds;
         if (!Number.isSafeInteger(amount) || amount < 1 || amount > 100000) throw new Error("lastRounds must be a positive bounded integer");
@@ -265,7 +346,7 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
         }
     } else result = await cache.read(selection);
     result = { ...result, status: selectedProgressiveStatus(result.status, selection.blockIds) };
-    const { messages, rounds } = formatProgressiveReadRows(result, params, selectedRoles);
+    const { messages, rounds } = formatProgressiveReadRows(result, personal ? { ...params, interactionView: "personal" } : params, selectedRoles);
     const sourceRangeVerified = verifiedSourceRange(result.status.source);
     let conversation = result.status.source.conversation;
     if (result.status.source.host === "codex" && !conversation?.title) {
@@ -275,12 +356,14 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
     }
     return {
         taskId, phase: ready.phase, requestedRangeComplete: result.requestedRangeComplete && sourceRangeVerified,
+        ...logWindowFields(result.status.source),
         publishedRangeComplete: result.requestedRangeComplete, sourceRangeVerified,
-        fullSourceComplete: result.status.complete, coverage: result.status.completeRanges,
+        fullSourceComplete: personal ? Boolean(ready.fullCacheGeneration) : result.status.complete, coverage: result.status.completeRanges,
         source: result.status.source, ...(conversation ? { conversation } : {}), availableMessageRoles,
         rounds,
         messages, ...(params.action === "extract_ready" ? { text: messages.map(message => "[" + message.role + "] " + message.text).join("\n\n") } : {}),
-        warnings: ready.warnings,
+        ...(interactionCoverage ? { interactionCoverage } : {}),
+        warnings: interactionCoverage ? [...ready.warnings, personalCoverageWarning(interactionCoverage)] : ready.warnings,
     };
 }
 

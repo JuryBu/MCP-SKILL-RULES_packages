@@ -1,4 +1,6 @@
 import { exportConversation, type ConversationExportOptions } from "./conversation-exporter.js";
+import { ToolBusinessError } from "./tool-business-error.js";
+import { codexPersonalCoverage } from "./codex-interaction-window.js";
 import { openProgressiveTaskCache } from "./conversation-progressive-task.js";
 import { availableProgressiveRoles } from "./conversation-progressive-projection.js";
 import { normalizeProgressiveProjection } from "./conversation-progressive-task-types.js";
@@ -40,6 +42,9 @@ export async function exportProgressiveReadyRange(params: ReadyExportRequest) {
     const identity = { ownerId, taskId };
     const { cache, ready, row } = await openProgressiveTaskCache(identity, params.rangeRef);
     const status = await cache.status();
+    if (!row && codexPersonalCoverage(status.source)) throw new ToolBusinessError("CODEX_PERSONAL_VIEW_ONLY",
+        "本人交流任务不能直接导出未筛选的原始轮次。",
+        "用 read_ready 阅读本人交流；需要原文时按固定 rangeRef 导出该轮，或使用原样任务。");
     if (sources.length !== 1 || sources[0] !== status.source.host) throw new Error("导出dataChain与原准备任务来源不同");
     if (params.conversationIds && (params.conversationIds.length !== 1 || ![status.source.conversationId,
         status.source.conversation?.canonicalId, ...(status.source.conversation?.aliases || [])].includes(params.conversationIds[0]))) {

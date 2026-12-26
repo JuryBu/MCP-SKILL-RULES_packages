@@ -57,7 +57,7 @@
 
 ## 先用已就绪内容
 
-`read_fast(lastRounds=N)`默认优先准备最新N轮，`prepare`还可用 `buildOrder="oldest"`优先早期内容。`prepareCache=false`只准备所需窗口；默认后台继续完整构建。状态、取消与恢复分别使用 `prepare_status`、`prepare_cancel`、`prepare_resume`，始终沿原任务操作。
+`read_fast(lastRounds=N)`默认优先准备最新N轮，`prepare`还可用 `buildOrder="oldest"`优先早期内容。`prepareCache=false`只准备所需窗口；除 `read_fast` 的本人交流视图外，默认后台继续完整构建。状态、取消与恢复分别使用 `prepare_status`、`prepare_cancel`、`prepare_resume`，始终沿原任务操作。
 
 绝对轮次范围使用`read_fast(startRound/endRound)`；`prepare`使用`lastRounds`与构建方向，误传绝对范围会在开始前返回正确入口。
 
@@ -77,6 +77,32 @@
 | `fullSourceComplete` | 整个来源已校验并完成发布 |
 
 ## 各端的读取与复用
+
+### 只找最近的本人交流
+
+Codex 的 `messageRoles=["user"]` 选择消息角色，不能区分真人或协作转交。默认读取（省略 `interactionView`，或使用 `"all"`）不变。如果要从最新记录往前找本人参与的交流，在 `read_fast` 或 `prepare` 增加 `"interactionView":"personal"`，用 `lastRounds` 指定次数，默认 3。沿原任务的 `next` 读取，不要混用绝对轮次、`oldest` 或 `progressive=false`。这种 `read_fast` 默认只准备最近范围；显式 `prepare` 仍默认继续构建完整缓存。两者均可用 `prepareCache` 选择。检索、提取和范围导出请先按原样准备；已有固定 `rangeRef` 仍可按原轮阅读或导出。
+
+每个有本人信息的原轮次计一次，同时保留对应答复。程序核对相邻的宿主输入与完成记录、线程和轮次、客户端及来源；手工粘贴一条协作消息仍是本人的输入。消息桥来信还需匹配宿主的桥接输入标记和最外层的渠道、消息编号格式。这是宿主转交记录中的来源标识，不查询私人投递账本，也不能用作授权证明。旧格式、缺证及混合来源会显式标出。未能判断来源的原文不计为本人，也不会被丢掉。JSON 的 `interactionCoverage` 给出请求数、识别数、未知数、扫描量和停止原因；`interactionOrigin` 与 `interactionContext` 分别说明输入和答复的来源范围。
+
+本人交流视图最多检查 8,192 条记录，原始扫描总量最多 48 MiB。普通记录每条不超过 4 MiB，保留内容累计最多 16 MiB。没有要求工具正文时，已精简的工具活动等只按保留内容占用这 16 MiB，读过的原始字节仍计入总量。宿主压缩记录累计最多 32 MiB，单条最多 16 MiB。压缩摘要中的历史副本不计为新交代。若可读范围不够，结果不会补猜。新开普通任务可按原顺序查看全部来源；固定引用继续指向原任务的原轮次，包含同轮不同来源的消息。
+
+### 正在写入或过大的 Antigravity 对话
+
+只想看近况时，先取最近几轮：
+
+```json
+{"action":"read_fast","conversationId":"caller-id","conversationIds":["target-id"],"dataChain":"antigravity","source":"local","lastRounds":4,"prepareCache":false}
+```
+
+优先使用返回的下一步参数。已有就绪范围时可沿原 `taskId` 使用 `read_ready`，更早的固定引用仍可单独重读。大日志从末尾按页找用户输入和已完成的答复，最多解析 24 MiB，双日志各分一半；对文件身份、读取的字节及配对日志进行核对。可合并、处于完整读取预算内的稳定混合来源优先按原方法补读数据库或 PB 独有步骤。遇到追加，只有已固定的旧前缀能验证时才继续；对近期活跃的日志，单份不超过 256 MiB 时可额外流式校验旧前缀，不把全部原文载入内存。证据不够、原件被换、已有内容被改或日志相互矛盾时，不拼接新旧版本。
+
+`logWindow` 列出固定时间、原始步骤号、轮数、追加及未合并来源。窗口里的相对轮次不是整篇对话的轮号。数据库或 PB 可能还有日志里没有的内容，最后一轮也可能仍在写入；这时即使有可读正文，也会保留缺口。完整读取、Record 和 Guard 不能拿这一窗口替代完整来源。
+
+`MEMORY_STORE_ANTIGRAVITY_WINDOW_BURST` 默认值为 `1`；设为 `0` 可恢复每次都新开读取进程。只在读取 Antigravity 最近 1～25 轮、未要求完整缓存且运行条件允许时，短暂复用读取进程。最多保留两个工作进程，每个最多接四次请求，闲置约 400 毫秒即退出。每次重读来源，按任务分别保存结果。根目录或环境变化时不沿用旧进程，内存不足也不继续保留工作进程。此选项不改变后台解析队列上限。
+
+`readLimit.stage` 区分整组来源、尾段、单条记录、单轮及返回结果。完整读取时的 128 MiB 限额按非数据库来源之和计算，调小轮数不会缩小整组。若超限的是多轮返回结果，可沿原任务少取几轮。若只是传输分页，请按 `read_result` 继续取同一结果。
+
+### 各端的完整读取
 
 Codex继续使用明文/压缩历史与继承关系的原有校验和追加优化。Claude Code和DSH按目标物理日志读取，追加时重放必要边界；缓存重开可复用已解析内容，但完整内容校验仍会读取来源。Claude逻辑前驱链的自动合并继续使用完整fetch入口。
 

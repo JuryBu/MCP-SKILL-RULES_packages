@@ -75,7 +75,8 @@ export async function publishProgressiveBlocks(cache: ProgressiveCache, writer: 
         if (input.rounds.length <= 1) {
             const bytes = Buffer.byteLength(JSON.stringify({ round: input.rounds[0], messages: input.messages })) + 1;
             throw new ProgressiveCacheError("size_limit", "Single canonical round " + input.rounds[0]?.roundIndex + " exceeds the progressive block/row budget; serialized row=" + bytes
-                + " UTF-8 bytes. Requested content was retained. Use the legacy read/fetch path with progressive=false for this target. " + error.message);
+                + " UTF-8 bytes. " + error.message + "。单轮输出过大，减少轮数不能拆分单轮。需要正文时用 depth=normal，仅选 user、assistant；"
+                + "仅当整组来源可完整读取时，才可用 fetch(progressive=false) 后分段 read；否则请从原宿主查看。");
         }
         const middle = Math.floor(input.rounds.length / 2);
         const blocks: ProgressiveBlock[] = [];

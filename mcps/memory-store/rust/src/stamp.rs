@@ -1,8 +1,11 @@
+use std::borrow::Borrow;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs::File;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 
 /// 与 Node `fs.statSync({ bigint: true })` 等价的文件身份五元组。
 /// 在 Windows 上直接通过 `GetFileInformationByHandle` + `GetFileInformationByHandleEx(FileBasicInfo)`
@@ -14,16 +17,34 @@ pub struct FileStamp {
     pub ino: u64,
     pub size: u64,
     pub mtime_100ns: i64,
-    pub ctime_100ns: i64,
+    /// NTFS 真实 ChangeTime（100ns 精度）；为 `None` 时表示底层未能取得真实 ChangeTime，
+    /// 绝不拿 ftCreationTime 冒充，且所有缓存入口必须拒绝写入与命中（退回实盘直读）。
+    pub ctime_100ns: Option<i64>,
 }
 
 impl FileStamp {
+    #[inline]
+    pub fn is_cacheable(&self) -> bool {
+        self.ctime_100ns.is_some()
+    }
+
+    #[inline]
+    pub fn matches_cached(&self, other: &Self) -> bool {
+        self.is_cacheable() && self == other
+    }
+
     #[allow(dead_code)]
     pub fn to_key_string(&self) -> String {
-        format!(
-            "{}:{}:{}:{}:{}",
-            self.dev, self.ino, self.size, self.mtime_100ns, self.ctime_100ns
-        )
+        match self.ctime_100ns {
+            Some(c) => format!(
+                "{}:{}:{}:{}:{c}",
+                self.dev, self.ino, self.size, self.mtime_100ns
+            ),
+            None => format!(
+                "{}:{}:{}:{}:unverified",
+                self.dev, self.ino, self.size, self.mtime_100ns
+            ),
+        }
     }
 }
 
@@ -49,9 +70,6 @@ pub fn stamp_file(file: &File) -> io::Result<FileStamp> {
         let fallback_mtime =
             (((info.ftLastWriteTime.dwHighDateTime as u64) << 32) | (info.ftLastWriteTime.dwLowDateTime as u64))
                 as i64;
-        let fallback_ctime =
-            (((info.ftCreationTime.dwHighDateTime as u64) << 32) | (info.ftCreationTime.dwLowDateTime as u64))
-                as i64;
 
         let mut basic: FILE_BASIC_INFO = zeroed();
         let ok = GetFileInformationByHandleEx(
@@ -61,9 +79,10 @@ pub fn stamp_file(file: &File) -> io::Result<FileStamp> {
             size_of::<FILE_BASIC_INFO>() as u32,
         );
         let (mtime_100ns, ctime_100ns) = if ok != 0 {
-            (basic.LastWriteTime, basic.ChangeTime)
+            (basic.LastWriteTime, Some(basic.ChangeTime))
         } else {
-            (fallback_mtime, fallback_ctime)
+            // 无法取得真实 ChangeTime 时返回 None，绝不拿 ftCreationTime 冒充；上层缓存将自动拒缓存并直读实盘
+            (fallback_mtime, None)
         };
 
         Ok(FileStamp {
@@ -85,7 +104,7 @@ pub fn stamp_file(file: &File) -> io::Result<FileStamp> {
         ino: meta.ino(),
         size: meta.size(),
         mtime_100ns: meta.mtime() * 10_000_000 + meta.mtime_nsec() / 100,
-        ctime_100ns: meta.ctime() * 10_000_000 + meta.ctime_nsec() / 100,
+        ctime_100ns: Some(meta.ctime() * 10_000_000 + meta.ctime_nsec() / 100),
     })
 }
 
@@ -136,14 +155,22 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
         self.clock
     }
 
-    pub fn get(&mut self, key: &K) -> Option<V> {
+    pub fn get<Q: ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
         let tick = self.next_tick();
         let entry = self.map.get_mut(key)?;
         entry.2 = tick;
         Some(entry.0.clone())
     }
 
-    pub fn contains_key(&self, key: &K) -> bool {
+    pub fn contains_key<Q: ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
         self.map.contains_key(key)
     }
 
@@ -194,7 +221,11 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
         self.map.insert(key, (value, entry_bytes, tick));
     }
 
-    pub fn remove(&mut self, key: &K) -> bool {
+    pub fn remove<Q: ?Sized>(&mut self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
         if let Some((_, old_bytes, _)) = self.map.remove(key) {
             self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
             true
@@ -208,6 +239,98 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLru<K, V> {
         self.map.clear();
         self.total_bytes = 0;
         count
+    }
+}
+
+/// 分片有界 LRU 缓存：将全局字节与条目上限均分到 N 个独立分片（总预算严格 <= max_entries / max_bytes），
+/// 彻底消除多线程查询热点下的单 Mutex 串行争用，同时支持 `&Q` 借用查询零堆分配。
+#[derive(Debug)]
+pub struct ShardedLru<K, V> {
+    shards: Vec<Mutex<BoundedLru<K, V>>>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> ShardedLru<K, V> {
+    pub fn new(shard_count: usize, max_entries: usize, max_bytes: usize) -> Self {
+        let n = shard_count.max(1).min(max_entries.max(1));
+        let per_entries = (max_entries / n).max(1);
+        let per_bytes = (max_bytes / n).max(1024);
+        let mut shards = Vec::with_capacity(n);
+        for _ in 0..n {
+            shards.push(Mutex::new(BoundedLru::new(per_entries, per_bytes)));
+        }
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard_for<Q: Hash + ?Sized>(&self, key: &Q) -> &Mutex<BoundedLru<K, V>> {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let idx = (hasher.finish() as usize) % self.shards.len();
+        &self.shards[idx]
+    }
+
+    pub fn get<Q: ?Sized>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
+        self.shard_for(key)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+    }
+
+    pub fn contains_key<Q: ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
+        self.shard_for(key)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+
+    pub fn insert(&self, key: K, value: V, bytes: usize) {
+        self.shard_for(&key)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value, bytes);
+    }
+
+    pub fn remove<Q: ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
+        self.shard_for(key)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
+    }
+
+    pub fn clear(&self) -> usize {
+        let mut total = 0usize;
+        for shard in &self.shards {
+            total += shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        total
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    #[allow(dead_code)]
+    pub fn total_bytes(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).total_bytes())
+            .sum()
     }
 }
 
@@ -252,5 +375,74 @@ mod tests {
 
         assert_ne!(s1, s2, "atomic rename with equal length must change FileStamp");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharded_lru_enforces_global_budget_under_concurrency() {
+        use std::sync::Arc;
+        let max_entries = 64usize;
+        let max_bytes = 64 * 1024usize;
+        let cache = Arc::new(ShardedLru::<String, Arc<str>>::new(16, max_entries, max_bytes));
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let c = Arc::clone(&cache);
+                s.spawn(move || {
+                    for i in 0..64usize {
+                        let k = format!("k-{t}-{i}");
+                        let v: Arc<str> = Arc::from(format!("val-{t}-{i}"));
+                        c.insert(k.clone(), v, 1024);
+                        let _ = c.get(k.as_str());
+                    }
+                });
+            }
+        });
+        assert!(cache.len() <= max_entries);
+        assert!(cache.total_bytes() <= max_bytes);
+        assert!(cache.clear() > 0);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn stamp_path_detects_open_handle_same_length_write_without_fsync() {
+        use std::io::{Seek, SeekFrom};
+        let dir = std::env::temp_dir().join(format!("ms-stamp-open-write-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("live.md");
+        fs::write(&target, "111111").unwrap();
+        let s0 = stamp_path(&target).unwrap();
+        // 跨过 Windows 系统 15.6ms 粗粒度时间戳刻度后，保持写句柄打开且不 fsync 执行等长原地覆盖，
+        // 验证逐文件 MFT stamp_path 不受 NTFS 目录项 ($I30) 滞后影响、无需 CloseHandle 即立即可见
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let mut fh = fs::OpenOptions::new().read(true).write(true).open(&target).unwrap();
+        fh.seek(SeekFrom::Start(0)).unwrap();
+        fh.write_all(b"222222").unwrap();
+        fh.flush().unwrap();
+        let s_mid = stamp_path(&target).unwrap();
+        assert!(s0.is_cacheable() && s_mid.is_cacheable());
+        assert_ne!(s0, s_mid, "stamp_path must reflect open-handle in-place write immediately");
+        drop(fh);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stamp_without_change_time_refuses_cache_match() {
+        let unverified = FileStamp {
+            dev: 1,
+            ino: 2,
+            size: 128,
+            mtime_100ns: 123456789,
+            ctime_100ns: None,
+        };
+        assert!(!unverified.is_cacheable());
+        assert!(!unverified.matches_cached(&unverified));
+
+        let verified = FileStamp {
+            ctime_100ns: Some(123456789),
+            ..unverified
+        };
+        assert!(verified.is_cacheable());
+        assert!(verified.matches_cached(&verified));
+        assert!(!verified.matches_cached(&unverified));
     }
 }

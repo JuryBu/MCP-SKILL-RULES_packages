@@ -2,13 +2,15 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { holdManagedWorkerActivity, noteManagedWorkerUnverifiedCleanup } from "./managed-worker-activity.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const sourcePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../native/windows-model-runner.cs");
 const cacheRoot = path.join(os.tmpdir(), "memory-store-windows-job-runner");
+const staleCompileLockMs = 10_000;
+const cleanupBudgetMs = 13_000;
 
 export interface WindowsJobProcessOptions {
     cwd?: string;
@@ -33,9 +35,17 @@ export class WindowsJobIncompleteError extends Error {
 
 export class WindowsJobLaunchInterruptedError extends Error {
     readonly launchMayHaveStarted = true;
-    constructor(public readonly childPid: number | undefined, cause: unknown) {
+    constructor(public readonly childPid: number | undefined, cause: unknown, public readonly cleanupVerified = false) {
         super("Windows Job launch outcome unconfirmed; child may already have started", { cause });
         this.name = "WindowsJobLaunchInterruptedError";
+    }
+}
+
+export class WindowsJobCleanupUnverifiedError extends Error {
+    readonly cleanupVerified = false;
+    constructor(detail: string, cause?: unknown) {
+        super(`Windows Job cleanup unverified: ${detail}`, { cause });
+        this.name = "WindowsJobCleanupUnverifiedError";
     }
 }
 
@@ -115,6 +125,32 @@ async function compileRunner(output: string, source: string, signal?: AbortSigna
     }
 }
 
+async function recoverCompileLock(lockPath: string, signal: AbortSignal | undefined, deadlineAt: number): Promise<void> {
+    const probe = path.join(cacheRoot, `reap-${randomUUID()}.exe`);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, Math.max(0, deadlineAt - Date.now()));
+    try {
+        await compileRunner(probe, sourcePath, signal, deadlineAt);
+        assertTime(signal, deadlineAt);
+        const recovery = spawn(probe, ["--reap-compile-lock", lockPath], {
+            stdio: "ignore", windowsHide: true, signal: controller.signal,
+        });
+        recovery.once("close", holdManagedWorkerActivity("activeIsolatedWorkers"));
+        await new Promise<void>(resolve => {
+            recovery.once("error", () => {});
+            recovery.once("close", () => resolve());
+        });
+    } catch {
+        assertTime(signal, deadlineAt);
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        await rm(probe, { force: true }).catch(() => {});
+    }
+}
+
 export async function ensureWindowsJobRunner(options: Pick<WindowsJobProcessOptions, "signal" | "deadlineAt"> = {}): Promise<string> {
     if (process.platform !== "win32") throw new Error("Windows Job Object requires Windows");
     const { signal } = options;
@@ -128,12 +164,23 @@ export async function ensureWindowsJobRunner(options: Pick<WindowsJobProcessOpti
     await mkdir(cacheRoot, { recursive: true });
     const lockPath = `${executable}.lock`;
     let lock: Awaited<ReturnType<typeof open>> | undefined;
+    let recoveryAttempted = false;
+    let nextRecoveryCheck = 0;
     while (!lock) {
         assertTime(signal, deadlineAt);
         try { lock = await open(lockPath, "wx"); }
         catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
             if (await verifiedRunner(executable, stamp)) return executable;
+            if (!recoveryAttempted && Date.now() >= nextRecoveryCheck) {
+                nextRecoveryCheck = Date.now() + 1_000;
+                const existing = await lstat(lockPath).catch(() => undefined);
+                if (existing?.isFile() && existing.nlink === 1 && existing.size === 0
+                    && Date.now() - existing.mtimeMs >= staleCompileLockMs) {
+                    recoveryAttempted = true;
+                    await recoverCompileLock(lockPath, signal, deadlineAt);
+                }
+            }
             await sleep(25, signal, deadlineAt);
         }
     }
@@ -150,16 +197,20 @@ export async function ensureWindowsJobRunner(options: Pick<WindowsJobProcessOpti
         }
         return executable;
     } finally {
+        await rm(lockPath, { force: true }).catch(() => {});
         await lock.close();
-        await rm(lockPath, { force: true });
     }
 }
 
 async function status(statusPath: string): Promise<string | undefined> {
-    try { return (await readFile(statusPath, "utf8")).trim(); }
-    catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-        throw error;
+    for (let attempt = 0; ; attempt++) {
+        try { return (await readFile(statusPath, "utf8")).trim(); }
+        catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === "ENOENT") return undefined;
+            if (code !== "EBUSY" || attempt >= 2) throw error;
+            await sleep(10);
+        }
     }
 }
 
@@ -175,22 +226,37 @@ export async function spawnWindowsJobProcess(command: string, args: string[], op
     await mkdir(runRoot);
     const statusPath = path.join(runRoot, "status");
     const cancelPath = path.join(runRoot, "cancel");
-    const child = spawn(runner, [statusPath, cancelPath, cwd, String(process.pid), command, ...args], {
-        cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false,
-    });
+    const child = (() => {
+        try {
+            assertTime(signal, launchDeadline);
+            return spawn(runner, [statusPath, cancelPath, cwd, String(process.pid), command, ...args], {
+                cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false,
+            });
+        } catch (error) {
+            void rm(runRoot, { recursive: true, force: true }).catch(() => {});
+            throw error;
+        }
+    })();
     const releaseWorker = holdManagedWorkerActivity("activeIsolatedWorkers");
-    let completed = false;
+    let runnerExited = false;
+    let runnerClosed = false;
     let launchFinished = false;
     let completionRead = false;
     let childPid = 0;
+    let cleanupVerified = false;
+    let neverStartedVerified = false;
     let spawnError: Error | undefined;
     let runnerSpawned = false;
     child.once("spawn", () => { runnerSpawned = true; });
     let streamDrainTimedOut = false;
     let drainTimer: NodeJS.Timeout | undefined;
-    const completion = new Promise<WindowsJobProcessResult>((resolve, reject) => {
+    const discardRun = () => {
+        if (launchFinished && completionRead) void rm(runRoot, { recursive: true, force: true }).catch(() => {});
+    };
+    const observedCompletion = new Promise<WindowsJobProcessResult>((resolve, reject) => {
         child.once("error", error => { spawnError = error; });
         child.once("exit", () => {
+            runnerExited = true;
             drainTimer = setTimeout(() => {
                 streamDrainTimedOut = true;
                 child.stdin.destroy();
@@ -199,14 +265,14 @@ export async function spawnWindowsJobProcess(command: string, args: string[], op
             }, 2000);
         });
         child.once("close", async () => {
-            completed = true;
+            runnerClosed = true;
             if (drainTimer) clearTimeout(drainTimer);
-            let processTreeVerified = !runnerSpawned;
+            neverStartedVerified = !runnerSpawned && spawnError !== undefined;
+            cleanupVerified = neverStartedVerified;
             try {
                 const final = await status(statusPath);
-                processTreeVerified ||= /^(?:exited|cancelled|incomplete):\d+$/u.test(final ?? "") || final?.startsWith("error:not-started:") === true;
-                completionRead = true;
-                if (launchFinished) await rm(runRoot, { recursive: true, force: true });
+                neverStartedVerified ||= /^error:not-started-cleared:\w+:\d+$/u.test(final ?? "");
+                cleanupVerified ||= neverStartedVerified || /^(?:(?:exited|cancelled|incomplete):\d+|error:started-cleared:\w+:\d+)$/u.test(final ?? "");
                 if (spawnError) reject(spawnError);
                 else if (streamDrainTimedOut) reject(new Error("Windows Job stdio did not drain after runner exit"));
                 else if (/^exited:\d+$/u.test(final ?? "")) resolve({ exitCode: Number(final!.slice(7)), cancelled: false, childPid });
@@ -215,19 +281,41 @@ export async function spawnWindowsJobProcess(command: string, args: string[], op
                     childPid = Number(final!.slice(10));
                     resolve({ exitCode: null, cancelled: true, childPid });
                 }
-                else reject(new Error(`Windows Job cleanup unverified: ${final?.startsWith("error:") ? final : "runner closed without final status"}`));
-            } catch (error) { reject(error); }
+                else if (cleanupVerified) reject(new Error(`Windows Job runner failed: ${final}`));
+                else reject(new WindowsJobCleanupUnverifiedError(final?.startsWith("error:") ? final : "runner closed without final status"));
+            } catch (error) {
+                reject(cleanupVerified ? error : new WindowsJobCleanupUnverifiedError("cannot read runner receipt", error));
+            }
             finally {
-                if (!processTreeVerified) noteManagedWorkerUnverifiedCleanup("windowsJobTreeUnverified");
+                if (!cleanupVerified) noteManagedWorkerUnverifiedCleanup("windowsJobTreeUnverified");
                 releaseWorker();
+                completionRead = true;
+                discardRun();
             }
         });
     });
-    completion.catch(() => {});
-    const terminate = async (): Promise<WindowsJobProcessResult> => {
-        if (!completed) {
-            try { await writeFile(cancelPath, "1"); }
-            catch (error) { if (!completed || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    let rejectStop!: (error: Error) => void;
+    const stopFailure = new Promise<never>((_, reject) => { rejectStop = reject; });
+    const completion = Promise.race([observedCompletion, stopFailure]);
+    let settled = false;
+    let stopTimer: NodeJS.Timeout | undefined;
+    const cancelWrite = new AbortController();
+    const failStop = (detail: string, cause?: unknown): void => {
+        if (settled) return;
+        if (stopTimer) clearTimeout(stopTimer);
+        cancelWrite.abort();
+        if (childPid > 0 && !runnerExited && !runnerClosed) {
+            try { child.kill(); } catch { }
+        }
+        rejectStop(new WindowsJobCleanupUnverifiedError(detail, cause));
+    };
+    const terminate = (): Promise<WindowsJobProcessResult> => {
+        if (settled || stopTimer) return completion;
+        stopTimer = setTimeout(() => failStop(`no cleanup receipt within ${cleanupBudgetMs} ms of cancellation`), cleanupBudgetMs);
+        if (!runnerExited && !runnerClosed) {
+            void writeFile(cancelPath, "1", { signal: cancelWrite.signal }).catch(error => {
+                if (!runnerExited && !runnerClosed && !cancelWrite.signal.aborted) failStop("could not notify runner of cancellation", error);
+            });
         }
         return completion;
     };
@@ -235,33 +323,46 @@ export async function spawnWindowsJobProcess(command: string, args: string[], op
     signal?.addEventListener("abort", abort, { once: true });
     const deadlineTimer = deadlineAt === undefined ? undefined : setTimeout(abort, Math.max(0, deadlineAt - Date.now()));
     void completion.finally(() => {
+        settled = true;
+        if (stopTimer) clearTimeout(stopTimer);
+        cancelWrite.abort();
         signal?.removeEventListener("abort", abort);
         if (deadlineTimer) clearTimeout(deadlineTimer);
     }).catch(() => {});
-    try {
+    if (signal?.aborted) abort();
+    const launchTimer = deadlineTimer === undefined ? setTimeout(abort, Math.max(0, launchDeadline - Date.now())) : undefined;
+    const captureStarted = async (): Promise<boolean> => {
+        const started = await status(statusPath + ".started");
+        if (started === undefined || !/^started:[1-9]\d*$/u.test(started)) return false;
+        childPid = Number(started.slice(8));
+        return true;
+    };
+    const waitStarted = async (): Promise<void> => {
         while (true) {
             assertTime(signal, launchDeadline);
-            const started = await status(statusPath + ".started");
-            if (started?.startsWith("started:")) {
-                childPid = Number(started.slice(8));
-                break;
-            }
+            if (await captureStarted()) return;
             const current = await status(statusPath);
-            if (current?.startsWith("error:") || current?.startsWith("cancelled:") || completed) throw new Error(`Windows Job launch failed: ${current ?? "runner closed"}`);
+            if (current?.startsWith("error:") || current?.startsWith("cancelled:") || runnerClosed) {
+                if (await captureStarted()) return;
+                throw new Error(`Windows Job launch failed: ${current ?? await status(statusPath) ?? "runner closed"}`);
+            }
             await sleep(10, signal, launchDeadline);
         }
+    };
+    try {
+        await Promise.race([waitStarted(), stopFailure]);
         assertTime(signal, launchDeadline);
         return { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, childPid, runnerPid: child.pid!, completion, terminate };
     } catch (error) {
         let cleanupError: unknown;
         const result = await terminate().catch(failure => { cleanupError = failure; return undefined; });
-        const final = await status(statusPath).catch(() => undefined);
-        if (runnerSpawned && !final?.startsWith("error:not-started:")) {
-            throw new WindowsJobLaunchInterruptedError(result?.childPid || childPid || undefined, cleanupError ?? error);
+        if (!neverStartedVerified) {
+            throw new WindowsJobLaunchInterruptedError(result?.childPid || childPid || undefined, cleanupError ?? error, cleanupVerified);
         }
         throw error;
     } finally {
+        if (launchTimer) clearTimeout(launchTimer);
         launchFinished = true;
-        if (completed && completionRead) await rm(runRoot, { recursive: true, force: true });
+        discardRun();
     }
 }

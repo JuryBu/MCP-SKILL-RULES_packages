@@ -1,6 +1,6 @@
 import type { ProgressiveSource } from "./conversation-progressive-types.js";
 import type { ConversationLinkMode } from "./chain.js";
-import type { CorpusMessageRole } from "./conversation-corpus-types.js";
+import type { CodexInteractionView, CorpusMessageRole } from "./conversation-corpus-types.js";
 import type { Depth } from "./trajectory.js";
 import type { ConversationSourceCacheKey } from "./conversation-source-cache.js";
 import { CORPUS_SOURCES, type CorpusSource } from "./conversation-corpus-sources.js";
@@ -22,6 +22,7 @@ export interface ProgressiveRequest {
     conversationId: string;
     direction: "latest" | "oldest";
     initialRounds: number;
+    interactionView?: CodexInteractionView;
     buildFull: boolean;
     dataChain: CorpusSource;
     link?: ConversationLinkMode;
@@ -68,6 +69,8 @@ export function isProgressiveRequest(value: unknown): value is ProgressiveReques
     return typeof request.ownerId === "string" && Boolean(request.ownerId.trim()) && request.ownerId.length <= 4096
         && typeof request.conversationId === "string" && Boolean(request.conversationId.trim()) && request.conversationId.length <= 4096
         && CORPUS_SOURCES.includes(request.dataChain)
+        && (request.interactionView === undefined || request.interactionView === "all" || request.interactionView === "personal"
+            && request.dataChain === "codex" && request.direction === "latest" && !request.fullFetchCache)
         && (request.link === undefined || ["reference", "summary", "expand_children"].includes(request.link))
         && (request.depth === undefined || ["brief", "normal", "full"].includes(request.depth))
         && (request.messageRolesExplicit === undefined || typeof request.messageRolesExplicit === "boolean")

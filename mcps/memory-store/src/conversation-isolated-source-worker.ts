@@ -2,11 +2,15 @@ import http from "node:http";
 import https from "node:https";
 import { serialize } from "node:v8";
 import type { IsolatedSourceOperation, SourcePatch } from "./conversation-isolated-source.js";
+import { isIsolatedSourceJobWorker, readIsolatedSourceFrames, reserveIsolatedSourceProtocolOutput } from "./isolated-source-job-protocol.js";
 
-const send = (message: unknown): Promise<void> => new Promise((resolve, reject) => {
+const jobMode = isIsolatedSourceJobWorker();
+const jobSend = jobMode ? reserveIsolatedSourceProtocolOutput(process.stdout, process.stderr) : undefined;
+
+const send = jobSend ?? ((message: unknown): Promise<void> => new Promise((resolve, reject) => {
     if (!process.send || !process.connected) return reject(new Error("Source worker parent disconnected"));
     process.send(message, error => error ? reject(error) : resolve());
-});
+}));
 
 async function publish(value: any, location: (string | number)[] = [], channel: "patch" | "checkpoint-patch" = "patch"): Promise<void> {
     const patch = (type: SourcePatch["type"], value: unknown, path = location) => send({ type: channel, patch: { type, path, value } });
@@ -117,10 +121,10 @@ function scheduleNaturalExitFallback(code: number, reason: string, fallbackMs = 
     forcedExitTimer.unref?.();
 }
 
-process.on("message", async (message: any) => {
+async function run(message: any): Promise<void> {
     if (running || message?.type !== "run") return;
     running = true;
-    const isCancelled = () => disconnected || completed || !process.connected;
+    const isCancelled = () => disconnected || completed || (!jobMode && !process.connected);
     try {
         if (message.identityHints?.length) {
             const { seedVerifiedDevinAliasHints } = await import("./devin-sqlite.js");
@@ -141,11 +145,13 @@ process.on("message", async (message: any) => {
         abort.abort();
         http.globalAgent.destroy();
         https.globalAgent.destroy();
-        if (process.connected) process.disconnect();
+        if (jobMode) process.stdin.pause();
+        else if (process.connected) process.disconnect();
         scheduleNaturalExitFallback(resolvedExitCode(0), "after-run", 1000);
     }
-});
-process.on("disconnect", () => {
+}
+
+function onDisconnect(): void {
     disconnected = true;
     abort.abort();
     if (!running || !completed) {
@@ -153,8 +159,27 @@ process.on("disconnect", () => {
         process.exitCode = code;
         scheduleNaturalExitFallback(code, running ? "disconnect-while-running" : "disconnect-before-run", running ? 2500 : 1000);
     }
-});
-if (!process.connected) {
+}
+
+if (jobMode) {
+    const protocolFailure = (error: Error): void => {
+        process.stderr.write(`[isolated-source-worker] ${error.message}\n`);
+        onDisconnect();
+        process.stdin.pause();
+    };
+    process.stdout.on("error", protocolFailure);
+    readIsolatedSourceFrames(process.stdin, message => {
+        if (running || !message || typeof message !== "object" || (message as { type?: unknown }).type !== "run") {
+            throw new Error("Isolated source Job expects exactly one run frame");
+        }
+        void run(message);
+    }, protocolFailure, () => { if (!running) onDisconnect(); });
+} else {
+    process.on("message", run);
+    process.on("disconnect", onDisconnect);
+}
+
+if (!jobMode && !process.connected) {
     disconnected = true;
     const code = resolvedExitCode(0) || 1;
     process.exitCode = code;

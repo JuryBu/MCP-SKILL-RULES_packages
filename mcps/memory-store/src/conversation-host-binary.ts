@@ -10,7 +10,8 @@ import { assertHostFileUnchanged, captureHostFile, type HostFileRevision } from 
 import { assertHostReadActive, hostCorpusDigest, type HostCorpusSnapshot } from "./conversation-host-projection.js";
 import type { HostCorpusReaderOptions } from "./conversation-corpus-reader-hosts.js";
 import type { CorpusConversation, CorpusFastReadRequest, CorpusReadControl, CorpusSearchRequest, CorpusSourceStatus, CorpusVerifiedIdentity } from "./conversation-corpus-types.js";
-import { listAntigravityLocalConversations, loadAntigravityLocalConversation } from "./antigravity-local-history.js";
+import { discoverDirectLocalCandidate, listAntigravityLocalConversations, loadAntigravityLocalConversation, type AntigravityLocalCandidate } from "./antigravity-local-history.js";
+import { assertAntigravityReadActive } from "./antigravity-local-sources.js";
 
 const verifiedIdentities = new WeakMap<CorpusConversation, CorpusVerifiedIdentity>();
 
@@ -150,6 +151,28 @@ function comparePbCandidates(results: LocalPbReadResult[]): LocalPbReadResult {
     return longest;
 }
 
+function changedWalSource(): Error {
+    return new Error("ANTIGRAVITY_WINDOW_CHANGED: 数据库或配套日志在重取快照时发生变化。未混用两次结果。写入稳定后，有原任务可用 prepare_resume 续读，否则重新快读。");
+}
+
+function missingWalOnOpen(error: unknown, wal: string): boolean {
+    const failure = error as NodeJS.ErrnoException;
+    return failure?.code === "ENOENT" && failure.syscall === "open" && failure.path === wal;
+}
+
+async function walSourceIdentity(origin: AntigravityLocalCandidate | null) {
+    const database = origin?.files.find(file => file.kind === "db" && file.path.endsWith(".db"));
+    if (!origin || !database) return;
+    const file = await fs.stat(database.path, { bigint: true }).catch(error => {
+        if (error.code === "ENOENT") throw changedWalSource();
+        throw error;
+    });
+    if (!file.isFile() || file.ino === 0n || Number(file.ino) !== database.ino) return;
+    const identity = JSON.stringify([origin.id, origin.root, database.path, String(file.dev), String(file.ino),
+        String(file.birthtimeNs), origin.files.filter(item => item.kind !== "db")]);
+    return { wal: database.path + "-wal", identity };
+}
+
 export function createBinaryHostReader(source: "windsurf" | "antigravity", options: HostCorpusReaderOptions) {
     let preparedState: PreparedState | undefined;
     let antigravityFull: HostCorpusSnapshot | undefined;
@@ -225,32 +248,73 @@ export function createBinaryHostReader(source: "windsurf" | "antigravity", optio
         assertHostReadActive(control);
         return snapshot;
     };
+    const projectAntigravity = async (conversation: CorpusConversation, request: CorpusFastReadRequest | undefined,
+        control: CorpusReadControl, origin: AntigravityLocalCandidate | null, started: number): Promise<HostCorpusSnapshot> => {
+        const id = conversation.canonicalId || conversation.id;
+        const controlOptions = { maxBytes: options.maxSourceBytes, isCancelled: control.isCancelled, deadlineMs: control.deadlineAt };
+        if (origin?.root.kind === "gui" && origin.files.length && origin.files.every(file => file.kind === "pb")) return readPb(conversation, request, control);
+        if (request?.lastRounds && origin?.files.some(file => file.kind === "jsonl")) {
+            const textSize = origin.files.filter(file => file.kind !== "db").reduce((sum, file) => sum + file.size, 0);
+            const { readAntigravityRecent } = await import("./antigravity-recent.js");
+            const mixed = origin.files.some(file => file.kind !== "jsonl");
+            const withinBudget = textSize <= (options.maxSourceBytes ?? 128 * 1024 * 1024);
+            return readAntigravityRecent(origin, conversation, request.lastRounds, controlOptions,
+                withinBudget && (mixed || textSize < 1024 * 1024) ? () => read(conversation, undefined, control) : undefined);
+        }
+        if (!control.forceRefresh && antigravityFull?.conversation?.id === conversation.id) {
+            const { fingerprintAntigravityLocalConversation } = await import("./antigravity-local-history.js");
+            const fingerprint = await fingerprintAntigravityLocalConversation(id, controlOptions);
+            if (fingerprint?.revision === antigravityFull.revision) return { ...antigravityFull,
+                timings: { ...antigravityFull.timings, totalMs: performance.now() - started, preparedReused: 1 } };
+        }
+        const local = await loadAntigravityLocalConversation(id, {
+            ...controlOptions, pbReaderOptions: options.pbReaderOptions,
+        });
+        if (!local) throw new Error(`No Antigravity local history source for ${conversation.id}`);
+        const snapshot: HostCorpusSnapshot = { conversation: { ...conversation, canonicalId: local.metadata.id, sourceKind: local.sourceKind, rolloutPath: local.metadata.sourcePath,
+            title: local.metadata.title, workspace: local.metadata.workspace, parentConversationId: local.metadata.parentConversationId,
+            isChildThread: local.metadata.isChildThread }, revision: local.fingerprint.revision!, rounds: local.rounds, roundNumbering: "absolute",
+            totalRounds: local.rounds.length, sourceComplete: local.sourceComplete, rangeComplete: !local.partial,
+            partial: local.partial, warnings: local.sourceDiagnostics.map(diagnostic => `${diagnostic.code}: ${diagnostic.message}`),
+            sourceBytes: local.timings.sourceBytes, timings: { ...local.timings, totalMs: performance.now() - started } };
+        antigravityFull = snapshot;
+        return snapshot;
+    };
     const read = async (conversation: CorpusConversation, request: CorpusFastReadRequest | undefined, control: CorpusReadControl): Promise<HostCorpusSnapshot> => {
         const started = performance.now();
         assertHostReadActive(control);
         if (options.pbCandidates) return readPb(conversation, request, control);
         if (source === "antigravity") {
             const id = conversation.canonicalId || conversation.id;
-            const origin = (await listAntigravityLocalConversations({ conversationIds: [id], limit: 1, isCancelled: control.isCancelled }))[0];
-            if (origin?.root.kind === "gui" && origin.files.length && origin.files.every(file => file.kind === "pb")) return readPb(conversation, request, control);
-            if (!control.forceRefresh && antigravityFull?.conversation?.id === conversation.id) {
-                const { fingerprintAntigravityLocalConversation } = await import("./antigravity-local-history.js");
-                const fingerprint = await fingerprintAntigravityLocalConversation(id, { maxBytes: options.maxSourceBytes, isCancelled: control.isCancelled });
-                if (fingerprint?.revision === antigravityFull.revision) return { ...antigravityFull,
-                    timings: { ...antigravityFull.timings, totalMs: performance.now() - started, preparedReused: 1 } };
+            const controlOptions = { maxBytes: options.maxSourceBytes, isCancelled: control.isCancelled, deadlineMs: control.deadlineAt };
+            const origin = await discoverDirectLocalCandidate(id, controlOptions);
+            if (!request?.lastRounds || !request.retryAntigravityWal) {
+                return projectAntigravity(conversation, request, control, origin, started);
             }
-            const local = await loadAntigravityLocalConversation(conversation.canonicalId || conversation.id, {
-                maxBytes: options.maxSourceBytes, pbReaderOptions: options.pbReaderOptions, isCancelled: control.isCancelled,
-            });
-            if (!local) throw new Error(`No Antigravity local history source for ${conversation.id}`);
-            const snapshot: HostCorpusSnapshot = { conversation: { ...conversation, canonicalId: local.metadata.id, sourceKind: local.sourceKind, rolloutPath: local.metadata.sourcePath,
-                title: local.metadata.title, workspace: local.metadata.workspace, parentConversationId: local.metadata.parentConversationId,
-                isChildThread: local.metadata.isChildThread }, revision: local.fingerprint.revision!, rounds: local.rounds, roundNumbering: "absolute",
-                totalRounds: local.rounds.length, sourceComplete: local.sourceComplete, rangeComplete: !local.partial,
-                partial: local.partial, warnings: local.sourceDiagnostics.map(diagnostic => `${diagnostic.code}: ${diagnostic.message}`),
-                sourceBytes: local.timings.sourceBytes, timings: { ...local.timings, totalMs: performance.now() - started } };
-            antigravityFull = snapshot;
-            return snapshot;
+            const initial = await walSourceIdentity(origin);
+            try {
+                return await projectAntigravity(conversation, request, control, origin, started);
+            } catch (error) {
+                if (!initial || !missingWalOnOpen(error, initial.wal)) throw error;
+                assertAntigravityReadActive(controlOptions);
+                const rediscover = async () => {
+                    const current = await discoverDirectLocalCandidate(id, controlOptions);
+                    if ((await walSourceIdentity(current))?.identity !== initial.identity) throw changedWalSource();
+                    assertAntigravityReadActive(controlOptions);
+                    return current;
+                };
+                const fresh = await rediscover();
+                let result: HostCorpusSnapshot;
+                try {
+                    result = await projectAntigravity(conversation, request, { ...control, forceRefresh: true }, fresh, started);
+                } catch (retryError) {
+                    assertAntigravityReadActive(controlOptions);
+                    if (missingWalOnOpen(retryError, initial.wal)) throw changedWalSource();
+                    throw retryError;
+                }
+                await rediscover();
+                return { ...result, timings: { ...result.timings, walRefreshes: 1, totalMs: performance.now() - started } };
+            }
         }
         const ownedIdentityCache = options.devinOptions?.identityCache ? undefined : new DevinIdentityCache();
         const lookupId = conversation.canonicalId || conversation.id;

@@ -2,10 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile, fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { holdManagedWorkerActivity, noteManagedWorkerUnverifiedCleanup } from "./managed-worker-activity.js";
+import { holdManagedWorkerActivity, noteManagedWorkerUnverifiedCleanup, registerIdleReaderRetirement } from "./managed-worker-activity.js";
 import type { BackgroundTaskContext } from "./background-tasks.js";
 import type { ProgressiveTaskPayload } from "./conversation-progressive-task-types.js";
 import { progressiveWorkerProgress } from "./conversation-progressive-presentation.js";
+import { AntigravityWindowBurst, antigravityBurstHasHeadroom, antigravityBurstWorkerMarker, isAntigravityBurstRequest } from "./antigravity-window-burst.js";
 
 async function terminateProgressiveWorkerTree(child: ChildProcess): Promise<void> {
     if (child.pid === undefined) return;
@@ -29,22 +30,48 @@ export interface ProgressiveWorkerRunOptions {
     deadlineAt?: number;
 }
 
+function startWorker(target: string, execArgv: string[], isolatedLeaf = false): ChildProcess {
+    const env = isolatedLeaf ? { ...process.env, NODE_OPTIONS: "", NODE_DISABLE_COMPILE_CACHE: "1" } : process.env;
+    const forkOptions: ForkOptions & { windowsHide: boolean } = {
+        cwd: path.dirname(target), env, execArgv,
+        detached: !isolatedLeaf && process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "ignore", isolatedLeaf ? "ignore" : "pipe", "ipc"],
+    };
+    return fork(target, isolatedLeaf ? [antigravityBurstWorkerMarker] : [], forkOptions);
+}
+
+let coldWorkers = 0;
+let windowBurst: AntigravityWindowBurst | undefined;
+
+export async function retireIdleProgressiveWorkers(): Promise<void> {
+    await Promise.all(windowBurst?.retireIdle() ?? []);
+}
+
+registerIdleReaderRetirement(retireIdleProgressiveWorkers);
+
 export async function runProgressiveWorker(payload: ProgressiveTaskPayload, context: BackgroundTaskContext, options: ProgressiveWorkerRunOptions = {}): Promise<string> {
     if (context.isCancelled() || context.isSettled()) throw new Error("Progressive task cancelled before start");
     if (options.deadlineAt !== undefined && Date.now() >= options.deadlineAt) {
         throw new Error("Initial progressive range deadline exceeded; published ranges remain readable");
     }
+    if (!options.target && (process.env.MEMORY_STORE_ANTIGRAVITY_WINDOW_BURST ?? "1") === "1"
+        && !Object.keys(process.env).some(key => key.toUpperCase() === "NODE_OPTIONS" && process.env[key]?.trim())
+        && isAntigravityBurstRequest(payload)) {
+        const script = fileURLToPath(new URL("./antigravity-window-worker.js", import.meta.url));
+        if (fs.existsSync(script)) {
+            windowBurst ??= new AntigravityWindowBurst(() => startWorker(script, [], true),
+                () => coldWorkers === 0 && antigravityBurstHasHeadroom());
+            const result = windowBurst.tryRun(payload, context, options.deadlineAt);
+            if (result) return result;
+        }
+    }
+    windowBurst?.retireIdle();
     const javascript = fileURLToPath(new URL("./conversation-progressive-worker.js", import.meta.url));
     const target = options.target?.file || (fs.existsSync(javascript) ? javascript : fileURLToPath(new URL("./conversation-progressive-worker.ts", import.meta.url)));
     return new Promise((resolve, reject) => {
-        const forkOptions: ForkOptions & { windowsHide: boolean } = {
-            cwd: path.dirname(target), env: process.env,
-            execArgv: options.target?.execArgv ?? (target.endsWith(".ts") ? ["--import", "tsx"] : []),
-            detached: process.platform !== "win32",
-            windowsHide: true,
-            stdio: ["ignore", "ignore", "pipe", "ipc"],
-        };
-        const child = fork(target, [], forkOptions);
+        const child = startWorker(target, options.target?.execArgv ?? (target.endsWith(".ts") ? ["--import", "tsx"] : []));
+        coldWorkers++;
         const releaseWorker = holdManagedWorkerActivity("activeIsolatedWorkers");
         let cancelled = false;
         let deadlineExceeded = false;
@@ -101,6 +128,7 @@ export async function runProgressiveWorker(payload: ProgressiveTaskPayload, cont
         child.on("close", async (code, signal) => {
             const stopped = cancelled || context.isCancelled() || context.isSettled();
             await termination;
+            coldWorkers--;
             if (cleanupFailure) noteManagedWorkerUnverifiedCleanup("progressiveWorkerTreeUnverified");
             releaseWorker();
             if (cleanupFailure) finish(cleanupFailure);

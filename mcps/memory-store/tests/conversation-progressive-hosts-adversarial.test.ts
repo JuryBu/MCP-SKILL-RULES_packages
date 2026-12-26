@@ -12,7 +12,7 @@ import type { ProgressiveCache, ProgressiveWriter } from "../src/conversation-pr
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "progressive-hosts-adversarial-"));
 process.env.MEMORY_STORE_DATA_ROOT = path.join(root, "data");
 process.env.MEMORY_STORE_LIFECYCLE_ENABLED = "false";
-const { executeHostProgressivePreparation } = await import("../src/conversation-progressive-worker-hosts.js");
+const { runHostProgressivePhases: executeHostProgressivePreparation } = await import("./host-progressive-phases.js");
 const { createMultiCorpusProvider } = await import("../src/conversation-corpus-reader-multi.js");
 const { openProgressiveCache } = await import("../src/conversation-progressive-cache.js");
 const { writeProgressiveState, getProgressiveTaskStatus, openProgressiveTaskCache } = await import("../src/conversation-progressive-task.js");

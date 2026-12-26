@@ -30,7 +30,17 @@ function emptyCounts(): ActivityCounts {
 const tracked = emptyCounts();
 const probes = new Map<string, () => ManagedWorkerObservation>();
 const unverifiedCleanup = new Set<string>();
+const scopedUnverifiedCleanup = new Map<string, number>();
 const releaseUnmanaged = () => undefined;
+let retireIdleReader: (() => Promise<void>) | undefined;
+
+export function registerIdleReaderRetirement(retire: () => Promise<void>): void {
+    retireIdleReader = retire;
+}
+
+export async function retireIdleReaders(): Promise<void> {
+    await retireIdleReader?.();
+}
 
 export function registerManagedWorkerProbe(name: string, probe: () => ManagedWorkerObservation): void {
     if (managedByRust) probes.set(name, probe);
@@ -63,11 +73,24 @@ export function noteManagedWorkerUnverifiedCleanup(reason: string): void {
     if (managedByRust) unverifiedCleanup.add(reason);
 }
 
+export function holdManagedWorkerUnverifiedCleanup(reason: string): () => void {
+    if (!managedByRust) return releaseUnmanaged;
+    scopedUnverifiedCleanup.set(reason, (scopedUnverifiedCleanup.get(reason) ?? 0) + 1);
+    let released = false;
+    return () => {
+        if (released) return;
+        released = true;
+        const remaining = (scopedUnverifiedCleanup.get(reason) ?? 0) - 1;
+        if (remaining > 0) scopedUnverifiedCleanup.set(reason, remaining);
+        else scopedUnverifiedCleanup.delete(reason);
+    };
+}
+
 export function sampleManagedWorkerActivity() {
     const counts = { ...tracked };
     const pendingTaskIds = new Set<string>();
     const unknownOutcomeTaskIds = new Set<string>();
-    const blockingReasons = new Set(unverifiedCleanup);
+    const blockingReasons = new Set([...unverifiedCleanup, ...scopedUnverifiedCleanup.keys()]);
     let nextWakeAtMs: number | null = null;
     for (const [name, probe] of probes) {
         try {

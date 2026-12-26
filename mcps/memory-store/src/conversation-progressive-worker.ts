@@ -54,7 +54,10 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
     const ancestryWarning = "CODEX_HISTORY_ANCESTRY_PENDING: 当前明文窗口已发布为相对轮号，声明的祖先尚未认证，完整范围仍未完成";
     const publishRaw = async (range: CodexHistoryWindowRange): Promise<void> => {
         check();
-        const source = projectProgressiveSource(range.source, request);
+        const interactionCoverage = range.interactionCoverage;
+        const source = projectProgressiveSource(interactionCoverage ? { ...range.source,
+            revision: hash([range.source.revision, "personal", interactionCoverage, range.canonicalSha256]) } : range.source, request);
+        if (interactionCoverage) source.snapshot = { ...(source.snapshot as object), interactionCoverage };
         const sourceRangeVerified = (source.snapshot as { source?: { sourceRangeVerified?: boolean } })?.source?.sourceRangeVerified !== false;
         if (!sourceRangeVerified && !ready.warnings.includes(ancestryWarning)) ready.warnings.push(ancestryWarning);
         if (sourceRangeVerified) ready.warnings = ready.warnings.filter(warning => warning !== ancestryWarning);
@@ -99,18 +102,19 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
             ready.preferredBlockIds = status.blocks.filter(block => preferred.has(block.blockId))
                 .sort((first, second) => (first.order ?? 0) - (second.order ?? 0)).map(block => block.blockId);
         }
-        ready.requestedRangeComplete = sourceRangeVerified && (status.relativeReadyRounds >= request.initialRounds
+        ready.requestedRangeComplete = sourceRangeVerified && (interactionCoverage ? range.coverage.requestedRangeComplete : status.relativeReadyRounds >= request.initialRounds
             || range.coverage.requestedRangeComplete
             || (request.direction === "latest" ? range.coverage.historyStartReached : range.coverage.snapshotEndReached));
         await select(cacheDirectory, source);
-        await send({ type: "progress", stage: ready.phase, current: status.relativeReadyRounds,
-            detail: "已就绪 " + status.relativeReadyRounds + " 轮，可立即读、搜、定位；其余内容继续准备" });
+        await send({ type: "progress", stage: ready.phase, current: interactionCoverage?.matched ?? status.relativeReadyRounds,
+            detail: interactionCoverage ? `已辨认 ${interactionCoverage.matched} 次本人交流；另保留 ${interactionCoverage.coveredUnknownRounds} 轮来源未知的原文。`
+                : "已就绪 " + status.relativeReadyRounds + " 轮，可立即读、搜、定位；其余内容继续准备" });
         await cache.release(writer);
         active = undefined;
     };
     const thread = await getCodexThreadAsync(request.conversationId);
     if (!thread?.rolloutPath) throw new Error("Codex conversation source is unavailable");
-    if (thread.isChildThread && request.messageRolesExplicit === false) {
+    if (thread.isChildThread && request.messageRolesExplicit === false && request.interactionView !== "personal") {
         request.messageRoles = ["subagent"];
         projection = normalizeProgressiveProjection(request.messageRoles, request.depth);
     }
@@ -119,6 +123,7 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
         try { await readCodexHistoryWindow({
             conversationId: request.conversationId, sourcePath: thread.rolloutPath,
             direction: request.direction, maxRounds: request.initialRounds,
+            interactionView: request.interactionView,
             continueHistory: false,
             fillRequestedRange: true,
             rangeRounds: Math.min(25, request.initialRounds), messageRoles: projection.messageRoles,
@@ -131,13 +136,15 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
                     detail: "已读取 " + progress.bytesRead + " 字节、" + progress.segmentsRead + " 个来源片段" });
             },
         }); } catch (error) {
-            if (!request.buildFull || !(error instanceof Error) || !error.message.includes("window replica verification required")) throw error;
+            if (!(error instanceof Error) || !error.message.includes("window replica verification required")) throw error;
+            if (request.interactionView === "personal") throw new Error("CODEX_PERSONAL_REPLICA_UNVERIFIED: 当前副本需要完整校验，尚不能按本人来源读取；可改用原样 read_fast 继续。", { cause: error });
+            if (!request.buildFull) throw error;
             ready.warnings.push("Replicated source requires full canonical verification before ranges become available");
             await writeReady();
         }
         check();
         if (!request.buildFull) {
-            if (!ready.requestedRangeComplete) ready.warnings.push("CODEX_WINDOW_RECOVERY: 当前局部范围或祖先认证尚未完成，可用以下请求继续完整准备；仍保留原资源上限：" + JSON.stringify({
+            if (!ready.requestedRangeComplete && request.interactionView !== "personal") ready.warnings.push("CODEX_WINDOW_RECOVERY: 当前局部范围或祖先认证尚未完成，可用以下请求继续完整准备；仍保留原资源上限：" + JSON.stringify({
                 action: "prepare", conversationId: request.ownerId, conversationIds: [request.conversationId], dataChain: "codex",
                 lastRounds: request.initialRounds, prepareCache: true, buildOrder: request.direction, waitSeconds: 0,
                 messageRoles: request.messageRoles, depth: request.depth,
@@ -166,6 +173,15 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
         ready.warnings.push("CODEX_FULL_CACHE_PENDING: 完整历史未通过全部来源验证，已发布局部范围继续可读");
         await writeReady();
         throw new Error("Full history cache is not completely verified; ready ranges remain available");
+    }
+    if (request.interactionView === "personal") {
+        ready.phase = "complete";
+        ready.fullCacheGeneration = loaded.cacheGeneration;
+        ready.fullFetchCache = { cacheKey: loaded.cacheKey, cacheGeneration: loaded.cacheGeneration,
+            conversationId: request.conversationId, sourcePartial: false, roundCount: loaded.roundCount ?? 0 };
+        ready.warnings = ready.warnings.filter(warning => !warning.startsWith("CODEX_FULL_CACHE_PENDING:"));
+        await writeReady();
+        return JSON.stringify({ taskId: payload.taskId, ready });
     }
     const bounds = getConversationRoundIndexBounds(loaded);
     const total = loaded.roundCount ?? 0;

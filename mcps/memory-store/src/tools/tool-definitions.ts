@@ -226,8 +226,10 @@ fetch/search/read/recall/export 必须传 conversationId（共享 broker 后端�
                 .describe("[read_hit] 搜索命中项的来源版本，确保轮次和原文对应"),
             lastRounds: z.number().int().min(1).max(100000).optional()
                 .describe("[prepare/read_hit/read_fast/read_ready及带progressiveTaskId的read/export] 读取最后几轮，与startRound/endRound择一；旧read未带progressiveTaskId时请改用read_fast，冷来源需扫描采用链以取得正式末轮"),
+            interactionView: z.enum(["all", "personal"]).optional()
+                .describe("[Codex read_fast/prepare/read_ready 最近范围] all或省略沿用原样；personal按可核来源查最近本人交流（新任务默认3次），未知来源另标。续读同一任务默认沿用原视图，固定rangeRef不变。"),
             prepareCache: z.boolean().optional()
-                .describe("[read_fast] 默认true，并行准备完整正文缓存，返回可查询/取消/恢复的原taskId；false仅取得所需原文"),
+                .describe("[read_fast/prepare] 仅在read_fast配interactionView=personal时默认false，只取本人近期范围。其余默认true，继续准备完整正文缓存。可显式选择并沿原taskId查询、取消或恢复。"),
             progressive: z.boolean().optional()
                 .describe("[fetch/read_fast] 默认true，五端fetch先返回分段准备任务并给可读范围的next；false沿用完整fetch缓存路径，完整来源整理建议background=true"),
             progressiveTaskId: z.string().optional()
@@ -297,7 +299,7 @@ fetch/search/read/recall/export 必须传 conversationId（共享 broker 后端�
             extraTypes: z.array(z.enum(["thinking", "tool_results", "code_actions", "code_diffs", "file_views"])).optional()
                 .describe("[fetch/search/read] 额外拉取的内容类型"),
             messageRoles: z.array(z.enum(["user", "system", "model", "assistant", "tool", "subagent"])).optional()
-                .describe("[search/read/export] 按消息角色选择性匹配、读取或导出。user=真实人类输入与批注，system=规则/压缩/自动事件，model/assistant=模型回复，tool=工具/代码/任务事件，subagent=子代理摘要"),
+                .describe("[search/read/export] 按消息角色选择性匹配、读取或导出。user=用户角色的消息与批注（可能含协作信），system=规则/压缩/自动事件，model/assistant=模型回复，tool=工具/代码/任务事件，subagent=子代理摘要"),
             chain: z.enum(CHAIN_COMPAT_INPUT_VALUES).default(DEFAULT_CHAIN)
                 .describe("兼容旧参数：dataChain/modelChain 未填时沿用此链路；chain=\"windsurf\"/\"dsh\"（含别名）只作为 dataChain，chain=\"grok\"/\"agy\" 只作为 modelChain"),
             dataChain: conversationDataChainInputSchema("dataChain", "读取对话数据的宿主链路；未填用 chain。DSH（DeepSeek Harness，含 deepseek-harness 别名）与 Windsurf 只支持 dataChain；agy 与 Grok 只支持 modelChain"),

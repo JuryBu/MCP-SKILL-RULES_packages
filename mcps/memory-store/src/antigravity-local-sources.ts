@@ -99,7 +99,7 @@ async function antigravityRealRoot(root: string): Promise<string | null> {
     }
 }
 
-async function antigravitySourceFileAtRoot(realRoot: string, relative: string, kind: AntigravityLocalFile["kind"], pbKind?: "active" | "implicit"): Promise<AntigravityLocalFile | null> {
+async function antigravitySourceFileAtRoot(realRoot: string, relative: string, kind: AntigravityLocalFile["kind"], pbKind?: "active" | "implicit", retried = false): Promise<AntigravityLocalFile | null> {
     try {
         const filename = await fs.realpath(path.join(realRoot, relative));
         const contained = path.relative(realRoot, filename);
@@ -109,6 +109,10 @@ async function antigravitySourceFileAtRoot(realRoot: string, relative: string, k
         return { path: filename, kind, pbKind, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino };
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        if (!retried && kind === "db" && relative.endsWith(".db-wal") && (error as NodeJS.ErrnoException).code === "EBADF") {
+            await new Promise<void>(resolve => setImmediate(resolve));
+            return antigravitySourceFileAtRoot(realRoot, relative, kind, pbKind, true);
+        }
         throw error;
     }
 }

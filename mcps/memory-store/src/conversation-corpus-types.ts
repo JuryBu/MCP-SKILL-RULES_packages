@@ -4,6 +4,31 @@ import type { ConversationRound } from "./trajectory.js";
 
 export type CorpusMessageRole = "user" | "assistant" | "tool" | "subagent";
 
+export type CodexInteractionView = "all" | "personal";
+
+export type CodexInteractionOrigin = {
+    kind: "personal" | "collaboration" | "event" | "unknown";
+    evidence: "native-composer-pair" | "transport-envelope" | "native-non-user-content" | "bridge-origin-missing" | "missing";
+};
+
+export interface CodexPersonalCoverage {
+    requested: number;
+    matched: number;
+    coveredUnknownRounds: number;
+    inspectedRounds: number;
+    inspectedRecords: number;
+    readBytes: number;
+    firstObservedOrdinal?: number;
+    lastObservedOrdinal?: number;
+    personalRows: number[];
+    unknownRows: number[];
+    historyStartReached: boolean;
+    snapshotEndReached: boolean;
+    openAtSnapshot: boolean;
+    stopReason: "requested" | "history-start" | "scan-limit" | "ancestry-unverified";
+    limit?: "bytes" | "records" | "record-size";
+}
+
 export interface CorpusVerifiedIdentity {
     authority: "devin-sqlite";
     source: "windsurf";
@@ -30,6 +55,9 @@ export interface CorpusMessage {
     position: CorpusSourcePosition;
     sourceThreadId?: string;
     authorKind?: "user" | "assistant" | "subagent" | "tool";
+    interactionOrigin?: CodexInteractionOrigin;
+    interactionContext?: "personal" | "unknown" | "mixed" | "non-personal";
+    interactionStep?: number;
     attachments?: Array<Omit<ConversationAttachment, "dataUrl">>;
     mediaAttachments?: string[];
     annotations?: Array<{ selectedText: string; comment: string }>;
@@ -54,7 +82,21 @@ export interface CorpusConversation {
     agentNickname?: string;
 }
 
+export interface AntigravityLogWindow {
+    capturedAt: string;
+    startStep: number;
+    endStep: number;
+    rounds: number;
+    tailBytes: number;
+    logBytes: number;
+    appended: boolean;
+    openTailExcluded: boolean;
+    paired: boolean;
+    unmergedSources: Array<"db" | "pb">;
+}
+
 export interface CorpusProjection {
+    logWindow?: AntigravityLogWindow;
     conversation: CorpusConversation;
     revision: string;
     cacheGeneration?: string;
@@ -158,7 +200,7 @@ export interface CorpusRoundReadRequest {
     revision: string;
 }
 
-export type CorpusFastReadRequest = Omit<CorpusRoundReadRequest, "revision">;
+export type CorpusFastReadRequest = Omit<CorpusRoundReadRequest, "revision"> & { retryAntigravityWal?: true };
 
 export interface CorpusRangeProvider extends CorpusProvider {
     readRounds(conversation: CorpusConversation, request: CorpusRoundReadRequest, control?: CorpusReadControl): Promise<CorpusProjection>;

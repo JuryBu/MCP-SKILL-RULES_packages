@@ -319,7 +319,8 @@ class DiskProgressiveCache implements ProgressiveCache {
                 const text = `${JSON.stringify(value)}\n`;
                 const length = Buffer.byteLength(text);
                 bytes += length;
-                if (length > this.limits.maxRowBytes || bytes > this.limits.maxBlockBytes) fail("size_limit", "Block/row budget exceeded; split the canonical range into smaller blocks");
+                if (length > this.limits.maxRowBytes || bytes > this.limits.maxBlockBytes) fail("size_limit",
+                    "Block/row budget exceeded; row limit=" + this.limits.maxRowBytes + "; block limit=" + this.limits.maxBlockBytes);
                 if (row) identity.update(`\n${canonical(JSON.parse(text))}`);
                 checksum.update(text); await handle.writeFile(text, "utf8");
             };
@@ -488,7 +489,7 @@ class DiskProgressiveCache implements ProgressiveCache {
         const rows: ProgressiveRow[] = []; let bytes = 0;
         for await (const row of this.rows(manifest, selection)) {
             bytes += Buffer.byteLength(JSON.stringify(row));
-            if (bytes > this.limits.maxResultBytes) fail("size_limit", "Read result budget exceeded; use iterate or a smaller selection");
+            if (bytes > this.limits.maxResultBytes) fail("size_limit", "Read result budget exceeded; PROGRESSIVE_RESULT_BUDGET: " + bytes + "/" + this.limits.maxResultBytes + "; rows=" + rows.length);
             rows.push(row);
         }
         return { status, rows, rounds: rows.map(row => row.round), messages: rows.flatMap(row => row.messages), requestedRangeComplete: this.rangeComplete(status, selection) };
@@ -502,7 +503,7 @@ class DiskProgressiveCache implements ProgressiveCache {
         const rows: ProgressiveRow[] = []; let bytes = 0;
         for await (const row of this.rows(manifest, { ...selection, direction: "latest" })) {
             bytes += Buffer.byteLength(JSON.stringify(row));
-            if (bytes > this.limits.maxResultBytes) fail("size_limit", "Latest read result budget exceeded; request fewer rounds");
+            if (bytes > this.limits.maxResultBytes) fail("size_limit", "Latest read result budget exceeded; PROGRESSIVE_RESULT_BUDGET: " + bytes + "/" + this.limits.maxResultBytes + "; rows=" + rows.length);
             rows.push(row);
             if (rows.length === lastRounds) break;
         }

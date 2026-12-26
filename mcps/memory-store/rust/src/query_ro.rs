@@ -2,14 +2,227 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
 use crate::store_ro::{
     auto_summary_currentness_notice, collect_unique_tags, inspect_auto_summary_currentness,
     parse_iso_timestamp_ms, path_basename, workspace_hash, FileStampObservation, MemoryIndexEntry,
-    ReadOnlyStore,
+    ReadOnlyStore, WorkspaceIndex,
 };
+
+static ACTIVE_EXACT_SCANS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_SCAN_EXTRA_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+const MAX_SCAN_EXTRA_WORKERS_HARD_CAP: usize = 16;
+const MAX_WORKERS_PER_QUERY: usize = 6; // 含调用者线程自身，单查最多派生 5 个额外线程
+
+struct ActiveScanGuard;
+impl Drop for ActiveScanGuard {
+    fn drop(&mut self) {
+        ACTIVE_EXACT_SCANS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 全局额外扫描线程槽位的精确原子预留与 RAII 释放守卫。
+/// 保证在任意并发度（含 12 路以上）下，全局同时驻留的额外派生扫描线程严格 <= global_cap（<=16）；
+/// 余量为 0 时不阻塞，由调用者线程就地执行，彻底杜绝线程风暴与互等死锁。
+struct ScanWorkerSlotGuard {
+    reserved: usize,
+}
+
+impl ScanWorkerSlotGuard {
+    fn reserve(desired_extra: usize, global_cap: usize) -> Self {
+        if desired_extra == 0 || global_cap == 0 {
+            return Self { reserved: 0 };
+        }
+        loop {
+            let current = ACTIVE_SCAN_EXTRA_WORKERS.load(Ordering::Acquire);
+            let avail = global_cap.saturating_sub(current);
+            if avail == 0 {
+                return Self { reserved: 0 };
+            }
+            let take = desired_extra.min(avail);
+            if ACTIVE_SCAN_EXTRA_WORKERS
+                .compare_exchange_weak(
+                    current,
+                    current + take,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Self { reserved: take };
+            }
+        }
+    }
+
+    fn reserved(&self) -> usize {
+        self.reserved
+    }
+
+    fn release_one(&mut self) {
+        if self.reserved > 0 {
+            self.reserved -= 1;
+            ACTIVE_SCAN_EXTRA_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for ScanWorkerSlotGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            ACTIVE_SCAN_EXTRA_WORKERS.fetch_sub(self.reserved, Ordering::AcqRel);
+        }
+    }
+}
+
+fn scan_global_extra_worker_cap() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(12)
+        .clamp(6, MAX_SCAN_EXTRA_WORKERS_HARD_CAP)
+}
+
+/// 在全局硬上限约束下并行扫描条目：
+/// - 通过 CAS 精确预留额外线程槽位，且调用者线程始终就地承担最后一个分片；
+/// - 使用 `std::thread::Builder::new().spawn_scoped` 显式处理 OS 拒绝创建线程的 `Err`，
+///   即时归还对应槽位并将该分片交由调用者线程就地扫描（不漏结果、不重算，避免 release `panic=abort` 下进程退出）；
+/// - 调试/测试（unwind）态下子线程 panic 在全部句柄 join 完毕后显式向上传播，绝不吞异常返回残缺结果；
+/// - `ScanWorkerSlotGuard` 在 `std::thread::scope` 全部子线程退出后由 RAII 归还剩余槽位。
+fn run_parallel_exact_chunks<T, R, F>(
+    entries: &[T],
+    global_cap: usize,
+    evaluate_entry: F,
+) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> Option<R> + Sync,
+{
+    run_parallel_exact_chunks_with_gate(entries, global_cap, evaluate_entry, |_| true)
+}
+
+fn run_parallel_exact_chunks_with_gate<T, R, F, G>(
+    entries: &[T],
+    global_cap: usize,
+    evaluate_entry: F,
+    allow_spawn: G,
+) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> Option<R> + Sync,
+    G: Fn(usize) -> bool,
+{
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let active_scans = ACTIVE_EXACT_SCANS.fetch_add(1, Ordering::AcqRel) + 1;
+    let _scan_guard = ActiveScanGuard;
+
+    let desired_extra = if entries.len() >= 32 {
+        let fair_extra = (global_cap / active_scans).min(MAX_WORKERS_PER_QUERY - 1);
+        fair_extra.min(entries.len().saturating_sub(1))
+    } else {
+        0
+    };
+    let mut slot_guard = ScanWorkerSlotGuard::reserve(desired_extra, global_cap);
+    let extra_workers = slot_guard.reserved();
+    let total_lanes = 1 + extra_workers;
+
+    let mut scored: Vec<R> = Vec::new();
+    if extra_workers > 0 {
+        let chunk_size = (entries.len() + total_lanes - 1) / total_lanes;
+        let eval_ref = &evaluate_entry;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(total_lanes);
+        for lane in 0..total_lanes {
+            let start = lane * chunk_size;
+            if start >= entries.len() {
+                break;
+            }
+            let end = (start + chunk_size).min(entries.len());
+            ranges.push((start, end));
+        }
+
+        // 最后一个分片留给调用者线程就地执行，前 ranges.len()-1 个分片严格 <= extra_workers
+        let local_range = ranges.pop().unwrap_or((0, 0));
+        let mut chunk_outputs: Vec<Vec<R>> = Vec::with_capacity(ranges.len() + 1);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(ranges.len());
+            let mut fallback_ranges: Vec<(usize, usize)> = Vec::new();
+            for (lane_idx, (start, end)) in ranges.into_iter().enumerate() {
+                let slice = &entries[start..end];
+                let spawn_res = if allow_spawn(lane_idx) {
+                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                        slice
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(rel, item)| eval_ref(start + rel, item))
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "injected thread creation failure",
+                    ))
+                };
+                match spawn_res {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => {
+                        // 系统拒绝创建线程时立即归还该槽位，原分片交由调用者线程就地补扫（不丢、不重算、不 panic）
+                        slot_guard.release_one();
+                        fallback_ranges.push((start, end));
+                    }
+                }
+            }
+
+            let mut local_hits: Vec<R> = entries[local_range.0..local_range.1]
+                .iter()
+                .enumerate()
+                .filter_map(|(rel, item)| eval_ref(local_range.0 + rel, item))
+                .collect();
+            for (start, end) in fallback_ranges {
+                for (rel, item) in entries[start..end].iter().enumerate() {
+                    if let Some(hit) = eval_ref(start + rel, item) {
+                        local_hits.push(hit);
+                    }
+                }
+            }
+
+            let mut first_panic: Option<Box<dyn std::any::Any + Send + 'static>> = None;
+            for h in handles {
+                match h.join() {
+                    Ok(chunk) => chunk_outputs.push(chunk),
+                    Err(payload) => {
+                        if first_panic.is_none() {
+                            first_panic = Some(payload);
+                        }
+                    }
+                }
+            }
+            chunk_outputs.push(local_hits);
+
+            if let Some(payload) = first_panic {
+                std::panic::resume_unwind(payload);
+            }
+        });
+        for chunk in chunk_outputs {
+            scored.extend(chunk);
+        }
+    } else {
+        for (idx, item) in entries.iter().enumerate() {
+            if let Some(hit) = evaluate_entry(idx, item) {
+                scored.push(hit);
+            }
+        }
+    }
+    drop(slot_guard);
+    scored
+}
 
 const BODY_SNIPPET_LIMIT: usize = 3000;
 const EXACT_SHORT_QUERY_MAX: usize = 2;
@@ -287,8 +500,16 @@ pub fn try_memory_read(store: &ReadOnlyStore, args: &Value) -> ReadOnlyOutcome {
 
 #[derive(Clone)]
 struct EntryWithSource {
-    entry: MemoryIndexEntry,
-    source_hash: String,
+    ws: Arc<WorkspaceIndex>,
+    idx: usize,
+    source_hash: Arc<str>,
+}
+
+impl EntryWithSource {
+    #[inline]
+    fn entry(&self) -> &MemoryIndexEntry {
+        &self.ws.entries[self.idx]
+    }
 }
 
 pub fn try_memory_query(store: &ReadOnlyStore, args: &Value) -> ReadOnlyOutcome {
@@ -470,7 +691,7 @@ pub fn try_memory_query(store: &ReadOnlyStore, args: &Value) -> ReadOnlyOutcome 
         }
     }
 
-    // 6. 装载条目并应用过滤
+    // 6. 装载条目并应用过滤（直接持有 Arc<WorkspaceIndex> 零深拷贝）
     let mut entries: Vec<EntryWithSource> = if scope == "global" {
         match get_all_entries(store) {
             Ok(all) => all,
@@ -478,32 +699,34 @@ pub fn try_memory_query(store: &ReadOnlyStore, args: &Value) -> ReadOnlyOutcome 
         }
     } else {
         match store.read_workspace_index(&hash) {
-            Ok(ws_idx) => ws_idx
-                .entries
-                .iter()
-                .map(|entry| EntryWithSource {
-                    entry: entry.clone(),
-                    source_hash: hash.clone(),
-                })
-                .collect(),
+            Ok(ws_idx) => {
+                let hash_arc: Arc<str> = Arc::from(hash.as_str());
+                (0..ws_idx.entries.len())
+                    .map(|idx| EntryWithSource {
+                        ws: Arc::clone(&ws_idx),
+                        idx,
+                        source_hash: Arc::clone(&hash_arc),
+                    })
+                    .collect()
+            }
             Err(_) => return ReadOnlyOutcome::DelegateToNode,
         }
     };
 
     if let Some(ref tag_filter) = tags {
         if !tag_filter.is_empty() {
-            entries.retain(|item| tag_filter.iter().any(|t| item.entry.tags.contains(t)));
+            entries.retain(|item| tag_filter.iter().any(|t| item.entry().tags.contains(t)));
         }
     }
     if let Some(cat) = category.filter(|c| !c.is_empty()) {
-        entries.retain(|item| item.entry.category == cat);
+        entries.retain(|item| item.entry().category == cat);
     }
     if let Some(after_str) = after.filter(|a| !a.is_empty()) {
         let Some(after_ms) = parse_iso_timestamp_ms(after_str) else {
             return ReadOnlyOutcome::DelegateToNode;
         };
         entries.retain(|item| {
-            parse_iso_timestamp_ms(&item.entry.updated_at)
+            parse_iso_timestamp_ms(&item.entry().updated_at)
                 .map(|ms| ms >= after_ms)
                 .unwrap_or(false)
         });
@@ -513,7 +736,7 @@ pub fn try_memory_query(store: &ReadOnlyStore, args: &Value) -> ReadOnlyOutcome 
             return ReadOnlyOutcome::DelegateToNode;
         };
         entries.retain(|item| {
-            parse_iso_timestamp_ms(&item.entry.updated_at)
+            parse_iso_timestamp_ms(&item.entry().updated_at)
                 .map(|ms| ms <= before_ms)
                 .unwrap_or(false)
         });
@@ -538,8 +761,8 @@ pub fn try_memory_query(store: &ReadOnlyStore, args: &Value) -> ReadOnlyOutcome 
         }
     } else {
         entries.sort_by(|a, b| {
-            let tb = parse_iso_timestamp_ms(&b.entry.updated_at).unwrap_or(0);
-            let ta = parse_iso_timestamp_ms(&a.entry.updated_at).unwrap_or(0);
+            let tb = parse_iso_timestamp_ms(&b.entry().updated_at).unwrap_or(0);
+            let ta = parse_iso_timestamp_ms(&a.entry().updated_at).unwrap_or(0);
             tb.cmp(&ta)
         });
         entries
@@ -578,16 +801,17 @@ fn run_plain_exact_search(
 
     let min_coverage = exact_min_coverage();
     let (w_cov, w_line) = exact_score_weights();
+    let token_refs: Vec<&str> = tokens.iter().map(|s| s.as_str()).collect();
 
-    let evaluate_entry = |idx: usize, item: &EntryWithSource| -> (String, String, Option<(usize, f64, usize)>) {
-        let entry = &item.entry;
+    let evaluate_entry = |idx: usize, item: &EntryWithSource| -> Option<(usize, f64, usize, String)> {
+        let entry = item.entry();
         let file_path = store.entry_path(&item.source_hash, &entry.id);
         let mut obs = FileStampObservation::default();
-        let body = store
+        let body_opt = store
             .read_memory_query_body_prefix_observed(&file_path, BODY_SNIPPET_LIMIT, &mut obs)
             .ok()
-            .flatten()
-            .unwrap_or_default();
+            .flatten();
+        let body = body_opt.as_deref().unwrap_or("");
         let summary_state = store.inspect_indexed_auto_summary_currentness_observed(
             entry,
             &item.source_hash,
@@ -599,46 +823,61 @@ fn run_plain_exact_search(
             } else {
                 summary_state.summary.as_str()
             };
-        let notice_key = format!("{}\0{}", item.source_hash, entry.id);
-        let notice_val = auto_summary_currentness_notice(&summary_state);
 
-        let block_content = format!(
-            "{}\n{}\n{}\n{}\n{}",
-            entry.title,
-            entry.search_summary,
-            searchable_summary,
-            entry.tags.join(" "),
-            body
-        );
+        let tags_cap: usize = entry.tags.iter().map(|t| t.len() + 1).sum();
+        let total_cap = entry.title.len()
+            + entry.search_summary.len()
+            + searchable_summary.len()
+            + tags_cap
+            + body.len()
+            + 8;
+        let mut block_content = String::with_capacity(total_cap);
+        block_content.push_str(&entry.title);
+        block_content.push('\n');
+        block_content.push_str(&entry.search_summary);
+        block_content.push('\n');
+        block_content.push_str(searchable_summary);
+        block_content.push('\n');
+        for (i, tag) in entry.tags.iter().enumerate() {
+            if i > 0 {
+                block_content.push(' ');
+            }
+            block_content.push_str(tag);
+        }
+        block_content.push('\n');
+        block_content.push_str(body);
+
+        // 单次整块小写化：Unicode to_lowercase() 不产生或消除 \r/\n，直接切分 full_lower 逐行等价，避免 3 遍重复分配
         let full_lower = block_content.to_lowercase();
-        let hit_tokens: Vec<&String> = tokens
+        let hit_tokens: Vec<&str> = token_refs
             .iter()
-            .filter(|t| full_lower.contains(t.as_str()))
+            .copied()
+            .filter(|t| full_lower.contains(t))
             .collect();
         let coverage = (hit_tokens.len() as f64) / (tokens.len() as f64);
 
         if is_short_query {
             if hit_tokens.len() != tokens.len() {
-                return (notice_key, notice_val, None);
+                return None;
             }
-            let lines = split_lines_crlf(&block_content);
-            let match_count = count_matched_lines(&lines, &tokens);
+            let lower_lines = split_lines_crlf(&full_lower);
+            let match_count = count_matched_lines_lower(&lower_lines, &token_refs);
             if match_count == 0 {
-                return (notice_key, notice_val, None);
+                return None;
             }
-            return (notice_key, notice_val, Some((idx, 1.0, match_count)));
+            let notice_val = auto_summary_currentness_notice(&summary_state);
+            return Some((idx, 1.0, match_count, notice_val));
         }
 
         if coverage < min_coverage {
-            return (notice_key, notice_val, None);
+            return None;
         }
-        let lines = split_lines_crlf(&block_content);
+        let lower_lines = split_lines_crlf(&full_lower);
         let mut max_line_hits = 0usize;
-        for line in &lines {
-            let line_lower = line.to_lowercase();
+        for line_lower in &lower_lines {
             let mut hits = 0usize;
             for t in &hit_tokens {
-                if line_lower.contains(t.as_str()) {
+                if line_lower.contains(t) {
                     hits += 1;
                 }
             }
@@ -648,60 +887,19 @@ fn run_plain_exact_search(
         }
         let best_line_coverage = (max_line_hits as f64) / (tokens.len() as f64);
         let score = (coverage * w_cov + best_line_coverage * w_line).min(1.0);
-        let hit_owned: Vec<String> = hit_tokens.iter().map(|s| (*s).clone()).collect();
-        let match_count = count_matched_lines(&lines, &hit_owned);
+        let match_count = count_matched_lines_lower(&lower_lines, &hit_tokens);
         if match_count == 0 {
-            return (notice_key, notice_val, None);
+            return None;
         }
-        (notice_key, notice_val, Some((idx, score, match_count)))
+        let notice_val = auto_summary_currentness_notice(&summary_state);
+        Some((idx, score, match_count, notice_val))
     };
 
-    let mut scored: Vec<(usize, f64, usize)> = Vec::new();
-    if entries.len() >= 32 {
-        // 大库查询按 6 线程并行执行 stat/前缀校验与打分，再按原始 idx 严格保序归并，彻底消除串行 syscall 瓶颈
-        let workers = 6usize.min(entries.len());
-        let chunk_size = (entries.len() + workers - 1) / workers;
-        let eval_ref = &evaluate_entry;
-        let chunk_outputs: Vec<Vec<(String, String, Option<(usize, f64, usize)>)>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for chunk_idx in 0..workers {
-                    let start = chunk_idx * chunk_size;
-                    if start >= entries.len() {
-                        break;
-                    }
-                    let end = (start + chunk_size).min(entries.len());
-                    let slice = &entries[start..end];
-                    handles.push(scope.spawn(move || {
-                        slice
-                            .iter()
-                            .enumerate()
-                            .map(|(rel, item)| eval_ref(start + rel, item))
-                            .collect::<Vec<_>>()
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
-        for chunk in chunk_outputs {
-            for (k, v, hit) in chunk {
-                notices.insert(k, v);
-                if let Some(h) = hit {
-                    scored.push(h);
-                }
-            }
-        }
-    } else {
-        for (idx, item) in entries.iter().enumerate() {
-            let (k, v, hit) = evaluate_entry(idx, item);
-            notices.insert(k, v);
-            if let Some(h) = hit {
-                scored.push(h);
-            }
-        }
-    }
+    let mut scored = run_parallel_exact_chunks(
+        entries,
+        scan_global_extra_worker_cap(),
+        evaluate_entry,
+    );
 
     // 稳定排序，对齐 JS Array.prototype.sort((a, b) => b.score - a.score || b.matches.length - a.matches.length)
     scored.sort_by(|a, b| {
@@ -713,15 +911,20 @@ fn run_plain_exact_search(
     scored
         .into_iter()
         .take(limit)
-        .map(|(idx, score, _)| (entries[idx].clone(), score))
+        .map(|(idx, score, _, notice_val)| {
+            let item = entries[idx].clone();
+            let notice_key = format!("{}\0{}", item.source_hash, item.entry().id);
+            notices.insert(notice_key, notice_val);
+            (item, score)
+        })
         .collect()
 }
 
-fn count_matched_lines(lines: &[&str], hit_tokens: &[String]) -> usize {
+fn count_matched_lines_lower(lower_lines: &[&str], hit_tokens: &[&str]) -> usize {
     let mut seen_line = HashSet::new();
     for token in hit_tokens {
-        for (i, line) in lines.iter().enumerate() {
-            if line.to_lowercase().contains(token.as_str()) {
+        for (i, line) in lower_lines.iter().enumerate() {
+            if line.contains(token) {
                 seen_line.insert(i);
                 break;
             }
@@ -748,7 +951,7 @@ fn format_query_results(
 
     let mut lines = Vec::with_capacity(results.len());
     for (i, (item, score)) in results.iter().enumerate() {
-        let e = &item.entry;
+        let e = item.entry();
         let score_str = match score {
             Some(s) => format!(" (匹配: {:.2})", s.clamp(0.0, 1.0)),
             None => String::new(),
@@ -1143,18 +1346,24 @@ fn handle_grep(
 fn get_all_entries(store: &ReadOnlyStore) -> io::Result<Vec<EntryWithSource>> {
     let mut all = Vec::new();
     let general = store.read_workspace_index("general")?;
-    for entry in &general.entries {
+    let general_hash: Arc<str> = Arc::from("general");
+    all.reserve(general.entries.len());
+    for idx in 0..general.entries.len() {
         all.push(EntryWithSource {
-            entry: entry.clone(),
-            source_hash: "general".to_string(),
+            ws: Arc::clone(&general),
+            idx,
+            source_hash: Arc::clone(&general_hash),
         });
     }
     for hash in store.list_workspace_hashes()? {
         let ws_idx = store.read_workspace_index(&hash)?;
-        for entry in &ws_idx.entries {
+        let hash_arc: Arc<str> = Arc::from(hash.as_str());
+        all.reserve(ws_idx.entries.len());
+        for idx in 0..ws_idx.entries.len() {
             all.push(EntryWithSource {
-                entry: entry.clone(),
-                source_hash: hash.clone(),
+                ws: Arc::clone(&ws_idx),
+                idx,
+                source_hash: Arc::clone(&hash_arc),
             });
         }
     }
@@ -1417,5 +1626,221 @@ mod tests {
             build_query_tokens("记忆系统"),
             vec!["记忆系统", "记忆", "忆系", "系统"]
         );
+    }
+
+    #[test]
+    fn parallel_scan_enforces_hard_16_extra_worker_cap_under_12_concurrent_queries() {
+        use std::sync::{Barrier, Mutex};
+        use std::time::Duration;
+
+        // 串行化访问全局静态计数器，避免与同进程其他测试互相干扰
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = TEST_LOCK.lock().unwrap();
+        assert_eq!(ACTIVE_SCAN_EXTRA_WORKERS.load(Ordering::Acquire), 0);
+
+        let cap = MAX_SCAN_EXTRA_WORKERS_HARD_CAP;
+        let concurrency = 12usize;
+        let items: Vec<usize> = (0..120).collect();
+        let barrier = Arc::new(Barrier::new(concurrency));
+        let peak_extra_reserved = Arc::new(AtomicUsize::new(0));
+        let inflight_extra_threads = Arc::new(AtomicUsize::new(0));
+        let peak_extra_threads = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|s| {
+            let mut joins = Vec::with_capacity(concurrency);
+            for _ in 0..concurrency {
+                let b = Arc::clone(&barrier);
+                let items_ref = &items;
+                let peak_res = Arc::clone(&peak_extra_reserved);
+                let inf_th = Arc::clone(&inflight_extra_threads);
+                let peak_th = Arc::clone(&peak_extra_threads);
+                joins.push(s.spawn(move || {
+                    let caller_tid = std::thread::current().id();
+                    b.wait();
+                    let hits = run_parallel_exact_chunks(items_ref, cap, |idx, &v| {
+                        let cur_res = ACTIVE_SCAN_EXTRA_WORKERS.load(Ordering::Acquire);
+                        peak_res.fetch_max(cur_res, Ordering::AcqRel);
+                        let is_extra = std::thread::current().id() != caller_tid;
+                        if is_extra {
+                            let cur_th = inf_th.fetch_add(1, Ordering::AcqRel) + 1;
+                            peak_th.fetch_max(cur_th, Ordering::AcqRel);
+                        }
+                        if idx % 30 == 0 {
+                            std::thread::sleep(Duration::from_millis(8));
+                        }
+                        if is_extra {
+                            inf_th.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        if v % 2 == 0 {
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    });
+                    hits
+                }));
+            }
+            for j in joins {
+                let mut hits = j.join().unwrap();
+                hits.sort_unstable();
+                let expected: Vec<usize> = (0..120).filter(|v| v % 2 == 0).collect();
+                assert_eq!(hits, expected, "12 路并发下结果必须 100% 完整无遗漏");
+            }
+        });
+
+        assert!(
+            peak_extra_reserved.load(Ordering::Acquire) <= cap,
+            "预留额外槽位峰值 {} 超过上限 {}",
+            peak_extra_reserved.load(Ordering::Acquire),
+            cap
+        );
+        assert!(
+            peak_extra_threads.load(Ordering::Acquire) <= cap,
+            "同时驻留额外线程峰值 {} 超过上限 {}",
+            peak_extra_threads.load(Ordering::Acquire),
+            cap
+        );
+        assert_eq!(ACTIVE_SCAN_EXTRA_WORKERS.load(Ordering::Acquire), 0);
+        assert_eq!(ACTIVE_EXACT_SCANS.load(Ordering::Acquire), 0);
+
+        // 额外槽位被占满时（余量=0），调用者线程就地执行不阻塞、不互等且结果完整
+        let full_guard = ScanWorkerSlotGuard::reserve(cap, cap);
+        assert_eq!(full_guard.reserved(), cap);
+        let caller_tid = std::thread::current().id();
+        let spawned_any = AtomicUsize::new(0);
+        let mut fallback_hits = run_parallel_exact_chunks(&items, cap, |_idx, &v| {
+            if std::thread::current().id() != caller_tid {
+                spawned_any.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(v)
+        });
+        fallback_hits.sort_unstable();
+        assert_eq!(fallback_hits, items);
+        assert_eq!(spawned_any.load(Ordering::Relaxed), 0, "槽位耗尽时应完全由调用者线程就地执行");
+        drop(full_guard);
+        assert_eq!(ACTIVE_SCAN_EXTRA_WORKERS.load(Ordering::Acquire), 0);
+
+        // 子线程 panic 绝不可被吞掉返回残缺命中（注：panic 传播仅在 debug/test unwind 态校验；
+        // release 保留 Cargo.toml panic=abort，发布态重点由下方 spawn_scoped 拒创降级保障零崩溃）
+        let panic_res = std::panic::catch_unwind(|| {
+            run_parallel_exact_chunks(&items, cap, |idx, &v| {
+                if idx == 10 {
+                    panic!("injected scan worker panic");
+                }
+                Some(v)
+            })
+        });
+        assert!(panic_res.is_err(), "子线程 panic 必须显式传播，绝不能静默返回残缺命中");
+        assert_eq!(ACTIVE_SCAN_EXTRA_WORKERS.load(Ordering::Acquire), 0);
+        assert_eq!(ACTIVE_EXACT_SCANS.load(Ordering::Acquire), 0);
+
+        // 模拟 OS 拒绝创建部分或全部扫描线程：原分片必须由调用者就地补扫，每个条目恰好扫描 1 次（不漏不重算）且零槽位泄漏
+        for case in 0..2 {
+            let visit_counts: Vec<AtomicUsize> = (0..items.len()).map(|_| AtomicUsize::new(0)).collect();
+            let mut hits = run_parallel_exact_chunks_with_gate(
+                &items,
+                cap,
+                |idx, &v| {
+                    visit_counts[idx].fetch_add(1, Ordering::Relaxed);
+                    if v % 3 == 0 { Some(v) } else { None }
+                },
+                |lane| case == 0 && lane % 2 == 0,
+            );
+            hits.sort_unstable();
+            let expected: Vec<usize> = items.iter().copied().filter(|v| v % 3 == 0).collect();
+            assert_eq!(hits, expected, "spawn_scoped 失败降级 case={case} 结果不完整");
+            for (idx, cnt) in visit_counts.iter().enumerate() {
+                assert_eq!(
+                    cnt.load(Ordering::Relaxed),
+                    1,
+                    "spawn_scoped 失败降级 case={case} 条目 {idx} 应恰好扫描 1 次"
+                );
+            }
+            assert_eq!(ACTIVE_SCAN_EXTRA_WORKERS.load(Ordering::Acquire), 0);
+            assert_eq!(ACTIVE_EXACT_SCANS.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn hot_memory_query_sees_open_handle_same_length_overwrite_without_fsync() {
+        use std::fs::OpenOptions;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::time::Duration;
+
+        let dir = env::temp_dir().join(format!("ms-hot-query-same-len-{}", uuid::Uuid::new_v4()));
+        let entries_dir = dir.join("general").join("entries");
+        fs::create_dir_all(&entries_dir).unwrap();
+        let entry_path = entries_dir.join("mem-hot-001.md");
+        let old_body = "alpha_old_marker_1234567890";
+        let new_body = "omega_new_marker_1234567890";
+        assert_eq!(old_body.len(), new_body.len());
+
+        let old_md = format!(
+            "---\nid: mem-hot-001\ntitle: \"HotQuerySameLen\"\ncategory: architecture\ntags: [perf]\ncreatedAt: \"2026-12-26T08:00:00.000Z\"\nupdatedAt: \"2026-12-26T08:00:00.000Z\"\n---\n\n{old_body}\n"
+        );
+        fs::write(&entry_path, &old_md).unwrap();
+        let index_json = json!({
+            "version": 1,
+            "entries": [{
+                "id": "mem-hot-001",
+                "title": "HotQuerySameLen",
+                "searchSummary": "summary",
+                "tags": ["perf"],
+                "category": "architecture",
+                "createdAt": "2026-12-26T08:00:00.000Z",
+                "updatedAt": "2026-12-26T08:00:00.000Z",
+                "lastAccessed": "2026-12-26T08:00:00.000Z",
+                "sizeBytes": old_md.len(),
+                "lineCount": 9
+            }]
+        });
+        fs::write(dir.join("general").join("_index.json"), index_json.to_string()).unwrap();
+        fs::write(
+            dir.join("_global_index.json"),
+            json!({"version": 1, "lastUpdated": "2026-12-26T08:00:00.000Z", "workspaces": {}, "generalCount": 1}).to_string(),
+        )
+        .unwrap();
+
+        let store = ReadOnlyStore::new(dir.clone());
+        // 1. 预热缓存并验证搜到旧词
+        let ReadOnlyOutcome::Handled(r1) = try_memory_query(
+            &store,
+            &json!({"query": "alpha_old_marker_1234567890", "mode": "exact", "scope": "global"}),
+        ) else {
+            panic!("expected Handled on warm query 1");
+        };
+        assert!(r1["content"][0]["text"].as_str().unwrap().contains("mem-hot-001"));
+
+        // 2. 打开写入句柄原地等长覆写，且不 fsync、不关句柄
+        std::thread::sleep(Duration::from_millis(30));
+        let mut handle = OpenOptions::new().write(true).open(&entry_path).unwrap();
+        let offset = old_md.find(old_body).unwrap() as u64;
+        handle.seek(SeekFrom::Start(offset)).unwrap();
+        handle.write_all(new_body.as_bytes()).unwrap();
+        // 刻意保持 handle 打开且不调用 sync_all()
+
+        let ReadOnlyOutcome::Handled(r2) = try_memory_query(
+            &store,
+            &json!({"query": "omega_new_marker_1234567890", "mode": "exact", "scope": "global"}),
+        ) else {
+            panic!("expected Handled on hot query 2");
+        };
+        assert!(
+            r2["content"][0]["text"].as_str().unwrap().contains("mem-hot-001"),
+            "等长持写未关热查询必须立刻命中新正文"
+        );
+        let ReadOnlyOutcome::Handled(r3) = try_memory_query(
+            &store,
+            &json!({"query": "alpha_old_marker_1234567890", "mode": "exact", "scope": "global"}),
+        ) else {
+            panic!("expected Handled on hot query 3");
+        };
+        assert!(
+            !r3["content"][0]["text"].as_str().unwrap().contains("mem-hot-001"),
+            "等长持写未关热查询绝不可返回过期旧命中"
+        );
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

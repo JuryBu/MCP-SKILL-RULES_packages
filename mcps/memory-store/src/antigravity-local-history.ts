@@ -10,6 +10,7 @@ import { antigravityConversationFiles, antigravityDataRoots, antigravityQualifie
 import { antigravityEventsToRounds, antigravityPbEvents, mergeAntigravityEventSequences, type AntigravityLocalEvent } from "./antigravity-local-projection.js";
 import { readAntigravitySqliteBody, readAntigravitySqliteIndices } from "./antigravity-local-sqlite.js";
 import { withAntigravitySqliteSnapshot } from "./antigravity-sqlite-snapshot.js";
+import { verifyTranscriptOverlap } from "./antigravity-transcript-pair.js";
 
 export { listAntigravityLocalConversations, antigravityDataRoots, splitAntigravityId } from "./antigravity-local-sources.js";
 export type { AntigravityDataRoot, AntigravityLocalCandidate, AntigravityLocalDiagnostic, AntigravityLocalOptions } from "./antigravity-local-sources.js";
@@ -103,7 +104,7 @@ async function hashFile(file: AntigravityLocalFile, options: AntigravityLocalOpt
     return hash.digest("hex");
 }
 
-async function discoverDirectLocalCandidate(conversationId: string, options: AntigravityLocalOptions): Promise<AntigravityLocalCandidate | null> {
+export async function discoverDirectLocalCandidate(conversationId: string, options: AntigravityLocalOptions): Promise<AntigravityLocalCandidate | null> {
     const { nativeId, kind } = splitAntigravityId(conversationId);
     const root = antigravityDataRoots(options).find(item => item.kind === kind);
     if (!root) return null;
@@ -142,11 +143,22 @@ async function assertSourcesUnchanged(metadata: AntigravityLocalCandidate, optio
     assertAntigravityReadActive(options);
 }
 
+export function antigravityFullBudgetWarning(metadata: AntigravityLocalCandidate, maximum: number, fixedWindow = false): string | undefined {
+    const size = metadata.files.filter(file => file.kind !== "db").reduce((sum, file) => sum + file.size, 0);
+    if (size <= maximum) return undefined;
+    const next = fixedWindow ? "已固定的范围可继续读取。" : metadata.files.some(file => file.kind === "jsonl")
+        ? "仅需近期正文可用 read_fast(dataChain=antigravity, lastRounds=3, prepareCache=false)，沿原任务用 read_ready 取已固定范围。"
+        : "当前没有可局部读取的 JSONL 日志；请查看已就绪的固定引用或在原宿主查看。";
+    return "ANTIGRAVITY_LOCAL_BYTE_BUDGET: 整组来源（不含数据库）" + size + " 字节，超过完整读取上限 " + maximum
+        + " 字节。调小轮数不会降低整组开销。" + next;
+}
+
 export async function fingerprintAntigravityLocalConversation(conversationId: string, options: AntigravityLocalOptions = {}): Promise<ConversationSourceFingerprint | null> {
     const metadata = await discoverDirectLocalCandidate(conversationId, options);
     if (!metadata) return null;
     const maximum = positiveLimit(options.maxBytes, 128 * 1024 * 1024, "maxBytes");
-    if (metadata.files.filter(file => file.kind !== "db").reduce((sum, file) => sum + file.size, 0) > maximum) throw new Error("ANTIGRAVITY_LOCAL_BYTE_BUDGET");
+    const warning = antigravityFullBudgetWarning(metadata, maximum);
+    if (warning) throw new Error(warning);
     const files: Array<AntigravityLocalFile & { sha256?: string }> = [];
     for (const file of metadata.files) {
         files.push({
@@ -193,13 +205,15 @@ export async function loadAntigravityLocalConversation(conversationId: string, o
     if (!metadata) return null;
     if (!metadata.files.length) throw new Error(`ANTIGRAVITY_BODY_UNAVAILABLE: ${conversationId} has directory metadata only; no local PB, JSONL or conversation SQLite body. GUI and CLI identities remain separate; select a candidate with a readable source.`);
     const maximum = positiveLimit(options.maxBytes, 128 * 1024 * 1024, "maxBytes");
-    if (metadata.files.filter(file => file.kind !== "db").reduce((sum, file) => sum + file.size, 0) > maximum) throw new Error("ANTIGRAVITY_LOCAL_BYTE_BUDGET");
+    const warning = antigravityFullBudgetWarning(metadata, maximum);
+    if (warning) throw new Error(warning);
     let events: AntigravityLocalEvent[] = [];
     const files: Array<AntigravityLocalFile & { sha256?: string }> = [];
     for (const file of metadata.files) {
         assertAntigravityReadActive(options);
         if (file.kind === "jsonl") {
             const parsed = await readJsonl(file, options, diagnose);
+            if (events.length) verifyTranscriptOverlap(events, parsed.events);
             const merged = mergeAntigravityEventSequences(events, parsed.events);
             events = merged.events;
             files.push({ ...file, sha256: parsed.sha256 });

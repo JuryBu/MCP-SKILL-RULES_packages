@@ -7,11 +7,15 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::stamp::{stamp_file, stamp_path, BoundedLru, FileStamp};
+use crate::stamp::{stamp_file, stamp_path, BoundedLru, FileStamp, ShardedLru};
 
 pub const SOURCE_READ_BUDGET: u64 = 128 * 1024;
 pub const HEADER_READ_BUDGET: usize = 64 * 1024;
 pub const CACHED_SUMMARY_LIMIT: usize = 4096;
+const GLOBAL_INDEX_CACHE_MAX_BYTES: usize = 256 * 1024;
+const WORKSPACE_META_CACHE_MAX_BYTES: usize = 256 * 1024;
+const WORKSPACE_INDEX_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024 - GLOBAL_INDEX_CACHE_MAX_BYTES - WORKSPACE_META_CACHE_MAX_BYTES;
+const CACHE_SHARD_COUNT: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -200,16 +204,28 @@ struct CachedWorkspaceIndex {
 }
 
 #[derive(Debug, Clone)]
+struct CachedGlobalIndex {
+    index: Arc<GlobalIndex>,
+    stamp: FileStamp,
+}
+
+#[derive(Debug, Clone)]
+struct CachedWorkspaceMeta {
+    meta: Arc<WorkspaceMeta>,
+    stamp: FileStamp,
+}
+
+#[derive(Debug, Clone)]
 struct CachedPrefix {
-    value: String,
+    value: Arc<str>,
     stamp: FileStamp,
 }
 
 #[derive(Debug, Clone)]
 struct CachedCurrentness {
     stamp: FileStamp,
-    fingerprint: String,
-    state: AutoSummaryCurrentness,
+    fingerprint: Arc<str>,
+    state: Arc<AutoSummaryCurrentness>,
 }
 
 #[derive(Debug, Clone)]
@@ -219,24 +235,28 @@ pub struct CacheStatsSnapshot {
     pub keys: Vec<String>,
 }
 
-/// 严格只读的 Memory Store 引擎（零写盘，四类有界缓存总计 <= 24 MiB）。
+/// 严格只读的 Memory Store 引擎（零写盘，全部分层缓存总上限严格 <= 24 MiB）。
 pub struct ReadOnlyStore {
     data_root: PathBuf,
     index_cache: Mutex<BoundedLru<String, CachedWorkspaceIndex>>,
-    id_location_cache: Mutex<BoundedLru<String, String>>,
-    prefix_cache: Mutex<BoundedLru<String, CachedPrefix>>,
-    currentness_cache: Mutex<BoundedLru<String, CachedCurrentness>>,
+    global_index_cache: Mutex<Option<CachedGlobalIndex>>,
+    workspace_meta_cache: Mutex<BoundedLru<String, CachedWorkspaceMeta>>,
+    id_location_cache: ShardedLru<String, Arc<str>>,
+    prefix_cache: ShardedLru<String, CachedPrefix>,
+    currentness_cache: ShardedLru<String, CachedCurrentness>,
 }
 
 impl ReadOnlyStore {
     pub fn new(data_root: PathBuf) -> Self {
         Self {
             data_root,
-            // 与 src/cache.ts / memory-query-prefix.ts / auto-summary-currentness.ts 精确同预算（总 24 MiB）
-            index_cache: Mutex::new(BoundedLru::new(256, 6 * 1024 * 1024)),
-            id_location_cache: Mutex::new(BoundedLru::new(4096, 1 * 1024 * 1024)),
-            prefix_cache: Mutex::new(BoundedLru::new(2048, 13 * 1024 * 1024)),
-            currentness_cache: Mutex::new(BoundedLru::new(2048, 4 * 1024 * 1024)),
+            // 与 src/cache.ts / memory-query-prefix.ts / auto-summary-currentness.ts 严格同总预算（5.5 + 0.25 + 0.25 + 1 + 13 + 4 = 24 MiB）
+            index_cache: Mutex::new(BoundedLru::new(256, WORKSPACE_INDEX_CACHE_MAX_BYTES)),
+            global_index_cache: Mutex::new(None),
+            workspace_meta_cache: Mutex::new(BoundedLru::new(256, WORKSPACE_META_CACHE_MAX_BYTES)),
+            id_location_cache: ShardedLru::new(CACHE_SHARD_COUNT, 4096, 1 * 1024 * 1024),
+            prefix_cache: ShardedLru::new(CACHE_SHARD_COUNT, 2048, 13 * 1024 * 1024),
+            currentness_cache: ShardedLru::new(CACHE_SHARD_COUNT, 2048, 4 * 1024 * 1024),
         }
     }
 
@@ -280,19 +300,21 @@ impl ReadOnlyStore {
     }
 
     pub fn clear_all_caches(&self) -> usize {
-        let cleared = self.index_cache.lock().unwrap().clear();
-        self.id_location_cache.lock().unwrap().clear();
-        self.prefix_cache.lock().unwrap().clear();
-        self.currentness_cache.lock().unwrap().clear();
+        let cleared = self.index_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.global_index_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.workspace_meta_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.id_location_cache.clear();
+        self.prefix_cache.clear();
+        self.currentness_cache.clear();
         cleared
     }
 
     pub fn index_cache_has(&self, hash: &str) -> bool {
-        self.index_cache.lock().unwrap().contains_key(&hash.to_string())
+        self.index_cache.lock().unwrap_or_else(|e| e.into_inner()).contains_key(hash)
     }
 
     pub fn index_cache_stats(&self) -> CacheStatsSnapshot {
-        let guard = self.index_cache.lock().unwrap();
+        let guard = self.index_cache.lock().unwrap_or_else(|e| e.into_inner());
         CacheStatsSnapshot {
             size: guard.len(),
             max_size: guard.max_entries(),
@@ -300,14 +322,57 @@ impl ReadOnlyStore {
         }
     }
 
-    pub fn read_global_index(&self) -> io::Result<GlobalIndex> {
+    pub fn read_global_index(&self) -> io::Result<Arc<GlobalIndex>> {
         let path = self.global_index_path();
-        match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(GlobalIndex::default()),
-            Err(e) => Err(e),
+        let stamp_before = match stamp_path(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                *self.global_index_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Ok(Arc::new(GlobalIndex::default()));
+            }
+            Err(e) => return Err(e),
+        };
+
+        {
+            let guard = self.global_index_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cached) = *guard {
+                if cached.stamp.matches_cached(&stamp_before) {
+                    return Ok(Arc::clone(&cached.index));
+                }
+            }
         }
+
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                *self.global_index_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Ok(Arc::new(GlobalIndex::default()));
+            }
+            Err(e) => return Err(e),
+        };
+        let parsed: GlobalIndex = serde_json::from_str(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let arc = Arc::new(parsed);
+        let est_bytes = raw.len() * 2 + 256;
+        if est_bytes <= GLOBAL_INDEX_CACHE_MAX_BYTES {
+            if let Ok(stamp_after) = stamp_path(&path) {
+                if stamp_before.matches_cached(&stamp_after) {
+                    *self.global_index_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(CachedGlobalIndex {
+                            index: Arc::clone(&arc),
+                            stamp: stamp_after,
+                        });
+                } else {
+                    *self.global_index_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            } else {
+                *self.global_index_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        } else {
+            // 文件增长超过 256 KiB 缓存预算时立即释放旧缓存槽，避免陈旧对象滞留内存
+            *self.global_index_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Ok(arc)
     }
 
     pub fn list_workspace_hashes(&self) -> io::Result<Vec<String>> {
@@ -330,18 +395,55 @@ impl ReadOnlyStore {
         Ok(hashes)
     }
 
-    pub fn read_workspace_meta(&self, hash: &str) -> io::Result<Option<WorkspaceMeta>> {
+    pub fn read_workspace_meta(&self, hash: &str) -> io::Result<Option<Arc<WorkspaceMeta>>> {
         if hash == "general" {
             return Ok(None);
         }
         let meta_path = self.workspaces_dir().join(hash).join("_meta.json");
-        match fs::read_to_string(&meta_path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map(Some)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        let stamp_before = match stamp_path(&meta_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.workspace_meta_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(hash);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+
+        {
+            let mut cache = self.workspace_meta_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get(hash) {
+                if cached.stamp.matches_cached(&stamp_before) {
+                    return Ok(Some(cached.meta));
+                }
+                cache.remove(hash);
+            }
         }
+
+        let raw = match fs::read_to_string(&meta_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.workspace_meta_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(hash);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let meta: WorkspaceMeta = serde_json::from_str(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let arc = Arc::new(meta);
+        if let Ok(stamp_after) = stamp_path(&meta_path) {
+            if stamp_before.matches_cached(&stamp_after) {
+                let bytes = raw.len() * 2 + hash.len() * 2 + 128;
+                self.workspace_meta_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    hash.to_string(),
+                    CachedWorkspaceMeta {
+                        meta: Arc::clone(&arc),
+                        stamp: stamp_after,
+                    },
+                    bytes,
+                );
+            }
+        }
+        Ok(Some(arc))
     }
 
     pub fn read_workspace_index(&self, hash: &str) -> io::Result<Arc<WorkspaceIndex>> {
@@ -349,26 +451,26 @@ impl ReadOnlyStore {
         let stamp_before = match stamp_path(&index_path) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.index_cache.lock().unwrap().remove(&hash.to_string());
+                self.index_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(hash);
                 return Ok(Arc::new(WorkspaceIndex::default()));
             }
             Err(e) => return Err(e),
         };
 
         {
-            let mut cache = self.index_cache.lock().unwrap();
-            if let Some(cached) = cache.get(&hash.to_string()) {
-                if cached.stamp == stamp_before {
+            let mut cache = self.index_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get(hash) {
+                if cached.stamp.matches_cached(&stamp_before) {
                     return Ok(cached.index);
                 }
-                cache.remove(&hash.to_string());
+                cache.remove(hash);
             }
         }
 
         let raw = match fs::read_to_string(&index_path) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.index_cache.lock().unwrap().remove(&hash.to_string());
+                self.index_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(hash);
                 return Ok(Arc::new(WorkspaceIndex::default()));
             }
             Err(e) => return Err(e),
@@ -378,9 +480,9 @@ impl ReadOnlyStore {
         let index_arc = Arc::new(index);
 
         if let Ok(stamp_after) = stamp_path(&index_path) {
-            if stamp_after == stamp_before {
+            if stamp_before.matches_cached(&stamp_after) {
                 let bytes = raw.len() * 2 + index_arc.entries.len() * 160 + hash.len() * 2 + 128;
-                self.index_cache.lock().unwrap().insert(
+                self.index_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     hash.to_string(),
                     CachedWorkspaceIndex {
                         index: index_arc.clone(),
@@ -435,31 +537,23 @@ impl ReadOnlyStore {
             return Ok(Some(("general".to_string(), entry.clone())));
         }
 
-        let cached_hash = self
-            .id_location_cache
-            .lock()
-            .unwrap()
-            .get(&memory_id.to_string());
+        let cached_hash = self.id_location_cache.get(memory_id);
         if let Some(hash) = cached_hash {
             if let Ok(ws_idx) = self.read_workspace_index(&hash) {
                 if let Some(entry) = ws_idx.entries.iter().find(|e| e.id == memory_id) {
-                    return Ok(Some((hash, entry.clone())));
+                    return Ok(Some((hash.to_string(), entry.clone())));
                 }
             }
-            self.id_location_cache
-                .lock()
-                .unwrap()
-                .remove(&memory_id.to_string());
+            self.id_location_cache.remove(memory_id);
         }
 
         for hash in self.list_workspace_hashes()? {
             let ws_idx = self.read_workspace_index(&hash)?;
             if let Some(entry) = ws_idx.entries.iter().find(|e| e.id == memory_id) {
                 let bytes = (memory_id.len() + hash.len()) * 2 + 128;
+                let hash_arc: Arc<str> = Arc::from(hash.as_str());
                 self.id_location_cache
-                    .lock()
-                    .unwrap()
-                    .insert(memory_id.to_string(), hash.clone(), bytes);
+                    .insert(memory_id.to_string(), hash_arc, bytes);
                 return Ok(Some((hash, entry.clone())));
             }
         }
@@ -544,12 +638,11 @@ impl ReadOnlyStore {
         file_path: &Path,
         max_chars: usize,
         observation: &mut FileStampObservation,
-    ) -> io::Result<Option<String>> {
+    ) -> io::Result<Option<Arc<str>>> {
         let resolved = normalize_cache_path(file_path);
         let cache_key = format!("{resolved}\0body\0{max_chars}");
 
-        let cached_opt = { self.prefix_cache.lock().unwrap().get(&cache_key) };
-        if let Some(cached) = cached_opt {
+        if let Some(cached) = self.prefix_cache.get(cache_key.as_str()) {
             // 关键：stamp_path 必须在互斥锁外执行，避免多线程大库热查退化为串行持锁争抢
             let observed_stamp = match observation.stamp {
                 Some(s) => Ok(s),
@@ -559,11 +652,11 @@ impl ReadOnlyStore {
                 }),
             };
             if let Ok(current_stamp) = observed_stamp {
-                if current_stamp == cached.stamp {
+                if current_stamp.matches_cached(&cached.stamp) {
                     return Ok(Some(cached.value));
                 }
             }
-            self.prefix_cache.lock().unwrap().remove(&cache_key);
+            self.prefix_cache.remove(cache_key.as_str());
         }
 
         let mut file = match File::open(file_path) {
@@ -603,26 +696,26 @@ impl ReadOnlyStore {
             if body_offset_bytes.is_none() {
                 if let Some(header_end) = find_frontmatter_header_end(&text, eof) {
                     if header_end > HEADER_READ_BUDGET {
-                        return Ok(Some(String::new()));
+                        return Ok(Some(Arc::from("")));
                     }
                     body_offset_bytes = Some(header_end);
                 } else if total_read >= HEADER_READ_BUDGET || eof {
-                    return Ok(Some(String::new()));
+                    return Ok(Some(Arc::from("")));
                 }
             }
 
             if let Some(offset) = body_offset_bytes {
                 let body_slice = &text[offset..];
                 if utf16_len(body_slice) >= max_chars || eof {
-                    let result = slice_utf16(body_slice, max_chars);
+                    let result: Arc<str> = Arc::from(slice_utf16(body_slice, max_chars));
                     if let (Some(b), Ok(after)) = (before, stamp_file(&file)) {
-                        if b == after {
+                        if b.matches_cached(&after) {
                             observation.stamp = Some(after);
                             let bytes = (cache_key.len() + result.len() + 48) * 2 + 128;
-                            self.prefix_cache.lock().unwrap().insert(
+                            self.prefix_cache.insert(
                                 cache_key,
                                 CachedPrefix {
-                                    value: result.clone(),
+                                    value: Arc::clone(&result),
                                     stamp: after,
                                 },
                                 bytes,
@@ -638,20 +731,20 @@ impl ReadOnlyStore {
             }
         }
 
-        let value = if let Some(offset) = body_offset_bytes {
+        let value: Arc<str> = if let Some(offset) = body_offset_bytes {
             let text = String::from_utf8_lossy(&raw_buf);
-            slice_utf16(&text[offset..], max_chars)
+            Arc::from(slice_utf16(&text[offset..], max_chars))
         } else {
-            String::new()
+            Arc::from("")
         };
         if let (Some(b), Ok(after)) = (before, stamp_file(&file)) {
-            if b == after {
+            if b.matches_cached(&after) {
                 observation.stamp = Some(after);
                 let bytes = (cache_key.len() + value.len() + 48) * 2 + 128;
-                self.prefix_cache.lock().unwrap().insert(
+                self.prefix_cache.insert(
                     cache_key,
                     CachedPrefix {
-                        value: value.clone(),
+                        value: Arc::clone(&value),
                         stamp: after,
                     },
                     bytes,
@@ -665,7 +758,7 @@ impl ReadOnlyStore {
         &self,
         entry: &MemoryIndexEntry,
         hash: &str,
-    ) -> AutoSummaryCurrentness {
+    ) -> Arc<AutoSummaryCurrentness> {
         let mut obs = FileStampObservation::default();
         self.inspect_indexed_auto_summary_currentness_observed(entry, hash, &mut obs)
     }
@@ -675,152 +768,146 @@ impl ReadOnlyStore {
         entry: &MemoryIndexEntry,
         hash: &str,
         observation: &mut FileStampObservation,
-    ) -> AutoSummaryCurrentness {
+    ) -> Arc<AutoSummaryCurrentness> {
         let (state, fingerprint) = indexed_auto_summary_metadata(entry);
         let Some(fingerprint) = fingerprint else {
-            return state;
+            return Arc::new(state);
         };
         let file_path = self.entry_path(hash, &entry.id);
         let cache_key = normalize_cache_path(&file_path);
 
-        // 热路径：若单次查询已测得同一文件五元组且命中 currentness_cache，直接返回（零额外 CreateFileW）
+        // 热路径：若单次查询已测得同一文件五元组且命中 currentness_cache，直接返回 Arc（零额外 CreateFileW / 零深拷贝）
         if let Some(obs_stamp) = observation.stamp {
-            let mut cache = self.currentness_cache.lock().unwrap();
-            if let Some(item) = cache.get(&cache_key) {
-                if item.fingerprint == fingerprint && item.stamp == obs_stamp {
+            if let Some(item) = self.currentness_cache.get(cache_key.as_str()) {
+                if item.fingerprint.as_ref() == fingerprint && item.stamp.matches_cached(&obs_stamp) {
                     return item.state;
                 }
-                cache.remove(&cache_key);
+                self.currentness_cache.remove(cache_key.as_str());
             }
-        } else {
+        } else if self.currentness_cache.contains_key(cache_key.as_str()) {
             // 即便尚未观测，若已在缓存中，只做一次 stamp_path 即可直接命中，避免 File::open + 三次 stat
-            let has_key = self.currentness_cache.lock().unwrap().contains_key(&cache_key);
-            if has_key {
-                if let Ok(s) = stamp_path(&file_path) {
-                    observation.stamp = Some(s);
-                    let mut cache = self.currentness_cache.lock().unwrap();
-                    if let Some(item) = cache.get(&cache_key) {
-                        if item.fingerprint == fingerprint && item.stamp == s {
-                            return item.state;
-                        }
-                        cache.remove(&cache_key);
+            if let Ok(s) = stamp_path(&file_path) {
+                observation.stamp = Some(s);
+                if let Some(item) = self.currentness_cache.get(cache_key.as_str()) {
+                    if item.fingerprint.as_ref() == fingerprint && item.stamp.matches_cached(&s) {
+                        return item.state;
                     }
-                } else {
-                    self.currentness_cache.lock().unwrap().remove(&cache_key);
+                    self.currentness_cache.remove(cache_key.as_str());
                 }
+            } else {
+                self.currentness_cache.remove(cache_key.as_str());
             }
         }
 
         let Ok(mut file) = File::open(&file_path) else {
-            self.currentness_cache.lock().unwrap().remove(&cache_key);
-            return AutoSummaryCurrentness {
+            self.currentness_cache.remove(cache_key.as_str());
+            return Arc::new(AutoSummaryCurrentness {
                 status: AutoSummaryStatus::Unavailable,
                 retry_blocked: true,
                 ..state
-            };
+            });
         };
 
         let Ok(meta) = file.metadata() else {
-            self.currentness_cache.lock().unwrap().remove(&cache_key);
-            return AutoSummaryCurrentness {
+            self.currentness_cache.remove(cache_key.as_str());
+            return Arc::new(AutoSummaryCurrentness {
                 status: AutoSummaryStatus::Unavailable,
                 retry_blocked: true,
                 ..state
-            };
+            });
         };
         if !meta.is_file() {
-            return AutoSummaryCurrentness {
+            return Arc::new(AutoSummaryCurrentness {
                 status: AutoSummaryStatus::Unavailable,
                 retry_blocked: true,
                 ..state
-            };
+            });
         }
 
         let Ok(before) = stamp_file(&file) else {
-            self.currentness_cache.lock().unwrap().remove(&cache_key);
-            return AutoSummaryCurrentness {
+            self.currentness_cache.remove(cache_key.as_str());
+            return Arc::new(AutoSummaryCurrentness {
                 status: AutoSummaryStatus::Unavailable,
                 retry_blocked: true,
                 ..state
-            };
+            });
         };
 
-        let cached = {
-            let mut cache = self.currentness_cache.lock().unwrap();
-            match cache.get(&cache_key) {
-                Some(item) if item.fingerprint == fingerprint && item.stamp == before => {
-                    Some(item.state)
-                }
-                Some(_) => {
-                    cache.remove(&cache_key);
-                    None
-                }
-                None => None,
+        let cached = match self.currentness_cache.get(cache_key.as_str()) {
+            Some(item)
+                if item.fingerprint.as_ref() == fingerprint && item.stamp.matches_cached(&before) =>
+            {
+                Some(item.state)
             }
+            Some(_) => {
+                self.currentness_cache.remove(cache_key.as_str());
+                None
+            }
+            None => None,
         };
 
-        let result = if let Some(hit) = cached {
+        let result_arc: Arc<AutoSummaryCurrentness> = if let Some(hit) = cached {
             hit
         } else if before.size > SOURCE_READ_BUDGET {
-            AutoSummaryCurrentness {
+            Arc::new(AutoSummaryCurrentness {
                 status: AutoSummaryStatus::Unverified,
                 retry_blocked: true,
                 ..state.clone()
-            }
+            })
         } else {
             let mut buf = Vec::with_capacity(before.size as usize);
             match file.read_to_end(&mut buf) {
                 Ok(n) if n as u64 == before.size => {
                     let content = String::from_utf8_lossy(&buf);
-                    inspect_auto_summary_currentness(Some(&content), Some(&fingerprint))
+                    Arc::new(inspect_auto_summary_currentness(Some(&content), Some(&fingerprint)))
                 }
-                _ => AutoSummaryCurrentness {
+                _ => Arc::new(AutoSummaryCurrentness {
                     status: AutoSummaryStatus::Unverified,
                     retry_blocked: true,
                     ..state.clone()
-                },
+                }),
             }
         };
 
         let after_ok = stamp_file(&file).ok();
         let at_path_ok = stamp_path(&file_path).ok();
         if after_ok != Some(before) || at_path_ok != Some(before) {
-            self.currentness_cache.lock().unwrap().remove(&cache_key);
-            return AutoSummaryCurrentness {
+            self.currentness_cache.remove(cache_key.as_str());
+            return Arc::new(AutoSummaryCurrentness {
                 status: AutoSummaryStatus::Unverified,
                 retry_blocked: true,
                 ..state
-            };
+            });
         }
 
-        let summary_ok = result.summary.len() <= CACHED_SUMMARY_LIMIT
-            && result
+        let summary_ok = result_arc.summary.len() <= CACHED_SUMMARY_LIMIT
+            && result_arc
                 .source_generated_at
                 .as_ref()
                 .map(|s| s.len() <= 128)
                 .unwrap_or(true);
-        if summary_ok {
+        if summary_ok && before.is_cacheable() {
             let bytes = (cache_key.len()
-                + result.summary.len()
+                + result_arc.summary.len()
                 + fingerprint.len()
-                + result
+                + result_arc
                     .source_generated_at
                     .as_ref()
                     .map(|s| s.len())
                     .unwrap_or(0))
                 * 2
                 + 320;
-            self.currentness_cache.lock().unwrap().insert(
+            self.currentness_cache.insert(
                 cache_key,
                 CachedCurrentness {
                     stamp: before,
-                    fingerprint,
-                    state: result.clone(),
+                    fingerprint: Arc::from(fingerprint),
+                    state: Arc::clone(&result_arc),
                 },
                 bytes,
             );
         }
-        result
+        result_arc
     }
 }
 
@@ -1666,5 +1753,52 @@ mod tests {
         assert_eq!(parsed.frontmatter["pinned"], true);
         assert_eq!(parsed.frontmatter["searchSummary"], "第一行\n第二行");
         assert_eq!(parsed.body, "\n正文内容");
+    }
+
+    #[test]
+    fn caches_respect_global_24mib_budget_and_invalidate_on_atomic_replace() {
+        assert_eq!(
+            WORKSPACE_INDEX_CACHE_MAX_BYTES
+                + GLOBAL_INDEX_CACHE_MAX_BYTES
+                + WORKSPACE_META_CACHE_MAX_BYTES
+                + 1 * 1024 * 1024
+                + 13 * 1024 * 1024
+                + 4 * 1024 * 1024,
+            24 * 1024 * 1024
+        );
+        let dir = std::env::temp_dir().join(format!("ms-store-cache-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("general").join("entries")).unwrap();
+        let store = ReadOnlyStore::new(dir.clone());
+
+        let gpath = store.global_index_path();
+        fs::write(&gpath, r#"{"version":1,"generalCount":1,"workspaces":{}}"#).unwrap();
+        let g1 = store.read_global_index().unwrap();
+        assert_eq!(g1.general_count, 1);
+        let g2 = store.read_global_index().unwrap();
+        assert!(Arc::ptr_eq(&g1, &g2));
+
+        let gtmp = dir.join("_global_index.json.tmp");
+        fs::write(&gtmp, r#"{"version":1,"generalCount":2,"workspaces":{}}"#).unwrap();
+        fs::rename(&gtmp, &gpath).unwrap();
+        let g3 = store.read_global_index().unwrap();
+        assert_eq!(g3.general_count, 2);
+
+        let epath = store.entry_path("general", "m1");
+        fs::write(&epath, "---\nid: m1\n---\nalpha1").unwrap();
+        let mut obs1 = FileStampObservation::default();
+        let p1 = store.read_memory_query_body_prefix_observed(&epath, 100, &mut obs1).unwrap().unwrap();
+        assert_eq!(p1.as_ref(), "alpha1");
+        let mut obs2 = FileStampObservation::default();
+        let p2 = store.read_memory_query_body_prefix_observed(&epath, 100, &mut obs2).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&p1, &p2));
+
+        let etmp = dir.join("general").join("entries").join("m1.md.tmp");
+        fs::write(&etmp, "---\nid: m1\n---\nalpha2").unwrap();
+        fs::rename(&etmp, &epath).unwrap();
+        let mut obs3 = FileStampObservation::default();
+        let p3 = store.read_memory_query_body_prefix_observed(&epath, 100, &mut obs3).unwrap().unwrap();
+        assert_eq!(p3.as_ref(), "alpha2");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

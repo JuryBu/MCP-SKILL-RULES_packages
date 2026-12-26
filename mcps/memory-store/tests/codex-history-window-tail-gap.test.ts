@@ -4,6 +4,7 @@ import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { zstdCompressSync } from "node:zlib";
 import { readCodexHistoryWindow } from "../src/codex-history-window.js";
 import { resolveCodexStreamingHistorySource, scanCodexStreamingHistory } from "../src/codex-history-source.js";
 import { projectProgressiveSource } from "../src/conversation-progressive-projection.js";
@@ -24,7 +25,10 @@ function fixture(rounds = 8) {
         events.push({ ordinal: 100 + events.length, type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `question ${index}` }] } });
         events.push({ ordinal: 100 + events.length, type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `answer ${index}` }] } });
     }
-    fs.writeFileSync(ancestor, Buffer.alloc(128));
+    const original = Buffer.from(JSON.stringify({ ordinal: 0, type: "session_meta", payload: { id: conversationId, cwd: "example-history-ancestor", source: "vscode" } }) + "\n");
+    const compressed = zstdCompressSync(original);
+    assert.ok(compressed.length > archive.maxCompressedBytes);
+    fs.writeFileSync(ancestor, compressed);
     const save = () => fs.writeFileSync(leaf, events.map(event => JSON.stringify(event)).join("\n") + "\n");
     save();
     const options = { conversationId, sourcePath: leaf, roots: [directory], archive, maxRounds: 2 };

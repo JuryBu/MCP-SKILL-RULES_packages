@@ -133,9 +133,11 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
         ready.warnings = currentWarnings.warnings;
         ready.historicalWarnings = [...new Set([...(ready.historicalWarnings ?? []), ...currentWarnings.historicalWarnings])];
         const source = projectProgressiveSource({ conversationId: request.conversationId, host: request.dataChain,
-            revision: input.revision, snapshot: { source: request.dataChain, conversationId: input.conversation.id, revision: input.revision, sourceRangeVerified },
+            revision: input.revision, snapshot: { source: request.dataChain, conversationId: input.conversation.id, revision: input.revision, sourceRangeVerified,
+                ...(input.logWindow ? { logWindow: input.logWindow } : {}) },
             totalRounds, conversation: input.conversation }, request);
-        const cacheDirectory = path.join(directory, "ranges", hash([source.revision, kind, initial ? "window" : "full", totalRounds ?? null, sourceRangeVerified]));
+        const cacheDirectory = path.join(directory, "ranges", hash([source.revision, kind, initial ? "window" : "full", totalRounds ?? null,
+            sourceRangeVerified, ...(input.logWindow ? [input.logWindow.capturedAt] : [])]));
         const cache = await openProgressiveCache({ root: cacheDirectory, source });
         const before = await cache.status();
         if (before.complete) {
@@ -157,6 +159,7 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
                 check();
                 const indices = new Set(batch.map(round => round.roundIndex));
                 await publishProgressiveBlocks(cache, writer, projectProgressiveInput({
+                    order: batch[0]!.roundIndex,
                     coverage: { kind, startRound: batch[0]!.roundIndex, endRound: batch.at(-1)!.roundIndex },
                     anchor: { source: request.dataChain, revision: input.revision, first: batch[0]!.roundIndex, last: batch.at(-1)!.roundIndex },
                     rounds: batch, messages: input.messages.filter(message => indices.has(message.round)),
@@ -165,24 +168,24 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
                 const count = kind === "relative" ? status.relativeReadyRounds : status.coveredAbsoluteRounds;
                 ready.phase = initial ? "range-ready" : "publishing-full-ranges";
                 const requestedEnd = request.direction === "oldest" ? Math.min(request.initialRounds, totalRounds ?? request.initialRounds)
-                    : totalRounds ?? (initialWindow?.kind === "absolute" && initialWindow.revision === input.revision ? initialWindow.endRound : undefined);
+                    : totalRounds ?? (initialWindow?.kind === kind && initialWindow.revision === input.revision ? initialWindow.endRound : undefined);
                 const requestedStart = request.direction === "oldest" ? 1
                     : requestedEnd === undefined ? undefined : Math.max(1, requestedEnd - request.initialRounds + 1);
                 let nextRound = requestedStart;
-                if (kind === "absolute" && nextRound !== undefined && requestedEnd !== undefined) {
+                if (nextRound !== undefined && requestedEnd !== undefined) {
                     for (const range of status.completeRanges.filter(range => range.kind === kind).sort((left, right) => left.startRound - right.startRound)) {
                         if (range.startRound > nextRound) break;
                         if (range.endRound >= nextRound) nextRound = range.endRound + 1;
                     }
                 }
-                const requestedWindowCovered = kind === "absolute" && nextRound !== undefined && requestedEnd !== undefined && nextRound > requestedEnd;
-                if (!ready.current || initial || requestedWindowCovered || (final && input.complete && sourceRangeVerified)) {
-                    ready.requestedRangeComplete = sourceRangeVerified && (input.requestedRangeComplete === true
-                        || (input.complete && final) || requestedWindowCovered);
+                const verifiedBatch = sourceRangeVerified && nextRound !== undefined && requestedEnd !== undefined
+                    && nextRound > requestedEnd && (kind === "absolute" || input.requestedRangeComplete === true);
+                if (!ready.current || initial || verifiedBatch) {
+                    ready.requestedRangeComplete = verifiedBatch;
                     await select(cacheDirectory, source);
                 } else await writeReady();
                 await control.onProgress({ type: "progress", stage: ready.phase, current: count,
-                    detail: "已验证并发布 " + count + " 轮，已就绪范围可继续读、搜与定位" });
+                    detail: "已固定 " + count + " 轮，可继续读、搜与定位" + (sourceRangeVerified ? "" : "；请求范围尚未全部核实") });
                 await setImmediate();
             }
             if (final && input.complete && kind === "absolute" && sourceRangeVerified) {
@@ -213,7 +216,8 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
         let readError: unknown;
         try {
             window = await provider.readFast(conversation, request.direction === "latest"
-                ? { lastRounds: request.initialRounds } : { startRound: 1, endRound: request.initialRounds }, {
+                ? { lastRounds: request.initialRounds, ...(request.dataChain === "antigravity" ? { retryAntigravityWal: true as const } : {}) }
+                : { startRound: 1, endRound: request.initialRounds }, {
                 messageRoles: projection.messageRoles, isCancelled: control.isCancelled, deadlineAt,
                 onProgress: progress => {
                     if (!acceptingProgress || progressPending || progressFailed || control.isCancelled()) return;
@@ -234,13 +238,29 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
         return window;
     };
     if (payload.phase !== "full") {
-        const window = await readInitialWindow();
+        let window: CorpusProjection;
+        try { window = await readInitialWindow(); }
+        catch (error) {
+            check();
+            if (request.dataChain !== "antigravity" || !request.buildFull || !request.fullFetchCache
+                || !(error instanceof Error) || !/^ANTIGRAVITY_WINDOW_(?:PENDING|CONFLICT|BUDGET|CHANGED):/u.test(error.message)) throw error;
+            ready.phase = "full-cache";
+            ready.warnings.push("ANTIGRAVITY_WINDOW_UNAVAILABLE: 未发布近期窗口，改由独立的完整来源校验确定可读范围。");
+            await writeReady();
+            return JSON.stringify({ taskId: payload.taskId, ready, continueFull: true });
+        }
         const windowRounds = hostProjectionRounds(window);
         const windowContainsFull = window.complete && window.partial !== true && window.requestedRangeComplete !== false
             && window.roundNumbering !== "relative" && window.totalRounds !== undefined
             && windowRounds.length === window.totalRounds
             && (window.totalRounds === 0 || (windowRounds[0]?.roundIndex === 1 && windowRounds.at(-1)?.roundIndex === window.totalRounds));
         await publish(window, true, windowContainsFull);
+        const fullBudget = window.warnings.find(message => message.startsWith("ANTIGRAVITY_LOCAL_BYTE_BUDGET:"));
+        if (request.dataChain === "antigravity" && request.buildFull && fullBudget) {
+            ready.phase = "partial";
+            await writeReady();
+            throw new Error(fullBudget);
+        }
         if (!request.buildFull || (windowContainsFull && !request.fullFetchCache)) {
             if (!windowContainsFull) { ready.phase = "requested-range-ready"; await writeReady(); }
             return JSON.stringify({ taskId: payload.taskId, ready });

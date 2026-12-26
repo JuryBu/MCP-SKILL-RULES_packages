@@ -114,12 +114,16 @@ assert.equal(classifyToolRequest("memory_stats", { action: "enhance" }), "mixed"
 assert.equal(classifyToolRequest("record_manage", { action: "update" }), "auto-background");
 assert.equal(classifyToolRequest("record_manage", { action: "bulk_update" }), "auto-background");
 assert.equal(classifyToolRequest("record_manage", { action: "batch_update" }), "auto-background");
-assert.equal(classifyToolRequest("record_manage", { action: "task_status" }), "light");
+assert.equal(classifyToolRequest("record_manage", { action: "task_status" }), "control");
+assert.equal(classifyToolRequest("record_manage", { action: "cancel" }), "control");
 assert.equal(classifyToolRequest("background_task_status", { taskId: "task-1" }), "control");
 assert.equal(classifyToolRequest("background_task_cancel", { taskId: "task-1" }), "control");
 assert.equal(classifyToolRequest("stage_guard", { action: "check" }), "mixed");
-assert.equal(classifyToolRequest("stage_guard", { action: "check", taskId: "task-1" }), "light");
-assert.equal(classifyToolRequest("conversation_golden_extract", { taskId: "task-1" }), "light");
+assert.equal(classifyToolRequest("stage_guard", { action: "check", taskId: "task-1" }), "control");
+assert.equal(classifyToolRequest("conversation_golden_extract", { taskId: "task-1" }), "control");
+for (const action of ["prepare_status", "prepare_cancel", "search_all_status", "search_all_cancel", "deep_locate_status", "deep_locate_cancel"]) {
+    assert.equal(classifyToolRequest("conversation_read_original", { action }), "control");
+}
 assert.equal(classifyToolRequest("conversation_golden_extract", {}), "auto-background");
 assert.equal(classifyToolRequest("conversation_read_original", { action: "deep_locate" }), "auto-background");
 assert.equal(classifyToolRequest("conversation_read_original", { action: "export", exportBatch: true }), "auto-background");

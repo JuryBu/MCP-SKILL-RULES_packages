@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,6 +17,12 @@ internal static class WindowsModelRunner
     private const int JobObjectExtendedLimitInformation = 9;
     private const uint WAIT_OBJECT_0 = 0;
     private const uint WAIT_TIMEOUT = 258;
+    private const int CleanupTimeoutMs = 10000;
+    private const int StaleCompileLockMs = 10000;
+    private const uint DELETE_AND_READ_ATTRIBUTES = 0x10080;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    private const int FILE_DISPOSITION_INFO = 4;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool TerminateProcess(IntPtr process, uint exitCode);
@@ -100,6 +107,30 @@ internal static class WindowsModelRunner
         public uint ActiveProcesses;
         public uint TotalTerminatedProcesses;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_INFORMATION
+    {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Accessed;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Written;
+        public uint Volume;
+        public uint SizeHigh;
+        public uint SizeLow;
+        public uint Links;
+        public uint IndexHigh;
+        public uint IndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFile(string path, uint access, uint share, IntPtr attributes, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(IntPtr handle, out FILE_INFORMATION info);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(IntPtr handle, int infoClass, ref int value, uint size);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateJobObject(IntPtr attributes, string name);
@@ -217,18 +248,64 @@ internal static class WindowsModelRunner
 
     private static void WaitEmpty(IntPtr job)
     {
-        DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+        Stopwatch elapsed = Stopwatch.StartNew();
         while (true)
         {
             if (ActiveProcesses(job) == 0) return;
-            if (DateTime.UtcNow >= deadline) throw new TimeoutException("Job termination did not drain");
+            if (elapsed.ElapsedMilliseconds >= CleanupTimeoutMs) throw new TimeoutException("Job termination did not drain");
             Thread.Sleep(10);
         }
     }
 
+    private static bool ConfirmCleanup(IntPtr job, bool assigned, IntPtr process)
+    {
+        if (process == IntPtr.Zero) return true;
+        if (assigned)
+        {
+            TerminateJobObject(job, 137);
+            WaitEmpty(job);
+            return true;
+        }
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) return true;
+        bool terminating = TerminateProcess(process, 137);
+        return WaitForSingleObject(process, terminating ? (uint)CleanupTimeoutMs : 0u) == WAIT_OBJECT_0;
+    }
+
     private static void Status(string statusPath, string value)
     {
-        File.WriteAllText(statusPath, value, new UTF8Encoding(false));
+        string temporary = statusPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, value, new UTF8Encoding(false));
+            File.Move(temporary, statusPath);
+        }
+        finally
+        {
+            try { File.Delete(temporary); } catch { }
+        }
+    }
+
+    private static int ReapCompileLock(string lockPath)
+    {
+        lockPath = Path.GetFullPath(lockPath);
+        string directory = Path.GetDirectoryName(lockPath);
+        if (!System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(lockPath), @"\Arunner-[a-f0-9]{64}\.exe\.lock\z")
+            || Path.GetFileName(directory) != "memory-store-windows-job-runner"
+            || !String.Equals(directory, AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)
+            || (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return 1;
+        IntPtr handle = CreateFile(lockPath, DELETE_AND_READ_ATTRIBUTES, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) return 1;
+        try
+        {
+            FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info) || ((FileAttributes)info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0
+                || info.Links != 1 || info.SizeHigh != 0 || info.SizeLow != 0) return 1;
+            long written = ((long)(uint)info.Written.dwHighDateTime << 32) | (uint)info.Written.dwLowDateTime;
+            if (written <= 0 || written > DateTime.UtcNow.AddMilliseconds(-StaleCompileLockMs).ToFileTimeUtc()) return 1;
+            int delete = 1;
+            return SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO, ref delete, sizeof(int)) ? 0 : 1;
+        }
+        finally { CloseHandle(handle); }
     }
 
     private static void CleanupAfterParentExit(string statusPath, string cancelPath)
@@ -250,6 +327,11 @@ internal static class WindowsModelRunner
 
     public static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--reap-compile-lock")
+        {
+            try { return ReapCompileLock(args[1]); }
+            catch { return 1; }
+        }
         if (args.Length < 5) return 250;
         string statusPath = args[0];
         string cancelPath = args[1];
@@ -321,16 +403,14 @@ internal static class WindowsModelRunner
         }
         catch (Exception error)
         {
-            try { Status(statusPath, "error:" + (resumed ? "started:" : "not-started:") + error.GetType().Name + ":" + (error is Win32Exception ? ((Win32Exception)error).NativeErrorCode.ToString() : "0")); } catch { }
+            bool cleared = false;
+            try { cleared = ConfirmCleanup(job, assigned, process.hProcess); } catch { }
+            string state = cleared ? (resumed ? "started-cleared" : "not-started-cleared") : "cleanup-unverified";
+            try { Status(statusPath, "error:" + state + ":" + error.GetType().Name + ":" + (error is Win32Exception ? ((Win32Exception)error).NativeErrorCode.ToString() : "0")); } catch { }
             return 250;
         }
         finally
         {
-            if (!assigned && process.hProcess != IntPtr.Zero)
-            {
-                TerminateProcess(process.hProcess, 137);
-                WaitForSingleObject(process.hProcess, 10000);
-            }
             if (parent != IntPtr.Zero && WaitForSingleObject(parent, 0) == WAIT_OBJECT_0) CleanupAfterParentExit(statusPath, cancelPath);
             if (process.hThread != IntPtr.Zero) CloseHandle(process.hThread);
             if (process.hProcess != IntPtr.Zero) CloseHandle(process.hProcess);

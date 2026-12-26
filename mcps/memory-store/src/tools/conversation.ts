@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { corpusToolResult, isCorpusAction, runCorpusAction, type CorpusToolImplementation } from "./conversation-corpus-tool.js";
 import { isProgressiveAction, runProgressiveAction } from "./conversation-progressive-tool.js";
+import { readBusinessFailure } from "../conversation-read-guidance.js";
 import type { CorpusSearchExpression } from "../conversation-corpus-types.js";
 import { touchActivity, appendTiming, isRecordAutoUpdateEnabledForHost } from "../lifecycle.js";
 import {
@@ -3340,6 +3341,8 @@ export function createConversationToolHandler(dependencies: {
                 }, startTime);
 
             } catch (error) {
+                const expected = readBusinessFailure(error, params);
+                if (expected) return appendTiming(expected, startTime);
                 if (error instanceof ToolBusinessError) {
                     return appendTiming(toolBusinessFailure(error, {
                         callerConversationId: params.conversationId,

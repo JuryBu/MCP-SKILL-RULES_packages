@@ -4,7 +4,7 @@ export function progressiveWorkerProgress(event: { stage?: string; detail?: stri
 }
 
 export function reconcileProgressiveWarnings(warnings: readonly string[], complete: boolean) {
-    const superseded = /^(?:host_cold_tail_relative_rounds|host_source_partial|RELATIVE_TAIL_WINDOW)(?:$|[:\s])/u;
+    const superseded = /^(?:host_cold_tail_relative_rounds|host_source_partial|RELATIVE_TAIL_WINDOW|ANTIGRAVITY_WINDOW(?:_[A-Z]+)*|ANTIGRAVITY_LOCAL_BYTE_BUDGET)(?:$|[:\s])/u;
     return { warnings: [...new Set(warnings.filter(warning => !complete || !superseded.test(warning)))],
         historicalWarnings: complete ? [...new Set(warnings.filter(warning => superseded.test(warning)))] : [] };
 }

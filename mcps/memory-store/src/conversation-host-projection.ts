@@ -7,6 +7,7 @@ import type { ConversationRound } from "./trajectory.js";
 export const HOST_CORPUS_VERSION = "host-corpus/v4";
 
 export interface HostCorpusSnapshot {
+    logWindow?: CorpusProjection["logWindow"];
     conversation?: CorpusConversation;
     rounds: ConversationRound[];
     revision: string;
@@ -92,12 +93,14 @@ export function projectHostCorpus(conversation: CorpusConversation, snapshot: Ho
         conversation: origin,
         revision: hostCorpusDigest([HOST_CORPUS_VERSION, origin.source, origin.canonicalId || origin.id, snapshot.revision]),
         cacheGeneration: snapshot.cacheGeneration,
+        ...(snapshot.logWindow ? { logWindow: snapshot.logWindow } : {}),
         messages,
         rounds,
         roundNumbering,
         totalRounds,
         complete: snapshot.sourceComplete !== false && !snapshot.partial && roundNumbering === "absolute" && (totalRounds === 0 || (start === 1 && end >= (totalRounds || Infinity))) && rangeComplete,
         requestedRangeComplete: rangeComplete,
+        ...(snapshot.partial ? { partial: true } : {}),
         warnings: [...new Set([...(origin.sourceWarnings || []), ...(snapshot.warnings || []), ...(snapshot.partial ? ["host_source_partial"] : [])])],
         sourceBytes: snapshot.sourceBytes,
         timings: snapshot.timings,

@@ -168,11 +168,12 @@ function addFragment(target: ConversationRound, source: ConversationRound): void
     target.endStep = source.endStep;
 }
 
-export function antigravityEventsToRounds(events: AntigravityLocalEvent[]): ConversationRound[] {
+export function antigravityEventsToRounds(events: AntigravityLocalEvent[], stepBasis: "sequence" | "original" = "sequence"): ConversationRound[] {
     const rounds: ConversationRound[] = [];
     let current: ConversationRound | undefined;
     let pendingTools: string[] = [];
-    for (const [stepIndex, event] of events.entries()) {
+    for (const [offset, event] of events.entries()) {
+        const stepIndex = stepBasis === "original" ? event.stepIndex : offset;
         const raw = event.raw;
         const fragment = event.fragment ? reindexFragment(event.fragment, stepIndex) : emptyRound(stepIndex);
         const isUser = event.type === "USER_INPUT";

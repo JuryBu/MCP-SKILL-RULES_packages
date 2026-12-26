@@ -179,7 +179,6 @@ export function classifyToolRequest(name: string, args: Record<string, unknown> 
     if (name === "conversation_read_original") {
         if (["prepare_status", "prepare_cancel", "search_all_status", "search_all_cancel", "deep_locate_status", "deep_locate_cancel"].includes(String(args.action))) return "control";
         if (args.action === "deep_locate") return "auto-background";
-        if (args.action === "deep_locate_status" || args.action === "deep_locate_cancel") return "light";
         if (args.action === "export" && args.exportBatch === true) return "auto-background";
         return "mixed";
     }

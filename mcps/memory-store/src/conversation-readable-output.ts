@@ -17,7 +17,8 @@ function string(value: unknown): string {
 }
 
 function preparationStopped(result: ResultObject): boolean {
-    return ["done", "completed", "error", "failed", "cancelled", "canceled", "resumable"].includes(string(result.status));
+    return ["done", "completed", "error", "failed", "cancelled", "canceled", "resumable"].includes(string(result.status))
+        || result.status === "partial" && object(result.backgroundPreparation).status === "error";
 }
 
 function warningLines(value: unknown): string[] {
@@ -126,6 +127,20 @@ function detailsPreparationLines(result: ResultObject): string[] {
         ...(result.requestedSelection ? [`原请求范围：${JSON.stringify(result.requestedSelection)}`] : [])];
 }
 
+function interactionLabel(message: ResultObject): string | undefined {
+    if (message.role === "user" && message.interactionOrigin) {
+        const origin = object(message.interactionOrigin);
+        if (origin.kind === "unknown") return "❔ 来源未核实（不计入本人交流）";
+        if (origin.kind === "personal") return origin.evidence === "transport-envelope"
+            ? "👤 本人（经消息桥转交）" : "👤 本人（宿主输入）";
+        if (origin.kind === "collaboration") return "📨 代理协作";
+        if (origin.kind === "event") return "📥 系统事件";
+    }
+    if (message.role === "assistant" && message.interactionContext === "mixed") return "🤖 AI（同轮有多种来源）";
+    if (message.role === "assistant" && message.interactionContext === "unknown") return "🤖 AI（输入来源未核实）";
+    return undefined;
+}
+
 function messageLines(message: ResultObject, context: { source: string; baseSource: string; pageDate: string; brief: boolean }): string[] {
     const roles: Record<string, string> = { user: "👤 用户", assistant: "🤖 AI", tool: "🔧 工具", subagent: "🧩 子代理" };
     const briefRoles: Record<string, string> = { user: "👤", assistant: "🤖", tool: "🔧 工具", subagent: "🧩 子代理" };
@@ -133,7 +148,7 @@ function messageLines(message: ResultObject, context: { source: string; baseSour
     const agent = role === "subagent" ? string(message.agentNickname) || string(message.nickname) || string(message.agentRole) : "";
     const cliInput = role === "user" && string(message.rawRole).startsWith("antigravity-cli.");
     const label = cliInput ? `📥 CLI 输入（原始source=${string(message.rawRole).split(".source=")[1] || "unknown"}，作者未核）` : (context.brief ? briefRoles : roles)[role] || role;
-    const lines = [`### ${label}${agent ? ` · ${agent}` : ""}${message.timestamp ? ` · ${localTime(string(message.timestamp), context.pageDate)}` : ""}`];
+    const lines = [`### ${interactionLabel(message) ?? label}${agent ? ` · ${agent}` : ""}${message.timestamp ? ` · ${localTime(string(message.timestamp), context.pageDate)}` : ""}`];
     const source = string(message.sourceThreadId) || context.baseSource;
     if (source && source !== context.source) lines.push(`来源对话：\`${source}\``);
     if (source) context.source = source;
@@ -179,7 +194,11 @@ function readLines(result: ResultObject, params: CorpusToolParams): string[] {
     const lastRound = numbers.reduce((maximum, round) => Math.max(maximum, round), -Infinity);
     const actualRange = numbers.length ? `${relative ? "相对" : ""}轮次${firstRound}–${lastRound}` : "";
     const lastRounds = params.lastRounds ?? result.requestedRounds ?? object(result.request).lastRounds;
-    const selectedRange = lastRounds !== undefined ? `末${lastRounds}轮` : params.startRound !== undefined || params.endRound !== undefined
+    const interactions = object(result.interactionCoverage);
+    const logWindow = Array.isArray(result.warnings) && result.warnings.some(item => string(item).startsWith("ANTIGRAVITY_WINDOW:"));
+    const selectedRange = interactions.requested !== undefined ? `本人交流（找到 ${interactions.matched} / 请求 ${interactions.requested} 次）`
+        : logWindow && !params.rangeRef ? "已固定的日志范围"
+        : lastRounds !== undefined ? `末${lastRounds}轮` : params.startRound !== undefined || params.endRound !== undefined
         ? `所选轮次${params.startRound ?? "起始"}–${params.endRound ?? "末尾"}` : params.rangeRef ? "固定引用范围" : "";
     if (selectedRange || actualRange) lines.push(`范围：${selectedRange}${selectedRange && actualRange ? " · 本页" : ""}${actualRange}`);
     if (pageDate) lines.push(`时间：${pageDate}（本机时间）`);
@@ -204,7 +223,7 @@ function readLines(result: ResultObject, params: CorpusToolParams): string[] {
     for (const [roundNumber, group] of grouped) {
         const round = metadata.get(roundNumber) || {};
         lines.push("", "---", "");
-        if (!conversation.isChildThread && typeof round.userMessage === "string" && Array.isArray(round.aiResponses)) {
+        if (interactions.requested === undefined && !conversation.isChildThread && typeof round.userMessage === "string" && Array.isArray(round.aiResponses)) {
             if (round.roundNumbering === "relative" || result.roundNumbering === "relative") lines.push(`相对轮次 ${roundNumber}（当前准备范围）`);
             const defaults = conversation.isChildThread ? (params.depth === "full" ? ["subagent", "tool"] : ["subagent"])
                 : params.depth === "full" ? ["user", "assistant", "tool", "subagent"] : ["user", "assistant"];
@@ -331,7 +350,8 @@ function preparationLines(result: ResultObject): string[] {
     if (progress.detail && !stopped) lines.push(string(progress.detail));
     for (const range of objects(result.completeRanges || ready.completeRanges || object(ready.cache).completeRanges)) lines.push(`已就绪${range.kind === "relative" ? "相对" : ""}轮次：${range.startRound}–${range.endRound}${range.blockId ? ` · ${range.blockId}` : ""}`);
     if (Array.isArray(result.availableMessageRoles)) lines.push(`可读角色：${result.availableMessageRoles.join("、")}`);
-    lines.push(...warningLines(result.warnings), ...warningLines(ready.warnings));
+    const warnings = [...new Set([...warningLines(result.warnings), ...warningLines(ready.warnings)])];
+    lines.push(...warnings.filter(line => !result.preparationError || !line.includes(string(result.preparationError))));
     if (result.error) lines.push(`⚠️ ${result.error}`);
     if (result.preparationError) lines.push(`⚠️ 完整历史准备失败：${result.preparationError}`);
     nextCall(lines, result.next);

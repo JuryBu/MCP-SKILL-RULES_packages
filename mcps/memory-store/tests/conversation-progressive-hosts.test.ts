@@ -8,7 +8,8 @@ import type { ProgressiveTaskPayload } from "../src/conversation-progressive-tas
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "memory-store-host-progressive-test-"));
 process.env.MEMORY_STORE_DATA_ROOT = path.join(root, "data");
-const { executeHostProgressivePreparation, hostProjectionRounds } = await import("../src/conversation-progressive-worker-hosts.js");
+const { hostProjectionRounds } = await import("../src/conversation-progressive-worker-hosts.js");
+const { runHostProgressivePhases: executeHostProgressivePreparation } = await import("./host-progressive-phases.js");
 const { openProgressiveCache } = await import("../src/conversation-progressive-cache.js");
 after(async () => {
     assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
@@ -31,6 +32,47 @@ function payload(name: string, buildFull: boolean): ProgressiveTaskPayload {
         request: { ownerId: "caller", conversationId: conversation.id, dataChain: "dsh", initialRounds: 2,
             buildFull, direction: "latest", messageRoles: ["user", "assistant"], depth: "normal" } };
 }
+
+test("absolute multi-block progress never reports a complete requested range on its first tail fragment", async () => {
+    const job = payload("absolute-26", false);
+    job.request.initialRounds = 26;
+    const source = { ...projection(Array.from({ length: 26 }, (_, offset) => offset + 1), true), totalRounds: 26 };
+    const shared: CorpusRangeProvider = {
+        list: async () => [conversation],
+        readFast: async () => source,
+        readRounds: async () => source,
+        read: async () => { throw new Error("unexpected full scan"); },
+    };
+    const snapshots: Array<[number, boolean]> = [];
+    const result = await executeHostProgressivePreparation(job, { isCancelled: () => false, onActive: () => {}, provider: shared,
+        onProgress: async message => {
+            const state = message as { stage: string; current: number };
+            if (state.stage !== "range-ready") return;
+            const record = JSON.parse(await fs.readFile(path.join(job.directory, "ready.json"), "utf8"));
+            snapshots.push([state.current, record.requestedRangeComplete]);
+        } });
+    assert.deepEqual(snapshots, [[1, false], [26, true]]);
+    assert.equal(JSON.parse(result).ready.phase, "complete");
+});
+
+test("the latest relative range stays visible until the complete absolute replacement covers the request", async () => {
+    const job = payload("replace-26", true);
+    job.request.initialRounds = 26;
+    const numbers = Array.from({ length: 26 }, (_, offset) => offset + 1);
+    const initial = { ...projection(numbers, false, true), revision: "fixed-log-v1" };
+    const full = { ...projection(numbers, true), revision: "verified-full-v2", totalRounds: 26 };
+    const viewed: string[] = [];
+    const result = JSON.parse(await executeHostProgressivePreparation(job, { isCancelled: () => false, onActive: () => {},
+        provider: { list: async () => [conversation], readFast: async () => initial, readRounds: async () => initial, read: async () => full },
+        onProgress: async message => {
+            if ((message as { stage?: string }).stage !== "publishing-full-ranges") return;
+            const record = JSON.parse(await fs.readFile(path.join(job.directory, "ready.json"), "utf8"));
+            viewed.push(record.current.directory);
+        } }));
+    assert.equal(viewed.length, 2);
+    assert.equal(viewed[0], result.ready.previous[0].directory);
+    assert.equal(viewed[1], result.ready.current.directory);
+});
 
 test("a verified tail is usable while full history waits, even when its source cache is complete", async () => {
     let releaseFull!: () => void;

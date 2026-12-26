@@ -90,6 +90,10 @@ export function classifyError(err: unknown): ClassifiedError {
     const has = (...needles: string[]): boolean =>
         needles.some(n => lower.includes(n) || lowerCode.includes(n));
 
+    if (has("antigravity_local_byte_budget", "antigravity_jsonl_line_budget", "antigravity_window_budget", "progressive_result_budget")) {
+        return { category: "budget_exhausted", retryable: false,
+            hint: "请先看上限对应整组来源、单轮还是结果。有已就绪范围时沿原 taskId 读取，不重复完整准备。", message };
+    }
     if (has("devin_byte_budget", "devin sqlite reading exceeded maxbytes")) {
         return {
             category: "budget_exhausted",

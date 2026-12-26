@@ -31,10 +31,13 @@ conversationId是当前调用者的稳定ID，conversationIds是目标对话ID�
 - 按标题或ID找对话：list；按正文词语跨对话搜索：search_all，使用 allTerms/anyTerms/excludeTerms 组合交集、并集、排除，workspaces/conversationIds/messageRoles 限定范围。intersectionScope 可选同一对话、同轮或同消息。结果带来源、次数、命中轮次、原文片段和 sourceRevision。
 - 动态搜索：沿原调用者和 taskId 使用 search_all_status；afterRevision 消费增量，search_all_cancel/search_all_resume 取消或继续原任务。read_hit 同时传当前调用者conversationId、命中的dataChain、目标conversationIds、sourceRevision及startRound/endRound。pending修订尚未核验时，先用read_fast获取当前范围。
 - search_all可用threadMode="children"与准确parentConversationId限定子线程，main只查主线程；maxFiles/maxBytes/maxHits/deadlineMs限制每次执行，达到预算保留已核结果为partial，原taskId恢复后重新计量。limit只控制结果页大小。大响应给出首段、SHA256和read_result的next，原调用者沿同一结果ID续读全文。
-- 已知目标先准备所需范围：prepare、五端默认fetch或read_fast(lastRounds=N)返回分段准备taskId，buildOrder="latest|oldest"选择近期或早期优先，prepareCache=false只准备所需范围；默认同一任务继续完整构建。沿原taskId使用prepare_status/prepare_cancel/prepare_resume；恢复初始期限可传新的deadlineMs，prepare_status用afterProgressRevision等待新增内容。完整fetch缓存路线显式progressive=false，大来源配background=true；非Codex完整后台fetch沿同一分段任务查询，完整缓存发布后fullFetchCache给出cacheKey/cacheGeneration与sourcePartial，就绪范围始终可读。
+- 已知目标先准备所需范围：prepare、五端默认fetch或read_fast(lastRounds=N)返回分段准备taskId，buildOrder="latest|oldest"选择近期或早期优先，prepareCache=false只准备所需范围；除本人交流快读外，默认同一任务继续完整构建。沿原taskId使用prepare_status/prepare_cancel/prepare_resume；恢复初始期限可传新的deadlineMs，prepare_status用afterProgressRevision等待新增内容。完整fetch缓存路线显式progressive=false，大来源配background=true；非Codex完整后台fetch沿同一分段任务查询，完整缓存发布后fullFetchCache给出cacheKey/cacheGeneration与sourcePartial，就绪范围始终可读。
 - 就绪范围导出：export使用原progressiveTaskId、原调用者conversationId、具体dataChain，再选rangeRef、lastRounds或明确轮次；固定引用导出单轮，保留原覆盖和未知总数。normal准备的范围需要思考或工具详情时，先按depth=full及所需messageRoles准备。
 - read_fast指定startRound/endRound或显式progressive=false时直接返回正文；响应若带cachePreparation.taskId，使用其中原任务的search_all_status/cancel/resume。read_fast的source省略或填写auto/local，不使用forceRefresh=true；强刷仅用于新建search_all，旧完整缓存使用旧search/read(source="cache")，LS来源通过支持它的旧入口读取。优先使用响应给出的next调用，不混用两类任务。
 - 范围就绪后，read_ready读取末N轮用原taskId与lastRounds，省略rangeRef；read_ready/extract_ready固定引用重读或提取用原taskId与rangeRef，返回该引用的一轮。locate_ready必须同时传这两项；search_ready的rangeRef选择缓存版本，范围由blockId/startRound/endRound限定。其它历史继续准备。messageRoles默认正文，可按需要选择工具或子代理内容。相对轮号只属于该块，身份或总轮次未核实时保留partial和缺口，不当作绝对轮次；已发布旧引用在完整构建和进程重开后保持对应原内容。
+
+- 找 Codex 本人最近几次交代：read_fast 或 prepare 使用 interactionView="personal"、lastRounds=3。此时 read_fast 默认只取近期范围，prepare 默认继续准备全量；可用 prepareCache 显式选择；沿返回的 next 用原 taskId 读 read_ready。interactionCoverage 分开已辨认次数、保留的未知来源和扫描边界。本人粘贴的通知照读；转交按记录来源标识，不作为权限证明。省略视图或 all 按原轮次。检索、提取和非固定范围导出请使用原样任务；固定 rangeRef 始终重读原块。
+- Antigravity 长日志只取最近几轮：read_fast(dataChain="antigravity",lastRounds=3,prepareCache=false)。logWindow 标出固定时间和原步骤；写入途中只取能核实的范围。未合并数据库或 PB、尾轮未结束时，不代表整个对话最新状态。整组超限不能靠减少轮数完成全读，先看 rangeAvailable，再用原 taskId 读 read_ready。
 
 完整fetch继续用于完整规范化缓存、recall及Record等需要完整来源的任务；日常快读和关键词找对话直接选择对应新入口。requestedRangeComplete表示本次所需范围可确认完整，fullSourceComplete表示整个来源完成，未查范围不能计作零命中。来源改变后核修订，失败保留已发布缓存，不跳过内容认证。
 
