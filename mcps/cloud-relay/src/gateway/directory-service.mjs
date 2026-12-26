@@ -336,7 +336,7 @@ export class CatLinkDirectoryService {
     return out;
   }
 
-  #sanitizeSummaries(rawSummaries, convById) {
+  #sanitizeSummaries(rawSummaries, convById, boardById = null) {
     return rawSummaries.map((s) => {
       const enrichedConv = convById.get(s.entity_id);
       if (enrichedConv) {
@@ -355,12 +355,44 @@ export class CatLinkDirectoryService {
         const mId = parts[1] || this.#pool.machineId;
         const hName = parts[2] || "antigravity";
         const cId = parts.slice(3).join(":");
+        const persisted = this.#peerSync?.getPersistedPeerEntityMeta?.(s.entity_id) ?? null;
+        const persistedAlias =
+          persisted?.alias && !looksLikeRawConversationId(persisted.alias, cId) ? cleanConversationTitle(persisted.alias) : null;
+        const persistedTitle =
+          persisted?.title && !looksLikeFriendlyFallbackTitle(persisted.title, cId) ? cleanConversationTitle(persisted.title) : null;
+        const persistedWs = persisted?.workspace_label || persisted?.workspace || null;
         const rawSender = s.last_message?.sender_display?.title;
-        const friendly =
+        const senderTitle =
           rawSender && rawSender !== "主人" && !looksLikeRawConversationId(rawSender, cId)
             ? cleanConversationTitle(rawSender)
-            : buildFriendlyFallbackTitle({ host: hName, workspaceLabel: null, conversationId: cId });
-        return { ...s, title: friendly, machine_id: mId, host: hName, conversation_id: cId };
+            : null;
+        const friendly =
+          persistedAlias ||
+          persistedTitle ||
+          senderTitle ||
+          buildFriendlyFallbackTitle({ host: hName, workspaceLabel: persistedWs, conversationId: cId });
+        return {
+          ...s,
+          title: friendly,
+          machine_id: mId,
+          host: hName,
+          conversation_id: cId,
+          ...(persistedWs ? { workspace: persistedWs, workspace_label: persistedWs } : {}),
+          ...(Array.isArray(persisted?.related_workspaces) && persisted.related_workspaces.length > 0
+            ? { related_workspaces: persisted.related_workspaces }
+            : {}),
+        };
+      }
+      if (typeof s.entity_id === "string" && s.entity_id.startsWith("board:")) {
+        const parts = s.entity_id.split(":");
+        const mId = parts[1] || this.#pool.machineId;
+        const bId = parts.slice(2).join(":");
+        const liveBoard = boardById?.get?.(s.entity_id) ?? null;
+        const persisted = this.#peerSync?.getPersistedPeerEntityMeta?.(s.entity_id) ?? null;
+        const boardTitle = liveBoard?.title || persisted?.title || null;
+        if (boardTitle) {
+          return { ...s, title: boardTitle, machine_id: s.machine_id || mId, board_id: s.board_id || bId };
+        }
       }
       return s;
     });
@@ -473,11 +505,16 @@ export class CatLinkDirectoryService {
       const isLocalMachine = !item.machine_id || item.machine_id === this.#pool.machineId;
       const meta = isLocalMachine ? this.#metadataBridge?.lookup(item.host, item.conversation_id) ?? null : null;
 
-      const rawWs = item.workspace || meta?.workspace || null;
+      const persistedPeerMeta =
+        !directOnly && item.machine_id && item.machine_id !== this.#pool.machineId
+          ? this.#peerSync?.getPersistedPeerEntityMeta?.(item.entity_id) ?? null
+          : null;
+      const rawWs = item.workspace || meta?.workspace || persistedPeerMeta?.workspace || null;
       const splitFromRaw = splitWorkspaceLabels(rawWs);
       const wsLabel =
         (item.workspace_label ? extractWorkspaceLabel(item.workspace_label) : null) ||
         (meta?.workspace_label ? extractWorkspaceLabel(meta.workspace_label) : null) ||
+        (persistedPeerMeta?.workspace_label ? extractWorkspaceLabel(persistedPeerMeta.workspace_label) : null) ||
         splitFromRaw[0] ||
         null;
 
@@ -491,10 +528,26 @@ export class CatLinkDirectoryService {
       const metaTitle = meta?.title ? cleanConversationTitle(meta.title) : "";
       const itemTitle = item.title ? cleanConversationTitle(item.title) : "";
       const itemAlias = item.alias ? cleanConversationTitle(item.alias) : "";
+      const persistedAlias = persistedPeerMeta?.alias ? cleanConversationTitle(persistedPeerMeta.alias) : "";
+      const persistedTitle = persistedPeerMeta?.title ? cleanConversationTitle(persistedPeerMeta.title) : "";
 
-      let resolvedTitle = itemAlias || null;
+      const itemTitleIsReal = Boolean(itemTitle && !looksLikeFriendlyFallbackTitle(itemTitle, item.conversation_id));
+      let resolvedTitle =
+        itemAlias && !looksLikeRawConversationId(itemAlias, item.conversation_id) ? itemAlias : null;
       if (!resolvedTitle && metaTitle && !looksLikeRawConversationId(metaTitle, item.conversation_id)) {
         resolvedTitle = metaTitle;
+      }
+      if (!resolvedTitle && itemTitleIsReal) {
+        resolvedTitle = itemTitle;
+      }
+      if (!resolvedTitle && persistedAlias && !looksLikeRawConversationId(persistedAlias, item.conversation_id)) {
+        resolvedTitle = persistedAlias;
+      }
+      if (!resolvedTitle && persistedTitle && !looksLikeFriendlyFallbackTitle(persistedTitle, item.conversation_id)) {
+        resolvedTitle = persistedTitle;
+      }
+      if (!resolvedTitle && sumSenderTitle && !looksLikeFriendlyFallbackTitle(sumSenderTitle, item.conversation_id)) {
+        resolvedTitle = sumSenderTitle;
       }
       if (!resolvedTitle && itemTitle && !looksLikeRawConversationId(itemTitle, item.conversation_id)) {
         resolvedTitle = itemTitle;
@@ -520,6 +573,7 @@ export class CatLinkDirectoryService {
         ...splitFromRaw.slice(1),
         ...(Array.isArray(rawRelated) ? rawRelated : []),
         ...(Array.isArray(meta?.related_workspaces) ? meta.related_workspaces : []),
+        ...(Array.isArray(persistedPeerMeta?.related_workspaces) ? persistedPeerMeta.related_workspaces : []),
       ];
       const relatedLabels = [...new Set(combinedRelated.flatMap((w) => splitWorkspaceLabels(w)).filter((w) => w && w !== wsLabel))];
 
@@ -708,7 +762,7 @@ export class CatLinkDirectoryService {
     }
     const boards = [...boardById.values()];
 
-    const summaries = this.#sanitizeSummaries(rawSummaries, convById).map((s) => ({
+    const summaries = this.#sanitizeSummaries(rawSummaries, convById, boardById).map((s) => ({
       ...s,
       last_message: this.#truncateLastMessagePreview(s.last_message),
     }));
@@ -802,7 +856,8 @@ export class CatLinkDirectoryService {
       };
     });
 
-    const summaries = this.#sanitizeSummaries(rawSummaries, convById).map((s) => ({
+    const boardById = new Map(boards.map((b) => [b.entity_id, b]));
+    const summaries = this.#sanitizeSummaries(rawSummaries, convById, boardById).map((s) => ({
       ...s,
       last_message: this.#truncateLastMessagePreview(s.last_message),
     }));
@@ -1130,20 +1185,31 @@ export class CatLinkDirectoryService {
     for (const s of dir.summaries ?? []) {
       if (!s?.entity_id || !s.entity_id.startsWith("conv:")) continue;
       const parts = s.entity_id.split(":");
+      const cId = parts.slice(3).join(":");
+      const rawSanitizedTitle = typeof s.title === "string" ? cleanConversationTitle(s.title) : "";
+      const safeSanitizedTitle =
+        rawSanitizedTitle && rawSanitizedTitle !== "主人" && !looksLikeFriendlyFallbackTitle(rawSanitizedTitle, cId)
+          ? rawSanitizedTitle
+          : null;
       const rawSenderTitle = s.last_message?.sender_display?.title;
       const safeSummaryTitle =
-        rawSenderTitle && rawSenderTitle !== "主人" && !looksLikeFriendlyFallbackTitle(rawSenderTitle, parts.slice(3).join(":"))
+        safeSanitizedTitle ||
+        (rawSenderTitle && rawSenderTitle !== "主人" && !looksLikeFriendlyFallbackTitle(rawSenderTitle, cId)
           ? rawSenderTitle
-          : null;
+          : null);
       const alreadyHasGoodTitle =
         candidates.has(s.entity_id) &&
-        !looksLikeFriendlyFallbackTitle(candidates.get(s.entity_id)?.title, parts.slice(3).join(":"));
+        !looksLikeFriendlyFallbackTitle(candidates.get(s.entity_id)?.title, cId);
       upsertCandidate({
         entity_id: s.entity_id,
         machine_id: parts[1] || this.#pool.machineId,
         host: parts[2] || "antigravity",
-        conversation_id: parts.slice(3).join(":"),
+        conversation_id: cId,
         title: alreadyHasGoodTitle ? candidates.get(s.entity_id).title : safeSummaryTitle,
+        ...(s.workspace_label || s.workspace ? { workspace: s.workspace_label || s.workspace } : {}),
+        ...(Array.isArray(s.related_workspaces) && s.related_workspaces.length > 0
+          ? { related_workspaces: s.related_workspaces }
+          : {}),
         last_activity_ms: s.last_created_at_ms ?? 0,
         source: "recent_live",
         source_kind: "recent_live",

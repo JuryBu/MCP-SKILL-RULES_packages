@@ -361,6 +361,8 @@ export function looksLikeRawConversationId(title, convId = "") {
   if (UUID_RE.test(t)) return true;
   if (/^conversation-[a-z0-9]{8,}$/i.test(t)) return true;
   if (/^conv:[^:]+:[^:]+:/i.test(t)) return true;
+  if (/^[A-Za-z0-9._-]*catlink[_-]?bridge[A-Za-z0-9._-]*$/i.test(t)) return true;
+  if (/^P_[A-Za-z0-9._-]+$/.test(t)) return true;
   if (/^[a-z]+-[a-z]+(?:-[a-z0-9]+)?$/.test(t) && t.length <= 28) return true;
   return false;
 }

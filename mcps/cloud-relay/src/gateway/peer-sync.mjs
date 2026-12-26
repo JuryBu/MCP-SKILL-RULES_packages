@@ -54,6 +54,9 @@ import {
   SHA256_HEX_RE,
   TRANSFER_ENTITY_ID,
   buildProfileSyncWsData,
+  cleanConversationTitle,
+  looksLikeFriendlyFallbackTitle,
+  looksLikeRawConversationId,
   normFsPath,
   normalizeUploadScope,
   sanitizeSafeFileName,
@@ -102,6 +105,9 @@ const MACHINE_ID_HINT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const MAX_PEER_LAN_IPS = 8;
 const MAX_TRANSPORT_HISTORY = 256;
 const REMOTE_CATALOG_META_KEY = "catlink_remote_transfer_catalog";
+const PEER_DIR_INDEX_META_KEY = "catlink_peer_dir_index";
+const MAX_PERSISTED_PEER_DIR_ENTRIES = 600;
+const PEER_DIR_INDEX_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days offline title/workspace memory
 const WALLPAPER_CACHE_TTL_MS = 30_000;
 const WALLPAPER_ETAG_CACHE_TTL_MS = 10 * 60 * 1000;
 const PEER_DIR_CACHE_TTL_MS = 30_000;
@@ -137,6 +143,17 @@ function timingSafeHexEqual(a, b) {
     return false;
   }
   return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+function sanitizePersistedWsLabel(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  if (s.includes("/") || s.includes("\\")) {
+    const parts = s.replace(/[\\/]+$/, "").split(/[\\/]+/).filter(Boolean);
+    const tail = parts[parts.length - 1] ?? "";
+    return tail.slice(0, 80) || null;
+  }
+  return s.slice(0, 80) || null;
 }
 
 export function formatFriendlyMachineLabel(machineId, displayName = "") {
@@ -182,6 +199,7 @@ export class CatLinkPeerSync {
   #missingThumbCooldowns = new Map(); // fileId -> expiresAtMs
   #lastReconcileAtMs = new Map(); // machineId -> ts
   #peerDirectories = new Map(); // machineId -> { machine_id, conversations, boards, sig, fetchedAtMs }
+  #persistedPeerDirIndex = new Map(); // entity_id -> compact { entity_id, machine_id, host, conversation_id, title, alias, workspace, related_workspaces, kind, updated_at_ms }
   #inflightDirFetches = new Map(); // machineId -> { promise, force }
   #lastDirFetchFailAtMs = new Map(); // machineId -> ts
   #onPeerDirectoryUpdated = null;
@@ -259,6 +277,9 @@ export class CatLinkPeerSync {
     this.#closed = false;
     this.#started = true;
     this.#loadPersistedRemoteCatalog();
+    if (!this.#lockscreenRescue) {
+      this.#loadPersistedPeerDirIndex();
+    }
 
     if (this.#pool && this.#authToken.length >= 8 && this.#ownerSyncEntity) {
       this.#rpcClient = new CatLinkRpcClient({
@@ -415,6 +436,7 @@ export class CatLinkPeerSync {
     this.#inflightThumbBackfills.clear();
     this.#missingThumbCooldowns.clear();
     this.#peerDirectories.clear();
+    this.#persistedPeerDirIndex.clear();
     this.#inflightDirFetches.clear();
     this.#lastDirFetchFailAtMs.clear();
     this.#onPeerDirectoryUpdated = null;
@@ -458,6 +480,183 @@ export class CatLinkPeerSync {
     } catch {
       // Best-effort persistence
     }
+  }
+
+  #loadPersistedPeerDirIndex() {
+    this.#persistedPeerDirIndex.clear();
+    if (this.#lockscreenRescue || this.#pool.ringStore?.isClosed) return;
+    try {
+      const saved = this.#pool.ringStore.getMetaJson(PEER_DIR_INDEX_META_KEY, []);
+      if (!Array.isArray(saved)) return;
+      const nowMs = Date.now();
+      for (const item of saved) {
+        if (!item || typeof item !== "object") continue;
+        const entityId = typeof item.entity_id === "string" ? item.entity_id.trim() : "";
+        const mId = typeof item.machine_id === "string" ? item.machine_id.trim() : "";
+        if (!entityId || !mId || mId === this.#pool.machineId) continue;
+        const updatedAtMs = Number(item.updated_at_ms ?? 0);
+        if (!Number.isFinite(updatedAtMs) || updatedAtMs <= 0 || nowMs - updatedAtMs > PEER_DIR_INDEX_TTL_MS) {
+          continue;
+        }
+        const convId = typeof item.conversation_id === "string" ? item.conversation_id.trim() : "";
+        const rawTitle = typeof item.title === "string" ? cleanConversationTitle(item.title) : "";
+        const rawAlias = typeof item.alias === "string" ? cleanConversationTitle(item.alias) : "";
+        const safeTitle =
+          rawTitle &&
+          (item.kind === "board"
+            ? rawTitle !== convId && !looksLikeRawConversationId(rawTitle, convId)
+            : !looksLikeFriendlyFallbackTitle(rawTitle, convId))
+            ? rawTitle.slice(0, 160)
+            : null;
+        const safeAlias =
+          rawAlias && !looksLikeRawConversationId(rawAlias, convId) ? rawAlias.slice(0, 120) : null;
+        const ws = sanitizePersistedWsLabel(item.workspace ?? item.workspace_label);
+        const relWs = Array.isArray(item.related_workspaces)
+          ? [...new Set(item.related_workspaces.map(sanitizePersistedWsLabel).filter((w) => w && w !== ws))].slice(0, 8)
+          : [];
+        if (!safeTitle && !safeAlias && !ws) continue;
+        this.#persistedPeerDirIndex.set(entityId, {
+          entity_id: entityId,
+          machine_id: mId,
+          host: typeof item.host === "string" ? item.host.trim() : "",
+          conversation_id: convId,
+          kind: item.kind === "board" ? "board" : "conversation",
+          title: safeTitle,
+          alias: safeAlias,
+          workspace: ws,
+          ...(relWs.length > 0 ? { related_workspaces: relWs } : {}),
+          updated_at_ms: updatedAtMs,
+        });
+      }
+    } catch {
+      // Ignore corrupt meta cache
+    }
+  }
+
+  #persistPeerDirIndex() {
+    if (this.#lockscreenRescue || this.#pool.ringStore?.isClosed) return;
+    try {
+      const nowMs = Date.now();
+      const list = [...this.#persistedPeerDirIndex.values()]
+        .filter((x) => x?.entity_id && x.machine_id !== this.#pool.machineId && nowMs - Number(x.updated_at_ms ?? 0) <= PEER_DIR_INDEX_TTL_MS)
+        .sort((a, b) => Number(b.updated_at_ms ?? 0) - Number(a.updated_at_ms ?? 0))
+        .slice(0, MAX_PERSISTED_PEER_DIR_ENTRIES);
+      if (list.length < this.#persistedPeerDirIndex.size) {
+        this.#persistedPeerDirIndex = new Map(list.map((x) => [x.entity_id, x]));
+      }
+      this.#pool.ringStore.setMetaJson(PEER_DIR_INDEX_META_KEY, list);
+    } catch {
+      // Best-effort persistence
+    }
+  }
+
+  #upsertPersistedPeerDirIndex(targetMachineId, normalizedDir) {
+    if (this.#lockscreenRescue || !normalizedDir || targetMachineId === this.#pool.machineId) return;
+    const nowMs = Date.now();
+    let changed = false;
+
+    const mergeRecord = (entityId, nextRec) => {
+      const prev = this.#persistedPeerDirIndex.get(entityId);
+      const nextAlias =
+        nextRec.alias !== null ? nextRec.alias : nextRec.title ? null : (prev?.alias ?? null);
+      const merged = {
+        entity_id: entityId,
+        machine_id: targetMachineId,
+        host: nextRec.host || prev?.host || "",
+        conversation_id: nextRec.conversation_id || prev?.conversation_id || "",
+        kind: nextRec.kind,
+        title: nextRec.title || prev?.title || null,
+        alias: nextAlias,
+        workspace: nextRec.workspace || prev?.workspace || null,
+        ...(nextRec.related_workspaces?.length > 0
+          ? { related_workspaces: nextRec.related_workspaces }
+          : prev?.related_workspaces?.length > 0
+            ? { related_workspaces: prev.related_workspaces }
+            : {}),
+        updated_at_ms: nowMs,
+      };
+      if (!merged.title && !merged.alias && !merged.workspace) return;
+      const prevRel = JSON.stringify(prev?.related_workspaces ?? []);
+      const nextRel = JSON.stringify(merged.related_workspaces ?? []);
+      const needsTtlRefresh = Boolean(prev && nowMs - Number(prev.updated_at_ms ?? 0) > 24 * 60 * 60 * 1000);
+      if (
+        !prev ||
+        prev.title !== merged.title ||
+        prev.alias !== merged.alias ||
+        prev.workspace !== merged.workspace ||
+        prev.host !== merged.host ||
+        prevRel !== nextRel ||
+        needsTtlRefresh
+      ) {
+        changed = true;
+      }
+      this.#persistedPeerDirIndex.set(entityId, merged);
+    };
+
+    for (const c of normalizedDir.conversations ?? []) {
+      if (!c?.entity_id || typeof c.entity_id !== "string") continue;
+      const convId = String(c.conversation_id ?? "").trim();
+      const rawTitle = cleanConversationTitle(c.title);
+      const rawAlias = cleanConversationTitle(c.alias);
+      const safeTitle =
+        rawTitle && !looksLikeFriendlyFallbackTitle(rawTitle, convId) ? rawTitle.slice(0, 160) : null;
+      const safeAlias =
+        rawAlias && !looksLikeRawConversationId(rawAlias, convId) ? rawAlias.slice(0, 120) : null;
+      const ws = sanitizePersistedWsLabel(c.workspace_label ?? c.workspace);
+      const relWs = Array.isArray(c.related_workspaces)
+        ? [...new Set(c.related_workspaces.map(sanitizePersistedWsLabel).filter((w) => w && w !== ws))].slice(0, 8)
+        : [];
+      if (!safeTitle && !safeAlias && !ws) continue;
+      mergeRecord(c.entity_id, {
+        host: typeof c.host === "string" ? c.host.trim() : "",
+        conversation_id: convId,
+        kind: "conversation",
+        title: safeTitle,
+        alias: safeAlias,
+        workspace: ws,
+        related_workspaces: relWs,
+      });
+    }
+
+    for (const b of normalizedDir.boards ?? []) {
+      if (!b?.entity_id || typeof b.entity_id !== "string") continue;
+      const boardId = String(b.board_id ?? "").trim();
+      const rawTitle = cleanConversationTitle(b.title);
+      const safeTitle =
+        rawTitle && rawTitle !== boardId && !looksLikeRawConversationId(rawTitle, boardId)
+          ? rawTitle.slice(0, 160)
+          : null;
+      if (!safeTitle) continue;
+      mergeRecord(b.entity_id, {
+        host: "board",
+        conversation_id: boardId,
+        kind: "board",
+        title: safeTitle,
+        alias: null,
+        workspace: null,
+        related_workspaces: [],
+      });
+    }
+
+    if (changed) {
+      this.#persistPeerDirIndex();
+    }
+  }
+
+  getPersistedPeerEntityMeta(entityId) {
+    const key = String(entityId ?? "").trim();
+    if (!key) return null;
+    const rec = this.#persistedPeerDirIndex.get(key);
+    if (!rec) return null;
+    if (Date.now() - Number(rec.updated_at_ms ?? 0) > PEER_DIR_INDEX_TTL_MS) {
+      this.#persistedPeerDirIndex.delete(key);
+      return null;
+    }
+    return {
+      ...rec,
+      workspace_label: rec.workspace ?? null,
+      ...(Array.isArray(rec.related_workspaces) ? { related_workspaces: [...rec.related_workspaces] } : {}),
+    };
   }
 
   async #reconcileLocalDurableDeletes() {
@@ -2920,6 +3119,7 @@ export class CatLinkPeerSync {
       this.#lastDirFetchFailAtMs.delete(mId);
       const changed = !prev || prev.sig !== normalized.sig;
       this.#peerDirectories.set(mId, normalized);
+      this.#upsertPersistedPeerDirIndex(mId, normalized);
       if (changed && this.#onPeerDirectoryUpdated) {
         try {
           this.#onPeerDirectoryUpdated(mId, normalized);
