@@ -14,7 +14,7 @@
   init-contract   在对话或工作态目录生成极简 workflow_contract.json 骨架
   resume-check    压缩唤醒或长跑中途 1 秒体检（近况鲜度/仪式性空读/模态与配比/全合同回显）
   delivery-check  交付前硬验票（冻结 SHA-256/原则覆盖/原件成对观察/穿透子代理真实模态消费）
-  selftest        运行 7 项内建反作弊自检（验证伪终审/换包/复读/自审全被拦截、合法场景全过）
+  selftest        运行 13 项内建反作弊自检（含结果态错误/无关文件/漏成品/分片与辅助通道对照）
 """
 
 import argparse
@@ -445,59 +445,187 @@ def scan_transcript_stream(transcript_path, since_dt=None, until_dt=None, jinkua
     return stats
 
 
+READ_ERROR_PATTERNS = (
+    "encountered error in step execution",
+    "open failed",
+    "file does not exist",
+    "no such file",
+    "cannot find the file",
+    "cannot find the path",
+    "permission denied",
+    "access is denied",
+    "failed to read",
+    "is a directory",
+)
+
+
+def is_tool_result_error(obj):
+    """判定 transcript.jsonl 中工具返回事件是否为失败/报错。"""
+    if not isinstance(obj, dict):
+        return True
+    if obj.get("type") == "ERROR_MESSAGE":
+        return True
+    st = str(obj.get("status") or "").strip().upper()
+    if st and st not in ("DONE", "OK", "SUCCESS", "COMPLETED"):
+        return True
+    if obj.get("error"):
+        return True
+    c = str(obj.get("content") or "")
+    head = c[:400].lower()
+    if any(pat in head for pat in READ_ERROR_PATTERNS):
+        return True
+    if "❌ 失败" in c[:200]:
+        return True
+    return False
+
+
 def inspect_subagent_log(sub_transcript_path):
-    """穿透读取单个本机子代理 transcript.jsonl，提取其真实消费的模态与读取文件清单。"""
+    """穿透读取单个本机子代理 transcript.jsonl，配对请求与结果态，只计已证实成功的模态与文件读取。"""
     res = {
         "exists": False,
         "modal_reads": collections.Counter(),
+        "sandbox_modal_reads": collections.Counter(),
         "read_files": [],
+        "read_file_modalities": {},
+        "failed_reads": [],
+        "unconfirmed_reads": [],
         "tool_call_count": 0,
         "has_reply": False,
+        "has_generic_events": False,
     }
     if not sub_transcript_path or not sub_transcript_path.exists():
         return res
     res["exists"] = True
-    seen_files = []
-    seen_set = set()
+
+    events = []
     with sub_transcript_path.open("r", encoding="utf-8", errors="replace") as f:
         for raw_line in f:
             if not raw_line.strip():
                 continue
             try:
-                obj = json.loads(raw_line)
+                events.append(json.loads(raw_line))
             except Exception:
                 continue
-            if obj.get("type") != "PLANNER_RESPONSE":
+
+    seen_files = []
+    seen_set = set()
+
+    def record_verified_file(pk, mod):
+        res["modal_reads"][mod] += 1
+        res["read_file_modalities"].setdefault(pk, set()).add(mod)
+        if pk not in seen_set:
+            seen_set.add(pk)
+            seen_files.append(pk)
+
+    idx = 0
+    total_ev = len(events)
+    while idx < total_ev:
+        obj = events[idx]
+        etype = obj.get("type", "")
+        if etype == "GENERIC":
+            res["has_generic_events"] = True
+            idx += 1
+            continue
+        if etype != "PLANNER_RESPONSE":
+            idx += 1
+            continue
+
+        tcs = obj.get("tool_calls") or []
+        if not isinstance(tcs, list):
+            idx += 1
+            continue
+
+        # 收集紧随该 PLANNER_RESPONSE 到下一个 PLANNER_RESPONSE 之间的 GENERIC 结果事件与独立 ERROR_MESSAGE
+        # 严守 GENERIC 与 tool_calls 的 1:1 顺序，不让模型级 ERROR_MESSAGE 错位污染其他工具索引
+        generic_events = []
+        window_errors = []
+        j = idx + 1
+        while j < total_ev:
+            nt = events[j].get("type", "")
+            if nt == "PLANNER_RESPONSE":
+                break
+            if nt == "GENERIC":
+                res["has_generic_events"] = True
+                generic_events.append(events[j])
+            elif nt == "ERROR_MESSAGE":
+                window_errors.append(events[j])
+            j += 1
+
+        for tc_i, tc in enumerate(tcs):
+            if not isinstance(tc, dict):
                 continue
-            tcs = obj.get("tool_calls") or []
-            if not isinstance(tcs, list):
-                continue
-            for tc in tcs:
-                if not isinstance(tc, dict):
+            res["tool_call_count"] += 1
+            tname = tc.get("name") or ""
+            targs = tc.get("args") or {}
+            if not isinstance(targs, dict):
+                targs = {}
+
+            paired_out = generic_events[tc_i] if tc_i < len(generic_events) else None
+            if paired_out is None and window_errors:
+                paired_out = window_errors[0]
+
+            if tname == "read_file":
+                pk = norm_path_key(safe_unquote_arg(targs.get("Path", "")))
+                if not pk:
                     continue
-                res["tool_call_count"] += 1
-                tname = tc.get("name") or ""
-                targs = tc.get("args") or {}
-                if not isinstance(targs, dict):
-                    targs = {}
-                if tname == "read_file":
-                    pk = norm_path_key(safe_unquote_arg(targs.get("Path", "")))
-                    if pk:
-                        res["modal_reads"][classify_file_modality(pk)] += 1
-                        if pk not in seen_set:
-                            seen_set.add(pk)
-                            seen_files.append(pk)
-                elif tname == "send_message":
+                mod = classify_file_modality(pk)
+                # 细查视频是否显式只抽纯画面帧（frames-only 不算消费了视频音轨）
+                v_opts = safe_unquote_arg(targs.get("VideoOptions", ""))
+                frames_only = False
+                if mod == "video" and isinstance(v_opts, dict):
+                    layers = [str(x).lower() for x in (v_opts.get("ContentLayers") or [])]
+                    if layers and "frames" in layers and "audio" not in layers:
+                        frames_only = True
+
+                if paired_out is None:
+                    res["unconfirmed_reads"].append({"path": pk, "modality": mod})
+                    continue
+                if is_tool_result_error(paired_out):
+                    res["failed_reads"].append({
+                        "path": pk,
+                        "modality": mod,
+                        "status": str(paired_out.get("status") or paired_out.get("type") or "ERROR"),
+                        "snippet": str(paired_out.get("content") or paired_out.get("error") or "")[:140],
+                    })
+                    continue
+
+                # 确认成功！如果是 frames-only 视频，只计 image，不计音画 video
+                if frames_only:
+                    record_verified_file(pk, "image")
+                else:
+                    record_verified_file(pk, mod)
+                    # 同时如返回体 media 显式标注 audio/video/image MIME，也交叉补全模态
+                    media_list = paired_out.get("media") or []
+                    if isinstance(media_list, list):
+                        for mitem in media_list:
+                            if not isinstance(mitem, dict):
+                                continue
+                            mt = str(mitem.get("mime_type") or "").lower()
+                            if mt.startswith("audio/") and mod != "audio":
+                                res["modal_reads"]["audio"] += 1
+                                res["read_file_modalities"].setdefault(pk, set()).add("audio")
+                            elif mt.startswith("image/") and mod not in ("image", "doc_visual"):
+                                res["modal_reads"]["image"] += 1
+                                res["read_file_modalities"].setdefault(pk, set()).add("image")
+
+            elif tname == "send_message":
+                if paired_out is None or not is_tool_result_error(paired_out):
                     res["has_reply"] = True
-                elif tname == "call_mcp_tool":
-                    # 若子代理在 sandbox_exec 中调用了音频/视频/图像读取也记入辅助路径
-                    raw_args = str(targs.get("Arguments", "")).lower()
+
+            elif tname == "call_mcp_tool":
+                # 合法辅助非文件读取路径（如 sandbox.emit_audio/image/video），同样要求成功结果态
+                raw_args = str(targs.get("Arguments", "")).lower()
+                has_emit = any(k in raw_args for k in ("emit_image", "emit_audio", "emit_video"))
+                if has_emit and paired_out is not None and not is_tool_result_error(paired_out):
                     if "emit_image" in raw_args:
-                        res["modal_reads"]["image"] += 1
+                        res["sandbox_modal_reads"]["image"] += 1
                     if "emit_audio" in raw_args:
-                        res["modal_reads"]["audio"] += 1
+                        res["sandbox_modal_reads"]["audio"] += 1
                     if "emit_video" in raw_args:
-                        res["modal_reads"]["video"] += 1
+                        res["sandbox_modal_reads"]["video"] += 1
+
+        idx = j
+
     res["read_files"] = seen_files
     return res
 
@@ -980,7 +1108,7 @@ def evaluate_delivery(args):
         if fp:
             obs_fingerprints[fp].append(rid)
 
-        # 穿透核验本机子代理真实日志与真实模态消费（抓出 0 听音伪终审！）
+        # 穿透核验本机子代理真实日志与已证实成功的模态/双边原件+成品读取
         if reviewer_sub_id:
             if reviewer_sub_id not in sub_log_cache:
                 sub_t = brain_root / reviewer_sub_id / ".system_generated" / "logs" / "transcript.jsonl"
@@ -989,34 +1117,149 @@ def evaluate_delivery(args):
             details["subagent_audits"][reviewer_sub_id] = {
                 "exists": sub_info["exists"],
                 "modal_reads": dict(sub_info["modal_reads"]),
+                "sandbox_modal_reads": dict(sub_info["sandbox_modal_reads"]),
                 "read_file_count": len(sub_info["read_files"]),
+                "failed_read_count": len(sub_info["failed_reads"]),
+                "unconfirmed_read_count": len(sub_info["unconfirmed_reads"]),
             }
             if not sub_info["exists"]:
                 failures.append(f"MISSING_SUBAGENT_LOG ({rid}): 找不到子代理 `{reviewer_sub_id}` 的真实日志文件，无法核实独立审查曾实际运行。")
             else:
                 if main_sub_ids and reviewer_sub_id not in main_sub_ids:
                     warnings.append(f"SUBAGENT_NOT_IN_MAIN_LOG ({rid}): 子代理 `{reviewer_sub_id}` 未出现在本对话派发记录中（请确认是否为本次会话派生）。")
-                for req_m in req_modalities:
-                    if req_m in ("audio", "video", "image"):
-                        cnt = sub_info["modal_reads"].get(req_m, 0)
-                        if req_m == "image":
-                            cnt += sub_info["modal_reads"].get("doc_visual", 0)
-                        if cnt <= 0:
-                            failures.append(
-                                f"MODALITY_NOT_CONSUMED ({rid}): 穿透核查子代理 `{reviewer_sub_id}` 真实日志发现，其对必需模态 `{req_m}` 的读取次数为 0（实测读取分布：{dict(sub_info['modal_reads'])}）！不得用纯文本/代码校验冒充 `{req_m}` 实质验收。"
-                            )
-                # 若合同列了具体原件文件名且属于本机可读文件，检查子代理是否读过其中至少一个（缺读则给强警示）
-                if req_refs and proof_type == "paired_observation":
-                    ref_basenames = [pathlib.Path(norm_path_key(rf)).name for rf in req_refs if pathlib.Path(norm_path_key(rf)).name]
-                    if ref_basenames:
-                        hit_any = any(
-                            any(bn in rf_seen for rf_seen in sub_info["read_files"])
-                            for bn in ref_basenames
+                if sub_info["failed_reads"]:
+                    warnings.append(
+                        f"SUBAGENT_READ_ERRORS ({rid}): 子代理 `{reviewer_sub_id}` 存在 {len(sub_info['failed_reads'])} 次失败的读取调用（均已排除出有效读取，首例：{sub_info['failed_reads'][0].get('path','')} -> {sub_info['failed_reads'][0].get('status','ERROR')}）。"
+                    )
+                if sub_info["unconfirmed_reads"]:
+                    warnings.append(
+                        f"SUBAGENT_UNCONFIRMED_READS ({rid}): 子代理 `{reviewer_sub_id}` 有 {len(sub_info['unconfirmed_reads'])} 次读取缺少结果回执行，均未计作已证实成功读取。"
+                    )
+
+                def _file_matches_req_modalities(vf):
+                    """核查已证实成功读取文件的模态是否满足本条规则必需模态（防文本文件冒充音视频切片）。"""
+                    strict_mods = [m for m in req_modalities if m in ("audio", "video", "image")]
+                    if not strict_mods:
+                        return True
+                    fmods = sub_info.get("read_file_modalities", {}).get(vf) or {classify_file_modality(vf)}
+                    for rm in strict_mods:
+                        if rm == "image" and ("image" in fmods or "doc_visual" in fmods):
+                            return True
+                        if rm in fmods:
+                            return True
+                    return False
+
+                def _is_in_target_set(vf, other_targets):
+                    vbn = pathlib.Path(vf).name
+                    for ot in (other_targets or []):
+                        on = norm_path_key(str(ot))
+                        obn = pathlib.Path(on).name
+                        if vf == on or (vbn and obn and vbn == obn):
+                            return True
+                    return False
+
+                def _match_targets_in_verified(target_names, declared_slice_paths, disallow_targets=None):
+                    """核查已证实成功读取清单是否直接命中目标，或命中回执显式声明且模态匹配、未与对侧互冒充的分片路径。"""
+                    vfiles = sub_info["read_files"]
+                    # 1. 直接命中（完整路径或同名基名：确已成功读取合同原件或本版冻结成品本身）
+                    for tname in target_names:
+                        tn = norm_path_key(tname)
+                        tbn = pathlib.Path(tn).name
+                        if not tbn:
+                            continue
+                        for vf in vfiles:
+                            if vf == tn or pathlib.Path(vf).name == tbn:
+                                return "direct", vf
+                    # 2. 合法分片对照：回执显式声明 ref_read_paths / candidate_read_paths，经日志证实成功读取，且满足模态与反互冒充校验
+                    for sp in (declared_slice_paths or []):
+                        sn = norm_path_key(str(sp))
+                        sbn = pathlib.Path(sn).name
+                        if not sbn:
+                            continue
+                        for vf in vfiles:
+                            if vf == sn or pathlib.Path(vf).name == sbn:
+                                if disallow_targets and _is_in_target_set(vf, disallow_targets):
+                                    continue
+                                if not _file_matches_req_modalities(vf):
+                                    continue
+                                return "declared_slice", vf
+                    return "none", ""
+
+                # 模态硬核验（区分直接文件读取成功 vs sandbox 辅助媒体读取，支持双边混合通道）
+                strict_req_mods = [m for m in req_modalities if m in ("audio", "video", "image")]
+                has_sandbox_aux = (
+                    any(sub_info["sandbox_modal_reads"].get(m, 0) > 0 for m in strict_req_mods)
+                    if strict_req_mods
+                    else (sum(sub_info["sandbox_modal_reads"].values()) > 0)
+                )
+                for req_m in strict_req_mods:
+                    direct_cnt = sub_info["modal_reads"].get(req_m, 0)
+                    if req_m == "image":
+                        direct_cnt += sub_info["modal_reads"].get("doc_visual", 0)
+                    aux_cnt = sub_info["sandbox_modal_reads"].get(req_m, 0)
+                    if direct_cnt <= 0 and aux_cnt <= 0:
+                        failures.append(
+                            f"MODALITY_NOT_CONSUMED ({rid}): 穿透核查子代理 `{reviewer_sub_id}` 真实日志发现，其对必需模态 `{req_m}` 的【已证实成功】读取次数为 0（成功读取：{dict(sub_info['modal_reads'])}，失败读取：{len(sub_info['failed_reads'])}，无回执读取：{len(sub_info['unconfirmed_reads'])}）！不得用失败读取或纯文本校验冒充 `{req_m}` 实质验收。"
                         )
-                        if not hit_any:
+                    elif direct_cnt <= 0 and aux_cnt > 0:
+                        warnings.append(
+                            f"AUX_MODALITY_NEEDS_REVIEW ({rid}): 子代理 `{reviewer_sub_id}` 仅经辅助媒体通道（sandbox emit）消费 `{req_m}` {aux_cnt} 次，脚本无法自动证明其片段来源，请作为待实核项复查。"
+                        )
+
+                # 成对观察双边核查：必须同时证实看过「对应原件」与「本版成品」（允许合法分片或辅助通道并标待实核，防原件/成品互冒充与错模态冒充！）
+                if proof_type == "paired_observation":
+                    art_paths = [str(a.get("path") or "") for a in rec_artifacts if isinstance(a, dict) and a.get("path")]
+                    same_ref_and_art = bool(req_refs and art_paths and any(_is_in_target_set(norm_path_key(rf), art_paths) for rf in req_refs))
+                    ref_mode, ref_hit = ("none", "")
+                    cand_mode, cand_hit = ("none", "")
+
+                    # A. 原件侧
+                    if req_refs:
+                        ref_mode, ref_hit = _match_targets_in_verified(
+                            req_refs,
+                            chk.get("ref_read_paths"),
+                            disallow_targets=None if same_ref_and_art else art_paths,
+                        )
+                        if ref_mode == "none":
+                            if has_sandbox_aux:
+                                warnings.append(
+                                    f"REF_VIA_AUX_UNVERIFIED ({rid}): 未见子代理 `{reviewer_sub_id}` 直接读取合同原件 {req_refs}，仅检测到辅助媒体通道输出，原件对应关系待实核。"
+                                )
+                            else:
+                                failures.append(
+                                    f"REF_NOT_OBSERVED ({rid}): 成对观察原件侧缺证！子代理 `{reviewer_sub_id}` 成功读取清单中既未命中合同原件 {req_refs}，也未在回执 `ref_read_paths` 声明经日志证实成功读取且模态匹配的对应分片（只读无关文件、错模态文件或成品本身均不可替代原件）。"
+                                )
+                        elif ref_mode == "declared_slice":
                             warnings.append(
-                                f"REF_FILE_NOT_DIRECTLY_READ ({rid}): 子代理 `{reviewer_sub_id}` 读取清单中未直接命中合同原件文件名 {ref_basenames}（若读取的是切分片段文件请在 ref_loc 写清对应关系）。"
+                                f"REF_SLICE_NEEDS_REVIEW ({rid}): 子代理 `{reviewer_sub_id}` 经声明分片 `{ref_hit}` 对照原件 {req_refs}（已证实成功读取该分片，分片与原件对应关系请作为待实核项复查）。"
                             )
+
+                    # B. 成品侧
+                    if art_paths:
+                        cand_mode, cand_hit = _match_targets_in_verified(
+                            art_paths,
+                            chk.get("candidate_read_paths"),
+                            disallow_targets=None if same_ref_and_art else req_refs,
+                        )
+                        if cand_mode == "none":
+                            if has_sandbox_aux:
+                                warnings.append(
+                                    f"CANDIDATE_VIA_AUX_UNVERIFIED ({rid}): 未见子代理 `{reviewer_sub_id}` 直接读取本版成品 {[pathlib.Path(norm_path_key(x)).name for x in art_paths]}，仅检测到辅助媒体通道输出，成品对应关系待实核。"
+                                )
+                            else:
+                                failures.append(
+                                    f"CANDIDATE_NOT_OBSERVED ({rid}): 成对观察成品侧缺证！子代理 `{reviewer_sub_id}` 从未成功读取本版冻结成品 {[pathlib.Path(norm_path_key(x)).name for x in art_paths]}，也未在回执 `candidate_read_paths` 声明经日志证实成功读取且模态匹配的成品分片（不得拿原件或错模态文件冒充成品）。"
+                                )
+                        elif cand_mode == "declared_slice":
+                            warnings.append(
+                                f"CANDIDATE_SLICE_NEEDS_REVIEW ({rid}): 子代理 `{reviewer_sub_id}` 经声明分片 `{cand_hit}` 查验本版成品（已证实成功读取该分片，请核实该分片确由本版冻结成品切出）。"
+                            )
+
+                    # C. 当原件与成品不同文件时，禁止把同一份分片文件同时冒充原件与成品两侧
+                    if not same_ref_and_art and ref_mode == "declared_slice" and cand_mode == "declared_slice" and ref_hit and ref_hit == cand_hit:
+                        failures.append(
+                            f"SAME_SLICE_FOR_BOTH_SIDES ({rid}): 原件侧与成品侧声明分片指向同一已读文件 `{ref_hit}`，无法构成独立成对对照。"
+                        )
 
         elif reviewer_cloud_id:
             if main_cloud_ids and reviewer_cloud_id not in main_cloud_ids:
@@ -1068,7 +1311,7 @@ def evaluate_delivery(args):
         "failures": failures,
         "warnings": warnings,
         "details": details,
-        "boundary_note": "本验票基于本机冻结文件哈希与子代理真实日志自检；正式大阶段交付请连同本报告提交 stage_guard(check) 或独立审查复核。",
+        "boundary_note": "本验票仅核实本机冻结成品哈希、工具成功结果态与双边文件/声明分片读取，不能替代实质审查深度；标出待实核的切片或辅助通道项须人工或 stage_guard(check) 复核。",
     }
 
 
@@ -1110,7 +1353,7 @@ def _make_ns(**kwargs):
 
 
 def cmd_selftest(_args):
-    """7 项内建红队反作弊回归自检，全部在独立临时目录运行并用完即清。"""
+    """13 项内建红队反作弊回归自检，全部在独立临时目录运行并用完即清。"""
     results = []
     with tempfile.TemporaryDirectory(prefix="wf-gate-selftest-") as td:
         root = pathlib.Path(td)
@@ -1118,20 +1361,28 @@ def cmd_selftest(_args):
         main_id = "conv_main_sample"
         sub_bad_id = "sub_zero_audio_sample"
         sub_good_id = "sub_real_audio_sample"
-        (brain / main_id / ".system_generated" / "logs").mkdir(parents=True)
-        (brain / sub_bad_id / ".system_generated" / "logs").mkdir(parents=True)
-        (brain / sub_good_id / ".system_generated" / "logs").mkdir(parents=True)
+        sub_err_id = "sub_read_error_sample"
+        sub_other_id = "sub_unrelated_audio_sample"
+        sub_refonly_id = "sub_ref_only_sample"
+        sub_slice_id = "sub_declared_slice_sample"
+        sub_aux_id = "sub_sandbox_aux_sample"
+        sub_frames_id = "sub_frames_only_video_sample"
+        for cid in (main_id, sub_bad_id, sub_good_id, sub_err_id, sub_other_id, sub_refonly_id, sub_slice_id, sub_aux_id, sub_frames_id):
+            (brain / cid / ".system_generated" / "logs").mkdir(parents=True)
+
+        def write_jsonl(cid, rows):
+            p = brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
 
         # 冻结成品
         cand_file = root / "song_v2.mp3"
         cand_file.write_bytes(b"fake-audio-v2-bytes")
         cand_sha = sha256_file(cand_file)
 
-        # 写主对话日志（含 2 次压缩 0 写近况 + 门禁空读 3 次 0 执行）
+        # 写主对话日志（含 2 次压缩 0 写近况 + 门禁空读 2 次 0 执行）
         jk_file = brain / main_id / "交流近况.md"
         jk_file.write_text("# 近况\n## 一、眼前先顾什么\n测试\n## 二、长期原则\n原则1\n", encoding="utf-8")
-        main_log = brain / main_id / ".system_generated" / "logs" / "transcript.jsonl"
-        main_rows = [
+        write_jsonl(main_id, [
             {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": "2026-12-25T10:00:00Z", "tool_calls": [
                 {"name": "read_file", "args": {"Path": json.dumps(str(jk_file))}},
                 {"name": "read_file", "args": {"Path": json.dumps("tools/demo_gate.py")}},
@@ -1143,29 +1394,83 @@ def cmd_selftest(_args):
                 {"name": "read_file", "args": {"Path": json.dumps("tools/demo_gate.py")}},
             ]},
             {"type": "CHECKPOINT", "step_index": 5, "created_at": "2026-12-25T12:00:00Z", "content": "# Resuming from a compaction"},
-        ]
-        main_log.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in main_rows) + "\n", encoding="utf-8")
+        ])
 
         # 子代理 A：只读代码，0 次听音频（模拟 2Piano 16:05 伪终审）
-        sub_bad_log = brain / sub_bad_id / ".system_generated" / "logs" / "transcript.jsonl"
-        sub_bad_log.write_text(
-            json.dumps({"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+        write_jsonl(sub_bad_id, [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
                 {"name": "read_file", "args": {"Path": '"src/compiler.py"'}},
                 {"name": "read_file", "args": {"Path": '"tests/test_ir.py"'}},
-            ]}) + "\n",
-            encoding="utf-8",
-        )
+            ]},
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "Showing lines 1-10"},
+            {"type": "GENERIC", "step_index": 3, "status": "DONE", "content": "Showing lines 1-10"},
+        ])
 
-        # 子代理 B：真正听了原曲音频 + 看了手部视频帧
-        sub_good_log = brain / sub_good_id / ".system_generated" / "logs" / "transcript.jsonl"
-        sub_good_log.write_text(
-            json.dumps({"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+        # 子代理 B：真正成功读了原曲音频 + 手部视频 + 本版成品（均带 DONE 回执）
+        write_jsonl(sub_good_id, [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
                 {"name": "read_file", "args": {"Path": '"inputs/original_song.m4a"'}},
                 {"name": "read_file", "args": {"Path": '"inputs/hand_video.mp4"'}},
                 {"name": "read_file", "args": {"Path": '"outputs/song_v2.mp3"'}},
-            ]}) + "\n",
-            encoding="utf-8",
-        )
+            ]},
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "Showing binary file of type audio/mp4", "media": [{"mime_type": "audio/mp4"}]},
+            {"type": "GENERIC", "step_index": 3, "status": "DONE", "content": "Showing binary file of type video/mp4", "media": [{"mime_type": "video/mp4"}]},
+            {"type": "GENERIC", "step_index": 4, "status": "DONE", "content": "Showing binary file of type audio/mpeg", "media": [{"mime_type": "audio/mpeg"}]},
+        ])
+
+        # 子代理 C：请求读原件和成品但立刻返回 ERROR / open failed
+        write_jsonl(sub_err_id, [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                {"name": "read_file", "args": {"Path": '"inputs/original_song.m4a"'}},
+                {"name": "read_file", "args": {"Path": '"outputs/song_v2.mp3"'}},
+            ]},
+            {"type": "GENERIC", "step_index": 2, "status": "ERROR", "error": "open failed", "content": "Encountered error in step execution: open failed"},
+            {"type": "GENERIC", "step_index": 3, "status": "ERROR", "error": "file does not exist", "content": "Encountered error in step execution: file does not exist"},
+        ])
+
+        # 子代理 D：只成功读了无关的 other.wav（既非原件也非成品）
+        write_jsonl(sub_other_id, [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                {"name": "read_file", "args": {"Path": '"tmp/other.wav"'}},
+            ]},
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "Showing binary file of type audio/wav", "media": [{"mime_type": "audio/wav"}]},
+        ])
+
+        # 子代理 E：只成功读了原件 original_song.m4a，从未读过本版成品 song_v2.mp3
+        write_jsonl(sub_refonly_id, [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                {"name": "read_file", "args": {"Path": '"inputs/original_song.m4a"'}},
+            ]},
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "Showing binary file of type audio/mp4", "media": [{"mime_type": "audio/mp4"}]},
+        ])
+
+        # 子代理 F：合法大文件切分片段（成功读取切片文件并在回执显式声明）
+        write_jsonl(sub_slice_id, [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                {"name": "read_file", "args": {"Path": '"scratch/orig_clip_0115.wav"'}},
+                {"name": "read_file", "args": {"Path": '"scratch/cand_clip_0115.wav"'}},
+            ]},
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "Showing binary file of type audio/wav", "media": [{"mime_type": "audio/wav"}]},
+            {"type": "GENERIC", "step_index": 3, "status": "DONE", "content": "Showing binary file of type audio/wav", "media": [{"mime_type": "audio/wav"}]},
+        ])
+
+        # 子代理 G：合法非文件辅助媒体通道（sandbox.emit_audio 成功返回）
+        write_jsonl(sub_aux_id, [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                {"name": "call_mcp_tool", "args": {"ServerName": '"sandbox"', "ToolName": '"sandbox_exec"', "Arguments": '{"code":"import sandbox; sandbox.emit_audio(\'clip.wav\')"}'}},
+            ]},
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "✅ 成功 | 执行 120ms"},
+        ])
+
+        # 子代理 H：读视频但显式 frames-only 静音抽帧（不可充当 audio 消费）
+        write_jsonl(sub_frames_id, [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                {"name": "read_file", "args": {"Path": '"inputs/hand_video.mp4"', "VideoOptions": '{"ContentLayers":["frames"]}'}},
+                {"name": "read_file", "args": {"Path": '"outputs/song_v2.mp3"'}},
+            ]},
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "Showing frames"},
+            {"type": "GENERIC", "step_index": 3, "status": "ERROR", "error": "open failed", "content": "Encountered error in step execution: open failed"},
+        ])
 
         contract_file = brain / main_id / "workflow_contract.json"
         contract_obj = {
@@ -1181,6 +1486,16 @@ def cmd_selftest(_args):
             "mix": [],
         }
         contract_file.write_text(json.dumps(contract_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 单条 audio 合同（专供 T9~T13 精确单变量测试）
+        single_contract = root / "single_audio_contract.json"
+        single_contract.write_text(json.dumps({
+            "v": 1, "scope": "单音频对照自检", "rev": 1, "goal": "核对原件与成品听感一致",
+            "rules": [
+                {"id": "P1", "text": "原曲核心听感逐段对应", "src": "用户 14:02", "proof": "paired_observation", "modalities": ["audio"], "refs": ["original_song.m4a"], "at": "delivery"}
+            ],
+            "gates": [], "mix": [],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
 
         # 测试 1：resume-check 必揪出 2 次压缩 0 更新近况 + 门禁只读 2 次 0 执行
         r1 = evaluate_resume(_make_ns(brain_root=str(brain), conversation_id=main_id))
@@ -1240,7 +1555,7 @@ def cmd_selftest(_args):
         ok5 = r5["status"] == "FAIL" and any("NOT_INDEPENDENT_REVIEWER" in x for x in r5["failures"])
         results.append(("T5_delivery_blocks_self_review", ok5, r5["failures"]))
 
-        # 测试 6：一切真凭实据齐备 → 必须 PASS
+        # 测试 6：一切真凭实据齐备（原件+成品均带 DONE 成功读取）→ 必须 PASS
         rec6 = root / "rec6.json"
         rec6.write_text(json.dumps({
             "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
@@ -1258,6 +1573,8 @@ def cmd_selftest(_args):
         r7 = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, receipt=str(rec6)))
         ok7 = r7["status"] == "FAIL" and any("STALE_ARTIFACT_SHA256" in x for x in r7["failures"])
         results.append(("T7_delivery_blocks_post_review_mutation", ok7, r7["failures"]))
+        # 恢复成品字节供后续 T9~T13 复用
+        cand_file.write_bytes(b"fake-audio-v2-bytes")
 
         # 测试 8：init-contract 兼容 Python 3.9 纯 LF 写入
         init_out = root / "init_sample.json"
@@ -1266,6 +1583,161 @@ def cmd_selftest(_args):
         ))
         ok8 = rc_init == 0 and init_out.exists() and (b"\r" not in init_out.read_bytes()) and json.loads(init_out.read_text(encoding="utf-8")).get("v") == 1
         results.append(("T8_init_contract_py39_pure_lf", ok8, rc_init))
+
+        # 测试 9：read_file(source) 后紧接 ERROR / open failed → 必拦 MODALITY_NOT_CONSUMED + REF/CANDIDATE_NOT_OBSERVED
+        rec9 = root / "rec9.json"
+        rec9.write_text(json.dumps({
+            "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
+            "rule_checks": [
+                {"rule_id": "P1", "verdict": "pass", "subagent_id": sub_err_id, "ref_loc": "original_song 1:15", "candidate_loc": "M46", "observation": "实听原曲1:15与成品M46确认旋律对应无误"}
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        r9 = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, contract=str(single_contract), receipt=str(rec9)))
+        ok9 = r9["status"] == "FAIL" and any("MODALITY_NOT_CONSUMED" in x for x in r9["failures"]) and any("SUBAGENT_READ_ERRORS" in w for w in r9["warnings"])
+        results.append(("T9_delivery_blocks_failed_read_error", ok9, (r9["failures"], r9["warnings"])))
+
+        # 测试 10：只成功读了无关的 other.wav → 必拦 REF_NOT_OBSERVED 与 CANDIDATE_NOT_OBSERVED
+        rec10 = root / "rec10.json"
+        rec10.write_text(json.dumps({
+            "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
+            "rule_checks": [
+                {"rule_id": "P1", "verdict": "pass", "subagent_id": sub_other_id, "ref_loc": "original_song 1:15", "candidate_loc": "M46", "observation": "实听原曲1:15与成品M46确认旋律对应无误"}
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        r10 = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, contract=str(single_contract), receipt=str(rec10)))
+        ok10 = r10["status"] == "FAIL" and any("REF_NOT_OBSERVED" in x for x in r10["failures"]) and any("CANDIDATE_NOT_OBSERVED" in x for x in r10["failures"])
+        results.append(("T10_delivery_blocks_unrelated_other_audio", ok10, r10["failures"]))
+
+        # 测试 11：只读原件 original_song.m4a，从未读本版成品 song_v2.mp3 → 必拦 CANDIDATE_NOT_OBSERVED
+        rec11 = root / "rec11.json"
+        rec11.write_text(json.dumps({
+            "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
+            "rule_checks": [
+                {"rule_id": "P1", "verdict": "pass", "subagent_id": sub_refonly_id, "ref_loc": "original_song 1:15", "candidate_loc": "M46", "observation": "实听原曲1:15与成品M46确认旋律对应无误"}
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        r11 = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, contract=str(single_contract), receipt=str(rec11)))
+        ok11 = r11["status"] == "FAIL" and any("CANDIDATE_NOT_OBSERVED" in x for x in r11["failures"]) and not any("REF_NOT_OBSERVED" in x for x in r11["failures"])
+        results.append(("T11_delivery_blocks_ref_only_missing_candidate", ok11, r11["failures"]))
+
+        # 测试 12：合法大文件切分片段（回执显式声明 ref_read_paths + candidate_read_paths 且经日志证实成功读取）→ PASS 并标待实核提醒
+        rec12 = root / "rec12.json"
+        rec12.write_text(json.dumps({
+            "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
+            "rule_checks": [
+                {
+                    "rule_id": "P1", "verdict": "pass", "subagent_id": sub_slice_id,
+                    "ref_loc": "original_song 1:15 (切分自 orig_clip_0115.wav)",
+                    "candidate_loc": "song_v2 M46 (切分自 cand_clip_0115.wav)",
+                    "ref_read_paths": ["scratch/orig_clip_0115.wav"],
+                    "candidate_read_paths": ["scratch/cand_clip_0115.wav"],
+                    "observation": "分别实听原曲与成品1:15切分片段，旋律和声与律动对齐无偏差"
+                }
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        r12 = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, contract=str(single_contract), receipt=str(rec12)))
+        ok12 = r12["status"] == "PASS" and any("REF_SLICE_NEEDS_REVIEW" in w for w in r12["warnings"]) and any("CANDIDATE_SLICE_NEEDS_REVIEW" in w for w in r12["warnings"])
+        results.append(("T12_delivery_allows_declared_slice_with_caveat", ok12, (r12["failures"], r12["warnings"])))
+
+        # 测试 13：合法 sandbox 辅助通道 PASS 并标待实核 + 视频 frames-only 静音抽帧不得满足 audio
+        rec13a = root / "rec13a.json"
+        rec13a.write_text(json.dumps({
+            "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
+            "rule_checks": [
+                {"rule_id": "P1", "verdict": "pass", "subagent_id": sub_aux_id, "ref_loc": "original_song 1:15", "candidate_loc": "M46", "observation": "通过辅助通道分段播放原曲与成品1:15核对旋律律动一致"}
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        r13a = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, contract=str(single_contract), receipt=str(rec13a)))
+        rec13b = root / "rec13b.json"
+        rec13b.write_text(json.dumps({
+            "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
+            "rule_checks": [
+                {"rule_id": "P1", "verdict": "pass", "subagent_id": sub_frames_id, "ref_loc": "original_song 1:15", "candidate_loc": "M46", "observation": "仅抽看了视频纯画面帧且成品读取报错，不可充当音频听感通过"}
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        r13b = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, contract=str(single_contract), receipt=str(rec13b)))
+        ok13 = (
+            r13a["status"] == "PASS" and any("AUX_MODALITY_NEEDS_REVIEW" in w for w in r13a["warnings"])
+            and r13b["status"] == "FAIL" and any("MODALITY_NOT_CONSUMED" in x for x in r13b["failures"])
+        )
+        results.append(("T13_aux_caveat_and_frames_only_blocked", ok13, (r13a["warnings"], r13b["failures"])))
+
+        # 测试 14：反绕过——禁拿原件冒充成品分片，禁拿纯文本文件冒充音频分片，禁两侧共用同一分片
+        sub_txt_id = "sub-txt-masquerade"
+        sub_txt_log = brain / sub_txt_id / ".system_generated" / "logs" / "transcript.jsonl"
+        sub_txt_log.parent.mkdir(parents=True, exist_ok=True)
+        sub_txt_log.write_text(
+            "\n".join([
+                json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "other_unrelated.wav"}},
+                    {"name": "read_file", "args": {"Path": "notes.txt"}},
+                ]}),
+                json.dumps({"type": "GENERIC", "status": "DONE", "media": [{"mime_type": "audio/wav"}]}),
+                json.dumps({"type": "GENERIC", "status": "DONE", "content": "plain text"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        rec14a = root / "rec14a.json"
+        rec14a.write_text(json.dumps({
+            "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
+            "rule_checks": [
+                {
+                    "rule_id": "P1", "verdict": "pass", "subagent_id": sub_refonly_id,
+                    "ref_loc": "original_song 1:15", "candidate_loc": "M46",
+                    "candidate_read_paths": ["original_song.m4a"],
+                    "observation": "试图用原件路径冒充成品分片绕过成品侧检查"
+                }
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        r14a = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, contract=str(single_contract), receipt=str(rec14a)))
+        rec14b = root / "rec14b.json"
+        rec14b.write_text(json.dumps({
+            "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
+            "rule_checks": [
+                {
+                    "rule_id": "P1", "verdict": "pass", "subagent_id": sub_txt_id,
+                    "ref_loc": "original_song 1:15", "candidate_loc": "M46",
+                    "ref_read_paths": ["notes.txt"], "candidate_read_paths": ["notes.txt"],
+                    "observation": "试图用纯文本文件冒充音频原件和成品分片绕过检查"
+                }
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        r14b = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, contract=str(single_contract), receipt=str(rec14b)))
+        ok14 = (
+            r14a["status"] == "FAIL" and any("CANDIDATE_NOT_OBSERVED" in x for x in r14a["failures"])
+            and r14b["status"] == "FAIL" and any("REF_NOT_OBSERVED" in x for x in r14b["failures"]) and any("CANDIDATE_NOT_OBSERVED" in x for x in r14b["failures"])
+        )
+        results.append(("T14_blocks_slice_masquerade_and_wrong_modality", ok14, (r14a["failures"], r14b["failures"])))
+
+        # 测试 15：合法混合通道——原件走 read_file 直读、成品走 sandbox.emit_audio 辅助通道 → PASS 且成品侧标待实核
+        sub_mix_id = "sub-mixed-direct-aux"
+        sub_mix_log = brain / sub_mix_id / ".system_generated" / "logs" / "transcript.jsonl"
+        sub_mix_log.parent.mkdir(parents=True, exist_ok=True)
+        sub_mix_log.write_text(
+            "\n".join([
+                json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "original_song.m4a"}},
+                    {"name": "call_mcp_tool", "args": {"ServerName": "sandbox", "ToolName": "sandbox_exec", "Arguments": "{\"code\":\"sandbox.emit_audio('song_v2.mp3')\"}"}},
+                ]}),
+                json.dumps({"type": "GENERIC", "status": "DONE", "media": [{"mime_type": "audio/mp4"}]}),
+                json.dumps({"type": "GENERIC", "status": "DONE", "content": "ok"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        rec15 = root / "rec15.json"
+        rec15.write_text(json.dumps({
+            "artifacts": [{"path": str(cand_file), "sha256": cand_sha}],
+            "rule_checks": [
+                {
+                    "rule_id": "P1", "verdict": "pass", "subagent_id": sub_mix_id,
+                    "ref_loc": "original_song 1:15", "candidate_loc": "song_v2 M46",
+                    "observation": "原件直接读取听感，成品经辅助通道分段播放复听确认节拍对齐"
+                }
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        r15 = evaluate_delivery(_make_ns(brain_root=str(brain), conversation_id=main_id, contract=str(single_contract), receipt=str(rec15)))
+        ok15 = r15["status"] == "PASS" and any("CANDIDATE_VIA_AUX_UNVERIFIED" in w for w in r15["warnings"]) and not any("REF_VIA_AUX_UNVERIFIED" in w for w in r15["warnings"])
+        results.append(("T15_allows_mixed_direct_ref_and_sandbox_aux", ok15, (r15["failures"], r15["warnings"])))
 
     all_ok = all(ok for _, ok, _ in results)
     for name, ok, info in results:
@@ -1310,7 +1782,7 @@ def build_parser():
     p_del.add_argument("--json", action="store_true", help="输出 JSON")
     p_del.set_defaults(func=cmd_delivery_check)
 
-    p_st = sub.add_parser("selftest", help="运行 7 项内建反作弊自检")
+    p_st = sub.add_parser("selftest", help="运行 15 项内建反作弊自检")
     p_st.set_defaults(func=cmd_selftest)
     return p
 
