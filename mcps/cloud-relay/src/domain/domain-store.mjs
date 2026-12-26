@@ -46,15 +46,39 @@ function deriveMachineWrapKey(secretSalt = "") {
   );
 }
 
+function resolveDpapiTimeoutMs(defaultMs = 25_000) {
+  const envVal = Number(process.env.CATLINK_DPAPI_TIMEOUT_MS);
+  if (Number.isFinite(envVal) && envVal >= 1_000 && envVal <= 120_000) {
+    return Math.floor(envVal);
+  }
+  return defaultMs;
+}
+
+function runDpapiPowerShellSync(script, stdinPayload, { timeoutMs = resolveDpapiTimeoutMs(25_000), maxAttempts = 2 } = {}) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+        { input: stdinPayload, encoding: "utf8", timeout: timeoutMs, windowsHide: true }
+      );
+    } catch (err) {
+      lastErr = err;
+      const isTimeout = err?.code === "ETIMEDOUT" || /ETIMEDOUT/i.test(String(err?.message ?? ""));
+      if (!isTimeout || attempt >= maxAttempts) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
+}
+
 function protectSecretBlob(plainBuf, fallbackKey) {
   if (process.platform === "win32" && process.env.CATLINK_DISABLE_DPAPI !== "1") {
     try {
       const b64 = plainBuf.toString("base64");
-      const out = execFileSync(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", STATIC_DPAPI_PROTECT_PS],
-        { input: b64, encoding: "utf8", timeout: 15_000, windowsHide: true }
-      ).trim();
+      const out = runDpapiPowerShellSync(STATIC_DPAPI_PROTECT_PS, b64).trim();
       if (out.length > 16 && /^[A-Za-z0-9+/]+=*$/.test(out)) {
         return `dpapi:${out}`;
       }
@@ -86,11 +110,7 @@ function unprotectSecretBlob(encoded, fallbackKey) {
     if (!b64 || !/^[A-Za-z0-9+/]+=*$/.test(b64) || b64.length % 4 !== 0) {
       throw createRelayError("DOMAIN_KEY_CORRUPT", "Malformed base64 in dpapi domain key payload");
     }
-    const out = execFileSync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", STATIC_DPAPI_UNPROTECT_PS],
-      { input: b64, encoding: "utf8", timeout: 8000, windowsHide: true }
-    ).trim();
+    const out = runDpapiPowerShellSync(STATIC_DPAPI_UNPROTECT_PS, b64).trim();
     if (!out || !/^[A-Za-z0-9+/]+=*$/.test(out)) {
       throw createRelayError("DOMAIN_KEY_CORRUPT", "DPAPI unprotect returned invalid output");
     }

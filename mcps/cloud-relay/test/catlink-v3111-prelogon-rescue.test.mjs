@@ -9,6 +9,8 @@ import path from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
 import { startCatLinkBridge } from "../src/catlink-bridge.mjs";
+import { SocialStore } from "../src/social/social-store.mjs";
+import { DomainStore } from "../src/domain/domain-store.mjs";
 import { generateSelfSignedCert } from "../src/index.mjs";
 import {
   FRAME_TYPES,
@@ -919,4 +921,57 @@ setTimeout(() => process.exit(0), 150);
   assert.ok(logText.includes('"seq":5'), `All 5 stderr JSON lines must survive without killing node.exe (got: ${logText})`);
   assert.ok(logText.includes("中文测试"), `UTF-8 Chinese characters must remain intact (got: ${logText})`);
   assert.ok(logText.includes("catlink_prelogon_rescue_ready"), `Stdout must also be captured (got: ${logText})`);
+});
+
+test("v3.1.11 Task priority hardening & real Windows DPAPI batch unprotect roundtrip (SocialStore + DomainStore)", { skip: process.platform !== "win32" }, async (t) => {
+  const installerSrc = await fs.readFile(path.resolve("scripts/install-prelogon-rescue-task.ps1"), "utf8");
+  assert.match(installerSrc, /\$settings\.Priority\s*=\s*4\b/, "Pre-logon task installer MUST set Priority = 4 (NORMAL + Normal I/O + PagePriority 5)");
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v3111-dpapi-"));
+  const socialDb = path.join(tmpDir, "social.sqlite");
+  const domainDb = path.join(tmpDir, "domain.sqlite");
+  const prevDisable = process.env.CATLINK_DISABLE_DPAPI;
+  delete process.env.CATLINK_DISABLE_DPAPI;
+
+  let s1 = null;
+  let s2 = null;
+  let d1 = null;
+  let d2 = null;
+  t.after(async () => {
+    if (prevDisable !== undefined) process.env.CATLINK_DISABLE_DPAPI = prevDisable;
+    try { s1?.close(); } catch {}
+    try { s2?.close(); } catch {}
+    try { d1?.close(); } catch {}
+    try { d2?.close(); } catch {}
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  // 1. SocialStore: protect seed + device_sk via real Windows DPAPI, reopen and batch-unprotect in one PowerShell call
+  const seed = crypto.randomBytes(32);
+  s1 = new SocialStore({ dbPath: socialDb, mediaDir: path.join(tmpDir, "social-media"), secretSalt: "test-dpapi-salt" });
+  const id1 = s1.ensureIdentity({ masterSeed: seed, displayName: "DPAPI Test" });
+  const origDevSkHex = Buffer.from(id1.device_sk_raw).toString("hex");
+  s1.close();
+  s1 = null;
+
+  s2 = new SocialStore({ dbPath: socialDb, mediaDir: path.join(tmpDir, "social-media"), secretSalt: "test-dpapi-salt" });
+  const id2 = s2.getIdentity({ includeSecrets: true });
+  assert.ok(id2);
+  assert.equal(Buffer.from(id2.master_seed).toString("hex"), seed.toString("hex"), "Batch DPAPI must roundtrip master_seed bit-exact");
+  assert.equal(Buffer.from(id2.device_sk_raw).toString("hex"), origDevSkHex, "Batch DPAPI must roundtrip device_sk_raw bit-exact");
+  s2.close();
+  s2 = null;
+
+  // 2. DomainStore: protect domain_root_sk via real Windows DPAPI, reopen and unprotect bit-exact
+  const rootSeed = crypto.randomBytes(32);
+  d1 = new DomainStore({ dbPath: domainDb, secretSalt: "test-domain-salt" });
+  const rec = d1.ensureOrImportRootKey({ seed32: rootSeed, displayName: "DPAPI Domain" });
+  d1.close();
+  d1 = null;
+
+  d2 = new DomainStore({ dbPath: domainDb, secretSalt: "test-domain-salt" });
+  const unwrapped = d2.getRootSeed(rec.domain_id);
+  assert.equal(Buffer.from(unwrapped).toString("hex"), rootSeed.toString("hex"), "DomainStore DPAPI must roundtrip root seed bit-exact");
+  d2.close();
+  d2 = null;
 });

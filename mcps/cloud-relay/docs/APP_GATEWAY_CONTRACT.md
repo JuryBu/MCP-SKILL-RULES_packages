@@ -606,3 +606,6 @@
 - **离线顶班真实标题与工作区底座纵深兜底（`http-utils.mjs` / `peer-sync.mjs` / `directory-service.mjs`）**：
   - `looksLikeRawConversationId` 同步拦截底层桥/节点原始标识（`^P_[A-Za-z0-9._-]+$` 及纯 ASCII 标识符形态的 `catlink_bridge` / `catlink-bridge`），同时放行含空格或中文的真实对话标题；
   - `CatLinkPeerSync` 在非救援态将跨机目录中清洗后的远端 `{ entity_id -> title / alias / workspace / related_workspaces }` 轻量持久化至 SQLite `meta`（键 `catlink_peer_dir_index`，上限 `600` 条、`90` 天 TTL、仅变更或超 24h 续期落盘，剥离本地绝对路径且绝不用兜底名/原始 ID 覆盖真实标题）；主机离线重启顶班且末条为主人发信时，`GET /api/v1/directory` 摘要与 `GET /api/v1/conversations/search` 均可直接还原真实对话名/交流板名与工作区。
+- **高负载换页抗饥饿与 DPAPI 冷启加固（`install-prelogon-rescue-task.ps1` / `social-store.mjs` / `domain-store.mjs` / `catlink-bridge.mjs`）**：
+  - Windows 计划任务统一显式配置 `Priority = 4`（覆盖 Task Scheduler 默认 `7` 造成的 `BELOW_NORMAL` + `IoPriority=1 (Low)` + `PagePriority=2` 换页饥饿），使网桥以 `NORMAL` + `IoPriority=2` + `PagePriority=5` 运行；
+  - `SocialStore.getIdentity()` 将双 DPAPI 密钥解密合并为单次无引号转义的 `powershell.exe` stdin 批量解包，并与 `DomainStore` 统一将 DPAPI 超时放宽至 `25s`（支持 `CATLINK_DPAPI_TIMEOUT_MS` 覆写与 `ETIMEDOUT` 自动重试 1 次）；`catlink-bridge.mjs` 增补零开销 `event_loop_stall` 观测日志（仅在事件循环滞后 `>= 3s` 时节流记录）。

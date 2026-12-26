@@ -1184,10 +1184,37 @@ async function runMainFromCli() {
     );
   });
 
+  // Zero-overhead event-loop stall watchdog (silent when healthy; logs once per 30s if lag >= 3s)
+  let lastTickAt = performance.now();
+  let lastStallLogAt = 0;
+  const stallWatchdog = setInterval(() => {
+    const nowPerf = performance.now();
+    const lagMs = Math.round(nowPerf - lastTickAt - 5_000);
+    lastTickAt = nowPerf;
+    if (lagMs >= 3_000) {
+      const nowWall = Date.now();
+      if (nowWall - lastStallLogAt >= 30_000) {
+        lastStallLogAt = nowWall;
+        const mem = process.memoryUsage();
+        console.error(
+          JSON.stringify({
+            event: "event_loop_stall",
+            ts: new Date(nowWall).toISOString(),
+            lag_ms: lagMs,
+            rss_mib: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+            heap_mib: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+          })
+        );
+      }
+    }
+  }, 5_000);
+  stallWatchdog.unref?.();
+
   let shuttingDown = false;
   const handleExit = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(stallWatchdog);
     void bridge.close().finally(() => process.exit(0));
   };
   process.once("SIGINT", handleExit);

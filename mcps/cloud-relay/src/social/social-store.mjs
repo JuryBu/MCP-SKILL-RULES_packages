@@ -35,15 +35,51 @@ const STATIC_DPAPI_UNPROTECT_PS =
   "$b=[System.Security.Cryptography.ProtectedData]::Unprotect($e,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);" +
   "[Console]::Write([Convert]::ToBase64String($b))";
 
+const STATIC_DPAPI_UNPROTECT_BATCH_PS =
+  "Add-Type -AssemblyName System.Security;" +
+  "$raw=[Console]::In.ReadToEnd();" +
+  "$outs=New-Object System.Collections.Generic.List[string];" +
+  "foreach($ln in $raw.Split([char]10)){" +
+  "$t=$ln.Trim();if($t.Length -eq 0){continue}" +
+  "$e=[Convert]::FromBase64String($t);" +
+  "$b=[System.Security.Cryptography.ProtectedData]::Unprotect($e,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);" +
+  "$outs.Add([Convert]::ToBase64String($b))" +
+  "}" +
+  "[Console]::Write([string]::Join([string][char]10,$outs))";
+
+function resolveDpapiTimeoutMs(defaultMs = 25_000) {
+  const envVal = Number(process.env.CATLINK_DPAPI_TIMEOUT_MS);
+  if (Number.isFinite(envVal) && envVal >= 1_000 && envVal <= 120_000) {
+    return Math.floor(envVal);
+  }
+  return defaultMs;
+}
+
+function runDpapiPowerShellSync(script, stdinPayload, { timeoutMs = resolveDpapiTimeoutMs(25_000), maxAttempts = 2 } = {}) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+        { input: stdinPayload, encoding: "utf8", timeout: timeoutMs, windowsHide: true }
+      );
+    } catch (err) {
+      lastErr = err;
+      const isTimeout = err?.code === "ETIMEDOUT" || /ETIMEDOUT/i.test(String(err?.message ?? ""));
+      if (!isTimeout || attempt >= maxAttempts) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
+}
+
 function protectSecretBlob(plainBuf, fallbackKey) {
   if (process.platform === "win32" && process.env.CATLINK_DISABLE_DPAPI !== "1") {
     try {
       const b64 = plainBuf.toString("base64");
-      const out = execFileSync(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", STATIC_DPAPI_PROTECT_PS],
-        { input: b64, encoding: "utf8", timeout: 8000, windowsHide: true }
-      ).trim();
+      const out = runDpapiPowerShellSync(STATIC_DPAPI_PROTECT_PS, b64).trim();
       if (out.length > 16 && /^[A-Za-z0-9+/]+=*$/.test(out)) {
         return `dpapi:${out}`;
       }
@@ -70,11 +106,7 @@ function unprotectSecretBlob(encoded, fallbackKey, legacyFallbackKey = null) {
     if (!b64 || !/^[A-Za-z0-9+/]+=*$/.test(b64) || b64.length % 4 !== 0) {
       throw createRelayError("SOCIAL_SEED_CORRUPT", "Malformed base64 in dpapi seed payload");
     }
-    const out = execFileSync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", STATIC_DPAPI_UNPROTECT_PS],
-      { input: b64, encoding: "utf8", timeout: 8000, windowsHide: true }
-    ).trim();
+    const out = runDpapiPowerShellSync(STATIC_DPAPI_UNPROTECT_PS, b64).trim();
     if (!out || !/^[A-Za-z0-9+/]+=*$/.test(out)) {
       throw createRelayError("SOCIAL_SEED_CORRUPT", "DPAPI unprotect returned invalid output");
     }
@@ -108,6 +140,33 @@ function unprotectSecretBlob(encoded, fallbackKey, legacyFallbackKey = null) {
     }
   }
   throw createRelayError("SOCIAL_SEED_CORRUPT", "Unknown seed protection prefix");
+}
+
+function unprotectSecretBlobs(encodedList, fallbackKey, legacyFallbackKey = null) {
+  if (!Array.isArray(encodedList) || encodedList.length === 0) return [];
+  const allDpapi =
+    process.platform === "win32" &&
+    encodedList.length > 1 &&
+    encodedList.every((e) => typeof e === "string" && e.startsWith("dpapi:"));
+  if (allDpapi) {
+    const b64List = encodedList.map((encoded) => {
+      const b64 = encoded.slice(6).trim();
+      if (!b64 || !/^[A-Za-z0-9+/]+=*$/.test(b64) || b64.length % 4 !== 0) {
+        throw createRelayError("SOCIAL_SEED_CORRUPT", "Malformed base64 in dpapi seed payload");
+      }
+      return b64;
+    });
+    const rawOut = runDpapiPowerShellSync(STATIC_DPAPI_UNPROTECT_BATCH_PS, b64List.join("\n"));
+    const outLines = rawOut
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (outLines.length !== b64List.length || outLines.some((ln) => !/^[A-Za-z0-9+/]+=*$/.test(ln))) {
+      throw createRelayError("SOCIAL_SEED_CORRUPT", "Batch DPAPI unprotect returned invalid output");
+    }
+    return outLines.map((ln) => Buffer.from(ln, "base64"));
+  }
+  return encodedList.map((encoded) => unprotectSecretBlob(encoded, fallbackKey, legacyFallbackKey));
 }
 
 function deriveMachineWrapKey(secretSalt = "") {
@@ -429,9 +488,12 @@ export class SocialStore {
         device_sk_raw: this.#identitySecretsCache.device_sk_raw,
       };
     }
-    const masterSeed = unprotectSecretBlob(row.seed_wrapped, this.#wrapKey, this.#legacyWrapKey);
+    const [masterSeed, deviceSkRaw] = unprotectSecretBlobs(
+      [row.seed_wrapped, row.device_sk_wrapped],
+      this.#wrapKey,
+      this.#legacyWrapKey
+    );
     const derived = deriveAccountIdentity(masterSeed);
-    const deviceSkRaw = unprotectSecretBlob(row.device_sk_wrapped, this.#wrapKey, this.#legacyWrapKey);
     this.#clearSecretCaches();
     this.#identitySecretsCache = {
       uid: row.uid,

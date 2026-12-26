@@ -374,6 +374,9 @@ $settings = New-ScheduledTaskSettingsSet `
   -RestartCount 3 `
   -RestartInterval (New-TimeSpan -Minutes 1) `
   -StartWhenAvailable
+# Override Windows Task Scheduler default Priority 7 (BELOW_NORMAL + Low I/O + PagePriority 2)
+# to Priority 4 (NORMAL + Normal I/O + PagePriority 5) so memory/disk spikes never starve the Bridge.
+$settings.Priority = 4
 
 Register-ScheduledTask -TaskName $TaskName -Action $actionObj -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Write-Output "INSTALLED_OK task=$TaskName pinnedRuntime=$PinnedRuntimeDir launcher=$LauncherScript stateDir=$StateDir principal=SYSTEM delay=${BootDelaySec}s"
