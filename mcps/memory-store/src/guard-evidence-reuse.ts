@@ -65,6 +65,10 @@ const ASSET_FIELDS = new Set<string>(["path", "maxChars", ...ASSET_TEXT_FIELDS])
 const INDEX_MODES = new Set(["auto", "reuse", "rebuild", "off"]);
 
 export function guardEvidenceReuseMarker(taskId: string): string {
+    return `💡 保持原角色与索引模式、只补交新增或变更的材料，带上 reuseTaskId="${taskId}"。`;
+}
+
+function legacyGuardEvidenceReuseMarker(taskId: string): string {
     return `💡 只补交新增或变更的材料，带上 reuseTaskId="${taskId}"。`;
 }
 
@@ -129,7 +133,9 @@ function hasResultMarker(result: unknown, taskId: string): boolean {
     if (typeof result !== "string") return false;
     const body = result.replace(/(?:\r?\n)+$/u, "");
     const lastLineBreak = body.lastIndexOf("\n");
-    return lastLineBreak > 0 && body.slice(lastLineBreak + 1) === guardEvidenceReuseMarker(taskId);
+    if (lastLineBreak <= 0) return false;
+    const lastLine = body.slice(lastLineBreak + 1);
+    return lastLine === guardEvidenceReuseMarker(taskId) || lastLine === legacyGuardEvidenceReuseMarker(taskId);
 }
 
 function timeOf(value: unknown): number {
@@ -220,9 +226,19 @@ export function mergeGuardEvidenceReuse(input: GuardEvidenceReuseInput): GuardEv
 
     const original: GuardEvidenceReuseConfig = payload;
     const executionEvidenceRole = original.executionEvidenceRole || "required";
-    if ((updates.executionEvidenceRole !== undefined && updates.executionEvidenceRole !== executionEvidenceRole)
-        || (updates.evidenceIndexMode !== undefined && updates.evidenceIndexMode !== (original.evidenceIndexMode || "auto"))) {
-        return reject("EVIDENCE_CONFLICT", "本次只补交原件，执行记录的必读角色和索引方式仍按原检查。");
+    const originalIndexMode = original.evidenceIndexMode || "auto";
+    const roleChanged = updates.executionEvidenceRole !== undefined && updates.executionEvidenceRole !== executionEvidenceRole;
+    const indexModeChanged = updates.evidenceIndexMode !== undefined && updates.evidenceIndexMode !== originalIndexMode;
+    if (roleChanged || indexModeChanged) {
+        const changed = [
+            roleChanged ? `executionEvidenceRole（原=${executionEvidenceRole}，本次=${updates.executionEvidenceRole}）` : "",
+            indexModeChanged ? `evidenceIndexMode（原=${originalIndexMode}，本次=${updates.evidenceIndexMode}）` : "",
+        ].filter(Boolean).join("、");
+        const switchHint = roleChanged && updates.executionEvidenceRole === "reference"
+            ? "若要把执行聊天改为参考，请不要传 reuseTaskId，直接发起普通 check（不用重新 start），传 executionEvidenceRole=\"reference\" 并一次列出覆盖必检项的全部原始回执（原件+新增，role=\"required\"）；"
+            : "若确需变更上述设置，请不要传 reuseTaskId，直接发起普通 check（不用重新 start）并一次列出全部材料；";
+        return reject("EVIDENCE_CONFLICT",
+            `reuseTaskId 只能沿用原检查的设置，不能同时修改 ${changed}。${switchHint}若仍沿用原设置只补交材料，请省略冲突参数或保持原值后重试 reuseTaskId。`);
     }
 
     const materials: Material[] = [

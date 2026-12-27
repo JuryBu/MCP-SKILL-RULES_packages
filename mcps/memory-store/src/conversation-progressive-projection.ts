@@ -22,11 +22,12 @@ export function availableProgressiveRoles(source: ProgressiveSource): readonly C
     return normalizeProgressiveProjection(projection.messageRoles, projection.depth).messageRoles;
 }
 
-export function projectProgressiveRound(round: ConversationRound, projection: Projection, subagentSource = false): ConversationRound {
+export function projectProgressiveRound(round: ConversationRound, projection: Projection, subagentSource: boolean | "codex-child" = false): ConversationRound {
     const { messageRoles, depth } = projection;
     if (depth === "full" && PROGRESSIVE_MESSAGE_ROLES.every(role => messageRoles.includes(role))) return round;
     const user = subagentSource ? messageRoles.includes("subagent") : messageRoles.includes("user");
-    const assistant = subagentSource ? messageRoles.includes("subagent") : messageRoles.includes("assistant");
+    const assistant = subagentSource && messageRoles.includes("subagent")
+        || (!subagentSource || subagentSource === "codex-child") && messageRoles.includes("assistant");
     const tools = messageRoles.includes("tool");
     const subagent = messageRoles.includes("subagent");
     const references = codexCorpusAttachmentReferences(round);
@@ -45,23 +46,25 @@ export function projectProgressiveRound(round: ConversationRound, projection: Pr
         aiResponses: assistant ? round.aiResponses.map(response => ({ ...response,
             thinking: depth === "full" ? response.thinking : "", toolCalls: tools ? response.toolCalls : [] })) : [],
         toolCalls: tools ? round.toolCalls : [],
-        toolSummary,
+        toolSummary: subagentSource === "codex-child" && !tools ? undefined : toolSummary,
         taskBoundaries: tools ? round.taskBoundaries : [],
         codeActions: tools ? round.codeActions : [],
         fileViews: tools ? round.fileViews : undefined,
-        compactionSummaries: depth === "full" ? round.compactionSummaries : undefined,
+        compactionSummaries: depth === "full" && !(subagentSource === "codex-child" && !subagent) ? round.compactionSummaries : undefined,
         subagentSummaries: subagent ? round.subagentSummaries : [],
         semanticEvents: round.semanticEvents?.filter(event => {
             if (tools && depth === "full" && ["pb_wire_variant", "local_pb_activity"].includes(event.kind || "")) return true;
             const role = event.semanticRole === "model" ? "assistant" : event.semanticRole;
-            return messageRoles.includes(subagentSource && ["user", "assistant"].includes(role) ? "subagent" : role as CorpusMessageRole);
+            if (role === "user") return user;
+            if (role === "assistant") return assistant;
+            return messageRoles.includes(role as CorpusMessageRole);
         })
             .map(event => tools ? event : { ...event, argsFull: undefined, resultFull: undefined, resultSummary: undefined,
                 ...codexCorpusAttachmentReferences(event) }),
     };
 }
 
-export function projectProgressiveInput(input: ProgressivePublishInput, request: Pick<ProgressiveRequest, "messageRoles" | "depth">, subagentSource = false): ProgressivePublishInput {
+export function projectProgressiveInput(input: ProgressivePublishInput, request: Pick<ProgressiveRequest, "messageRoles" | "depth">, subagentSource: boolean | "codex-child" = false): ProgressivePublishInput {
     const projection = normalizeProgressiveProjection(request.messageRoles, request.depth);
     return { ...input, rounds: input.rounds.map(round => projectProgressiveRound(round, projection, subagentSource)),
         messages: input.messages.filter(message => projection.messageRoles.includes(message.role)) };

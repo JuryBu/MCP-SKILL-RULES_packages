@@ -63,6 +63,9 @@ test("role proof cannot replace requested subagent or tool content", async () =>
     await current.read(conversation, {});
     const fast = await current.readFast(conversation, { lastRounds: 1 });
     assert.deepEqual(fast.messages, []);
+    const direct = await current.readFast(conversation, { lastRounds: 1, messageRoles: ["assistant"] });
+    assert.deepEqual(direct.messages.map(message => [message.text, message.authorKind]), [["delegated answer", "subagent"]]);
+    assert.deepEqual((await current.read(conversation, { messageRoles: ["assistant"] })).messages, []);
     const delegated = await current.read(conversation, { messageRoles: ["subagent"] });
     assert.ok(delegated.messages.some(message => message.text.includes("delegated")));
     assert.ok(delegated.messages.every(message => message.role === "subagent"));

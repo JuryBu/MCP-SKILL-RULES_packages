@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { readCodexHistoryWindow, type CodexHistoryWindowRange } from "./codex-history-window.js";
 import { getCodexThreadAsync } from "./codex-client.js";
+import { readCodexStreamingSessionMeta } from "./codex-history-source.js";
+import { codexCorpusThreadOrigin, projectCodexCorpusRound } from "./conversation-corpus-reader-projection.js";
 import { openProgressiveCache } from "./conversation-progressive-cache.js";
 import { writeProgressiveState } from "./conversation-progressive-task.js";
 import { isProgressiveTaskPayload, normalizeProgressiveProjection, type ProgressiveReadyState, type ProgressiveTaskPayload } from "./conversation-progressive-task-types.js";
@@ -33,7 +35,26 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
             onActive: value => { active = value; } });
     }
     const { request, directory } = payload;
-    let projection = normalizeProgressiveProjection(request.messageRoles, request.depth);
+    const thread = await getCodexThreadAsync(request.conversationId);
+    if (!thread?.rolloutPath) throw new Error("Codex conversation source is unavailable");
+    const metadata = await readCodexStreamingSessionMeta(thread.rolloutPath, { isCancelled: () => { check(); return false; } });
+    const origin = codexCorpusThreadOrigin(metadata, request.conversationId);
+    if (origin.sourceThreadId !== request.conversationId.toLowerCase()) throw new Error("Codex conversation header identity mismatch");
+    const directChild = origin.isChildThread && request.interactionView !== "personal" ? {
+        ...origin,
+        parentConversationId: origin.parentConversationId ?? thread.parentConversationId ?? undefined,
+        agentNickname: origin.agentNickname ?? thread.agentNickname ?? undefined,
+        agentRole: origin.agentRole ?? thread.agentRole ?? undefined,
+    } : undefined;
+    const childConversation = directChild ? {
+        id: request.conversationId, source: "codex" as const, title: thread.title || "", workspace: thread.cwd || "",
+        isChildThread: true, parentConversationId: directChild.parentConversationId,
+        agentNickname: directChild.agentNickname, agentRole: directChild.agentRole,
+    } : undefined;
+    if (directChild && request.messageRolesExplicit === false) {
+        request.messageRoles = request.messageRoles?.includes("tool") ? ["assistant", "tool", "subagent"] : ["assistant", "subagent"];
+    }
+    const projection = normalizeProgressiveProjection(request.messageRoles, request.depth);
     let ready: ProgressiveReadyState = { version: 1, phase: "source", previous: [], requestedRangeComplete: false,
         updatedAt: new Date().toISOString(), warnings: [] };
     try { ready = JSON.parse(await fs.readFile(path.join(directory, "ready.json"), "utf8")); }
@@ -56,7 +77,8 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
         check();
         const interactionCoverage = range.interactionCoverage;
         const source = projectProgressiveSource(interactionCoverage ? { ...range.source,
-            revision: hash([range.source.revision, "personal", interactionCoverage, range.canonicalSha256]) } : range.source, request);
+            revision: hash([range.source.revision, "personal", interactionCoverage, range.canonicalSha256]) }
+            : childConversation ? { ...range.source, conversation: childConversation } : range.source, request);
         if (interactionCoverage) source.snapshot = { ...(source.snapshot as object), interactionCoverage };
         const sourceRangeVerified = (source.snapshot as { source?: { sourceRangeVerified?: boolean } })?.source?.sourceRangeVerified !== false;
         if (!sourceRangeVerified && !ready.warnings.includes(ancestryWarning)) ready.warnings.push(ancestryWarning);
@@ -84,7 +106,7 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
                 order: order + offset,
                 rounds: batch,
                 messages: range.messages.filter(message => selectedIndices.has(message.round)),
-            }, request, source.conversation?.isChildThread), check);
+            }, request, directChild ? "codex-child" : false), check);
             blockIds.push(...blocks.map(block => block.blockId));
         }
         ready.phase = "range-ready";
@@ -112,18 +134,13 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
         await cache.release(writer);
         active = undefined;
     };
-    const thread = await getCodexThreadAsync(request.conversationId);
-    if (!thread?.rolloutPath) throw new Error("Codex conversation source is unavailable");
-    if (thread.isChildThread && request.messageRolesExplicit === false && request.interactionView !== "personal") {
-        request.messageRoles = ["subagent"];
-        projection = normalizeProgressiveProjection(request.messageRoles, request.depth);
-    }
     let lastProgress = 0;
     if (payload.phase !== "full") {
         try { await readCodexHistoryWindow({
             conversationId: request.conversationId, sourcePath: thread.rolloutPath,
             direction: request.direction, maxRounds: request.initialRounds,
             interactionView: request.interactionView,
+            directChild,
             continueHistory: false,
             fillRequestedRange: true,
             rangeRounds: Math.min(25, request.initialRounds), messageRoles: projection.messageRoles,
@@ -160,7 +177,6 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
     await send({ type: "progress", stage: ready.phase, detail: "所需范围可继续使用，后台正在准备完整历史" });
     const { loadConversationData, getConversationRoundIndexBounds } = await import("./conversation-bridge.js");
     const { iterateCachedConversationSourceCacheRounds } = await import("./conversation-source-cache.js");
-    const { projectCodexCorpusRound } = await import("./conversation-corpus-reader-projection.js");
     const loaded = await loadConversationData("codex", request.conversationId, {
         source: "local", refresh: true, link: request.link || "reference", includeRounds: false, requestClass: "background", isCancelled: () => cancelled,
     }).catch(async error => {
@@ -173,6 +189,14 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
         ready.warnings.push("CODEX_FULL_CACHE_PENDING: 完整历史未通过全部来源验证，已发布局部范围继续可读");
         await writeReady();
         throw new Error("Full history cache is not completely verified; ready ranges remain available");
+    }
+    if (directChild) {
+        const segments = loaded.codexData?.historySource?.segments;
+        if (!segments?.length || segments.some(segment => segment.threadId.toLowerCase() !== directChild.sourceThreadId)) {
+            ready.warnings.push("CODEX_FULL_CACHE_PENDING: 无法确认 history_base 全部属于该子线程，保留已验证的局部范围");
+            await writeReady();
+            throw new Error("Codex history_base 包含跨线程或无法核实的来源，不能作为该子线程的完整答复");
+        }
     }
     if (request.interactionView === "personal") {
         ready.phase = "complete";
@@ -189,7 +213,7 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
         conversationId: request.conversationId, host: "codex", revision: hash([loaded.cacheGeneration, loaded.cacheFingerprint]),
         snapshot: { cacheKey: loaded.cacheKey, generation: loaded.cacheGeneration, fingerprint: loaded.cacheFingerprint },
         totalRounds: total,
-        conversation: { id: request.conversationId, title: thread.title || "", workspace: thread.cwd || "", source: "codex",
+        conversation: childConversation ?? { id: request.conversationId, title: thread.title || "", workspace: thread.cwd || "", source: "codex",
             isChildThread: thread.isChildThread, parentConversationId: thread.parentConversationId || undefined,
             agentNickname: thread.agentNickname || undefined, agentRole: thread.agentRole || undefined },
     }, request);
@@ -209,13 +233,13 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
             key: loaded.cacheKey, generation: loaded.cacheGeneration, startRound, endRound,
         });
         if (!selected) throw new Error("Full-cache range is unavailable");
-        const rounds = Array.from(selected.rounds, round => projectProgressiveRound(round, projection, thread.isChildThread));
+        const rounds = Array.from(selected.rounds, round => projectProgressiveRound(round, projection, directChild ? "codex-child" : false));
         if (!rounds.length) continue;
         await publishProgressiveBlocks(cache, writer, {
             coverage: { kind: "absolute", startRound, endRound },
             anchor: { generation: loaded.cacheGeneration, startRound, endRound },
             rounds, messages: rounds.flatMap(round => projectCodexCorpusRound(request.conversationId, round, new Map(),
-                projection.messageRoles, thread.rolloutPath)),
+                projection.messageRoles, thread.rolloutPath, undefined, false, directChild)),
         }, check);
         published += rounds.length;
         await send({ type: "progress", stage: ready.phase, current: published, detail: "完整轮号已准备 " + published + "/" + total + " 轮；已发布范围继续可用" });

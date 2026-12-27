@@ -989,14 +989,25 @@ async function handleCheck(
     if (isGuardEvidenceInsufficient(result)) {
         const checkCount = state.checkHistory.length;
         const canReuse = !result.safetyStopped && !result.cancelled && !result.infrastructureError && !result.codexDiagnostics?.rejectedCommandCount;
+        const hasExecutionRecordGap = Boolean(
+            result.coverage?.executionEvidence?.coverageGaps?.some(gap => gap.startsWith("executionRecord:"))
+            || result.coverage?.requiredGaps?.some(gap => gap.startsWith("executionRecord:")),
+        ) && params.executionEvidenceRole !== "reference";
         return text([
             `🛡 Stage Guard 检查: ⚠️ 未完成（证据不足或截断风险，未计入未通过次数）`,
             ``,
             `📊 ${result.summary}`,
             ...result.missingItems.map((item, index) => `${index + 1}. ${item}`),
             result.attachmentAdvice,
-            result.coverage?.executionEvidence?.coverageGaps?.some(gap => gap.startsWith("executionRecord:")) && params.executionEvidenceRole !== "reference"
-                ? "若执行聊天只是参考，可提供覆盖必检项的原始回执（role=required），再用 executionEvidenceRole=reference；必须核聊天时请先补齐原文。" : "",
+            hasExecutionRecordGap
+                ? [
+                    "🔀 执行记录补审二选一（两种方式互斥，不要混用）：",
+                    "  A) 执行聊天仅作参考：不要传 reuseTaskId，直接发起普通 check（不用重新 start），传 executionEvidenceRole=\"reference\" 并一次列出覆盖必检项的全部原始回执（原件+新增，role=\"required\"）。",
+                    canReuse
+                        ? "  B) 必须核对执行聊天：先补齐执行记录原文，保持原 executionEvidenceRole=\"required\" 与原 evidenceIndexMode 不变，再按末行 reuseTaskId 仅补交新增或变更的材料。"
+                        : "  B) 必须核对执行聊天：先补齐执行记录原文后重新发起 check（不用重新 start）。",
+                ].join("\n")
+                : "",
             result.evidenceInsufficientReason ? `📌 类型: ${result.evidenceInsufficientReason}` : "",
             result.reportPath ? `📄 详细报告: ${result.reportPath}` : "",
             result.evidenceIndexManifestPath ? `🧾 外部证据索引: ${result.evidenceIndexManifestPath}` : "",

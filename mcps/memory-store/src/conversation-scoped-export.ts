@@ -15,6 +15,7 @@ import { runIsolatedSource, type IsolatedSourceControl } from "./conversation-is
 import { assertConversationStrictCacheState, type ConversationSearchReadRequest } from "./conversation-search-policy.js";
 import type { CorpusProjection, CorpusReadControl } from "./conversation-corpus-types.js";
 import type { exportProgressiveReadyRange } from "./conversation-progressive-export.js";
+import { codexCorpusThreadOrigin } from "./codex-child-view.js";
 
 type ExportSelection = Omit<ConversationExportOptions, "conversationId" | "chainUsed" | "rounds" | "totalSteps" | "isCancelled" | "isSettled">;
 
@@ -65,14 +66,14 @@ async function readScopedProjection(request: Extract<ConversationSourceExportReq
     }
     const messageRoles = ["user", "assistant", "tool", "subagent"] as const;
     if (source === "codex") {
-        const { getCodexThreadAsync } = await import("./codex-client.js");
+        const { getCodexThreadAsync, readCodexThreadParentMapAsync } = await import("./codex-client.js");
         const { readCodexHistoryWindow } = await import("./codex-history-window.js");
         const { normalizeCodexCorpusConversationId } = await import("./conversation-corpus-search.js");
         const targetId = normalizeCodexCorpusConversationId(conversationId);
         const thread = await getCodexThreadAsync(targetId);
         if (!thread?.rolloutPath) throw new Error("Codex conversation source is unavailable");
         const range = await readCodexHistoryWindow({
-            conversationId: targetId, sourcePath: thread.rolloutPath, cwd: thread.cwd,
+            conversationId: thread.id.toLowerCase(), sourcePath: thread.rolloutPath, cwd: thread.cwd,
             direction: "oldest", maxRounds: endRound, rangeRounds: endRound,
             continueHistory: false, fillRequestedRange: true,
             messageRoles: [...messageRoles], isCancelled: control.isCancelled,
@@ -82,10 +83,13 @@ async function readScopedProjection(request: Extract<ConversationSourceExportReq
             throw new Error("Codex导出范围的绝对轮次尚未核实，请沿原prepare任务的rangeRef导出");
         }
         const fullSourceComplete = range.coverage.snapshotEndReached;
+        const origin = range.childOrigin ?? codexCorpusThreadOrigin({ source: thread.source }, thread.id);
+        const parentConversationId = origin.parentConversationId ?? thread.parentConversationId
+            ?? (origin.isChildThread || thread.isChildThread ? undefined : (await readCodexThreadParentMapAsync()).get(thread.id));
         return {
-            conversation: { source, id: targetId, canonicalId: targetId, title: thread.title,
-                workspace: thread.cwd, rolloutPath: thread.rolloutPath, isChildThread: thread.isChildThread,
-                parentConversationId: thread.parentConversationId || undefined },
+            conversation: { source, id: thread.id, canonicalId: thread.id, title: thread.title,
+                workspace: thread.cwd, rolloutPath: thread.rolloutPath,
+                isChildThread: Boolean(origin.isChildThread || thread.isChildThread || parentConversationId), parentConversationId },
             revision: range.source.revision, messages: [],
             rounds: range.rounds.filter(round => round.roundIndex >= startRound && round.roundIndex <= endRound),
             roundNumbering: "absolute", totalRounds: fullSourceComplete ? range.rounds.length : undefined,
@@ -140,6 +144,8 @@ export async function executeConversationSourceExport(request: ConversationSourc
                     `roundNumbering=${projection.roundNumbering || "absolute"}`,
                     `requestedRangeComplete=${projection.requestedRangeComplete === true}`,
                     `fullSourceComplete=${fullSourceComplete}`, `sourceRangeVerified=${sourceRangeVerified}`],
+                ...(projection.conversation.source === "codex" && sourceRangeVerified && projection.conversation.isChildThread
+                    ? { codexChildThreadId: projection.conversation.id } : {}),
                 isSubagent: Boolean(projection.conversation.isChildThread || projection.conversation.parentConversationId) },
         });
     }

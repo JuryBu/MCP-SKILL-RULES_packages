@@ -99,7 +99,9 @@ try {
     assert.notEqual(appended.revision, cold.revision);
     assert.deepEqual(appended.messages.filter(message => message.role === "user").map(message => message.round), [1, 1, 2, 2, 3]);
     assert.deepEqual(appended.messages.filter(message => message.round < 3).map(message => message.id), cold.messages.map(message => message.id));
-    await assert.rejects(provider.readRounds(conversation, { revision: cold.revision, startRound: 1, endRound: 1 }), /revision changed/u);
+    const pinnedBeforeAppend = await provider.readRounds(conversation, { revision: cold.revision, startRound: 1, endRound: 2 });
+    assert.deepEqual(pinnedBeforeAppend.messages, cold.messages);
+    assert.equal(pinnedBeforeAppend.revision, cold.revision);
 
     fs.appendFileSync(leafPath, encode([user("取消中的新消息")]));
     let cancelled = false;
@@ -108,6 +110,7 @@ try {
     const pendingNames = fs.readdirSync(path.join(cacheRoot, fs.readdirSync(cacheRoot)[0]!));
     assert.equal(pendingNames.some(filename => filename.startsWith(".partial-")), false);
     fs.writeFileSync(leafPath, encode([leafEvents[0], user("截断后正文"), assistant("截断后回复")]));
+    await assert.rejects(provider.readRounds(conversation, { revision: cold.revision, startRound: 1, endRound: 1 }), /revision changed/u);
     const truncated = await provider.read(conversation, {});
     assert.equal(truncated.messages.some(message => message.text === "追加主人消息"), false);
 
@@ -236,6 +239,16 @@ try {
     assert.ok(childDetailed.messages.every(message => message.authorKind === "subagent" && message.sourceThreadId === childThread));
     const childExpanded = await provider.readRounds(childConversation, { revision: childDetailed.revision, messageRoles: ["subagent"], startRound: 2, endRound: 2 });
     assert.deepEqual(childExpanded.messages.map(message => message.id), childDetailed.messages.map(message => message.id));
+    const childDirect = await provider.readFast(childConversation, { startRound: 1, endRound: 2, messageRoles: ["assistant"] });
+    assert.deepEqual(childDirect.messages.map(message => message.text), ["CHILD_TASK_REPLY"]);
+    assert.ok(childDirect.messages.every(message => message.authorKind === "subagent" && message.sourceThreadId === childThread));
+    const unknownId = "10000000-0000-4000-8000-000000000019";
+    const unknownPath = name(unknownId);
+    fs.writeFileSync(unknownPath, encode([{ ...meta(unknownId), payload: { id: unknownId, parent_thread_id: thread } },
+        user("UNVERIFIED_ASSIGNMENT"), assistant("UNVERIFIED_ANSWER")]));
+    const unknown = { ...conversation, id: unknownId, rolloutPath: unknownPath };
+    assert.equal((await provider.read(unknown, { messageRoles: ["user"] })).messages.length, 0);
+    assert.equal((await provider.readFast(unknown, { startRound: 1, endRound: 1, messageRoles: ["user"] })).messages.length, 0);
     const forkThread = "10000000-0000-4000-8000-000000000009";
     const forkPath = name(forkThread);
     const forkHeader = meta(forkThread, { thread_id: baseId, end_ordinal_exclusive: baseEvents.length, end_byte_offset: Buffer.byteLength(prefix) });

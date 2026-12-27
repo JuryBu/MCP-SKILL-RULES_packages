@@ -8,6 +8,7 @@ import { codexCorpusAttachmentReferences, projectCodexCorpusRound } from "./conv
 import type { CorpusConversation, CorpusMessageRole, CorpusProjection, CorpusReadControl, CorpusRoundReadRequest } from "./conversation-corpus-types.js";
 import { getRoundToolAttachments, getRoundUserMessages, type ConversationRound } from "./trajectory.js";
 import { filterRoundAttachmentsForRoles } from "./conversation-attachments.js";
+import { projectProgressiveRound } from "./conversation-progressive-projection.js";
 
 interface SnapshotOptions { cacheRoot?: string; cacheMaxBytes?: number; canonicalRounds?: boolean }
 interface StoredSnapshot {
@@ -276,11 +277,17 @@ export async function readHostCorpusSnapshot(conversation: CorpusConversation, r
                 if (projected && active(control)) return projected;
                 continue;
             }
+            const childReply = original.conversation.source === "codex" && original.revision.startsWith("window:")
+                && requested.includes("assistant") && !requested.includes("subagent")
+                && original.messages.some(message => message.childRole === "assistant" && message.role === "assistant"
+                    && message.sourceThreadId === original.conversation.id);
             const result: CorpusProjection & { sourceRevalidatedThisCall: false; snapshotCapturedAt: string; snapshotSourceRevision: string } = {
                 ...original,
                 complete: original.complete && range.end - range.start + 1 === snapshot.roundIndices.length,
                 messages: original.messages.filter(message => message.round >= range.start && message.round <= range.end && requested.includes(message.role)),
-                rounds: original.rounds!.filter(round => round.roundIndex >= range.start && round.roundIndex <= range.end).map(round => selectRound(round, requested, conversation.isChildThread || original.conversation.isChildThread)),
+                rounds: original.rounds!.filter(round => round.roundIndex >= range.start && round.roundIndex <= range.end).map(round =>
+                    childReply ? projectProgressiveRound(round, { messageRoles: requested, depth: "full" }, "codex-child")
+                        : selectRound(round, requested, conversation.isChildThread || original.conversation.isChildThread)),
                 sourceRevalidatedThisCall: false, snapshotCapturedAt: snapshot.capturedAt, snapshotSourceRevision: original.revision,
             };
             if (!active(control)) return null;

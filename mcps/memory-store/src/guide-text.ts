@@ -26,10 +26,11 @@ export const GUIDE_TEXT = `# MCP Memory Store v${VERSION} 使用指南
 
 Codex、Claude Code、Windsurf/Devin、Antigravity、DeepSeek Harness 共用正文组合搜索和范围准备入口。新请求必须显式选择具体 dataChain：codex、claude-code、windsurf、antigravity 或 dsh；多端正文搜索使用 dataChains。查询当前端时也由调用者填写当前端的具体值，不省略来源或使用 auto 猜测。
 
-conversationId是当前调用者的稳定ID，conversationIds是目标对话ID数组；fetch/read/search/recall/单条export同样接受一个目标数组项，省略时兼容把conversationId作为目标。批量导出显式使用exportBatch=true。单次范围读取或命中展开只选择一个端、一个目标。已有任务的状态、取消和恢复沿用原来源，显式传入来源时仍检查一致性。不同端的相同ID分别保留，桌面ID与词对ID只在来源核验后关联。WSF和DSH只提供对话数据，不能作为modelChain。
+新入口的conversationId是当前调用者的稳定ID，conversationIds是目标对话ID数组；fetch/read/search/recall/单条export同样接受一个目标数组项，省略时兼容把conversationId作为目标。批量导出显式使用exportBatch=true。单次范围读取或命中展开只选择一个端、一个目标。已有任务的状态、取消和恢复沿用原来源，显式传入来源时仍检查一致性。不同端的相同ID分别保留，桌面ID与词对ID只在来源核验后关联。WSF和DSH只提供对话数据，不能作为modelChain。
 
 - 按标题或ID找对话：list；按正文词语跨对话搜索：search_all，使用 allTerms/anyTerms/excludeTerms 组合交集、并集、排除，workspaces/conversationIds/messageRoles 限定范围。intersectionScope 可选同一对话、同轮或同消息。结果带来源、次数、命中轮次、原文片段和 sourceRevision。
-- 动态搜索：沿原调用者和 taskId 使用 search_all_status；afterRevision 消费增量，search_all_cancel/search_all_resume 取消或继续原任务。read_hit 同时传当前调用者conversationId、命中的dataChain、目标conversationIds、sourceRevision及startRound/endRound。pending修订尚未核验时，先用read_fast获取当前范围。
+- 动态搜索：沿原调用者和 taskId 使用 search_all_status；afterRevision 消费增量，search_all_cancel/search_all_resume 取消或继续原任务。read_hit 同时传当前调用者conversationId、命中的dataChain、目标conversationIds、sourceRevision及startRound/endRound，沿用搜索的messageRoles。Codex 日志只追加且旧内容核验通过时，展开搜索当时的原文，不带后来续写的内容。旧版本无法核实时重新搜索；pending修订尚未核验时，先用read_fast获取当前范围。
+- 直接看 Codex 子代理回复：read_fast 指定子线程，messageRoles=["assistant"] 只读答复和过程回复；["subagent"] 连任务一起读。用 prepare_status 看进度，不把准备任务交给search_all_status。沿原 taskId 用 read_ready 或 search_ready 复核。全库查子代理仍使用 threadMode="children" 和 messageRoles=["subagent"]。
 - search_all可用threadMode="children"与准确parentConversationId限定子线程，main只查主线程；maxFiles/maxBytes/maxHits/deadlineMs限制每次执行，达到预算保留已核结果为partial，原taskId恢复后重新计量。limit只控制结果页大小。大响应给出首段、SHA256和read_result的next，原调用者沿同一结果ID续读全文。
 - 已知目标先准备所需范围：prepare、五端默认fetch或read_fast(lastRounds=N)返回分段准备taskId，buildOrder="latest|oldest"选择近期或早期优先，prepareCache=false只准备所需范围；除本人交流快读外，默认同一任务继续完整构建。沿原taskId使用prepare_status/prepare_cancel/prepare_resume；恢复初始期限可传新的deadlineMs，prepare_status用afterProgressRevision等待新增内容。完整fetch缓存路线显式progressive=false，大来源配background=true；非Codex完整后台fetch沿同一分段任务查询，完整缓存发布后fullFetchCache给出cacheKey/cacheGeneration与sourcePartial，就绪范围始终可读。
 - 就绪范围导出：export使用原progressiveTaskId、原调用者conversationId、具体dataChain，再选rangeRef、lastRounds或明确轮次；固定引用导出单轮，保留原覆盖和未知总数。normal准备的范围需要思考或工具详情时，先按depth=full及所需messageRoles准备。

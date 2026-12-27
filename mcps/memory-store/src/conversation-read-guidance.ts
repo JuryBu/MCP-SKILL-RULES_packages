@@ -49,6 +49,13 @@ export function readBusinessFailure(error: unknown, params: {
     dataChain?: string; lastRounds?: number; rangeRef?: string;
 }) {
     if (!(error instanceof Error)) return;
+    if (params.action === "read_hit" && /^Codex (?:corpus revision changed|requested window snapshot is unavailable)/u.test(error.message)) {
+        const missing = error.message.includes("snapshot is unavailable");
+        return toolBusinessFailure(new ToolBusinessError(missing ? "CODEX_HIT_SNAPSHOT_UNAVAILABLE" : "CODEX_HIT_SOURCE_CHANGED",
+            missing ? "这条命中的原版本记录不存在或来源路径已不匹配，无法按原轮次展开。" : "原版本的来源或内容未通过核验，无法按原轮次展开。",
+            "要核对搜索结果，请用原条件重新 search_all，等完成后用新命中的 sourceRevision 和角色 read_hit。只需当前内容时可用 read_fast，它不代表原命中。", "not_ready"),
+            { callerConversationId: params.conversationId, targetConversationIds: params.conversationIds });
+    }
     if ("code" in error && error.code === "CODEX_PERSONAL_VIEW_ONLY" && params.action === "export") {
         return toolBusinessFailure(new ToolBusinessError("CODEX_PERSONAL_VIEW_ONLY", "本人交流任务不能直接导出未筛选的原始轮次。",
             "用 read_ready 阅读本人交流；需要原文时按固定 rangeRef 导出该轮，或使用原样任务。"),

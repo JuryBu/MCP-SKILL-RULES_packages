@@ -14,7 +14,7 @@ function requestedRoundDetails(
     round: ConversationRound,
     messageRoles: CorpusMessageRole[],
     extraTypes: ReadonlySet<ExtraType>,
-    subagentSource = false,
+    subagentSource: boolean | "codex-child" = false,
 ): Record<string, unknown> {
     const projected = projectProgressiveRound(round, { messageRoles, depth: "full" }, subagentSource);
     const details: Record<string, unknown> = {};
@@ -48,7 +48,8 @@ export function formatCorpusReadProjection(
     const selection = normalizeProgressiveProjection(options.messageRoles === undefined && projection.conversation.isChildThread ? ["subagent"] : options.messageRoles, options.depth);
     const extraTypes = new Set(options.extraTypes || []);
     const { rounds: canonicalRounds, messages: canonicalMessages, ...metadata } = projection;
-    const subagentSource = Boolean(projection.conversation.isChildThread);
+    const subagentSource = projection.conversation.isChildThread && projection.conversation.source === "codex"
+        ? "codex-child" : Boolean(projection.conversation.isChildThread);
     const messages = canonicalMessages.filter(message => selection.messageRoles.includes(message.role))
         .map(message => selection.depth === "brief" && message.text.length > 100
             ? { ...message, text: message.text.slice(0, 100) + "…", truncated: true, originalTextChars: message.text.length }

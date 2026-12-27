@@ -119,6 +119,8 @@ export async function readAntigravityRecent(candidate: AntigravityLocalCandidate
     const priorWitnesses: RecentLog[] = [];
     let files = candidate.files.filter(file => file.kind === "jsonl");
     if (!files.length || files.length > 2 || candidate.id !== (conversation.canonicalId || conversation.id)) throw unstableLog();
+    const seenNonJsonlKinds = new Set(candidate.files.filter(file => file.kind !== "jsonl").map(file => file.kind));
+    let nonJsonlChanged = false;
     if (!Number.isSafeInteger(lastRounds) || lastRounds < 1) throw new Error("lastRounds must be a positive integer");
     const maximum = options.maxBytes ?? defaultSourceBytes;
     const window = Math.floor(Math.min(maxWindowBytes, maximum) / files.length);
@@ -137,25 +139,36 @@ export async function readAntigravityRecent(candidate: AntigravityLocalCandidate
                 await Promise.all(superseded.filter(log => !log.witnessed).map(log => log.close()));
                 assertAntigravityReadActive(options);
                 const next = await antigravityConversationFiles(candidate.root, candidate.nativeId, options);
-                if (next.length !== candidate.files.length || next.some((file, index) => {
-                    const before = candidate.files[index]!;
-                    if (file.path !== before.path || file.kind !== before.kind || !file.ino || file.ino !== before.ino) return true;
-                    if (file.kind === "jsonl" && file.size > before.size) return false;
+                const nextJsonl = next.filter(file => file.kind === "jsonl");
+                if (nextJsonl.length !== files.length || nextJsonl.some((file, index) => {
+                    const before = files[index]!;
+                    if (file.path !== before.path || !file.ino || file.ino !== before.ino) return true;
+                    if (file.size > before.size) return false;
                     return file.size !== before.size || file.mtimeMs !== before.mtimeMs || file.ctimeMs !== before.ctimeMs;
                 })) throw unstableLog();
-                if (!next.some((file, index) => file.size > candidate.files[index]!.size)) throw unstableLog();
+                if (!nextJsonl.some((file, index) => file.size > files[index]!.size)) throw unstableLog();
+                const previousNonJsonl = candidate.files.filter(file => file.kind !== "jsonl");
+                const nextNonJsonl = next.filter(file => file.kind !== "jsonl");
+                for (const file of nextNonJsonl) seenNonJsonlKinds.add(file.kind);
+                if (nextNonJsonl.length !== previousNonJsonl.length || nextNonJsonl.some((file, index) => {
+                    const before = previousNonJsonl[index]!;
+                    return file.path !== before.path || file.kind !== before.kind || !file.ino || file.ino !== before.ino
+                        || file.size !== before.size || file.mtimeMs !== before.mtimeMs || file.ctimeMs !== before.ctimeMs;
+                })) {
+                    nonJsonlChanged = true;
+                }
                 candidate = { ...candidate, files: next, bytes: next.reduce((total, file) => total + file.size, 0) };
-                files = next.filter(file => file.kind === "jsonl");
+                files = nextJsonl;
                 recaptures++;
             }
         }
         for (const previous of priorWitnesses) await previous.verify();
         const revalidated = logs.some(log => log.revalidated);
         const capturedAt = new Date().toISOString();
-        const hasOtherSources = candidate.files.some(file => file.kind !== "jsonl");
+        const hasOtherSources = seenNonJsonlKinds.size > 0 || candidate.files.some(file => file.kind !== "jsonl");
         let merged: HostCorpusSnapshot | undefined;
         let encodingError: Error | undefined;
-        if (readMerged && (!recaptures || hasOtherSources) && !antigravityFullBudgetWarning(candidate, maximum)) {
+        if (readMerged && !nonJsonlChanged && (!recaptures || hasOtherSources) && !antigravityFullBudgetWarning(candidate, maximum)) {
             try { merged = await readMerged(); }
             catch (error) {
                 assertAntigravityReadActive(options);
@@ -186,8 +199,12 @@ export async function readAntigravityRecent(candidate: AntigravityLocalCandidate
         for (const log of logs) grew = await log.verify() || grew;
         assertAntigravityReadActive(options);
         const warnings: string[] = [];
-        const unmergedSources = [...new Set([...candidate.files, ...current].map(file => file.kind).filter(kind => kind !== "jsonl"))];
-        const mixed = unmergedSources.length > 0;
+        const unmergedSources = [...new Set([
+            ...seenNonJsonlKinds,
+            ...candidate.files.map(file => file.kind),
+            ...current.map(file => file.kind),
+        ].filter(kind => kind !== "jsonl"))];
+        const mixed = unmergedSources.length > 0 || nonJsonlChanged;
         let last = events.length - 1;
         while (last >= 0 && ["SYSTEM_MESSAGE", "CHECKPOINT"].includes(events[last]!.type) && !activity(events[last]!)) last--;
         const closed = finalReply(events[last]);

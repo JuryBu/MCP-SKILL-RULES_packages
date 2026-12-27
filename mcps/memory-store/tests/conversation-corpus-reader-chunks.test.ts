@@ -20,7 +20,7 @@ const original = encode([{ type: "session_meta", payload: { id: identifier, cwd:
 fs.writeFileSync(sourcePath, original);
 const conversation = { id: identifier, title: "Synthetic chunks", workspace: temporary, rolloutPath: sourcePath, source: "codex" as const };
 const provider = createCodexCorpusProvider({ codexHome, cacheRoot, listThreads: async () => [] });
-assert.equal(provider.semanticVersion, "codex-corpus-reader/v5");
+assert.equal(provider.semanticVersion, "codex-corpus-reader/v7");
 
 try {
     let enter!: () => void;

@@ -22,6 +22,7 @@ import { renderConversationPdf } from "./conversation-pdf.js";
 import type { BackgroundTaskContext } from "./background-tasks.js";
 import { conversationSourceIsPartial, type ConversationLoadResult, type ResolvedConversationChain } from "./conversation-bridge.js";
 import type { SearchMode } from "./search-engine.js";
+import { isExplicitSubagent } from "./codex-child-view.js";
 
 export type ConversationExportFormat = "markdown" | "pdf" | "both";
 export type ConversationExportScope = "full" | "rounds" | "search";
@@ -35,6 +36,7 @@ export interface ConversationExportSourceMetadata {
     cacheReadPolicy?: ConversationLoadResult["cacheReadPolicy"];
     diagnostics: string[];
     isSubagent?: boolean;
+    codexChildThreadId?: string;
     progressive?: { taskId: string; fullSourceComplete: boolean; sourceRangeVerified: boolean; ranges: unknown };
 }
 
@@ -42,6 +44,12 @@ export function conversationExportSourceMetadata(loaded: ConversationLoadResult)
     const thread = (loaded.codexData?.thread || loaded.claudeCodeData?.thread || loaded.windsurfData?.thread) as
         { isChildThread?: boolean; parentConversationId?: string | null; agentRole?: string | null; agentNickname?: string | null } | undefined;
     const header = loaded.dshData?.header;
+    const codex = loaded.chainUsed === "codex" ? loaded.codexData : undefined;
+    const segments = codex?.historySource?.segments;
+    const childSource = codex && (codex.thread.isChildThread || codex.thread.parentConversationId || codex.parentThread
+        || segments?.at(-1)?.isChildThread || isExplicitSubagent({ source: codex.thread.source }));
+    const ownThread = childSource && segments?.length && codex.thread.id.toLowerCase() === loaded.conversationId.toLowerCase()
+        && segments.every(segment => segment.threadId.toLowerCase() === codex.thread.id.toLowerCase());
     return {
         partial: conversationSourceIsPartial(loaded) || loaded.sourceCoverage?.complete === false,
         coverage: loaded.sourceCoverage,
@@ -49,7 +57,8 @@ export function conversationExportSourceMetadata(loaded: ConversationLoadResult)
         mode: loaded.sourceMode,
         cacheReadPolicy: loaded.cacheReadPolicy,
         diagnostics: loaded.sourceDiagnostics || [],
-        isSubagent: Boolean(thread?.isChildThread || thread?.parentConversationId || thread?.agentRole
+        ...(ownThread ? { codexChildThreadId: loaded.conversationId } : {}),
+        isSubagent: Boolean(childSource || thread?.isChildThread || thread?.parentConversationId || thread?.agentRole
             || (loaded.chainUsed === "codex" && thread?.agentNickname)
             || header?.parentSession || header?.origin === "subagent"),
     };
@@ -226,7 +235,7 @@ function buildSearchBlockContent(round: ConversationRound, options?: Conversatio
             options.extraTypes || [],
             roleFilter,
             options.compactionMode || ((options.depth || "normal") === "full" ? "full" : "folded"),
-            options.sourceMetadata?.isSubagent,
+            exportSource(options),
         );
     }
     return [
@@ -542,20 +551,47 @@ function formatAssetAppendix(assets: ConversationExportAsset[]): string {
     return lines.join("\n");
 }
 
+function exportSource(options: ConversationExportOptions): boolean | "codex-reply" {
+    if (!options.sourceMetadata?.isSubagent) return false;
+    const direct = options.sourceMetadata.progressive || options.sourceMetadata.codexChildThreadId?.toLowerCase() === options.conversationId.toLowerCase();
+    const roles = normalizeMessageRoles(options.messageRoles);
+    return options.chainUsed === "codex" && direct && roles.has("assistant") && !roles.has("subagent") ? "codex-reply" : true;
+}
+
+function filterExportRound(round: ConversationRound, roles: ReadonlySet<string>, options: ConversationExportOptions): ConversationRound {
+    const source = exportSource(options);
+    if (source !== "codex-reply") return filterRoundAttachmentsForRoles(round, roles, source);
+    const selected = new Set(roles);
+    selected.delete("user");
+    const result = filterRoundAttachmentsForRoles(round, selected);
+    const tools = selected.has("tool");
+    return {
+        ...result, userMessages: [], userMessage: "", compactionSummaries: undefined, subagentSummaries: [],
+        attachments: tools ? result.attachments : undefined, mediaAttachments: [],
+        aiResponses: result.aiResponses.map(reply => tools ? reply : { ...reply, toolCalls: [] }),
+        semanticEvents: result.semanticEvents?.filter(event => event.semanticRole === "assistant" || event.semanticRole === "model"
+            || (tools && event.semanticRole === "tool")).map(event => tools ? event : { ...event, attachments: undefined }),
+        toolSummary: tools ? result.toolSummary : undefined, toolCalls: tools ? result.toolCalls : [],
+        taskBoundaries: tools ? result.taskBoundaries : [], codeActions: tools ? result.codeActions : [],
+        fileViews: tools ? result.fileViews : undefined,
+    };
+}
+
 function formatRoundForExport(
     round: ConversationRound,
     depth: Depth,
     extraTypes: ExtraType[],
     roleFilter: Set<ConversationMessageRole>,
     compactionMode: CompactionMode,
-    subagentSource = false,
+    subagentSource: boolean | "codex-reply" = false,
 ): string {
     if (subagentSource) {
         const selected = new Set(roleFilter);
         selected.delete("user");
         selected.delete("assistant");
         selected.delete("model");
-        if (!roleFilter.size || roleFilter.has("subagent")) {
+        if (subagentSource === "codex-reply") selected.add("assistant");
+        else if (!roleFilter.size || roleFilter.has("subagent")) {
             selected.add("user");
             selected.add("assistant");
         }
@@ -677,7 +713,7 @@ function buildMarkdown(
     const roleFilter = normalizeMessageRoles(options.messageRoles);
     const lines = [buildMarkdownHeader({ ...options, rounds }, warnings, rangeLabel, totalRounds)];
     for (const round of rounds) {
-        const formatted = formatRoundForExport(round, depth, extraTypes, roleFilter, compactionMode, options.sourceMetadata?.isSubagent);
+        const formatted = formatRoundForExport(round, depth, extraTypes, roleFilter, compactionMode, exportSource(options));
         if (!formatted) continue;
         lines.push(formatted, "");
     }
@@ -727,7 +763,7 @@ async function streamCachedFullMarkdown(
         await write(`${buildMarkdownHeader(options, warnings, `${cached.roundIndexBounds?.first || 1}-${cached.roundIndexBounds?.last ?? cached.roundCount}`, cached.roundCount, true)}\n`);
         for (const round of cached.rounds) {
             throwIfExportAborted(options, `cache round ${round.roundIndex}`);
-            const materialized = await materializeRoundAttachments([filterRoundAttachmentsForRoles(round, roleFilter, options.sourceMetadata?.isSubagent)], options.conversationId, {
+            const materialized = await materializeRoundAttachments([filterExportRound(round, roleFilter, options)], options.conversationId, {
                 shouldAbort: () => Boolean(options.isCancelled?.() || options.isSettled?.()),
             });
             if (materialized.truncated > 0) warnings.push(`${materialized.truncated} 个内联图片超过 materialize 预算，未生成导出图片`);
@@ -742,7 +778,7 @@ async function streamCachedFullMarkdown(
             assets.push(...rewritten.assets);
             const exportedRound = rewritten.rounds[0];
             if (exportedRound) {
-                const formatted = formatRoundForExport(exportedRound, depth, extraTypes, roleFilter, compactionMode, options.sourceMetadata?.isSubagent);
+                const formatted = formatRoundForExport(exportedRound, depth, extraTypes, roleFilter, compactionMode, exportSource(options));
                 if (formatted) await write(`${formatted}\n\n`);
             }
             roundsExported += 1;
@@ -827,7 +863,7 @@ export async function exportConversation(options: ConversationExportOptions): Pr
         warnings.push(...selected.warnings);
 
         throwIfExportAborted(options, "attachment materialization");
-        const materialized = await materializeRoundAttachments(selected.rounds.map(round => filterRoundAttachmentsForRoles(round, normalizeMessageRoles(options.messageRoles), options.sourceMetadata?.isSubagent)), options.conversationId, {
+        const materialized = await materializeRoundAttachments(selected.rounds.map(round => filterExportRound(round, normalizeMessageRoles(options.messageRoles), options)), options.conversationId, {
             shouldAbort: () => Boolean(options.isCancelled?.() || options.isSettled?.()),
         });
         if (materialized.truncated > 0) warnings.push(`${materialized.truncated} 个内联图片超过 materialize 预算，未生成导出图片`);

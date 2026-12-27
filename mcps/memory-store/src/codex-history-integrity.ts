@@ -11,6 +11,29 @@ export class CodexHistorySourceMismatchError extends Error {
     }
 }
 
+export async function assertCodexUnlinkedPath(filename: string): Promise<void> {
+    const resolved = path.resolve(filename);
+    let current = path.parse(resolved).root;
+    for (const part of resolved.slice(current.length).split(path.sep).filter(Boolean)) {
+        current = path.join(current, part);
+        try {
+            if ((await fs.promises.lstat(current)).isSymbolicLink()) {
+                throw new CodexHistorySourceMismatchError("Codex history and cache paths must not contain symbolic links");
+            }
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+            throw error;
+        }
+    }
+}
+
+export async function codexRegularFileStat(filename: string): Promise<fs.Stats> {
+    await assertCodexUnlinkedPath(path.dirname(filename));
+    const current = await fs.promises.lstat(filename);
+    if (!current.isFile() || current.isSymbolicLink()) throw new CodexHistorySourceMismatchError("Codex history requires an unlinked regular file");
+    return current;
+}
+
 export interface CodexPrefixIdentity {
     headerSha256: string;
     anchorStartByte: number;

@@ -5,6 +5,7 @@ import { parseCompactProgressiveRef } from "./conversation-progressive-reference
 import { setTimeout as delay } from "node:timers/promises";
 import { compileCorpusSearch, CorpusSearchAccumulator, CORPUS_QUERY_SEMANTIC_VERSION } from "./conversation-corpus-search.js";
 import type { CorpusMessage, CorpusSearchRequest } from "./conversation-corpus-types.js";
+import { directReplyView } from "./codex-child-view.js";
 import type { ConversationRound } from "./trajectory.js";
 import type {
     ProgressiveBlock, ProgressiveCache, ProgressiveCacheOptions, ProgressiveCoverage, ProgressiveLatestReadResult, ProgressiveLimits,
@@ -546,7 +547,7 @@ class DiskProgressiveCache implements ProgressiveCache {
                 previous.startRound = Math.min(previous.startRound, row.round.roundIndex);
                 previous.endRound = Math.max(previous.endRound, row.round.roundIndex);
             } else searchedRanges.push({ kind: row.kind, startRound: row.round.roundIndex, endRound: row.round.roundIndex, blockId: row.blockId, anchorId: row.anchorId });
-            for (const message of row.messages) accumulator.append({ ...message, id: `${row.blockId}:${message.id}`, round: scannedRounds });
+            for (const message of row.messages) accumulator.append({ ...directReplyView(message, request.messageRoles), id: `${row.blockId}:${message.id}`, round: scannedRounds });
         }
         const match = accumulator.snapshot(status.complete);
         const matchedRounds = match?.rounds ?? [];

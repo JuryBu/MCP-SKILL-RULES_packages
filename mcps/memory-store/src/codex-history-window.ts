@@ -18,6 +18,7 @@ export type CodexHistoryWindowRound = ConversationRound;
 export interface CodexHistoryWindowRow { round: number; canonical: ConversationRound; messages: CorpusMessage[] }
 export interface CodexHistoryWindowProgress { phase: "reading" | "ready" | "complete"; bytesRead: number; recordsRead: number; segmentsRead: number; roundsReady: number }
 export interface CodexHistoryWindowRange {
+    childOrigin?: CodexCorpusThreadOrigin;
     source: { conversationId: string; host: "codex"; revision: string; snapshot: CodexStreamingHistorySource };
     rangeId: string;
     publication: "replace" | "append";
@@ -45,6 +46,7 @@ export interface CodexHistoryWindowOptions {
     continueHistory?: boolean;
     fillRequestedRange?: boolean;
     messageRoles?: CorpusMessageRole[];
+    directChild?: CodexCorpusThreadOrigin;
     interactionView?: CodexInteractionView;
     interactionRecordBudget?: number;
     interactionBodyBudget?: number;
@@ -250,7 +252,8 @@ function project(entries: WindowEntry[], options: CodexHistoryWindowOptions, ori
     const rounds: CodexHistoryWindowRow[] = [];
     const personal = options.interactionView === "personal";
     const roles = personal ? [...new Set<CorpusMessageRole>(["user", "assistant", ...(options.messageRoles || [])])] : options.messageRoles;
-    const collector = createCodexCorpusCollector({ conversationId: options.conversationId, cwd: options.cwd, roles, originsByPath: origins, retainPositions: true, interactionOrigins: personal, onCanonicalRound: (canonical, messages) => { rounds.push({ round: canonical.roundIndex, canonical, messages }); } });
+    const collector = createCodexCorpusCollector({ conversationId: options.conversationId, cwd: options.cwd, roles, originsByPath: origins,
+        directChild: personal ? undefined : options.directChild, retainPositions: true, interactionOrigins: personal, onCanonicalRound: (canonical, messages) => { rounds.push({ round: canonical.roundIndex, canonical, messages }); } });
     let activePath: string | undefined;
     let composer: CodexComposerTurn | undefined;
     const literal = personal ? identifyLiteralInputs(entries, origins) : undefined;
@@ -360,6 +363,8 @@ export async function readCodexHistoryWindow(options: CodexHistoryWindowOptions)
         cancelled(options);
         const requestedRangeComplete = interactionCoverage ? interactionCoverage.matched >= maximum && !interactionCoverage.coveredUnknownRounds && snapshotEndReached : count >= maximum;
         result = { source, rangeId: sha256(`${source.revision}:${direction}:${personal ? `personal:${maximum}` : options.continueHistory ? canonicalJson([messages[0]?.position, messages.at(-1)?.position]) : "cumulative"}`), publication: options.continueHistory ? "append" : "replace", deduplicateBy: "message.id", direction, rounds, rows, messages, anchor: { first: anchor(messages[0]), last: anchor(messages.at(-1)) }, coverage: { kind: "chunk-local", startRound: count ? 1 : 0, endRound: count, requestedRounds: maximum, requestedRangeComplete, historyStartReached: rangeStartsHistory, snapshotEndReached: rangeEndsSnapshot, openAtSnapshot, ...(!personal && !options.continueHistory && direction === "latest" && historyStartReached && snapshotEndReached ? { absoluteEndRound: all.length } : {}) }, ...(interactionCoverage ? { interactionCoverage } : {}), canonicalSha256: hashCodexHistoryWindowCanonical(messages), progress: { ...progress, phase: "ready" } };
+        const childOrigin = [...origins.values()].find(origin => origin.isChildThread && origin.sourceThreadId === options.conversationId);
+        if (childOrigin) result.childOrigin = childOrigin;
         if (options.continueHistory && count > 0 || !options.continueHistory && (count > published || final && !published)) {
             await options.onRange?.(result); await assertSource(); published = count;
             if (options.continueHistory) {

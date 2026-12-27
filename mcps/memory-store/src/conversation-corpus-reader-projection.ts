@@ -5,8 +5,8 @@ import type { CodexInteractionOrigin, CorpusMessage, CorpusMessageRole, CorpusSo
 import type { CodexStreamingHistoryPosition } from "./codex-history-source.js";
 import type { ConversationAttachment } from "./conversation-attachments.js";
 import { UNKNOWN_CODEX_INTERACTION } from "./codex-interaction-origin.js";
-
-export interface CodexCorpusThreadOrigin { sourceThreadId: string; isChildThread: boolean; parentConversationId?: string; agentNickname?: string; agentRole?: string }
+import type { CodexCorpusThreadOrigin } from "./codex-child-view.js";
+export { codexCorpusThreadOrigin, type CodexCorpusThreadOrigin } from "./codex-child-view.js";
 
 interface CodexPositionMetadata {
     position: CorpusSourcePosition;
@@ -33,16 +33,6 @@ function restoreLiteralInputs(round: ConversationRound, positions: ReadonlyMap<n
     return { ...round, userMessages, userMessage: userMessages.map(message => message.text).filter(Boolean).join("\n\n"),
         semanticEvents: round.semanticEvents?.map(event => event.semanticRole === "user" && event.text !== undefined
             ? { ...event, text: text(event.text, event.stepIndex ?? round.startStep) } : event) };
-}
-
-export function codexCorpusThreadOrigin(metadata: Record<string, unknown>, fallbackId: string): CodexCorpusThreadOrigin {
-    let source: any = metadata.source;
-    if (typeof source === "string") { try { source = JSON.parse(source); } catch {} }
-    const spawn = source?.subagent?.thread_spawn;
-    const parent = metadata.parent_thread_id || metadata.parent_conversation_id || spawn?.parent_thread_id;
-    const nickname = metadata.agent_nickname || spawn?.agent_nickname;
-    const role = metadata.agent_role || spawn?.agent_role;
-    return { sourceThreadId: typeof metadata.id === "string" ? metadata.id : fallbackId, isChildThread: Boolean(source?.subagent || source === "subagent" || typeof parent === "string" && parent), parentConversationId: typeof parent === "string" ? parent : undefined, agentNickname: typeof nickname === "string" ? nickname : undefined, agentRole: typeof role === "string" ? role : undefined };
 }
 
 function attachmentReference(attachment: ConversationAttachment): Omit<ConversationAttachment, "dataUrl"> {
@@ -79,14 +69,18 @@ export function projectCodexCorpusRound(
     fallbackPath?: string,
     originsByPath?: ReadonlyMap<string, CodexCorpusThreadOrigin>,
     interactionOrigins = false,
+    directChild?: CodexCorpusThreadOrigin,
 ): CorpusMessage[] {
     const messages: Array<CorpusMessage & { step: number; sequence: number; agentId?: string; agentNickname?: string; agentRole?: string; parentConversationId?: string }> = [];
     let sequence = 0;
     const append = (role: CorpusMessageRole, text: string, step: number, timestamp?: string, details: Pick<CorpusMessage, "attachments" | "mediaAttachments" | "annotations"> & { attachments?: ConversationAttachment[] } = {}, child?: SubagentSummary): void => {
         const metadata = positions.get(step);
         const position = metadata?.position || { path: fallbackPath, ordinal: step };
-        const origin = position.path ? originsByPath?.get(position.path) : undefined;
-        if (!interactionOrigins && origin?.isChildThread && (role === "user" || role === "assistant")) role = "subagent";
+        const source = position.path ? originsByPath?.get(position.path) : undefined;
+        if (directChild && source && source.sourceThreadId !== directChild.sourceThreadId) return;
+        const origin = directChild ?? source;
+        const childRole = !interactionOrigins && origin?.isChildThread && (role === "user" || role === "assistant") ? role : undefined;
+        if (childRole && !(directChild && childRole === "assistant" && roles.includes("assistant") && !roles.includes("subagent"))) role = "subagent";
         if (!roles.includes(role)) return;
         const childId = typeof child?.threadId === "string" && child.threadId.trim() ? child.threadId : undefined;
         const agentNickname = child?.nickname && child.nickname !== "subagent" ? child.nickname : origin?.isChildThread ? origin.agentNickname : undefined;
@@ -94,7 +88,9 @@ export function projectCodexCorpusRound(
         const parentConversationId = childId ? origin?.sourceThreadId || conversationId : origin?.parentConversationId;
         const identity = JSON.stringify([conversationId, position.path, position.startByte ?? position.ordinal, position.messageId, role, sequence]);
         const annotations = details.annotations?.length ? details.annotations : role === "user" && interactionOrigins ? metadata?.annotations : undefined;
-        messages.push({ id: createHash("sha256").update(identity).digest("hex"), round: round.roundIndex, role, authorKind: role, sourceThreadId: childId || origin?.sourceThreadId || conversationId, ...(childId ? { agentId: childId } : {}), ...(agentNickname ? { agentNickname } : {}), ...(agentRole ? { agentRole } : {}), ...(parentConversationId ? { parentConversationId } : {}), text, timestamp: metadata?.timestamp || timestamp, position: { ...position }, ...codexCorpusAttachmentReferences(details, step), ...(annotations?.length ? { annotations: annotations.map(annotation => ({ ...annotation })) } : {}), ...(interactionOrigins ? { interactionStep: step, ...(role === "user" ? { interactionOrigin: metadata?.interactionOrigin ?? UNKNOWN_CODEX_INTERACTION } : {}) } : {}), step, sequence: sequence++ });
+        messages.push({ id: createHash("sha256").update(identity).digest("hex"), round: round.roundIndex, role,
+            authorKind: childRole ? "subagent" : role, ...(directChild && childRole ? { childRole } : {}),
+            sourceThreadId: childId || origin?.sourceThreadId || conversationId, ...(childId ? { agentId: childId } : {}), ...(agentNickname ? { agentNickname } : {}), ...(agentRole ? { agentRole } : {}), ...(parentConversationId ? { parentConversationId } : {}), text, timestamp: metadata?.timestamp || timestamp, position: { ...position }, ...codexCorpusAttachmentReferences(details, step), ...(annotations?.length ? { annotations: annotations.map(annotation => ({ ...annotation })) } : {}), ...(interactionOrigins ? { interactionStep: step, ...(role === "user" ? { interactionOrigin: metadata?.interactionOrigin ?? UNKNOWN_CODEX_INTERACTION } : {}) } : {}), step, sequence: sequence++ });
     };
     for (const message of (interactionOrigins ? round.userMessages ?? getRoundUserMessages(round) : getRoundUserMessages(round))) append("user", message.text, message.stepIndex ?? round.startStep, message.createdAt, message);
     for (const response of round.aiResponses) {
@@ -121,9 +117,10 @@ export function createCodexCorpusCollector(options: {
     roles?: CorpusMessageRole[];
     startRound?: number;
     originsByPath?: ReadonlyMap<string, CodexCorpusThreadOrigin>;
+    directChild?: CodexCorpusThreadOrigin;
     retainPositions?: boolean;
     interactionOrigins?: boolean;
-    onRound?: (round: number, messages: CorpusMessage[]) => void;
+    onRound?: (round: number, messages: CorpusMessage[], anchor?: CorpusSourcePosition) => void;
     onCanonicalRound?: (round: ConversationRound, messages: CorpusMessage[]) => void;
 }): {
     addEvent(event: any, position: CodexStreamingHistoryPosition, input?: CodexCorpusInputProjection): void;
@@ -138,11 +135,11 @@ export function createCodexCorpusCollector(options: {
     const onRound = (original: ConversationRound): void => {
         const round = options.interactionOrigins ? restoreLiteralInputs(original, positions) : original;
         roundCount = round.roundIndex;
-        const projected = projectCodexCorpusRound(options.conversationId, round, positions, roles, undefined, options.originsByPath, options.interactionOrigins);
+        const projected = projectCodexCorpusRound(options.conversationId, round, positions, roles, undefined, options.originsByPath, options.interactionOrigins, options.directChild);
         const first = (options.interactionOrigins ? round.userMessages ?? getRoundUserMessages(round) : getRoundUserMessages(round))[0];
         const anchor = first ? positions.get(first.stepIndex ?? round.startStep)?.position : undefined;
         if (anchor?.path && anchor.startByte !== undefined && anchor.endByte !== undefined && anchor.ordinal !== undefined) lastRoundStart = anchor as CodexStreamingHistoryPosition;
-        if (options.onRound) options.onRound(round.roundIndex, projected);
+        if (options.onRound) options.onRound(round.roundIndex, projected, anchor);
         else if (!options.onCanonicalRound) messages.push(...projected);
         options.onCanonicalRound?.(round, projected);
         let lastStep = round.startStep;

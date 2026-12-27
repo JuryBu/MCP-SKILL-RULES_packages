@@ -3,17 +3,18 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { getCodexThreadAsync, listCodexThreadsForMetadataAsync, type CodexThreadInfo } from "./codex-client.js";
-import { assertCodexHistoryManifest, assertCodexStreamingHistoryVerification, assertCodexStreamingRangeSource, codexHistoryPhysicalIdentity, indexCodexHistorySourcePaths, parseCodexRolloutFilename, readCodexStreamingSessionMeta, resolveCodexStreamingHistorySource, scanCodexStreamingHistory, type CodexHistorySource, type CodexStreamingHistoryVerification, type CodexStreamingPrefixProof } from "./codex-history-source.js";
+import { assertCodexHistoryManifest, assertCodexStreamingHistoryVerification, assertCodexStreamingRangeSource, codexHistoryPhysicalIdentity, indexCodexHistorySourcePaths, normalizeCodexHistoryPath, parseCodexRolloutFilename, readCodexStreamingSessionMeta, resolveCodexStreamingHistorySource, scanCodexStreamingHistory, type CodexHistorySource, type CodexStreamingHistoryVerification, type CodexStreamingPrefixProof } from "./codex-history-source.js";
 import { readCodexHistoryWindow } from "./codex-history-window.js";
 import { readHostCorpusSnapshot, rememberHostCorpusProjection } from "./conversation-corpus-host-snapshot.js";
-import { throwIfCodexReadCancelled, CodexHistorySourceMismatchError } from "./codex-history-integrity.js";
+import { assertCodexUnlinkedPath, throwIfCodexReadCancelled, CodexHistorySourceMismatchError } from "./codex-history-integrity.js";
 import type { CodexHistoryArchiveOptions } from "./codex-history-archive.js";
 import { iterateCachedConversationSourceCacheRounds, readConversationSourceCacheMetadata, readConversationSourceCacheRecordProjection } from "./conversation-source-cache.js";
 import type { ConversationRecordProjectionRound } from "./conversation-record-projection.js";
 import type { ConversationRound } from "./trajectory.js";
 import { DATA_ROOT } from "./store.js";
 import { codexCorpusAttachmentReferences, codexCorpusThreadOrigin, createCodexCorpusCollector, projectCodexCorpusRound, type CodexCorpusThreadOrigin } from "./conversation-corpus-reader-projection.js";
-import { CODEX_CORPUS_CACHE_FORMAT, CODEX_ROLE_PROOF_CACHE_FORMAT, CODEX_READABLE_RANGE_CACHE_FORMAT, CodexCorpusCacheSizeLimitError, codexCorpusSourceIdentitiesMatch, publishCodexCorpusCache, readCodexCorpusCache, type CodexCorpusCacheEntry } from "./conversation-corpus-reader-cache.js";
+import { CODEX_CORPUS_CACHE_FORMAT, CODEX_ROLE_PROOF_CACHE_FORMAT, CODEX_READABLE_RANGE_CACHE_FORMAT, CODEX_HIT_PROOF_FORMAT, MAX_HIT_PROOF_BYTES, CodexCorpusCacheSizeLimitError, codexCorpusSourceIdentitiesMatch, publishCodexCorpusCache, readCodexCacheFile, readCodexCorpusCache, type CodexCorpusCacheEntry } from "./conversation-corpus-reader-cache.js";
+import { createHitIndexer, readIndexedHit, type CodexHitIndex } from "./codex-hit-range.js";
 import { readLegacyCodexCorpus } from "./conversation-corpus-reader-legacy.js";
 import { readRoleExcludedCodexProjection, type CodexRoleExcludedProjection } from "./conversation-corpus-reader-role-proof.js";
 import { isCodexReadableSourceFallback, readCodexReadableCache, readCodexReadableProjection } from "./conversation-corpus-reader-readable.js";
@@ -46,6 +47,17 @@ const projectionRevision = (revision: string) => digest({ format: CODEX_CORPUS_C
 const needsSubagentRefresh = (entry: CodexCorpusCacheEntry, roles?: CorpusMessageRole[]) => roles?.includes("subagent") && (entry.projection.cacheGeneration || entry.readerSemanticVersion !== SEMANTIC_VERSION);
 const comparablePath = (value: string) => path.resolve(value).replace(/\\/gu, "/").replace(/\/$/u, "").toLowerCase();
 
+function sameCodexInventory(expected: string[], observed: string[]): boolean {
+    if (expected.length !== observed.length || [...expected, ...observed].some(item => typeof item !== "string" || !path.isAbsolute(item))) return false;
+    const normalize = (file: string) => {
+        const fullPath = normalizeCodexHistoryPath(file);
+        return process.platform === "win32" ? comparablePath(fullPath) : fullPath;
+    };
+    const paths = new Set(expected.map(normalize));
+    const current = new Set(observed.map(normalize));
+    return paths.size === expected.length && current.size === paths.size && [...paths].every(file => current.has(file));
+}
+
 function inWorkspace(conversation: CorpusConversation, request: CorpusSearchRequest): boolean {
     if (!request.workspaces?.length) return true;
     const workspace = comparablePath(conversation.workspace || ".");
@@ -70,18 +82,24 @@ async function readPinnedCodexCorpusEntry(root: string, conversationId: string, 
     const current = await readCodexCorpusCache(root, conversationId, control, format);
     if (current?.projection.revision === revision) return current;
     const directory = path.join(root, createHash("sha256").update(conversationId).digest("hex"));
+    await assertCodexUnlinkedPath(directory);
     let filenames: string[];
     try { filenames = await fs.readdir(directory); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
     for (const filename of filenames.filter(candidate => /^[a-f0-9]{64}\.json$/u.test(candidate)).sort()) {
         throwIfCodexReadCancelled(control.isCancelled);
         const candidate = path.join(directory, filename);
-        const physical = await fs.lstat(candidate);
-        if (!physical.isFile() || physical.size > 128 * 1024 ** 2) continue;
-        const bytes = await fs.readFile(candidate);
+        const physical = await fs.lstat(candidate).catch(error => { if (error.code !== "ENOENT") throw error; });
+        if (physical?.isSymbolicLink()) throw new CodexHistorySourceMismatchError("Codex hit cache cannot follow symlinks");
+        if (!physical?.isFile() || physical.size > (format === CODEX_HIT_PROOF_FORMAT ? MAX_HIT_PROOF_BYTES : 128 * 1024 ** 2)) continue;
+        const bytes = await readCodexCacheFile(candidate, physical.size).catch(error => { if (error.code !== "ENOENT") throw error; });
+        if (!bytes) continue;
         throwIfCodexReadCancelled(control.isCancelled);
         if (bytes.length !== physical.size || createHash("sha256").update(bytes).digest("hex") !== filename.slice(0, -5)) continue;
-        const entry = JSON.parse(bytes.toString("utf8")) as CodexCorpusCacheEntry;
+        let entry: CodexCorpusCacheEntry;
+        try { entry = JSON.parse(bytes.toString("utf8")); }
+        catch { throw new CodexHistorySourceMismatchError("Codex cached revision is malformed"); }
+        if (!entry?.projection?.conversation) throw new CodexHistorySourceMismatchError("Codex cached revision is incomplete");
         if (entry.format === format && entry.projection?.conversation.id === conversationId && entry.projection.conversation.source === "codex"
             && entry.projection.revision === revision && Array.isArray(entry.projection.messages) && Array.isArray(entry.sourceIdentities)
             && (entry.projection.complete || format === CODEX_READABLE_RANGE_CACHE_FORMAT && entry.projection.partial === true
@@ -102,6 +120,7 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
     const roots = [path.join(home, "sessions"), path.join(home, "archived_sessions")];
     const cacheRoot = options.cacheRoot || path.join(DATA_ROOT, "conversation-corpus", "codex");
     const proofCacheRoot = path.join(cacheRoot, "role-proofs");
+    const hitProofRoot = path.join(cacheRoot, "hit-proofs");
     let pathsByRolloutId: Map<string, string[]> | undefined;
     let inventoryTask: Promise<Map<string, string[]>> | undefined;
     const ensureSourceInventory = async (control: CorpusReadControl, conversation: CorpusConversation): Promise<void> => {
@@ -126,12 +145,35 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
             return current && JSON.stringify(current.map(comparablePath).sort()) === JSON.stringify(expected);
         });
     };
+    const rememberHit = async (projection: CorpusProjection, verification: CodexStreamingHistoryVerification, totalRounds: number, control: CorpusReadControl, hitIndex?: CodexHitIndex): Promise<void> => {
+        if (!projection.messages.length || projection.revision !== projectionRevision(verification.revision)) return;
+        const { id } = projection.conversation;
+        const rolloutPath = verification.segments.at(-1)?.path;
+        if (!rolloutPath) return;
+        const proof: CodexCorpusCacheEntry = {
+            format: CODEX_HIT_PROOF_FORMAT, readerSemanticVersion: SEMANTIC_VERSION, verification,
+            projection: { conversation: { id, rolloutPath, title: "", workspace: "", source: "codex" },
+                revision: projection.revision, messages: [], totalRounds, complete: true, warnings: [] },
+            sourceIdentities: [],
+        };
+        const limit = Math.min(options.cacheMaxBytes ?? Infinity, MAX_HIT_PROOF_BYTES);
+        if (hitIndex && Buffer.byteLength(JSON.stringify({ ...proof, hitIndex })) <= limit) proof.hitIndex = hitIndex;
+        try { await publishCodexCorpusCache(hitProofRoot, proof, control, limit); }
+        catch (error) {
+            throwIfCodexReadCancelled(control.isCancelled);
+            if (!(error instanceof CodexCorpusCacheSizeLimitError) && !["ENOSPC", "EACCES", "EPERM", "EROFS", "EBUSY"].includes((error as NodeJS.ErrnoException).code || "")) throw error;
+            projection.warnings.push("codex_hit_proof_unavailable");
+        }
+    };
     const persist = async (entry: CodexCorpusCacheEntry, control: CorpusReadControl, root = cacheRoot): Promise<CodexCorpusCacheEntry> => {
         try { await publishCodexCorpusCache(root, entry, control, options.cacheMaxBytes); }
         catch (error) {
             if (!(error instanceof CodexCorpusCacheSizeLimitError)) throw error;
             throwIfCodexReadCancelled(control.isCancelled);
             entry.projection.warnings.push("persistent_body_cache_limit_streamed_projection_returned");
+            if (entry.verification && entry.format === CODEX_CORPUS_CACHE_FORMAT) {
+                await rememberHit(entry.projection, entry.verification, entry.replay?.round ?? entry.projection.totalRounds ?? entry.projection.messages.at(-1)?.round ?? 0, control);
+            }
         }
         return entry;
     };
@@ -278,7 +320,7 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
         const completion = flushChunk();
         if (completion && typeof completion.then === "function") await completion;
         const messages = [...retained, ...(control.onChunk ? projectedMessages : projected.messages)];
-        return { format: CODEX_CORPUS_CACHE_FORMAT, readerSemanticVersion: SEMANTIC_VERSION, projection: { conversation, revision: projectionRevision(verification.revision), messages, complete: true, warnings: messages.some(message => !message.timestamp) ? ["source_message_timestamps_unavailable"] : [], sourceBytes: verification.sourceBytes, timings: { discoveryMs: discoverMs, scanMs: performance.now() - started - discoverMs, incrementalReplay: replay ? 1 : 0 } }, verification, replay: projected.lastRoundStart ? { round: projected.roundCount, position: projected.lastRoundStart } : undefined, sourceIdentities: await sourceIdentities(verification) };
+        return { format: CODEX_CORPUS_CACHE_FORMAT, readerSemanticVersion: SEMANTIC_VERSION, projection: { conversation, revision: projectionRevision(verification.revision), messages, totalRounds: projected.roundCount, complete: true, warnings: messages.some(message => !message.timestamp) ? ["source_message_timestamps_unavailable"] : [], sourceBytes: verification.sourceBytes, timings: { discoveryMs: discoverMs, scanMs: performance.now() - started - discoverMs, incrementalReplay: replay ? 1 : 0 } }, verification, replay: projected.lastRoundStart ? { round: projected.roundCount, position: projected.lastRoundStart } : undefined, sourceIdentities: await sourceIdentities(verification) };
     };
 
     const readEntry = async (conversation: CorpusConversation, control: CorpusReadControl, allowMissingTimestamps = false): Promise<CodexCorpusCacheEntry> => {
@@ -310,7 +352,7 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
         return persist(built, control);
     };
 
-    const readRounds = async (conversation: CorpusConversation, request: CodexCorpusRoundRequest, control: CorpusReadControl = {}, requireRequestedRange = false): Promise<CorpusProjection> => {
+    const expandPinned = async (conversation: CorpusConversation, request: CodexCorpusRoundRequest, control: CorpusReadControl, requireRequestedRange: boolean): Promise<CorpusProjection> => {
         if (!request.revision) throw new Error("Codex round expansion requires its projection revision");
         throwIfCodexReadCancelled(control.isCancelled);
         if (request.revision.startsWith("window:")) {
@@ -318,24 +360,49 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
             if (snapshot) return snapshot;
             throw new CodexHistorySourceMismatchError("Codex requested window snapshot is unavailable; its revision was not replaced with current source text");
         }
-        await ensureSourceInventory(control, conversation);
+        const inventory = requireRequestedRange && pathsByRolloutId ? pathsByRolloutId
+            : await indexCodexHistorySourcePaths(roots, control.isCancelled);
         const readable = request.revision.startsWith("readable:");
-        const entry = await readPinnedCodexCorpusEntry(readable ? path.join(cacheRoot, "readable-ranges") : cacheRoot, conversation.id, request.revision, control, readable ? CODEX_READABLE_RANGE_CACHE_FORMAT : CODEX_CORPUS_CACHE_FORMAT);
+        const roles = request.messageRoles || control.messageRoles || bodyRoles;
+        const getProof = () => readPinnedCodexCorpusEntry(hitProofRoot, conversation.id, request.revision, control, CODEX_HIT_PROOF_FORMAT);
+        const proofFirst = !readable && roles.includes("tool");
+        const entry = (proofFirst ? await getProof() : null)
+            ?? await readPinnedCodexCorpusEntry(readable ? path.join(cacheRoot, "readable-ranges") : cacheRoot, conversation.id, request.revision, control, readable ? CODEX_READABLE_RANGE_CACHE_FORMAT : CODEX_CORPUS_CACHE_FORMAT)
+            ?? (readable || proofFirst ? null : await getProof());
         if (!entry || !conversation.rolloutPath || !entry.projection.conversation.rolloutPath
-            || comparablePath(conversation.rolloutPath).replace(/\.zst$/u, "") !== comparablePath(entry.projection.conversation.rolloutPath).replace(/\.zst$/u, "")) throw new CodexHistorySourceMismatchError("Codex corpus revision changed: requested snapshot is unavailable; no current-source rebuild was attempted");
-        const last = entry.projection.messages.reduce((latest, message) => Math.max(latest, message.round), 0);
+            || comparablePath(normalizeCodexHistoryPath(conversation.rolloutPath)).replace(/\.zst$/u, "") !== comparablePath(normalizeCodexHistoryPath(entry.projection.conversation.rolloutPath)).replace(/\.zst$/u, "")) throw new CodexHistorySourceMismatchError("Codex corpus revision changed: requested snapshot is unavailable; no current-source rebuild was attempted");
+        const proofOnly = entry.format === CODEX_HIT_PROOF_FORMAT;
+        if (proofOnly && (!entry.verification || entry.readerSemanticVersion !== SEMANTIC_VERSION
+            || projectionRevision(entry.verification.revision) !== request.revision
+            || !Array.isArray(entry.verification.segments) || entry.verification.revision !== digest(entry.verification.segments)
+            || entry.verification.segments.at(-1)?.path !== entry.projection.conversation.rolloutPath
+            || entry.projection.conversation.source !== "codex" || !Array.isArray(entry.projection.messages) || entry.projection.messages.length !== 0
+            || !Number.isSafeInteger(entry.projection.totalRounds) || !(entry.projection.totalRounds! > 0)
+            || (entry.hitIndex !== undefined && entry.hitIndex?.rounds?.length !== entry.projection.totalRounds))) {
+            throw new CodexHistorySourceMismatchError("Codex corpus revision changed: invalid hit proof");
+        }
+        if (entry.verification && !requireRequestedRange) {
+            for (const segment of entry.verification.segments) {
+                if (!segment || !Array.isArray(segment.replicas) || !Array.isArray(segment.replicaIdentities)
+                    || !sameCodexInventory([segment.path, ...segment.replicas], inventory.get(segment.rolloutId) ?? [])
+                    || !sameCodexInventory(segment.replicas, segment.replicaIdentities.map(item => item?.path))) {
+                    throw new CodexHistorySourceMismatchError("Codex corpus revision changed: source inventory mismatch");
+                }
+            }
+        }
+        const last = proofOnly ? entry.projection.totalRounds! : entry.projection.messages.reduce((latest, message) => Math.max(latest, message.round), 0);
         const start = request.lastRounds === undefined ? request.startRound ?? 1 : Math.max(1, last - request.lastRounds + 1);
         const end = request.endRound ?? last;
         if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(end) || end < start || (request.lastRounds !== undefined && (!Number.isSafeInteger(request.lastRounds) || request.lastRounds < 1))) throw new Error("Codex corpus round range is invalid");
-        if ((requireRequestedRange || readable) && request.lastRounds === undefined && end > last) throw new Error("Codex requested round range exceeds the available canonical rounds");
-        try {
-            if (entry.verification) await assertCodexStreamingHistoryVerification(entry.verification, conversation.id, control.isCancelled, options.archive, readable ? entry.projection.readableRange!.missingHistoryBase?.endOrdinalExclusive ?? entry.verification.segments[0]!.startOrdinal : 0);
-            else if (!await codexCorpusSourceIdentitiesMatch(entry, pathsByRolloutId)) throw new CodexHistorySourceMismatchError("Codex requested corpus revision has no valid pinned source proof");
-        } catch (error) {
-            if (!(error instanceof CodexHistorySourceMismatchError)) throw error;
-            throw new CodexHistorySourceMismatchError(`Codex corpus revision changed: ${error.message}`);
+        if ((requireRequestedRange || readable || proofOnly) && request.lastRounds === undefined && end > last) throw new Error("Codex requested round range exceeds the available canonical rounds");
+        if (proofOnly && entry.verification && entry.hitIndex?.rounds?.length === last) {
+            const messages = await readIndexedHit(entry.hitIndex, entry.verification, conversation, roles, start, end,
+                await sourceOrigins(entry.verification, conversation.id, control), control.isCancelled);
+            if (messages) return { ...entry.projection, conversation, messages, sourceBytes: entry.verification.sourceBytes,
+                timings: { pinnedRevision: 1, indexedReplay: 1 } };
         }
-        const roles = request.messageRoles || control.messageRoles || bodyRoles;
+        if (entry.verification) await assertCodexStreamingHistoryVerification(entry.verification, conversation.id, control.isCancelled, options.archive, readable ? entry.projection.readableRange!.missingHistoryBase?.endOrdinalExclusive ?? entry.verification.segments[0]!.startOrdinal : 0);
+        else if (!await codexCorpusSourceIdentitiesMatch(entry, inventory)) throw new CodexHistorySourceMismatchError("Codex requested corpus revision has no valid pinned source proof");
         if (roles.some(role => role === "tool" || role === "subagent") && entry.projection.cacheGeneration) {
             const key = { source: "codex:link=summary", conversationId: conversation.id };
             const rounds = iterateCachedConversationSourceCacheRounds<ConversationRound>({ key, generation: entry.projection.cacheGeneration, startRound: start, endRound: end });
@@ -344,18 +411,36 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
             for (const round of rounds.rounds) { throwIfCodexReadCancelled(control.isCancelled); extra.push(...projectCodexCorpusRound(conversation.id, round, new Map(), roles.filter(role => role === "tool" || role === "subagent"))); }
             return { ...entry.projection, messages: [...entry.projection.messages.filter(message => message.round >= start && message.round <= end && bodyRoles.includes(message.role) && roles.includes(message.role)), ...extra].sort((left, right) => left.round - right.round) };
         }
-        if (roles.includes("tool")) {
-            const source = entry.verification ? { leafPath: entry.verification.segments.at(-1)!.path, segments: entry.verification.segments } : await resolveCodexStreamingHistorySource(conversation.rolloutPath!, { roots, pathsByRolloutId, archive: options.archive, isCancelled: control.isCancelled });
+        if (roles.includes("tool") || proofOnly) {
+            const source = entry.verification ? { leafPath: entry.verification.segments.at(-1)!.path, segments: entry.verification.segments.map(segment =>
+                segment.endOrdinalExclusive === undefined
+                    ? { ...segment, endByte: undefined } : segment) } : await resolveCodexStreamingHistorySource(conversation.rolloutPath!, { roots, pathsByRolloutId: inventory, archive: options.archive, isCancelled: control.isCancelled });
             const selected: CorpusProjection["messages"] = [];
             const collector = createCodexCorpusCollector({ conversationId: conversation.id, cwd: conversation.workspace, roles, originsByPath: await sourceOrigins(source, conversation.id, control), onRound: (round, messages) => { if (round >= start && round <= end) selected.push(...messages); } });
             const verification = await scanCodexStreamingHistory(source, (event, position) => collector.addEvent(event, position), { archive: options.archive, isCancelled: control.isCancelled });
-            collector.finish();
+            const replayed = collector.finish();
+            if (proofOnly && replayed.roundCount !== last) throw new CodexHistorySourceMismatchError("Codex hit proof round coverage changed");
             const browseVerification = entry.projection.warnings.includes("legacy_cache_body_browsing_only") ? entry.verification : undefined;
             const comparableVerification = (value: CodexStreamingHistoryVerification) => value.segments.map(segment => ({ path: segment.path, physical: segment.physical, header: segment.headerSha256, start: segment.startOrdinal, end: segment.endOrdinalExclusive, bytes: segment.endByte, hash: segment.prefixSha256, next: segment.nextOrdinal }));
             if (browseVerification ? JSON.stringify(comparableVerification(browseVerification)) !== JSON.stringify(comparableVerification(verification)) : entry.verification ? entry.verification.revision !== verification.revision : projectionRevision(verification.revision) !== request.revision) throw new CodexHistorySourceMismatchError("Codex corpus revision changed during round expansion");
-            return { ...entry.projection, messages: selected };
+            return { ...entry.projection, conversation, messages: selected, sourceBytes: verification.sourceBytes,
+                timings: { ...entry.projection.timings, pinnedRevision: 1, proofReplay: proofOnly ? 1 : 0 } };
         }
         return { ...entry.projection, messages: entry.projection.messages.filter(message => message.round >= start && message.round <= end && roles.includes(message.role)), timings: { ...entry.projection.timings, cacheHit: 1, pinnedRevision: 1 } };
+    };
+
+    const readRounds = async (conversation: CorpusConversation, request: CodexCorpusRoundRequest, control: CorpusReadControl = {}, requireRequestedRange = false): Promise<CorpusProjection> => {
+        const isCancelled = () => Boolean(control.isCancelled?.() || (control.deadlineAt !== undefined && Date.now() >= control.deadlineAt));
+        try {
+            const result = await expandPinned(conversation, request, { ...control, isCancelled }, requireRequestedRange);
+            throwIfCodexReadCancelled(isCancelled);
+            return result;
+        } catch (error) {
+            throwIfCodexReadCancelled(isCancelled);
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new CodexHistorySourceMismatchError("Codex corpus revision changed: requested snapshot is unavailable");
+            if (!(error instanceof CodexHistorySourceMismatchError) || /^Codex (?:corpus revision changed|requested window)/u.test(error.message)) throw error;
+            throw new CodexHistorySourceMismatchError(`Codex corpus revision changed: ${error.message}`);
+        }
     };
 
     const readFast = async (conversation: CorpusConversation, request: CodexCorpusFastReadRequest, control: CorpusReadControl = {}): Promise<CorpusProjection> => {
@@ -366,12 +451,24 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
         const end = request.endRound ?? (request.lastRounds === undefined ? start : Number.POSITIVE_INFINITY);
         if (!Number.isSafeInteger(start) || start < 1 || (Number.isFinite(end) && (!Number.isSafeInteger(end) || end < start)) || (request.lastRounds !== undefined && (!Number.isSafeInteger(request.lastRounds) || request.lastRounds < 1))) throw new Error("Codex corpus fast round range is invalid");
         const range = { ...request, ...(request.lastRounds === undefined ? { endRound: end } : {}) };
+        let directChild: CodexCorpusThreadOrigin | undefined;
+        if (conversation.rolloutPath && (request.messageRoles ?? control.messageRoles)?.includes("assistant")) {
+            const metadata = await readCodexStreamingSessionMeta(conversation.rolloutPath, { ...options.archive, isCancelled: control.isCancelled });
+            const origin = codexCorpusThreadOrigin(metadata, conversation.id);
+            if (origin.sourceThreadId !== conversation.id.toLowerCase()) throw new CodexHistorySourceMismatchError("Codex direct read conversation mismatch");
+            if (origin.isChildThread) directChild = {
+                ...origin,
+                parentConversationId: origin.parentConversationId ?? conversation.parentConversationId,
+                agentNickname: origin.agentNickname ?? conversation.agentNickname,
+                agentRole: origin.agentRole ?? conversation.agentRole,
+            };
+        }
         if (request.lastRounds !== undefined && request.startRound === undefined && request.endRound === undefined) {
             const started = performance.now();
             let window;
             try {
                 window = await readCodexHistoryWindow({ conversationId: conversation.id, sourcePath: conversation.rolloutPath, roots, pathsByRolloutId,
-                    cwd: conversation.workspace, direction: "latest", maxRounds: request.lastRounds, messageRoles: roles, archive: options.archive,
+                    cwd: conversation.workspace, direction: "latest", maxRounds: request.lastRounds, messageRoles: roles, directChild, archive: options.archive,
                     fillRequestedRange: false, isCancelled: control.isCancelled, onProgress: progress => control.onProgress?.({ phase: "codex_recent_window", bytes: progress.bytesRead }) });
             } catch (error) {
                 if (!(error instanceof Error) || !/Codex window replica verification required/u.test(error.message)) throw error;
@@ -389,7 +486,7 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
             return projection;
             }
         }
-        if (!control.forceRefresh) {
+        if (!control.forceRefresh && !directChild) {
             const cached = await readCodexCorpusCache(cacheRoot, conversation.id, control);
             if (cached && !needsSubagentRefresh(cached, roles) && conversation.rolloutPath && cached.projection.conversation.rolloutPath && comparablePath(conversation.rolloutPath).replace(/\.zst$/u, "") === comparablePath(cached.projection.conversation.rolloutPath).replace(/\.zst$/u, "") && await codexCorpusSourceIdentitiesMatch(cached, pathsByRolloutId)) return readRounds(conversation, { ...range, revision: cached.projection.revision }, control, true);
             const published = await reusePublished(conversation, { ...control, messageRoles: roles }, true);
@@ -415,7 +512,7 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
         let stopped = false;
         let roundCount = 0;
         let sourceBytes = 0;
-        const collector = createCodexCorpusCollector({ conversationId: conversation.id, cwd: conversation.workspace, roles, originsByPath: await sourceOrigins(source, conversation.id, control), onRound: (round, messages) => {
+        const collector = createCodexCorpusCollector({ conversationId: conversation.id, cwd: conversation.workspace, roles, directChild, originsByPath: await sourceOrigins(source, conversation.id, control), onRound: (round, messages) => {
             roundCount = round;
             if (request.lastRounds !== undefined) {
                 recent.push({ round, messages });
@@ -475,13 +572,22 @@ export function createCodexCorpusProvider(options: CodexCorpusReaderOptions = {}
                     chunkStarted = true;
                     if (completion && typeof completion.then === "function") return Promise.resolve(completion).then(() => { throwIfCodexReadCancelled(control.isCancelled); });
                 };
-                const collector = createCodexCorpusCollector({ conversationId: conversation.id, cwd: conversation.workspace, roles: control.messageRoles, originsByPath: await sourceOrigins(source, conversation.id, control), onRound: (_round, projected) => { messages.push(...projected); pending.push(...projected); } });
+                const index = createHitIndexer(source, control.messageRoles);
+                const collector = createCodexCorpusCollector({ conversationId: conversation.id, cwd: conversation.workspace,
+                    roles: control.messageRoles, originsByPath: await sourceOrigins(source, conversation.id, control),
+                    onRound: (round, projected, anchor) => {
+                        index?.append(round, projected, anchor);
+                        messages.push(...projected);
+                        if (control.onChunk) pending.push(...projected);
+                    } });
                 const verification = await scanCodexStreamingHistory(source, (event, position) => { collector.addEvent(event, position); return flush(); }, { archive: options.archive, isCancelled: control.isCancelled, onProgress: bytes => control.onProgress?.({ phase: "codex_requested_roles", bytes }) });
-                collector.finish();
+                const { roundCount } = collector.finish();
                 const completion = flush();
                 if (completion && typeof completion.then === "function") await completion;
                 throwIfCodexReadCancelled(control.isCancelled);
-                return { conversation, revision: projectionRevision(verification.revision), messages, complete: true, warnings: messages.some(message => !message.timestamp) ? ["source_message_timestamps_unavailable"] : [], sourceBytes: verification.sourceBytes };
+                const result = { conversation, revision: projectionRevision(verification.revision), messages, complete: true, warnings: messages.some(message => !message.timestamp) ? ["source_message_timestamps_unavailable"] : [], sourceBytes: verification.sourceBytes };
+                await rememberHit(result, verification, roundCount, control, index?.finish());
+                return result;
             }
             if (!control.forceRefresh) {
                 const cached = await readCached(conversation, control);

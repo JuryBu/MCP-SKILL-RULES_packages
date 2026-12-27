@@ -55,6 +55,7 @@ export interface CorpusMessage {
     position: CorpusSourcePosition;
     sourceThreadId?: string;
     authorKind?: "user" | "assistant" | "subagent" | "tool";
+    childRole?: "user" | "assistant";
     interactionOrigin?: CodexInteractionOrigin;
     interactionContext?: "personal" | "unknown" | "mixed" | "non-personal";
     interactionStep?: number;

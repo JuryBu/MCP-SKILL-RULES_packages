@@ -4,8 +4,9 @@ import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { materializeCodexHistoryArchive, materializeCodexHistoryArchiveSync, resolveCodexHistoryArchiveStreamLimits, streamCodexHistoryArchive, type CodexHistoryArchiveOptions, type CodexHistoryArchiveView, type CodexHistoryArchiveStreamIdentity } from "./codex-history-archive.js";
-import { CodexHistorySourceMismatchError, CodexOrdinalValidator, hashCodexPrefix, hashCodexPrefixSync, throwIfCodexReadCancelled, type CodexOrdinalMode } from "./codex-history-integrity.js";
+import { assertCodexUnlinkedPath, codexRegularFileStat, CodexHistorySourceMismatchError, CodexOrdinalValidator, hashCodexPrefix, hashCodexPrefixSync, throwIfCodexReadCancelled, type CodexOrdinalMode } from "./codex-history-integrity.js";
 import { codexJsonlRecordByteLimit, codexJsonlRecordExceedsLimit } from "./codex-jsonl-record-limit.js";
+import { codexCorpusThreadOrigin } from "./codex-child-view.js";
 export { CodexHistorySourceMismatchError } from "./codex-history-integrity.js";
 
 const MAX_HEADER_BYTES = 64 * 1024 * 1024;
@@ -35,6 +36,7 @@ export interface CodexHistorySegment {
     replicas?: CodexHistoryReplica[];
     rolloutId: string;
     threadId: string;
+    isChildThread?: boolean;
     startOrdinal: number;
     endOrdinalExclusive?: number;
     endByte: number;
@@ -385,7 +387,7 @@ async function existingHistoryFilesAsync(filePath: string): Promise<string[]> {
     let missing: unknown;
     for (const candidate of candidates) {
         try {
-            if (!(await fsPromises.stat(candidate)).isFile()) throw new Error(`Codex rollout source is not a file: ${candidate}`);
+            await codexRegularFileStat(candidate);
             existing.push(candidate);
         } catch (error: unknown) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -412,6 +414,7 @@ interface HistoryBase {
 
 interface RolloutHeader {
     identity: { threadId: string; rolloutId: string };
+    isChildThread?: boolean;
     historyBase?: HistoryBase;
     header: Buffer;
     ordinalMode: CodexOrdinalMode;
@@ -483,7 +486,8 @@ function parseHeader(filePath: string, firstLine: Buffer): RolloutHeader {
             throw new Error(`Zero-length history_base must have both ordinal and byte offset zero: ${filePath}`);
         }
     }
-    return { identity, historyBase, header: firstLine, ordinalMode: Object.hasOwn(record, "ordinal") ? "explicit" : "legacy" };
+    const { isChildThread } = codexCorpusThreadOrigin(payload, identity.threadId);
+    return { identity, historyBase, isChildThread, header: firstLine, ordinalMode: Object.hasOwn(record, "ordinal") ? "explicit" : "legacy" };
 }
 
 function readFirstLineSync(filePath: string): Buffer {
@@ -695,7 +699,10 @@ export async function indexCodexHistorySourcePaths(roots: string[], isCancelled?
             else if (entry.isFile()) add(child);
         }
     };
-    for (const root of roots) await visit(root);
+    for (const root of roots) {
+        await assertCodexUnlinkedPath(root);
+        await visit(root);
+    }
     return index;
 }
 
@@ -786,6 +793,7 @@ function segmentForSync(rollout: LoadedRollout, startOrdinal: number, endOrdinal
         ...(rollout.replicas ? { replicas: rollout.replicas } : {}),
         rolloutId: rollout.header.identity.rolloutId,
         threadId: rollout.header.identity.threadId,
+        ...(rollout.header.isChildThread ? { isChildThread: true } : {}),
         startOrdinal,
         ...(endOrdinalExclusive === undefined ? {} : { endOrdinalExclusive }),
         endByte,
@@ -811,6 +819,7 @@ async function segmentFor(rollout: LoadedRollout, startOrdinal: number, endOrdin
         ...(rollout.replicas ? { replicas: rollout.replicas } : {}),
         rolloutId: rollout.header.identity.rolloutId,
         threadId: rollout.header.identity.threadId,
+        ...(rollout.header.isChildThread ? { isChildThread: true } : {}),
         startOrdinal,
         ...(endOrdinalExclusive === undefined ? {} : { endOrdinalExclusive }),
         endByte,
@@ -1178,17 +1187,17 @@ export async function assertCodexStreamingRangeSource(source: CodexStreamingHist
         const expected = [segment.path, ...segment.replicas].map(candidate => path.resolve(candidate).toLowerCase()).sort();
         const currentPaths = [...new Set((await Promise.all([segment.path, ...segment.replicas].map(existingHistoryFilesAsync))).flat().map(candidate => path.resolve(candidate).toLowerCase()))].sort();
         if (JSON.stringify(expected) !== JSON.stringify(currentPaths)) throw new CodexHistorySourceMismatchError("Codex history replica set changed during fast range read");
-        const current = codexHistoryPhysicalIdentity(await fsPromises.stat(segment.path));
+        const current = codexHistoryPhysicalIdentity(await codexRegularFileStat(segment.path));
         const proof = proofs.find(candidate => candidate.path === segment.path);
         if (JSON.stringify(current) !== JSON.stringify(segment.physical)) {
             if (/\.zst$/iu.test(segment.path) || !plainAppend(segment.physical, current) || sha256(await readFirstLine(segment.path)) !== segment.headerSha256) throw new CodexHistorySourceMismatchError("Codex history changed during fast range read");
             if (proof && await hashCodexPrefix(segment.path, proof.endByte, isCancelled) !== proof.sha256) throw new CodexHistorySourceMismatchError("Codex history prefix changed during fast range read");
-            const after = codexHistoryPhysicalIdentity(await fsPromises.stat(segment.path));
+            const after = codexHistoryPhysicalIdentity(await codexRegularFileStat(segment.path));
             if (JSON.stringify(current) !== JSON.stringify(after) && !plainAppend(current, after)) throw new CodexHistorySourceMismatchError("Codex history changed during range prefix verification");
         }
         if (!proof || proof.replicasVerified) continue;
         for (const replica of segment.replicas) {
-            const before = codexHistoryPhysicalIdentity(await fsPromises.stat(replica));
+            const before = codexHistoryPhysicalIdentity(await codexRegularFileStat(replica));
             const hash = crypto.createHash("sha256");
             let bytes = 0;
             for await (const chunk of streamingHistoryBytes(replica, before, { ...archive, isCancelled: () => Boolean(isCancelled?.() || archive.isCancelled?.()), plainEndByte: proof.endByte })) {
@@ -1197,12 +1206,12 @@ export async function assertCodexStreamingRangeSource(source: CodexStreamingHist
                 bytes += selected.length;
                 if (bytes === proof.endByte) break;
             }
-            if (bytes !== proof.endByte || hash.digest("hex") !== proof.sha256 || JSON.stringify(before) !== JSON.stringify(codexHistoryPhysicalIdentity(await fsPromises.stat(replica)))) throw new CodexHistorySourceMismatchError("Conflicting plaintext/compressed Codex history replicas in requested range");
+            if (bytes !== proof.endByte || hash.digest("hex") !== proof.sha256 || JSON.stringify(before) !== JSON.stringify(codexHistoryPhysicalIdentity(await codexRegularFileStat(replica)))) throw new CodexHistorySourceMismatchError("Conflicting plaintext/compressed Codex history replicas in requested range");
         }
     }
 }
 
-export async function assertCodexStreamingHistoryVerification(verification: CodexStreamingHistoryVerification, conversationId: string, isCancelled?: () => boolean, archive: CodexHistoryArchiveOptions = {}, startingOrdinal = 0): Promise<void> {
+async function verifyStreamingManifest(verification: CodexStreamingHistoryVerification, conversationId: string, isCancelled?: () => boolean, startingOrdinal = 0): Promise<void> {
     if (!verification.segments.length || verification.segments.at(-1)!.threadId !== conversationId || verification.revision !== sha256(JSON.stringify(verification.segments))) throw new CodexHistorySourceMismatchError("Codex pinned history verification is invalid");
     let nextOrdinal = startingOrdinal;
     for (const segment of verification.segments) {
@@ -1215,11 +1224,48 @@ export async function assertCodexStreamingHistoryVerification(verification: Code
             || !/^[a-f0-9]{64}$/u.test(segment.headerSha256)) throw new CodexHistorySourceMismatchError("Codex pinned history identity or ordinal coverage is invalid");
         nextOrdinal = segment.nextOrdinal;
         for (const replica of segment.replicaIdentities) {
-            if (JSON.stringify(replica.physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await fsPromises.stat(replica.path)))) throw new CodexHistorySourceMismatchError("Codex pinned history replica changed");
+            if (JSON.stringify(replica.physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await codexRegularFileStat(replica.path)))) throw new CodexHistorySourceMismatchError("Codex pinned history replica changed");
         }
     }
+}
+
+export async function assertCodexStreamingHistoryVerification(verification: CodexStreamingHistoryVerification, conversationId: string, isCancelled?: () => boolean, archive: CodexHistoryArchiveOptions = {}, startingOrdinal = 0): Promise<void> {
+    await verifyStreamingManifest(verification, conversationId, isCancelled, startingOrdinal);
     await assertCodexStreamingRangeSource({ leafPath: verification.segments.at(-1)!.path, segments: verification.segments },
         verification.segments.map(segment => ({ path: segment.path, endByte: segment.endByte, sha256: segment.prefixSha256, replicasVerified: true })), isCancelled, archive);
+}
+
+export async function readVerifiedCodexPlainSlice(verification: CodexStreamingHistoryVerification, conversationId: string,
+    start: number, end: number, isCancelled?: () => boolean): Promise<Buffer | undefined> {
+    const segment = verification.segments[0];
+    if (!segment || verification.segments.length !== 1 || segment.replicas.length || segment.replicaIdentities.length
+        || segment.endByte !== segment.physical.size || segment.endOrdinalExclusive !== undefined
+        || /\.zst$/iu.test(segment.path) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+        || start < 0 || start >= end || end > segment.endByte || end - start > 16 * 1024 * 1024) return;
+    await verifyStreamingManifest(verification, conversationId, isCancelled);
+    const source = { leafPath: segment.path, segments: [segment] };
+    const before = codexHistoryPhysicalIdentity(await codexRegularFileStat(segment.path));
+    await assertCodexStreamingRangeSource(source, [], isCancelled);
+    const hash = crypto.createHash("sha256");
+    const bytes = Buffer.alloc(end - start);
+    let cursor = 0;
+    let startVerified = start === 0;
+    for await (const chunk of streamingHistoryBytes(segment.path, segment.physical, { isCancelled, plainEndByte: segment.endByte })) {
+        hash.update(chunk);
+        if (cursor < start && cursor + chunk.length >= start) startVerified = chunk[start - cursor - 1] === 0x0a;
+        if (cursor < end && cursor + chunk.length > start) {
+            chunk.copy(bytes, Math.max(0, cursor - start), Math.max(0, start - cursor), Math.min(chunk.length, end - cursor));
+        }
+        cursor += chunk.length;
+    }
+    if (cursor !== segment.endByte || hash.digest("hex") !== segment.prefixSha256) throw new CodexHistorySourceMismatchError("Codex history prefix changed during hit read");
+    if (!startVerified || (end < segment.endByte && bytes.at(-1) !== 0x0a)) throw new CodexHistorySourceMismatchError("Codex hit index is not on a record boundary");
+    const after = codexHistoryPhysicalIdentity(await codexRegularFileStat(segment.path));
+    const updated = JSON.stringify(before) !== JSON.stringify(after);
+    if (updated && !plainAppend(before, after)) throw new CodexHistorySourceMismatchError("Codex history changed during hit read");
+    await assertCodexStreamingRangeSource(source, updated ? [{ path: segment.path, endByte: cursor, sha256: segment.prefixSha256 }] : [], isCancelled);
+    throwIfCodexReadCancelled(isCancelled);
+    return bytes;
 }
 
 export function codexHistoryPhysicalIdentity(stats: fs.Stats): CodexHistoryPhysicalIdentity {
@@ -1246,14 +1292,14 @@ async function* streamingHistoryBytes(filePath: string, physical: CodexHistoryPh
 async function streamingHeader(filePath: string, options: CodexHistoryArchiveOptions): Promise<{ header: RolloutHeader; physical: CodexHistoryPhysicalIdentity }> {
     options = { ...options, streamChunkBytes: 64 * 1024 };
     throwIfCodexReadCancelled(options.isCancelled);
-    const physical = codexHistoryPhysicalIdentity(await fsPromises.stat(filePath));
+    const physical = codexHistoryPhysicalIdentity(await codexRegularFileStat(filePath));
     const cacheKey = `${filePath}\0${JSON.stringify(resolveCodexHistoryArchiveStreamLimits(options))}\0${options.decoder ?? "auto"}`;
     const previous = streamingHeaderCache.get(cacheKey);
     if (previous && JSON.stringify(previous.physical) === JSON.stringify(physical)) return previous;
     if (previous) { streamingHeaderCacheBytes -= previous.header.header.length; streamingHeaderCache.delete(cacheKey); }
     const remember = async (header: RolloutHeader) => {
         throwIfCodexReadCancelled(options.isCancelled);
-        if (JSON.stringify(physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await fsPromises.stat(filePath)))) throw new CodexHistorySourceMismatchError("Codex history changed while reading its session header");
+        if (JSON.stringify(physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await codexRegularFileStat(filePath)))) throw new CodexHistorySourceMismatchError("Codex history changed while reading its session header");
         const entry = { header, physical };
         if (header.header.length <= 1024 * 1024) {
             while (streamingHeaderCacheBytes + header.header.length > 8 * 1024 * 1024 || streamingHeaderCache.size >= 128) {
@@ -1377,7 +1423,7 @@ async function scanCodexStreamingSegments(
     for (const segment of source.segments) {
         throwIfCodexReadCancelled(archive.isCancelled);
         if (segment.startOrdinal !== nextOrdinal) throw new CodexHistorySourceMismatchError("Codex history prefix ordinal mismatch");
-        const currentPhysical = codexHistoryPhysicalIdentity(await fsPromises.stat(segment.path));
+        const currentPhysical = codexHistoryPhysicalIdentity(await codexRegularFileStat(segment.path));
         if (JSON.stringify(currentPhysical) !== JSON.stringify(segment.physical) && (/\.zst$/iu.test(segment.path) || !plainAppend(segment.physical, currentPhysical) || sha256(await readFirstLine(segment.path)) !== segment.headerSha256)) throw new CodexHistorySourceMismatchError("Codex history changed after discovery");
         const previous = options.previousVerification?.segments.find(candidate => candidate.path === segment.path);
         const replay = options.replayFrom?.path === segment.path ? options.replayFrom : undefined;
@@ -1385,7 +1431,7 @@ async function scanCodexStreamingSegments(
             const replicaPaths = (replicas: string[]) => replicas.map(replica => normalizeCodexHistoryPath(replica).replace(/\\/gu, "/").toLowerCase()).sort();
             if (JSON.stringify(replicaPaths(segment.replicas)) !== JSON.stringify(replicaPaths(previous.replicaIdentities.map(replica => replica.path)))) throw new CodexHistorySourceMismatchError("Codex history replica inventory changed before incremental replay");
             for (const replica of previous.replicaIdentities) {
-                if (JSON.stringify(replica.physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await fsPromises.stat(replica.path)))) throw new CodexHistorySourceMismatchError("Codex history replica changed before incremental replay");
+                if (JSON.stringify(replica.physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await codexRegularFileStat(replica.path)))) throw new CodexHistorySourceMismatchError("Codex history replica changed before incremental replay");
             }
             verified.push(previous);
             nextOrdinal = previous.nextOrdinal;
@@ -1502,7 +1548,7 @@ async function scanCodexStreamingSegments(
         nextOrdinal = validator.nextOrdinal;
         previousMode = validator.mode ?? previousMode;
         const physicalSha256 = compressed ? archivePhysicalSha256 : physicalHash!.digest("hex");
-        const after = codexHistoryPhysicalIdentity(await fsPromises.stat(segment.path));
+        const after = codexHistoryPhysicalIdentity(await codexRegularFileStat(segment.path));
         if (JSON.stringify(after) !== JSON.stringify(segment.physical)) {
             const appended = !/\.zst$/iu.test(segment.path) && plainAppend(segment.physical, after);
             if (!appended || await hashCodexPrefix(segment.path, Math.min(segment.physical.size, plainEndByte ?? segment.physical.size), archive.isCancelled) !== physicalSha256) throw new CodexHistorySourceMismatchError("Codex history changed during parsing");
@@ -1510,10 +1556,10 @@ async function scanCodexStreamingSegments(
         const fullHash = logicalHash?.digest("hex");
         const replicaIdentities: CodexStreamingHistoryVerification["segments"][number]["replicaIdentities"] = [];
         for (const replica of segment.replicas) {
-            const physical = codexHistoryPhysicalIdentity(await fsPromises.stat(replica));
+            const physical = codexHistoryPhysicalIdentity(await codexRegularFileStat(replica));
             const hash = crypto.createHash("sha256");
             for await (const chunk of streamingHistoryBytes(replica, physical, archive)) hash.update(chunk);
-            if (hash.digest("hex") !== fullHash || JSON.stringify(physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await fsPromises.stat(replica)))) throw new CodexHistorySourceMismatchError("Conflicting plaintext/compressed Codex history replicas");
+            if (hash.digest("hex") !== fullHash || JSON.stringify(physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await codexRegularFileStat(replica)))) throw new CodexHistorySourceMismatchError("Conflicting plaintext/compressed Codex history replicas");
             replicaIdentities.push({ path: replica, physical, sha256: await hashCodexPrefix(replica, physical.size, archive.isCancelled) });
         }
         const prefixSha256 = contentHash.digest("hex");

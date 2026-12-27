@@ -14,6 +14,7 @@ import { resolveCorpusSources } from "../conversation-corpus-sources.js";
 import type { ProgressiveSelection, ProgressiveReadResult } from "../conversation-progressive-types.js";
 import { codexPersonalCoverage, projectCodexPersonalRow } from "../codex-interaction-window.js";
 import { ToolBusinessError } from "../tool-business-error.js";
+import { directReplyView } from "../codex-child-view.js";
 import {
     cancelProgressivePreparation, getProgressiveTaskStatus, openProgressiveTaskCache,
     resumeProgressivePreparation, startProgressivePreparation,
@@ -83,8 +84,11 @@ export function progressiveReadRoles(params: ProgressiveToolParams, available: r
 
 export function formatProgressiveReadRows(result: Pick<ProgressiveReadResult, "rows" | "messages" | "status">, params: ProgressiveToolParams, selectedRoles = roles(params)) {
     const source = result.status.source;
-    const presentedMessages = result.messages.map(message => message.attachments
-        ? { ...message, attachments: message.attachments.filter(attachment => !isRequestHeadingAttachment(attachment)) } : message);
+    const presentedMessages = result.messages.map(original => {
+        const message = directReplyView(original, selectedRoles);
+        return message.attachments
+            ? { ...message, attachments: message.attachments.filter(attachment => !isRequestHeadingAttachment(attachment)) } : message;
+    });
     const userOnly = selectedRoles.length === 1 && selectedRoles[0] === "user";
     const formatted = formatCorpusReadProjection({
         conversation: source.conversation || { source: source.host as CorpusConversation["source"], id: source.conversationId, title: "", workspace: "" },
@@ -256,6 +260,15 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
             next };
     }
     const missingRoles = selectedRoles.filter(role => !availableMessageRoles.includes(role));
+    if (missingRoles.length && status.source.host === "codex" && !personal
+        && (status.source.conversation?.isChildThread || (!status.source.conversation
+            && (selectedRoles.includes("subagent") || availableMessageRoles.includes("subagent"))))) {
+        const next = { action: "prepare", conversationId: ownerId, conversationIds: [status.source.conversationId],
+            dataChain: "codex", lastRounds: params.lastRounds ?? preparation.request.initialRounds,
+            buildOrder: preparation.request.direction, prepareCache: false, messageRoles: selectedRoles, depth: params.depth ?? preparation.request.depth };
+        throw new ToolBusinessError("CODEX_CHILD_ROLE_NOT_PREPARED", "原任务未准备所选角色：" + missingRoles.join(", ") + "。",
+            "原任务和固定引用仍保留。要按新角色读取，用以下参数另行准备，核对新范围后使用新任务：" + JSON.stringify(next), "not_ready");
+    }
     if (missingRoles.length) throw new Error("Requested message roles were not prepared: " + missingRoles.join(", ") + ". Available message roles: " + availableMessageRoles.join(", ")
         + ". Next call: " + JSON.stringify(status.source.conversation?.isChildThread
             ? { action: "read_ready", conversationId: ownerId, taskId, dataChain: status.source.host,
@@ -268,7 +281,7 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
         return { taskId, source: status.source, ...logWindowFields(status.source), availableMessageRoles, ref: row.ref, blockId: row.blockId,
             publishedRangeComplete: true, sourceRangeVerified: verifiedSourceRange(status.source),
             requestedRangeComplete: verifiedSourceRange(status.source), warnings: ready.warnings,
-            round: row.round.roundIndex, roundNumbering: row.kind, messages: row.messages.filter(message => selectedRoles.includes(message.role)) };
+            round: row.round.roundIndex, roundNumbering: row.kind, messages: row.messages.map(message => directReplyView(message, selectedRoles)).filter(message => selectedRoles.includes(message.role)) };
     }
     const preferredBlockIds = !params.blockId && !row
         ? ready.preferredBlockIds?.filter(blockId => status.blocks.some(block => block.blockId === blockId)) : undefined;
@@ -348,6 +361,8 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
     result = { ...result, status: selectedProgressiveStatus(result.status, selection.blockIds) };
     const { messages, rounds } = formatProgressiveReadRows(result, personal ? { ...params, interactionView: "personal" } : params, selectedRoles);
     const sourceRangeVerified = verifiedSourceRange(result.status.source);
+    const incompleteLegacyView = result.status.source.host === "codex" && !result.status.source.conversation && !personal
+        && selectedRoles.includes("assistant") && !messages.length && result.rows.some(item => item.round.aiResponses.length > 0);
     let conversation = result.status.source.conversation;
     if (result.status.source.host === "codex" && !conversation?.title) {
         const thread = await getCodexThreadMetadataByIdAsync(result.status.source.conversationId).catch(() => null);
@@ -363,7 +378,9 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
         rounds,
         messages, ...(params.action === "extract_ready" ? { text: messages.map(message => "[" + message.role + "] " + message.text).join("\n\n") } : {}),
         ...(interactionCoverage ? { interactionCoverage } : {}),
-        warnings: interactionCoverage ? [...ready.warnings, personalCoverageWarning(interactionCoverage)] : ready.warnings,
+        warnings: interactionCoverage ? [...ready.warnings, personalCoverageWarning(interactionCoverage)] : incompleteLegacyView
+            ? [...ready.warnings, "旧任务未保存可供此角色展示的消息。要读子代理答复，请对原目标重新调用 read_fast，指定 messageRoles=[\"assistant\"]，再用新任务核对范围；旧引用不变。"]
+            : ready.warnings,
     };
 }
 

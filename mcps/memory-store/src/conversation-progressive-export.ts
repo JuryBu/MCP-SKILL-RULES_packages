@@ -2,7 +2,7 @@ import { exportConversation, type ConversationExportOptions } from "./conversati
 import { ToolBusinessError } from "./tool-business-error.js";
 import { codexPersonalCoverage } from "./codex-interaction-window.js";
 import { openProgressiveTaskCache } from "./conversation-progressive-task.js";
-import { availableProgressiveRoles } from "./conversation-progressive-projection.js";
+import { availableProgressiveRoles, projectProgressiveRound } from "./conversation-progressive-projection.js";
 import { normalizeProgressiveProjection } from "./conversation-progressive-task-types.js";
 import { resolveCorpusSources } from "./conversation-corpus-sources.js";
 import type { ProgressiveReadResult } from "./conversation-progressive-types.js";
@@ -50,8 +50,11 @@ export async function exportProgressiveReadyRange(params: ReadyExportRequest) {
         status.source.conversation?.canonicalId, ...(status.source.conversation?.aliases || [])].includes(params.conversationIds[0]))) {
         throw new Error("导出目标与原准备任务不同");
     }
-    const projection = normalizeProgressiveProjection(params.messageRoles === undefined && status.source.conversation?.isChildThread ? ["subagent"] : params.messageRoles, params.depth);
     const available = availableProgressiveRoles(status.source);
+    const codexChild = status.source.host === "codex" && status.source.conversation?.isChildThread;
+    const defaultChildRole = codexChild && !available.includes("subagent") ? "assistant" : "subagent";
+    const projection = normalizeProgressiveProjection(params.messageRoles === undefined && status.source.conversation?.isChildThread
+        ? [defaultChildRole] : params.messageRoles, params.depth);
     if (projection.messageRoles.some(role => !available.includes(role))) throw new Error("本准备范围尚无所选角色，请先用prepare准备这些messageRoles，再导出原任务范围");
     const prepared = (status.source.snapshot as { projection?: { depth?: string } })?.projection;
     if ((projection.depth === "full" || params.extraTypes?.length) && prepared?.depth !== "full") {
@@ -80,6 +83,7 @@ export async function exportProgressiveReadyRange(params: ReadyExportRequest) {
     const partial = !status.complete || !sourceRangeVerified || !result.requestedRangeComplete;
     const ranges = result.rows.map(item => ({ round: item.round.roundIndex, kind: item.kind, ref: item.ref, blockId: item.blockId }));
     const rounds = result.rows.map(item => {
+        if (codexChild) return projectProgressiveRound(item.round, projection, "codex-child");
         const replies = item.messages.filter(message => message.role === "subagent");
         if (!replies.length) return item.round;
         return { ...item.round, subagentSummaries: replies.map(message => {

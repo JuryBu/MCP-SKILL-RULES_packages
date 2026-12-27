@@ -128,6 +128,8 @@ function detailsPreparationLines(result: ResultObject): string[] {
 }
 
 function interactionLabel(message: ResultObject): string | undefined {
+    if (message.childRole === "assistant" && message.authorKind === "subagent") return "🧩 子代理回复";
+    if (message.childRole === "user" && message.authorKind === "subagent") return "🧩 子代理任务";
     if (message.role === "user" && message.interactionOrigin) {
         const origin = object(message.interactionOrigin);
         if (origin.kind === "unknown") return "❔ 来源未核实（不计入本人交流）";
@@ -145,7 +147,7 @@ function messageLines(message: ResultObject, context: { source: string; baseSour
     const roles: Record<string, string> = { user: "👤 用户", assistant: "🤖 AI", tool: "🔧 工具", subagent: "🧩 子代理" };
     const briefRoles: Record<string, string> = { user: "👤", assistant: "🤖", tool: "🔧 工具", subagent: "🧩 子代理" };
     const role = string(message.role);
-    const agent = role === "subagent" ? string(message.agentNickname) || string(message.nickname) || string(message.agentRole) : "";
+    const agent = role === "subagent" || message.authorKind === "subagent" ? string(message.agentNickname) || string(message.nickname) || string(message.agentRole) : "";
     const cliInput = role === "user" && string(message.rawRole).startsWith("antigravity-cli.");
     const label = cliInput ? `📥 CLI 输入（原始source=${string(message.rawRole).split(".source=")[1] || "unknown"}，作者未核）` : (context.brief ? briefRoles : roles)[role] || role;
     const lines = [`### ${interactionLabel(message) ?? label}${agent ? ` · ${agent}` : ""}${message.timestamp ? ` · ${localTime(string(message.timestamp), context.pageDate)}` : ""}`];
@@ -293,7 +295,11 @@ function searchLines(result: ResultObject, params: CorpusToolParams): string[] {
                 const verified = revision && !/^pending(?:[:/-]|$)/u.test(revision);
                 if (Number.isSafeInteger(Number(snippet.round)) && Number(snippet.round) > 0 && conversation.id && (conversation.source || params.dataChain)) {
                     if (!verified) lines.push("⚠️ 命中来源版本仍待核验，可读取当前来源的对应范围");
+                    const searchRoles = object(result.request).messageRoles ?? params.messageRoles;
+                    const messageRoles = Array.isArray(searchRoles) && searchRoles.includes(snippet.role) ? searchRoles
+                        : snippet.role === "tool" || snippet.role === "subagent" ? [snippet.role] : undefined;
                     nextCall(lines, { action: verified ? "read_hit" : "read_fast", conversationId: params.conversationId, conversationIds: [conversation.id], dataChain: conversation.source || params.dataChain,
+                        ...(messageRoles ? { messageRoles } : {}),
                         ...(verified ? { sourceRevision: revision } : { prepareCache: false }),
                         ...(!verified && relative ? { lastRounds: 5 } : { startRound: snippet.round, endRound: snippet.round }) }, !verified && relative ? "➡️ 先读取近期上下文，精确命中等待原搜索完成" : "➡️ 展开命中轮次");
                 }

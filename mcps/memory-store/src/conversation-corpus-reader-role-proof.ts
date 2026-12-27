@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isExplicitSubagent } from "./codex-child-view.js";
 import fs from "node:fs/promises";
 import { codexHistoryPhysicalIdentity, readCodexStreamingSessionMeta, resolveCodexStreamingHistorySource, type CodexHistoryPhysicalIdentity, type CodexStreamingHistorySegment } from "./codex-history-source.js";
 import { CodexHistorySourceMismatchError, throwIfCodexReadCancelled } from "./codex-history-integrity.js";
@@ -36,19 +37,6 @@ function canonical(value: unknown): string {
 }
 
 const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
-
-function isExplicitSubagent(metadata: Record<string, unknown>): boolean {
-    let source = metadata.source;
-    if (typeof source === "string") {
-        if (source === "subagent") return true;
-        try { source = JSON.parse(source); } catch { return false; }
-    }
-    if (source === "subagent") return true;
-    if (!source || typeof source !== "object" || Array.isArray(source) || !Object.hasOwn(source, "subagent")) return false;
-    const subagent = (source as Record<string, unknown>).subagent;
-    return subagent === true || (typeof subagent === "string" && subagent.length > 0)
-        || (!!subagent && typeof subagent === "object" && !Array.isArray(subagent));
-}
 
 export async function readRoleExcludedCodexProjection(
     conversation: CorpusConversation,

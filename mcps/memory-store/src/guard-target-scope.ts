@@ -134,6 +134,124 @@ function selectorRanges(lines: string[], headings: TargetHeading[], bounds: Guar
     });
 }
 
+interface TargetTableRow {
+    line: string;
+    startLine: number;
+    header: number | undefined;
+    identity: TargetIdentity;
+}
+
+type StageScopeResolutionHint =
+    | { kind: "unique"; stageId: string; location: string }
+    | { kind: "ambiguous"; locations: string[] };
+
+function topLevelHeadings(matched: TargetHeading[]): TargetHeading[] {
+    return matched.filter(heading => !matched.some(parent => parent !== heading && parent.startLine < heading.startLine && parent.endLine >= heading.endLine));
+}
+
+function canonicalStageId(identity: TargetIdentity, fallbackTitle: string): string {
+    if (identity.stage) return identity.unit ? `Stage ${identity.stage}-U${identity.unit}` : `Stage ${identity.stage}`;
+    if (identity.unit) return `U${identity.unit}`;
+    return fallbackTitle.trim();
+}
+
+function resolveStageScopeHint(
+    stageId: string,
+    headings: TargetHeading[],
+    knownStageHeadings: TargetHeading[],
+    rows: TargetTableRow[],
+    effectiveIdentity: (heading: TargetHeading) => TargetIdentity,
+    knownStages: Set<string | undefined>,
+): StageScopeResolutionHint | undefined {
+    const trimmed = stageId.trim();
+    const matchByProbe = (probe: TargetIdentity, canonical: string): StageScopeResolutionHint | undefined => {
+        const headingMatches = topLevelHeadings(headings.filter(heading => !isAddendum(heading.title) && matchesIdentity(effectiveIdentity(heading), probe)));
+        if (headingMatches.length > 1) {
+            return { kind: "ambiguous", locations: headingMatches.map(heading => `L${heading.startLine}-${heading.endLine} ${heading.title}`) };
+        }
+        if (headingMatches.length === 1) {
+            return { kind: "unique", stageId: canonical, location: `L${headingMatches[0]!.startLine} ${headingMatches[0]!.title}` };
+        }
+        const rowMatches = rows.filter(row => matchesIdentity(row.identity, probe));
+        if (rowMatches.length > 1) {
+            return { kind: "ambiguous", locations: rowMatches.map(row => `L${row.startLine}`) };
+        }
+        if (rowMatches.length === 1) {
+            return { kind: "unique", stageId: canonical, location: `L${rowMatches[0]!.startLine}` };
+        }
+        return undefined;
+    };
+
+    if (!trimmed) {
+        const topKnown = topLevelHeadings(knownStageHeadings);
+        if (knownStages.size === 1) {
+            if (topKnown.length > 1) {
+                return { kind: "ambiguous", locations: topKnown.map(heading => `L${heading.startLine}-${heading.endLine} ${heading.title}`) };
+            }
+            if (topKnown.length === 1) {
+                const only = topKnown[0]!;
+                return { kind: "unique", stageId: canonicalStageId(effectiveIdentity(only), only.title), location: `L${only.startLine} ${only.title}` };
+            }
+            if (rows.length > 1) {
+                return { kind: "ambiguous", locations: rows.map(row => `L${row.startLine}`) };
+            }
+            if (rows.length === 1) {
+                const only = rows[0]!;
+                return { kind: "unique", stageId: canonicalStageId(only.identity, only.line), location: `L${only.startLine}` };
+            }
+        }
+        return undefined;
+    }
+
+    const bareStage = trimmed.match(/^(?:阶段\s*)?(\d+(?:\.\d+)*[a-z]?(?:-\d+[a-z]?)?)$/iu)?.[1];
+    if (bareStage) {
+        const probe = identityOf(`Stage ${bareStage}`);
+        if (probe.stage) return matchByProbe(probe, `Stage ${bareStage}`);
+    }
+
+    const target = identityOf(trimmed);
+    if (!target.stage && !target.unit) {
+        const norm = normalizedText(trimmed);
+        if (norm.length >= 2) {
+            const searchableHeadings = knownStages.size > 0
+                ? knownStageHeadings
+                : headings.filter(heading => !isAddendum(heading.title) && !isGlobal(heading.title));
+            const matched = topLevelHeadings(searchableHeadings.filter(heading => normalizedText(heading.title).includes(norm)));
+            if (matched.length > 1) {
+                return { kind: "ambiguous", locations: matched.map(heading => `L${heading.startLine}-${heading.endLine} ${heading.title}`) };
+            }
+            if (matched.length === 1) {
+                const only = matched[0]!;
+                const eff = effectiveIdentity(only);
+                const suggested = canonicalStageId(eff, only.title);
+                const verifyTarget = identityOf(suggested);
+                if (verifyTarget.stage || verifyTarget.unit) {
+                    return matchByProbe(verifyTarget, suggested);
+                }
+                const sameTitle = topLevelHeadings(headings.filter(heading => !isAddendum(heading.title) && normalizedText(heading.title) === normalizedText(suggested)));
+                if (sameTitle.length === 1) {
+                    return { kind: "unique", stageId: suggested, location: `L${only.startLine} ${only.title}` };
+                }
+                if (sameTitle.length > 1) {
+                    return { kind: "ambiguous", locations: sameTitle.map(heading => `L${heading.startLine}-${heading.endLine} ${heading.title}`) };
+                }
+            }
+            if (knownStages.size > 0) {
+                const matchedRows = rows.filter(row => normalizedText(row.line.split("|").map(cell => cell.trim()).filter(Boolean)[0] || "").includes(norm));
+                if (matchedRows.length > 1) {
+                    return { kind: "ambiguous", locations: matchedRows.map(row => `L${row.startLine}`) };
+                }
+                if (matchedRows.length === 1) {
+                    const only = matchedRows[0]!;
+                    const suggested = canonicalStageId(only.identity, only.line);
+                    return matchByProbe(only.identity, suggested);
+                }
+            }
+        }
+    }
+    return undefined;
+}
+
 export function resolveGuardTargetDocument(file: string, mode: "task" | "plan", stageId = "", scopeSelectors: string[] = []): GuardTargetDocument {
     const document: GuardTargetDocument = { file, mode, lines: [], totalChars: 0, ranges: [], gaps: [] };
     let structuralLines: string[] = [];
@@ -196,13 +314,38 @@ export function resolveGuardTargetDocument(file: string, mode: "task" | "plan", 
         if (cursor <= heading.endLine) document.ranges.push({ startLine: cursor, endLine: heading.endLine, label: "global-rules", reason: `applicable global section: ${heading.title}` });
     }
     const smallDocument = lines.length <= 260 && document.totalChars <= 60_000;
+    const topKnownStageHeadings = topLevelHeadings(knownStageHeadings);
+    const hasDuplicateSingleStage = knownStages.size === 1 && (
+        topKnownStageHeadings.length > 1 || (!topKnownStageHeadings.length && rows.length > 1)
+    );
+    const resolutionHint = !stageRanges.length
+        ? resolveStageScopeHint(stageId, headings, knownStageHeadings, rows, effectiveIdentity, knownStages)
+            ?? (hasDuplicateSingleStage
+                ? {
+                    kind: "ambiguous" as const,
+                    locations: topKnownStageHeadings.length > 1
+                        ? topKnownStageHeadings.map(heading => `L${heading.startLine}-${heading.endLine} ${heading.title}`)
+                        : rows.map(row => `L${row.startLine}`),
+                }
+                : undefined)
+        : undefined;
     if (!stageRanges.length) {
-        if (smallDocument && knownStages.size <= 1 && !target.stage && !target.unit) {
+        if (smallDocument && knownStages.size <= 1 && !hasDuplicateSingleStage && !target.stage && !target.unit) {
             stageRanges = [{ startLine: 1, endLine: lines.length, label: "full-map", reason: "complete small document scope" }];
         } else if (mode === "plan" && !knownStages.size && document.ranges.length > 0) {
             stageRanges = [];
         } else {
-            gap(`stage scope unresolved: ${stageId || "stageId missing"}; candidates=${knownStageHeadings.map(heading => `L${heading.startLine} ${heading.title}`).join("; ") || "none"}`);
+            const candidateEntries = [
+                ...knownStageHeadings.map(heading => `L${heading.startLine} ${heading.title}`),
+                ...rows.map(row => `L${row.startLine} ${row.line.split("|").map(cell => cell.trim()).filter(Boolean)[0] || ""}`),
+            ];
+            const candidateList = [...new Set(candidateEntries)].join("; ") || "none";
+            const hintSuffix = resolutionHint?.kind === "unique"
+                ? `; 唯一匹配候选 ${resolutionHint.location}，可直接改传 stageId=${JSON.stringify(resolutionHint.stageId)}`
+                : resolutionHint?.kind === "ambiguous"
+                    ? `; 存在多处重名/重叠候选（${resolutionHint.locations.join(", ")}），拒绝自动代选，请核对行号区间或先消除重名`
+                    : "";
+            gap(`stage scope unresolved: ${stageId || "stageId missing"}; candidates=${candidateList}${hintSuffix}`);
         }
     }
     const selectors = [...new Set(scopeSelectors.map(selector => selector.trim()).filter(Boolean))];

@@ -16,6 +16,10 @@
 
 只有normal准备结果时，详情读取返回`status="needs_preparation"`和可直接调用的`next`，原正文与固定引用继续可读。末N轮保留原请求数量与准备方向，明确绝对轮次时返回对应`read_fast`参数；原相对引用保留在`requestedSelection`，补充详情按新窗口的覆盖信息选择。`messageRoles=["user"]`只返回主人内容；子代理来源与相对轮号保持原标记。
 
+直接查看 Codex 子代理的答复时，给 `read_fast` 指定该子线程的 `conversationIds` 和 `messageRoles=["assistant"]`。即使子代理已经关闭，也可以读它的过程回复和最终答复，不带任务原文或工具结果。需要同时核对任务与答复时，用 `["subagent"]`。沿原任务用 `read_ready` 查看，用 `search_ready` 只搜已准备的范围。旧任务没有准备这些角色时，重新用 `read_fast` 选好角色，原固定引用仍指向当时的内容。
+
+这与在主线程里查旁支不同。全库搜索仍用 `threadMode="children"` 和 `messageRoles=["subagent"]` 查子代理，不把它的回答并入主线程的助手正文。
+
 渐进读取的Markdown默认使用`p2:<完整块SHA256的base64url编码>:a或r:<轮次>`短引用，可直接作为同一`taskId`的`rangeRef`传回读取、定位或提取；块身份未截短，仍验证来源归属、不可变块和覆盖范围。原`pcache:v1:`引用继续接受，JSON的`ref`字段保留完整旧引用。同源对话集中显示，来源切换仍注明；每轮不再重复发布块ID，时间采用运行环境的本地简洁显示，JSON原始时间保持不变。
 
 大返回结果保存为不可变文件，首次响应给首段及`read_result`的续读参数；按原调用者、结果ID和游标顺次读取。Markdown分页保留可读正文，JSON分页的`text`字段保留原JSON字节片段，完整拼接后解析。两种方式均保留完整文件位置、字节范围与来源哈希。

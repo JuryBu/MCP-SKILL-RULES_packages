@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.34.1] - 2026-12-27
+
+- 修复已关闭 Codex 子代理直读的角色筛选空白问题：指定子线程 `conversationIds` 与 `messageRoles=["assistant"]` 时，通过 `read_fast` / `prepare` / `read_ready` / `search_ready`、导出及 `progressive=false` / `startRound`–`endRound` 入口可直接返回子代理的过程回复与最终答复，不混入任务原文或工具结果；省略角色默认可读，显式 `["subagent"]` 保持原有任务与答复，同时维持主线程筛选、`authorKind="subagent"` 与固定引用语义不变。
+- 修复 Codex 活跃大对话 `search_all` 命中后 `read_hit` 展开失败问题：为带工具角色及超正文缓存预算的投影保存有界版本证明（单份不超过 512 KiB、不保存消息正文，每对话保留当前和上一个不同版本），并为单个大明文日志记录按轮定位索引；日志后续仅追加时核验旧前缀完整字节边界后只解析目标轮返回原版内容（不混入同轮后续补写），文件替换、旧内容改写或无法核验时严格拒读并给出重新搜索或 `read_fast` 建议。
+- 优化 Stage Guard 缺件补审与阶段定位提示：执行记录不足（`REQUIRED_EVIDENCE_INCOMPLETE`）时明确区分「执行聊天仅作参考（不传 `reuseTaskId`，直接普通 `check` 一次列出全部必检回执并设 `executionEvidenceRole="reference"`）」与「保留原角色及索引模式按 `reuseTaskId` 增量补交」两条互斥路径，保持 1.34.0 旧可复用任务末行标记兼容并在 `EVIDENCE_CONFLICT` 报错中给出两路可执行恢复指引；`stageId` 未解析但唯一匹配阶段标题或表格行时直接给出可复制的 `stageId` 参数，遇到重名候选保留行号区间并拒绝自动代选。
+- 加固 Antigravity 活跃写作局部尾读的重取边界：仅在 JSONL 追加触发 `GrowthBeforeCapture` 重新定界时允许伴随非日志来源（`.db` / `.db-wal` / `.pb`）变化，跨重取累积记录变化并保留未合并来源种类并集、跳过合并并显式标注 `ANTIGRAVITY_WINDOW_LOG_ONLY` 与 `partial`；不放宽日志同长改写、截断、换件、旧见证前缀复核、镜像冲突、取消与严格全量构建保护。
+
 ## [1.34.0] - 2026-12-26
 
 - Antigravity 本地大源与活跃写作场景支持有界局部尾读：在非数据库来源稳定且合计不超过 128 MiB 时保留完整多来源合并能力（含未检出 WAL 中数据库独有最新完整轮次）；超出整源 128 MiB 预算或目标会话持续追加写入时，按同源与未变前缀校验读取已固定日志范围的最近轮次并明确标注覆盖范围、时间与 `partial` / 未覆盖尾部提示，不混入未绑定来源步骤、遇截断或改写拒绝拼接且不污染严格全量缓存，同时在超预算时给出分阶段的可执行范围建议。
