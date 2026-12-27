@@ -151,6 +151,10 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "SESSION_CLOSED" ||
     code === "ADB_SESSION_ALREADY_DECIDED" ||
     code === "ADB_SESSION_REVOKED" ||
+    code === "ADB_ALREADY_UPGRADED" ||
+    code === "ADB_UPGRADE_IN_PROGRESS" ||
+    code === "ADB_SESSION_NOT_AUTHORIZED" ||
+    code === "ADB_SESSION_NOT_UPGRADEABLE" ||
     code === "EPOCH_CONFLICT" ||
     code === "DOMAIN_ALREADY_INITIALIZED" ||
     code === "PASS_EXHAUSTED"
@@ -160,6 +164,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   if (
     code === "CONTEXT_REF_FORBIDDEN" ||
     code === "LOOPBACK_ONLY" ||
+    code === "PHONE_CHANNEL_ONLY" ||
     code === "EXEC_DISABLED" ||
     code === "TERMINAL_DISABLED" ||
     code === "FRIEND_CONTEXT_FORBIDDEN" ||
@@ -245,7 +250,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   ) {
     return 503;
   }
-  if (code === "REMOTE_PROXY_FAILED" || code === "ADB_TUNNEL_FAILED") {
+  if (code === "REMOTE_PROXY_FAILED" || code === "ADB_TUNNEL_FAILED" || code === "ADB_TUNNEL_CLOSED") {
     return 502;
   }
   if (code === "PEER_RPC_TIMEOUT") {
@@ -599,6 +604,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/terminal/close" ||
       pathname === "/api/v1/phone/diagnostics/request" ||
       pathname === "/api/v1/adb/respond" ||
+      pathname === "/api/v1/adb/upgrade-to-pair" ||
       pathname === "/api/v1/adb/revoke" ||
       pathname === "/api/v1/social/identity/card" ||
       pathname === "/api/v1/social/friends/add" ||
@@ -1534,7 +1540,13 @@ export class CatLinkRpcResponder {
       });
       const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
       if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
-      if (typeof meta.sync_proof_v3 === "string" && meta.sync_proof_v3.length > 0 && typeof meta.ticket === "string") {
+      const hasSensitivePayload =
+        (typeof meta.ticket === "string" && meta.ticket.length > 0) ||
+        (meta.relay !== undefined && meta.relay !== null);
+      if (hasSensitivePayload) {
+        if (typeof meta.sync_proof_v3 !== "string" || meta.sync_proof_v3.length === 0 || typeof meta.ticket !== "string") {
+          return;
+        }
         const expectedV3 = computeSyncProofV2(this.#authToken, CATLINK_OP_ADB_AUTH_REQUEST, "adb", sessionId, {
           requester_machine: requesterMachine,
           purpose,

@@ -19,6 +19,17 @@ export { CatLinkRemoteSsh } from "./gateway/remote-ssh.mjs";
 export { CatLinkRemoteTerminal, spawnConPtySession } from "./gateway/remote-terminal.mjs";
 export { CatLinkRemoteAdb } from "./gateway/remote-adb.mjs";
 export {
+  ADB_PAIR_CODE_RE,
+  DEFAULT_ADB_CONNECT_TIMEOUT_MS,
+  DEFAULT_ADB_PAIR_TIMEOUT_MS,
+  buildSafeAdbEnv,
+  redactPairCode,
+  resolveAdbBinary,
+  runAdbConnectProbe,
+  runAdbDisconnectBestEffort,
+  runAdbPairAndConnect,
+} from "./gateway/adb-host-exec.mjs";
+export {
   AERODESK_PIPE_PREFIX,
   AeroDeskHandoffCoordinator,
   CATLINK_REMOTE_GLOBAL_EVENT_NAME,

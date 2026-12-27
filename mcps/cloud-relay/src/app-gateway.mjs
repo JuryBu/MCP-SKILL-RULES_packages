@@ -158,6 +158,7 @@ export class LocalAppGateway {
     remoteControl = null,
     remoteConfig = null,
     remoteHostAdapter = null,
+    remoteAdbRunner = null,
     aerodeskHandoff = null,
     lanIpsProvider = null,
     lanTlsInfoProvider = null,
@@ -346,6 +347,11 @@ export class LocalAppGateway {
 
     this.#remoteAdb = new CatLinkRemoteAdb({
       pool,
+      coreBridge: this.#coreBridge,
+      bundleWorkDir,
+      adbPath: this.#lockscreenRescue ? "" : typeof rcCfg.adb_path === "string" ? rcCfg.adb_path : "",
+      adbRunner: this.#lockscreenRescue ? null : remoteAdbRunner,
+      autoAdbProbe: !this.#lockscreenRescue && rcCfg.adb_auto_probe !== false,
       authToken: this.#authToken,
       ownerSyncEntity: this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY,
       machineId: pool.machineId,
@@ -1108,6 +1114,9 @@ export class LocalAppGateway {
     }
     if (upperMethod === "POST" && pathname === "/api/v1/adb/respond") {
       return await this.#remoteAdb.handleRespond({ body });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/adb/upgrade-to-pair") {
+      return await this.#remoteAdb.handleUpgradeToPair({ body, source });
     }
     if (upperMethod === "POST" && pathname === "/api/v1/adb/revoke") {
       return await this.#remoteAdb.handleRevoke({ body });

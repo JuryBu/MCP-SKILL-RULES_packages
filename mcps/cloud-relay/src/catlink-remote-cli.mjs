@@ -13,7 +13,8 @@
  *   ssh-sessions [--device <id>] [--json]
  *   ssh-stop [--device <id>] [--session-id <sid>] [--json]
  *   phone-diag [--dns <h1,h2>] [--wait <ms>] [--json]
- *   adb-request --purpose <text> [--mode connect|pair] [--duration <sec>] [--relay-node <nodeId>] [--wait <ms>] [--json]
+ *   adb-request --purpose <text> [--mode connect|pair] [--duration <sec>] [--relay-node <nodeId>] [--wait <ms>]
+ *               [--notify-conversation <id>] [--notify-host <host>] [--notify-machine <m>] [--notify-surface <s>] [--json]
  *   adb-sessions [--session-id <sid>] [--json]
  *   adb-revoke [--session-id <sid>] [--reason <text>] [--json]
  *
@@ -768,8 +769,9 @@ function printUsage(stream = process.stdout) {
       "  ssh-sessions [--device <id>] [--json]",
       "  ssh-stop [--device <id>] [--session-id <sid>] [--json]",
       "  phone-diag [--dns <h1,h2>] [--wait <ms>] [--json]",
-      "  adb-request --purpose <text> [--mode connect|pair] [--duration <sec>] [--relay-node <nodeId>] [--wait <ms>] [--json]",
-      "              (Android 11+ revokes wireless ADB keys after 7 days unused; if connect fails, adb-revoke and retry with --mode pair)",
+      "  adb-request --purpose <text> [--mode connect|pair] [--duration <sec>] [--relay-node <nodeId>] [--wait <ms>]",
+      "              [--notify-conversation <id>] [--notify-host <host>] [--notify-machine <m>] [--notify-surface <s>] [--json]",
+      "              (Android 11+ revokes wireless ADB keys after 7 days unused; if connect fails, upgrade-to-pair or adb-revoke and retry with --mode pair)",
       "  adb-sessions [--session-id <sid>] [--json]",
       "  adb-revoke [--session-id <sid>] [--reason <text>] [--json]",
       "",
@@ -1214,6 +1216,11 @@ export async function main(
     let durationSec = 900;
     let relayNodeId = "";
     let waitMs = 0;
+    let notifyConversation = String(env?.CATLINK_NOTIFY_CONVERSATION ?? "").trim();
+    let notifyHost = String(env?.CATLINK_NOTIFY_HOST ?? "").trim();
+    let notifyMachine = String(env?.CATLINK_NOTIFY_MACHINE ?? "").trim();
+    let notifySurface = String(env?.CATLINK_NOTIFY_SURFACE ?? "").trim();
+    let explicitNotifyAuxFlag = false;
     let asJson = false;
     for (let i = 0; i < cmdArgs.length; i += 1) {
       const a = cmdArgs[i];
@@ -1240,6 +1247,21 @@ export async function main(
         const parsed = parseStrictNonNegInt(requireNextValue(cmdArgs, i, "--wait"), "--wait");
         waitMs = Math.min(200_000, parsed);
         i += 1;
+      } else if (a === "--notify-conversation") {
+        notifyConversation = requireNextValue(cmdArgs, i, "--notify-conversation").trim();
+        i += 1;
+      } else if (a === "--notify-host") {
+        notifyHost = requireNextValue(cmdArgs, i, "--notify-host").trim();
+        explicitNotifyAuxFlag = true;
+        i += 1;
+      } else if (a === "--notify-machine") {
+        notifyMachine = requireNextValue(cmdArgs, i, "--notify-machine").trim();
+        explicitNotifyAuxFlag = true;
+        i += 1;
+      } else if (a === "--notify-surface") {
+        notifySurface = requireNextValue(cmdArgs, i, "--notify-surface").trim();
+        explicitNotifyAuxFlag = true;
+        i += 1;
       } else if (a === "--json") {
         asJson = true;
       } else {
@@ -1249,12 +1271,26 @@ export async function main(
     if (!purpose.trim()) {
       throw new Error("adb-request requires --purpose <text>");
     }
+    if (explicitNotifyAuxFlag && !notifyConversation) {
+      throw new Error(
+        "--notify-host / --notify-machine / --notify-surface require --notify-conversation <id> (or CATLINK_NOTIFY_CONVERSATION)"
+      );
+    }
+    const notifyTarget = notifyConversation
+      ? {
+          conversation_id: notifyConversation,
+          ...(notifyHost ? { host: notifyHost } : {}),
+          ...(notifyMachine ? { machine_id: notifyMachine } : {}),
+          ...(notifySurface ? { surface: notifySurface } : {}),
+        }
+      : null;
     let session = await apiRequest(conn, "POST", "/api/v1/adb/request", {
       body: {
         purpose: purpose.trim(),
         mode,
         duration_sec: durationSec,
         ...(relayNodeId ? { relay_node_id: relayNodeId } : {}),
+        ...(notifyTarget ? { notify_target: notifyTarget } : {}),
       },
       fetchImpl,
     });
@@ -1304,8 +1340,21 @@ export async function main(
       );
       if (session?.adb_pair_cmd) stdout.write(`  pair:    ${session.adb_pair_cmd}\n`);
       if (session?.adb_connect_cmd) stdout.write(`  connect: ${session.adb_connect_cmd}\n`);
+      if (session?.notify_target_configured) stdout.write("  notify:  configured (agent callback enabled)\n");
+      if (session?.auto_pair && typeof session.auto_pair === "object") {
+        const ap = session.auto_pair;
+        stdout.write(
+          `  auto_pair: attempted=${Boolean(ap.attempted)} paired=${Boolean(ap.paired)} connected=${Boolean(ap.connected)}${ap.device_serial ? ` serial=${ap.device_serial}` : ""}${ap.error ? ` error=${ap.error}` : ""}\n`
+        );
+      }
+      if (session?.auto_connect && typeof session.auto_connect === "object") {
+        const ac = session.auto_connect;
+        stdout.write(
+          `  auto_connect: attempted=${Boolean(ac.attempted)} connected=${Boolean(ac.connected)} likely_key_expired=${Boolean(ac.likely_key_expired)}${ac.device_serial ? ` serial=${ac.device_serial}` : ""}${ac.error ? ` error=${ac.error}` : ""}\n`
+        );
+      }
       const effectiveMode = String(session?.mode || mode || "").toLowerCase();
-      if (effectiveMode === "connect" && session?.adb_connect_cmd) {
+      if (effectiveMode === "connect" && session?.adb_connect_cmd && session?.auto_connect?.connected !== true) {
         const revokeArg = session?.session_id ? ` --session-id ${session.session_id}` : "";
         stdout.write(
           `  hint:    If the tunnel is up but 'adb connect' fails immediately (Android 11+ auto-revokes wireless debugging keys after 7 days unused / SSLV3_ALERT_CERTIFICATE_UNKNOWN), run 'adb-revoke${revokeArg}' then re-request with '--mode pair' and pair via Android "Wireless debugging -> Pair device with pairing code".\n`

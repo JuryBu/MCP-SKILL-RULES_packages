@@ -609,3 +609,24 @@
 - **高负载换页抗饥饿与 DPAPI 冷启加固（`install-prelogon-rescue-task.ps1` / `social-store.mjs` / `domain-store.mjs` / `catlink-bridge.mjs`）**：
   - Windows 计划任务统一显式配置 `Priority = 4`（覆盖 Task Scheduler 默认 `7` 造成的 `BELOW_NORMAL` + `IoPriority=1 (Low)` + `PagePriority=2` 换页饥饿），使网桥以 `NORMAL` + `IoPriority=2` + `PagePriority=5` 运行；
   - `SocialStore.getIdentity()` 将双 DPAPI 密钥解密合并为单次无引号转义的 `powershell.exe` stdin 批量解包，并与 `DomainStore` 统一将 DPAPI 超时放宽至 `25s`（支持 `CATLINK_DPAPI_TIMEOUT_MS` 覆写与 `ETIMEDOUT` 自动重试 1 次）；`catlink-bridge.mjs` 增补零开销 `event_loop_stall` 观测日志（仅在事件循环滞后 `>= 3s` 时节流记录）。
+
+---
+
+## 22. v3.1.12 增量扩展规范（无线 ADB 自动回调通知、零泄密自动配对/连接探测与原地一键升级配对）
+
+- **版本号与能力位（`routes-social.mjs`）**：
+  - `GET /api/v1/bootstrap` 上报 `bridge_version: "3.1.12"`、27 项能力位新增 `capabilities.adb_auto_pair_v1: !lockscreenRescue && Boolean(remoteAdb)` 与 `capabilities.adb_upgrade_to_pair_v1: !lockscreenRescue && Boolean(remoteAdb)`（锁屏救援态保持 `false` 且强制禁用 `adbPath` 与 `autoAdbProbe`）。
+- **发起对话自动回调通知（`remote-adb.mjs` / `app-gateway.mjs` / `catlink-remote-cli.mjs`）**：
+  - `POST /api/v1/adb/request`（维持 `LOOPBACK_ONLY`）新增可选 `notify_target: { conversation_id, host?, machine_id?, surface? }`（严格模型宿主白名单 `antigravity` / `codex` / `windsurf`，拒绝 `"*"` 与外部人类 IM 宿主，禁止手机端在 `respond` 或 `upgrade-to-pair` 篡改）；CLI `adb-request` 新增 `--notify-conversation`、`--notify-host`、`--notify-machine`、`--notify-surface` 并支持 `CATLINK_NOTIFY_*` 环境变量自动拾取（仅传辅参未指定会话 ID 时显式报错）。
+  - `CatLinkRemoteAdb` 注入 `#coreBridge`，在会话进入 `active` / `denied` / `expired` / `failed` / `revoked` / `closed` 与 `upgraded_to_pair` 时，以 `originKind: "agent_message"`、`channel: "catlink"`、`sourceRef: "catlink-adb"` 及确定性去重键 `adb-notify:<session_id>:<event>` 异步推送结构化状态通知（绝不冒用 `human_message`，失败记录非敏感错误码且不阻断状态机）。
+- **零泄密自动 `adb pair + adb connect` 与 7 天密钥过期自检（`src/gateway/adb-host-exec.mjs` / `remote-adb.mjs`）**：
+  - 自动发现托管或本机 `adb(.exe)`（顺序：`explicit adbPath` → `CATLINK_ADB_PATH` → `<work_dir>/tools/platform-tools/adb(.exe)` → `ADB_PATH` → `ANDROID_HOME`/`ANDROID_SDK_ROOT`/`LOCALAPPDATA/Android/Sdk` → `PATH`），严格要求本地绝对路径、禁止 UNC 与非 `adb(.exe)` 文件名，使用 `execFile(..., { killSignal: "SIGKILL", windowsHide: true })` 严格白名单环境变量且无 shell。
+  - `POST /api/v1/adb/respond`（`decision="approved"`）新增可选 6 位纯数字字符串 `pair_code`（仅 `mode="pair"` 允许，入口即校验、跨机白名单透传、内存局部变量用完即焚，严禁写入 session/日志/WS/响应/回调，所有命令输出与异常全路径脱敏）：
+    - 探测期间保持 `status = "approved_connecting"` 并绑定每会话 `AbortController`（撤销/断链/关闭立即强杀 `adb.exe` 并中止重试），确保 CLI `--wait` 不提前退出、并发 `upgrade-to-pair` 不抢跑；探测完毕再原子进入 `active`；会话撤销或断开时异步 `adb disconnect 127.0.0.1:<localPort>` 防宿主机残留僵尸设备；
+    - `mode="pair"` 且带 `pair_code`：基于 `stdout` 精准判定 `Successfully paired`（避免无关 stderr 警告误杀），随后自动 `adb connect` + `get-state`（非超时失败 250ms 重试 1 次），写入脱敏 `auto_pair: { attempted, paired, connected, device_serial, error }`；
+    - `mode="connect"`：自动执行 `adb connect` + `get-state`（瞬态 `offline` 300ms 复探 1 次，纯超时不误报密钥过期），写入 `auto_connect: { attempted, connected, likely_key_expired, device_serial, error }`。
+- **原地一键升级配对 `POST /api/v1/adb/upgrade-to-pair` 与 `sync_proof_v3` 防降级（`remote-adb.mjs` / `catlink-rpc.mjs` / `app-gateway.mjs` / `peer-sync.mjs`）**：
+  - 纳入 5G RPC 路由白名单与跨机 `peerSync.callPeerRpc` 透明转发（`skipUnseenCap: true` 防 6s 盲截，跨机时钟偏差保护新路由过期，旧路由保留 60s 宽限查询，`409 ADB_ALREADY_UPGRADED` 顺手补登新路由）；
+  - 入口严格限定仅限认证手机渠道（`lan_tls` / `remote_rpc`），`local_http` 直接返 `403 PHONE_CHANNEL_ONLY`（不拆旧隧道、不产生孤儿会话、不向云端暴露 `hostTicket`）；
+  - 仅允许对已授权且未显式撤销（含 `closed` 态 `adb-revoke` 防复活）的 `connect` 会话在有效期内执行**单次**升级（并发加锁防双签、二次返 `409 ADB_ALREADY_UPGRADED`），按原会话剩余有效时长封顶（下限 60s）并原地继承 `purpose`/`requester_machine`/`notify_target`；先静默回收旧隧道再入表新会话防微任务竞态；
+  - 响应 `auth_request` 完整附带与 `adb_auth_request` 100% 同构的 `sync_proof` / `sync_proof_v2` / `sync_proof_v3`（不重复推 WS 弹双窗）；同时加固 `catlink-rpc.mjs` 跨机接收 `CATLINK_OP_ADB_AUTH_REQUEST` 时若携带 `ticket`/`relay` 则强制要求 `sync_proof_v3` 校验通过，彻底封堵剥离降级。

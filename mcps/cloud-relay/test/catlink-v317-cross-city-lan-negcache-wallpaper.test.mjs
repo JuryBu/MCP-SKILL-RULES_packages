@@ -461,8 +461,8 @@ test("v3.1.7 handleGetDevices inline wallpaper short budget: slow remote wallpap
   // Check bootstrap version 3.1.11 with 25 capabilities
   const bootRes = await (await fetch(`${gw.baseUrl}/api/v1/bootstrap`, { headers })).json();
   assert.equal(bootRes.ok, true);
-  assert.equal(bootRes.data.bridge_version, "3.1.11");
-  assert.equal(Object.keys(bootRes.data.capabilities).length, 25);
+  assert.equal(bootRes.data.bridge_version, "3.1.12");
+  assert.equal(Object.keys(bootRes.data.capabilities).length, 27);
 
   const peerSync = gw.peerSync;
   peerSync.ingestDevicePresence(

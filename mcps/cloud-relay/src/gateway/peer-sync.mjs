@@ -1334,7 +1334,10 @@ export class CatLinkPeerSync {
     return out;
   }
 
-  async callPeerRpc(targetMachineId, { method = "GET", path: reqPath = "/api/v1/health", query = {}, body = null, timeoutMs } = {}) {
+  async callPeerRpc(
+    targetMachineId,
+    { method = "GET", path: reqPath = "/api/v1/health", query = {}, body = null, timeoutMs, skipUnseenCap = false } = {}
+  ) {
     const mId = String(targetMachineId ?? "").trim();
     if (!mId || mId === this.#pool.machineId) {
       throw createRelayError("REMOTE_INVALID", "Peer RPC target must be a remote machine_id");
@@ -1371,7 +1374,9 @@ export class CatLinkPeerSync {
     const targetRpcEntity = getMachineRpcEntity(mId);
     const requestedTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : this.#peerRpcTimeoutMs;
     const effectiveTimeout =
-      knownPeer && this.isPeerOnline(knownPeer) ? requestedTimeout : Math.min(requestedTimeout, 6_000);
+      skipUnseenCap || (knownPeer && this.isPeerOnline(knownPeer))
+        ? requestedTimeout
+        : Math.min(requestedTimeout, 6_000);
     try {
       return await this.#rpcClient.request({
         method,

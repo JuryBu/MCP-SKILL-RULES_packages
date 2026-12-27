@@ -2,6 +2,16 @@ import crypto from "node:crypto";
 import { ORIGIN_KINDS } from "../protocol.mjs";
 import { CATLINK_OWNER_ENTITY, computeSyncProofV2 } from "../catlink-rpc.mjs";
 import { RemoteTunnelClient } from "../remote-tunnel.mjs";
+import {
+  ADB_PAIR_CODE_RE,
+  DEFAULT_ADB_CONNECT_TIMEOUT_MS,
+  DEFAULT_ADB_PAIR_TIMEOUT_MS,
+  redactPairCode,
+  resolveAdbBinary,
+  runAdbConnectProbe,
+  runAdbDisconnectBestEffort,
+  runAdbPairAndConnect,
+} from "./adb-host-exec.mjs";
 
 export const MAX_ACTIVE_ADB_SESSIONS = 4;
 export const MAX_RETAINED_SESSIONS = 24;
@@ -22,6 +32,8 @@ const RATE_LIMIT_WINDOW_MS = 10_000;
 const REQUEST_RATE_LIMIT_MAX = 20;
 const RESPOND_RATE_LIMIT_MAX = 40;
 const REVOKE_RATE_LIMIT_MAX = 30;
+const UPGRADE_RATE_LIMIT_MAX = 20;
+const UPGRADE_CLOSED_GRACE_MS = 180_000;
 
 const ACTIVE_STATUSES = new Set(["pending_approval", "approved_connecting", "active"]);
 const TERMINAL_STATUSES = new Set(["denied", "expired", "revoked", "failed", "closed"]);
@@ -30,6 +42,9 @@ const ALLOWED_DECISIONS = new Set(["approved", "denied"]);
 const ADB_SESSION_ID_RE = /^adb_[a-z0-9_]{6,64}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const STRICT_DIGITS_RE = /^\d+$/;
+const NOTIFY_TOKEN_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const ALLOWED_NOTIFY_HOSTS = new Set(["antigravity", "codex", "windsurf"]);
+const PHONE_TICKET_SOURCES = new Set(["lan_tls", "remote_rpc"]);
 
 function clampedFiniteInt(raw, fallback, min, max) {
   if (raw === undefined || raw === null || raw === "" || typeof raw === "boolean") {
@@ -107,6 +122,113 @@ function parseOptionalPositiveInt(raw) {
   return { present: true, valid: false, value: null };
 }
 
+function parseOptionalNotifyTarget(raw, defaultMachineId) {
+  if (raw === undefined || raw === null) {
+    return { present: false, valid: true, target: null, error: null };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { present: true, valid: false, target: null, error: "notify_target must be an object" };
+  }
+  const rawConvId = raw.conversation_id;
+  if (typeof rawConvId !== "string") {
+    return { present: true, valid: false, target: null, error: "notify_target.conversation_id must be a non-empty string" };
+  }
+  const convId = rawConvId.trim();
+  if (!convId || convId === "*" || convId.length > 256 || /[\u0000-\u001f\u007f]/.test(convId)) {
+    return { present: true, valid: false, target: null, error: "notify_target.conversation_id is invalid" };
+  }
+
+  let host = "antigravity";
+  if (raw.host !== undefined && raw.host !== null && raw.host !== "") {
+    if (typeof raw.host !== "string") {
+      return { present: true, valid: false, target: null, error: "notify_target.host must be a string" };
+    }
+    const cleanHost = raw.host.trim().toLowerCase();
+    if (!ALLOWED_NOTIFY_HOSTS.has(cleanHost)) {
+      return {
+        present: true,
+        valid: false,
+        target: null,
+        error: "notify_target.host must be one of 'antigravity', 'codex', or 'windsurf'",
+      };
+    }
+    host = cleanHost;
+  }
+
+  let surface = "desktop";
+  if (raw.surface !== undefined && raw.surface !== null && raw.surface !== "") {
+    if (typeof raw.surface !== "string") {
+      return { present: true, valid: false, target: null, error: "notify_target.surface must be a string" };
+    }
+    const cleanSurface = raw.surface.trim().toLowerCase();
+    if (!NOTIFY_TOKEN_RE.test(cleanSurface)) {
+      return { present: true, valid: false, target: null, error: "notify_target.surface is invalid" };
+    }
+    surface = cleanSurface;
+  }
+
+  let machineId = sanitizeShortToken(defaultMachineId, 64) || "development";
+  if (raw.machine_id !== undefined && raw.machine_id !== null && raw.machine_id !== "") {
+    if (typeof raw.machine_id !== "string") {
+      return { present: true, valid: false, target: null, error: "notify_target.machine_id must be a string" };
+    }
+    const cleanMachine = sanitizeShortToken(raw.machine_id, 64);
+    if (!cleanMachine) {
+      return { present: true, valid: false, target: null, error: "notify_target.machine_id is invalid" };
+    }
+    machineId = cleanMachine;
+  }
+
+  return {
+    present: true,
+    valid: true,
+    target: {
+      machine_id: machineId,
+      host,
+      surface,
+      conversation_id: convId,
+    },
+    error: null,
+  };
+}
+
+function normalizeAutoPairResult(raw, secret = "") {
+  if (!raw || typeof raw !== "object") return null;
+  const serial =
+    typeof raw.device_serial === "string" && raw.device_serial.trim()
+      ? redactPairCode(raw.device_serial, secret).slice(0, 64)
+      : null;
+  const err =
+    typeof raw.error === "string" && raw.error.trim() ? redactPairCode(raw.error, secret) : null;
+  const paired = Boolean(raw.paired);
+  const connected = paired && Boolean(raw.connected);
+  return {
+    attempted: Boolean(raw.attempted),
+    paired,
+    connected,
+    device_serial: connected ? serial : null,
+    error: connected ? null : err,
+  };
+}
+
+function normalizeAutoConnectResult(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const serial =
+    typeof raw.device_serial === "string" && raw.device_serial.trim()
+      ? sanitizeFreeText(raw.device_serial, 64)
+      : null;
+  const err =
+    typeof raw.error === "string" && raw.error.trim() ? sanitizeFreeText(raw.error, 240) : null;
+  const connected = Boolean(raw.connected);
+  return {
+    attempted: Boolean(raw.attempted),
+    connected,
+    likely_key_expired: !connected && Boolean(raw.likely_key_expired),
+    device_serial: connected ? serial : null,
+    error: connected ? null : err,
+  };
+}
+
 /**
  * Isolated control-plane & loopback tunnel manager for CatLink Remote ADB.
  * Coordinates phone-approved reverse ADB sessions over pinned TLS 1.3 relay nodes
@@ -115,6 +237,13 @@ function parseOptionalPositiveInt(raw) {
 export class CatLinkRemoteAdb {
   #pool;
   #peerSync;
+  #coreBridge;
+  #bundleWorkDir;
+  #adbPath;
+  #adbRunner;
+  #autoAdbProbe;
+  #adbPairTimeoutMs;
+  #adbConnectTimeoutMs;
   #authToken;
   #ownerSyncEntity;
   #machineId;
@@ -137,6 +266,13 @@ export class CatLinkRemoteAdb {
   constructor({
     pool,
     peerSync = null,
+    coreBridge = null,
+    bundleWorkDir = "",
+    adbPath = "",
+    adbRunner = null,
+    autoAdbProbe = true,
+    adbPairTimeoutMs = DEFAULT_ADB_PAIR_TIMEOUT_MS,
+    adbConnectTimeoutMs = DEFAULT_ADB_CONNECT_TIMEOUT_MS,
     authToken,
     ownerSyncEntity = null,
     machineId = null,
@@ -151,6 +287,13 @@ export class CatLinkRemoteAdb {
   } = {}) {
     this.#pool = pool ?? null;
     this.#peerSync = peerSync ?? null;
+    this.#coreBridge = coreBridge ?? null;
+    this.#bundleWorkDir = typeof bundleWorkDir === "string" ? bundleWorkDir.trim() : "";
+    this.#adbPath = typeof adbPath === "string" ? adbPath.trim() : "";
+    this.#adbRunner = adbRunner && typeof adbRunner === "object" ? adbRunner : null;
+    this.#autoAdbProbe = autoAdbProbe !== false;
+    this.#adbPairTimeoutMs = clampedFiniteInt(adbPairTimeoutMs, DEFAULT_ADB_PAIR_TIMEOUT_MS, 500, 15_000);
+    this.#adbConnectTimeoutMs = clampedFiniteInt(adbConnectTimeoutMs, DEFAULT_ADB_CONNECT_TIMEOUT_MS, 500, 15_000);
     this.#authToken = String(authToken ?? "");
     const cleanOwner = typeof ownerSyncEntity === "string" ? ownerSyncEntity.trim() : "";
     this.#ownerSyncEntity = cleanOwner || CATLINK_OWNER_ENTITY;
@@ -242,15 +385,19 @@ export class CatLinkRemoteAdb {
     return peer.online === false;
   }
 
-  #formatPeerRpcError(err, machineId) {
+  #formatPeerRpcError(err, machineId, redactSecret = "") {
     const code = err?.code;
+    const safeMsg = (fallback) => {
+      const cleaned = redactPairCode(err?.message || "", redactSecret);
+      return sanitizeFreeText(cleaned, 200) || fallback;
+    };
     if (code === "SOURCE_MACHINE_OFFLINE") {
       return {
         status: 503,
         body: {
           ok: false,
           error_code: "SOURCE_MACHINE_OFFLINE",
-          error_message: sanitizeFreeText(err?.message || "", 200) || `Remote ADB machine '${machineId}' is offline`,
+          error_message: safeMsg(`Remote ADB machine '${machineId}' is offline`),
           source_machine: machineId,
         },
       };
@@ -261,7 +408,7 @@ export class CatLinkRemoteAdb {
         body: {
           ok: false,
           error_code: "PEER_RPC_TIMEOUT",
-          error_message: sanitizeFreeText(err?.message || "", 200) || `Remote ADB machine '${machineId}' timed out`,
+          error_message: safeMsg(`Remote ADB machine '${machineId}' timed out`),
           source_machine: machineId,
         },
       };
@@ -271,7 +418,7 @@ export class CatLinkRemoteAdb {
       body: {
         ok: false,
         error_code: "REMOTE_PROXY_FAILED",
-        error_message: sanitizeFreeText(err?.message || String(err), 200) || "Failed to proxy ADB request to remote machine",
+        error_message: safeMsg("Failed to proxy ADB request to remote machine"),
         source_machine: machineId,
       },
     };
@@ -308,11 +455,35 @@ export class CatLinkRemoteAdb {
 
   #cleanupAllSessions() {
     for (const s of this.#sessions.values()) {
+      this.#abortSessionProbe(s);
       this.#clearApprovalTimer(s);
       this.#clearDurationTimer(s);
       s._clientTicket = null;
       this.#closeSessionClient(s);
     }
+  }
+
+  #abortSessionProbe(session) {
+    const ac = session?._probeAbortController;
+    if (!ac) return;
+    session._probeAbortController = null;
+    try {
+      ac.abort();
+    } catch {}
+  }
+
+  #disconnectAdbLoopbackBestEffort(session) {
+    if (this.#adbRunner) return; // Skip touching host adb daemon under unit-test runners.
+    const localPort = session?.local_port;
+    if (!Number.isInteger(localPort) || localPort < 1024 || localPort > 65535) return;
+    const probed = Boolean(session?.auto_connect?.attempted || session?.auto_pair?.attempted);
+    if (!probed) return;
+    const adbBin = resolveAdbBinary({
+      explicitPath: this.#adbPath,
+      bundleWorkDir: this.#bundleWorkDir,
+    });
+    if (!adbBin) return;
+    void runAdbDisconnectBestEffort({ adbBin, localPort }).catch(() => {});
   }
 
   #safeBroadcastWs(eventObj, opts = null) {
@@ -436,10 +607,224 @@ export class CatLinkRemoteAdb {
       pair_local_port: pairLocalPort,
       adb_connect_cmd: isActive && localPort ? `adb connect 127.0.0.1:${localPort}` : null,
       adb_pair_cmd: isActive && pairLocalPort ? `adb pair 127.0.0.1:${pairLocalPort}` : null,
+      auto_pair: session.auto_pair ?? null,
+      auto_connect: session.auto_connect ?? null,
+      upgraded_from_session_id: session.upgraded_from_session_id ?? null,
+      upgraded_to_session_id: session.upgraded_to_session_id ?? null,
+      notify_target_configured: Boolean(session._notifyTarget),
       reason: session.reason,
       revoke_reason: session.revoke_reason,
       error_message: session.error_message,
     };
+  }
+
+  #buildSessionNotificationText(session, eventKind, extra = {}) {
+    const sid = session.session_id;
+    const purpose = session.purpose || "-";
+    const mode = session.mode || "connect";
+    const relay = session.relay_node_id || "-";
+    const remainMin =
+      session.expires_at_ms && session.expires_at_ms > Date.now()
+        ? Math.max(1, Math.round((session.expires_at_ms - Date.now()) / 60_000))
+        : null;
+    const connectCmd = session.local_port ? `adb connect 127.0.0.1:${session.local_port}` : null;
+    const pairCmd = session.pair_local_port ? `adb pair 127.0.0.1:${session.pair_local_port}` : null;
+
+    if (eventKind === "active") {
+      if (mode === "pair" && session.auto_pair) {
+        const ap = session.auto_pair;
+        if (ap.paired && ap.connected) {
+          return [
+            "【CatLink 无线 ADB 已自动配对并连通】",
+            `session_id: ${sid}（用途：${purpose}）`,
+            `已自动完成 adb pair + adb connect，设备序列号：${ap.device_serial}（中继：${relay}${remainMin ? `，剩余约 ${remainMin} 分钟` : ""}）`,
+            `可直接执行：adb -s ${ap.device_serial} <command>`,
+          ].join("\n");
+        }
+        if (ap.paired && !ap.connected) {
+          return [
+            "【CatLink 无线 ADB 自动配对成功，待连接】",
+            `session_id: ${sid}（用途：${purpose}）`,
+            connectCmd
+              ? `adb pair 已成功，但自动连接未就绪（${ap.error || "connect_pending"}）；可手动尝试：${connectCmd}`
+              : "adb pair 已成功（本次手机未附带无线调试连接端口，可随后发起 connect 会话）。",
+          ].join("\n");
+        }
+        if (ap.attempted && !ap.paired) {
+          return [
+            "【CatLink 无线 ADB 自动配对未通过】",
+            `session_id: ${sid}（用途：${purpose}）`,
+            `错误：${ap.error || "adb_pair_failed"}`,
+            pairCmd ? `隧道仍在线，可核对配对码后重试：${pairCmd}` : "请重新发起配对请求。",
+          ].join("\n");
+        }
+      }
+
+      if (mode === "connect" && session.auto_connect) {
+        const ac = session.auto_connect;
+        if (ac.connected) {
+          return [
+            "【CatLink 无线 ADB 已批准并连通】",
+            `session_id: ${sid}（用途：${purpose}）`,
+            `已自动实测连通设备：${ac.device_serial}（中继：${relay}${remainMin ? `，剩余约 ${remainMin} 分钟` : ""}）`,
+            `可直接执行：adb -s ${ac.device_serial} <command>`,
+          ].join("\n");
+        }
+        if (ac.likely_key_expired) {
+          return [
+            "【CatLink 无线 ADB 隧道已通，但疑似 7 天密钥已过期】",
+            `session_id: ${sid}（用途：${purpose}）`,
+            `自动探测 ${connectCmd || "-"} 未连通：${ac.error || "adb_connect_failed"}`,
+            "手机端已收到密钥过期提示，主人可在手机原地点击一键重新配对（upgrade-to-pair）；完成后将自动再次通知本对话。",
+          ].join("\n");
+        }
+      }
+
+      const cmds = [pairCmd ? `pair: ${pairCmd}` : null, connectCmd ? `connect: ${connectCmd}` : null]
+        .filter(Boolean)
+        .join(" | ");
+      return [
+        "【CatLink 无线 ADB 已批准并就绪】",
+        `session_id: ${sid}（模式：${mode}，用途：${purpose}，中继：${relay}${remainMin ? `，剩余约 ${remainMin} 分钟` : ""}）`,
+        cmds || "隧道已建立。",
+      ].join("\n");
+    }
+
+    if (eventKind === "upgraded_to_pair") {
+      const fromSid = extra.upgradedFromSessionId || session.upgraded_from_session_id || "-";
+      return [
+        "【CatLink 无线 ADB 已原地切换为重新配对】",
+        `原会话 ${fromSid} 已安全回收，新配对会话 session_id: ${sid}（用途：${purpose}）已下发手机端，等待主人输入 6 位配对码完成自动配对与连接。`,
+      ].join("\n");
+    }
+
+    if (eventKind === "denied") {
+      return [
+        "【CatLink 无线 ADB 请求已被拒绝】",
+        `session_id: ${sid}（模式：${mode}，用途：${purpose}）`,
+        `原因：${session.reason || "user_denied"}`,
+      ].join("\n");
+    }
+
+    if (eventKind === "expired") {
+      return [
+        "【CatLink 无线 ADB 请求已过期】",
+        `session_id: ${sid}（模式：${mode}，用途：${purpose}）`,
+        `原因：${session.reason || "approval_timeout"}`,
+      ].join("\n");
+    }
+
+    if (eventKind === "failed") {
+      return [
+        "【CatLink 无线 ADB 会话建立失败】",
+        `session_id: ${sid}（模式：${mode}，用途：${purpose}）`,
+        `错误：${session.error_message || session.reason || "tunnel_failed"}`,
+      ].join("\n");
+    }
+
+    if (eventKind === "revoked") {
+      return [
+        "【CatLink 无线 ADB 会话已撤销/断开】",
+        `session_id: ${sid}（模式：${mode}，用途：${purpose}）`,
+        `原因：${session.revoke_reason || session.reason || "revoked_by_user"}`,
+      ].join("\n");
+    }
+
+    return [
+      "【CatLink 无线 ADB 隧道已断开】",
+      `session_id: ${sid}（模式：${mode}，用途：${purpose}）`,
+      `原因：${session.reason || "tunnel_closed"}`,
+    ].join("\n");
+  }
+
+  #notifySessionEvent(session, eventKind, extra = {}) {
+    if (this.#closed || !session?._notifyTarget) return;
+    if (!this.#coreBridge || typeof this.#coreBridge.sendToConversation !== "function") return;
+    if (!session._notifiedEvents) {
+      session._notifiedEvents = new Set();
+    }
+    if (session._notifiedEvents.has(eventKind)) return;
+    session._notifiedEvents.add(eventKind);
+
+    const text = this.#buildSessionNotificationText(session, eventKind, extra);
+    try {
+      const p = this.#coreBridge.sendToConversation({
+        target: { ...session._notifyTarget },
+        text,
+        dedupeKey: `adb-notify:${session.session_id}:${eventKind}`,
+        originKind: "agent_message",
+        channel: "catlink",
+        sourceRef: "catlink-adb",
+        restartRetryBudgetMs: 5_000,
+      });
+      if (p && typeof p.catch === "function") {
+        p.catch((err) => {
+          // Best-effort agent callback; log non-sensitive error code for diagnosis without breaking ADB state transitions.
+          try {
+            process.stderr.write(
+              `${JSON.stringify({
+                event: "adb_notify_failed",
+                session_id: session.session_id,
+                event_kind: eventKind,
+                error_code: sanitizeShortToken(err?.code || "SEND_FAILED", 64),
+              })}\n`
+            );
+          } catch {}
+        });
+      }
+    } catch {
+      // Best-effort agent callback.
+    }
+  }
+
+  async #runHostAutoPair({ pairLocalPort, pairCode, connectLocalPort, signal = null }) {
+    if (this.#adbRunner && typeof this.#adbRunner.pairAndConnect === "function") {
+      const raw = await this.#adbRunner.pairAndConnect({
+        pairLocalPort,
+        pairCode,
+        connectLocalPort,
+        pairTimeoutMs: this.#adbPairTimeoutMs,
+        connectTimeoutMs: this.#adbConnectTimeoutMs,
+        signal,
+      });
+      return normalizeAutoPairResult(raw, pairCode);
+    }
+    const adbBin = resolveAdbBinary({
+      explicitPath: this.#adbPath,
+      bundleWorkDir: this.#bundleWorkDir,
+    });
+    const raw = await runAdbPairAndConnect({
+      adbBin,
+      pairLocalPort,
+      pairCode,
+      connectLocalPort,
+      pairTimeoutMs: this.#adbPairTimeoutMs,
+      connectTimeoutMs: this.#adbConnectTimeoutMs,
+      signal,
+    });
+    return normalizeAutoPairResult(raw, pairCode);
+  }
+
+  async #runHostAutoConnect({ localPort, signal = null }) {
+    if (this.#adbRunner && typeof this.#adbRunner.connectProbe === "function") {
+      const raw = await this.#adbRunner.connectProbe({
+        localPort,
+        timeoutMs: this.#adbConnectTimeoutMs,
+        signal,
+      });
+      return normalizeAutoConnectResult(raw);
+    }
+    const adbBin = resolveAdbBinary({
+      explicitPath: this.#adbPath,
+      bundleWorkDir: this.#bundleWorkDir,
+    });
+    const raw = await runAdbConnectProbe({
+      adbBin,
+      localPort,
+      timeoutMs: this.#adbConnectTimeoutMs,
+      signal,
+    });
+    return normalizeAutoConnectResult(raw);
   }
 
   #expirePendingSession(session, nowMs = Date.now()) {
@@ -453,6 +838,7 @@ export class CatLinkRemoteAdb {
       type: "adb_session_updated",
       data: this.#toPublicSession(session),
     });
+    this.#notifySessionEvent(session, "expired");
     return true;
   }
 
@@ -483,12 +869,13 @@ export class CatLinkRemoteAdb {
     }
   }
 
-  async #revokeSessionInternal(session, { reason = "revoked_by_user", notifyPhone = true } = {}) {
+  async #revokeSessionInternal(session, { reason = "revoked_by_user", notifyPhone = true, suppressNotify = false } = {}) {
     if (!session || !ACTIVE_STATUSES.has(session.status)) {
       return false;
     }
 
     const revokedAtMs = Date.now();
+    this.#abortSessionProbe(session);
     this.#clearApprovalTimer(session);
     this.#clearDurationTimer(session);
     session._clientTicket = null;
@@ -498,11 +885,15 @@ export class CatLinkRemoteAdb {
     session.revoke_reason = reason;
     session.reason = reason;
     this.#closeSessionClient(session);
+    this.#disconnectAdbLoopbackBestEffort(session);
 
     this.#safeBroadcastWs({
       type: "adb_session_updated",
       data: this.#toPublicSession(session),
     });
+    if (!suppressNotify) {
+      this.#notifySessionEvent(session, "revoked");
+    }
 
     if (notifyPhone) {
       this.#safeBroadcastWs(
@@ -645,6 +1036,14 @@ export class CatLinkRemoteAdb {
         };
       }
       preferredRelayNodeId = payload.relay_node_id.trim();
+    }
+
+    const parsedNotifyTarget = parseOptionalNotifyTarget(payload.notify_target, defaultMachine);
+    if (!parsedNotifyTarget.valid) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "ADB_INVALID", error_message: parsedNotifyTarget.error || "Invalid notify_target" },
+      };
     }
 
     const nowMs = Date.now();
@@ -804,6 +1203,10 @@ export class CatLinkRemoteAdb {
       adb_pair_port: null,
       local_port: null,
       pair_local_port: null,
+      auto_pair: null,
+      auto_connect: null,
+      upgraded_from_session_id: null,
+      upgraded_to_session_id: null,
       reason: null,
       revoke_reason: null,
       error_message: null,
@@ -815,6 +1218,11 @@ export class CatLinkRemoteAdb {
       _approvalTimer: null,
       _durationTimer: null,
       _relayNodes: relayNodes.map((n) => ({ ...n })),
+      _notifyTarget: parsedNotifyTarget.target,
+      _notifiedEvents: new Set(),
+      _upgrading: false,
+      _upgradeRevoked: false,
+      _probeAbortController: null,
     };
 
     this.#sessions.set(sessionId, session);
@@ -956,6 +1364,25 @@ export class CatLinkRemoteAdb {
       };
     }
 
+    // Validate optional pair_code early so malformed values never cross peer RPC boundaries.
+    let validatedPairCode = "";
+    if (decision === "approved" && payload.pair_code !== undefined && payload.pair_code !== null && payload.pair_code !== "") {
+      if (typeof payload.pair_code !== "string") {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "ADB_INVALID", error_message: "pair_code must be a 6-digit string" },
+        };
+      }
+      const trimmedPairCode = payload.pair_code.trim();
+      if (!ADB_PAIR_CODE_RE.test(trimmedPairCode)) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "ADB_INVALID", error_message: "pair_code must be exactly 6 numeric digits" },
+        };
+      }
+      validatedPairCode = trimmedPairCode;
+    }
+
     const session = this.#sessions.get(sessionId);
     if (!session) {
       if (!payload._proxied && this.#peerSync && typeof this.#peerSync.callPeerRpc === "function") {
@@ -973,12 +1400,27 @@ export class CatLinkRemoteAdb {
               },
             };
           }
+          // Strict allowlisted proxy payload: never forward pair_code on denied requests or arbitrary extra keys.
+          const proxiedBody = {
+            session_id: sessionId,
+            decision,
+            _proxied: true,
+          };
+          if (payload.reason !== undefined) proxiedBody.reason = payload.reason;
+          if (decision === "approved") {
+            if (payload.adb_port !== undefined) proxiedBody.adb_port = payload.adb_port;
+            if (payload.adb_pair_port !== undefined) proxiedBody.adb_pair_port = payload.adb_pair_port;
+            if (payload.relay_node_id !== undefined) proxiedBody.relay_node_id = payload.relay_node_id;
+            if (payload.expires_at_ms !== undefined) proxiedBody.expires_at_ms = payload.expires_at_ms;
+            if (validatedPairCode) proxiedBody.pair_code = validatedPairCode;
+          }
           try {
             const rpcRes = await this.#peerSync.callPeerRpc(route.machine_id, {
               method: "POST",
               path: "/api/v1/adb/respond",
-              body: { ...payload, _proxied: true },
-              timeoutMs: 38_000,
+              body: proxiedBody,
+              timeoutMs: 45_000,
+              skipUnseenCap: true,
             });
             const remoteStatus = rpcRes?.body?.data?.status;
             const remoteErrCode = rpcRes?.body?.error_code;
@@ -1004,10 +1446,13 @@ export class CatLinkRemoteAdb {
             }
             return rpcRes;
           } catch (err) {
-            return this.#formatPeerRpcError(err, route.machine_id);
+            return this.#formatPeerRpcError(err, route.machine_id, validatedPairCode);
+          } finally {
+            validatedPairCode = "";
           }
         }
       }
+      validatedPairCode = "";
       return {
         status: 404,
         body: { ok: false, error_code: "ADB_SESSION_NOT_FOUND", error_message: "ADB session not found" },
@@ -1062,6 +1507,7 @@ export class CatLinkRemoteAdb {
         type: "adb_session_updated",
         data: publicView,
       });
+      this.#notifySessionEvent(session, "denied");
       return {
         status: 200,
         body: { ok: true, data: publicView },
@@ -1069,6 +1515,20 @@ export class CatLinkRemoteAdb {
     }
 
     // Validate all approval arguments BEFORE mutating session state or clearing approvalTimer.
+    let pairCode = validatedPairCode;
+    validatedPairCode = "";
+    if (pairCode && session.mode !== "pair") {
+      pairCode = "";
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error_code: "ADB_INVALID",
+          error_message: "pair_code is only allowed when session mode is 'pair'",
+        },
+      };
+    }
+
     const parsedAdbPort = parseOptionalPort(payload.adb_port);
     const parsedPairPort = parseOptionalPort(payload.adb_pair_port);
     if (!parsedAdbPort.valid || !parsedPairPort.valid) {
@@ -1234,11 +1694,13 @@ export class CatLinkRemoteAdb {
     try {
       client = this.#tunnelClientFactory ? this.#tunnelClientFactory(clientOpts) : new RemoteTunnelClient(clientOpts);
     } catch (err) {
+      pairCode = "";
       session.status = "failed";
       session.error_message = sanitizeFreeText(err?.message || String(err), 200) || "Failed to initialize ADB tunnel";
       session.closed_at_ms = Date.now();
       const publicView = this.#toPublicSession(session);
       this.#safeBroadcastWs({ type: "adb_session_updated", data: publicView });
+      this.#notifySessionEvent(session, "failed");
       return {
         status: 502,
         body: {
@@ -1263,16 +1725,20 @@ export class CatLinkRemoteAdb {
       }
       if (this.#closed) return;
       if (session.status === "active") {
+        this.#abortSessionProbe(session);
         this.#clearDurationTimer(session);
         session.status = "closed";
         session.closed_at_ms = Date.now();
         session.reason = session.reason || "tunnel_closed";
+        this.#disconnectAdbLoopbackBestEffort(session);
         this.#safeBroadcastWs({
           type: "adb_session_updated",
           data: this.#toPublicSession(session),
         });
+        this.#notifySessionEvent(session, "closed");
       } else if (session.status === "approved_connecting") {
         session._tunnelClosedEarly = true;
+        this.#abortSessionProbe(session);
       }
     };
     session._onClientClose = onTunnelClose;
@@ -1284,6 +1750,7 @@ export class CatLinkRemoteAdb {
     try {
       startRes = await client.start();
     } catch (err) {
+      pairCode = "";
       this.#closeSessionClient(session);
       try {
         client.close?.();
@@ -1314,6 +1781,7 @@ export class CatLinkRemoteAdb {
       session.closed_at_ms = Date.now();
       const publicView = this.#toPublicSession(session);
       this.#safeBroadcastWs({ type: "adb_session_updated", data: publicView });
+      this.#notifySessionEvent(session, "failed");
       return {
         status: 502,
         body: {
@@ -1326,6 +1794,7 @@ export class CatLinkRemoteAdb {
     }
 
     if (this.#closed) {
+      pairCode = "";
       this.#closeSessionClient(session);
       try {
         client.close?.();
@@ -1340,6 +1809,7 @@ export class CatLinkRemoteAdb {
       };
     }
     if (session.status !== "approved_connecting") {
+      pairCode = "";
       this.#closeSessionClient(session);
       try {
         client.close?.();
@@ -1355,6 +1825,7 @@ export class CatLinkRemoteAdb {
       };
     }
     if (client.isClosed === true || session._tunnelClosedEarly) {
+      pairCode = "";
       this.#closeSessionClient(session);
       try {
         client.close?.();
@@ -1364,6 +1835,7 @@ export class CatLinkRemoteAdb {
       session.closed_at_ms = Date.now();
       const publicView = this.#toPublicSession(session);
       this.#safeBroadcastWs({ type: "adb_session_updated", data: publicView });
+      this.#notifySessionEvent(session, "failed");
       return {
         status: 502,
         body: {
@@ -1391,6 +1863,7 @@ export class CatLinkRemoteAdb {
       (adbPort !== null && boundLocalPort === null) ||
       (effectivePairPort !== null && boundPairLocalPort === null)
     ) {
+      pairCode = "";
       this.#closeSessionClient(session);
       try {
         client.close?.();
@@ -1400,6 +1873,7 @@ export class CatLinkRemoteAdb {
       session.closed_at_ms = Date.now();
       const publicView = this.#toPublicSession(session);
       this.#safeBroadcastWs({ type: "adb_session_updated", data: publicView });
+      this.#notifySessionEvent(session, "failed");
       return {
         status: 502,
         body: {
@@ -1411,40 +1885,172 @@ export class CatLinkRemoteAdb {
       };
     }
 
-    const connectedAtMs = Date.now();
-    const maxAllowedExpiresAtMs = connectedAtMs + session.duration_sec * 1000;
+    const preProbeNowMs = Date.now();
+    if (parsedExpiresAtMs.present && parsedExpiresAtMs.value <= preProbeNowMs) {
+      pairCode = "";
+      this.#closeSessionClient(session);
+      try {
+        client.close?.();
+      } catch {}
+      session.status = "expired";
+      session.reason = "session_expired";
+      session.closed_at_ms = preProbeNowMs;
+      const publicView = this.#toPublicSession(session);
+      this.#safeBroadcastWs({ type: "adb_session_updated", data: publicView });
+      this.#notifySessionEvent(session, "expired");
+      return {
+        status: 410,
+        body: {
+          ok: false,
+          error_code: "ADB_SESSION_EXPIRED",
+          error_message: "ADB authorization expired while establishing tunnel",
+          data: publicView,
+        },
+      };
+    }
+
+    // Keep status = 'approved_connecting' while running host-side ADB auto-pair or auto-connect probe
+    // so CLI --wait does not exit prematurely and concurrent upgrade-to-pair cannot race an in-flight probe.
+    session.local_port = boundLocalPort;
+    session.pair_local_port = boundPairLocalPort;
+    session.relay_node_id = targetNode.node_id;
+
+    const probeAc = new AbortController();
+    session._probeAbortController = probeAc;
+    let probeAutoPair = null;
+    let probeAutoConnect = null;
+
+    try {
+      if (session.mode === "pair" && pairCode) {
+        const secret = pairCode;
+        pairCode = "";
+        try {
+          probeAutoPair = await this.#runHostAutoPair({
+            pairLocalPort: boundPairLocalPort,
+            pairCode: secret,
+            connectLocalPort: boundLocalPort,
+            signal: probeAc.signal,
+          });
+        } catch (err) {
+          probeAutoPair = normalizeAutoPairResult(
+            {
+              attempted: true,
+              paired: false,
+              connected: false,
+              device_serial: null,
+              error: err?.message || "adb_pair_failed",
+            },
+            secret
+          );
+        }
+      } else if (session.mode === "connect" && boundLocalPort !== null && this.#autoAdbProbe) {
+        try {
+          probeAutoConnect = await this.#runHostAutoConnect({
+            localPort: boundLocalPort,
+            signal: probeAc.signal,
+          });
+        } catch (err) {
+          probeAutoConnect = normalizeAutoConnectResult({
+            attempted: true,
+            connected: false,
+            likely_key_expired: false,
+            device_serial: null,
+            error: err?.message || "adb_connect_probe_failed",
+          });
+        }
+      }
+    } finally {
+      pairCode = "";
+      if (session._probeAbortController === probeAc) {
+        session._probeAbortController = null;
+      }
+    }
+
+    if (this.#closed) {
+      this.#closeSessionClient(session);
+      try {
+        client.close?.();
+      } catch {}
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          error_code: "GATEWAY_CLOSED",
+          error_message: "Remote ADB manager closed while probing ADB tunnel",
+        },
+      };
+    }
+    if (session.status !== "approved_connecting") {
+      this.#closeSessionClient(session);
+      try {
+        client.close?.();
+      } catch {}
+      return {
+        status: session.status === "revoked" ? 409 : 502,
+        body: {
+          ok: false,
+          error_code: session.status === "revoked" ? "ADB_SESSION_REVOKED" : "ADB_TUNNEL_CLOSED",
+          error_message: `ADB session transitioned to '${session.status}' while probing tunnel`,
+          data: this.#toPublicSession(session),
+        },
+      };
+    }
+    if (client.isClosed === true || session._tunnelClosedEarly) {
+      this.#closeSessionClient(session);
+      try {
+        client.close?.();
+      } catch {}
+      session.status = "closed";
+      session.reason = session.reason || "tunnel_closed";
+      session.closed_at_ms = Date.now();
+      const publicView = this.#toPublicSession(session);
+      this.#safeBroadcastWs({ type: "adb_session_updated", data: publicView });
+      this.#notifySessionEvent(session, "closed");
+      return {
+        status: 502,
+        body: {
+          ok: false,
+          error_code: "ADB_TUNNEL_CLOSED",
+          error_message: "ADB tunnel closed while probing device",
+          data: publicView,
+        },
+      };
+    }
+
+    const activatedAtMs = Date.now();
+    const maxAllowedExpiresAtMs = activatedAtMs + session.duration_sec * 1000;
     let effectiveExpiresAtMs = maxAllowedExpiresAtMs;
     if (parsedExpiresAtMs.present) {
       const phoneExpiresAtMs = parsedExpiresAtMs.value;
-      if (phoneExpiresAtMs <= connectedAtMs) {
+      if (phoneExpiresAtMs <= activatedAtMs) {
         this.#closeSessionClient(session);
         try {
           client.close?.();
         } catch {}
         session.status = "expired";
         session.reason = "session_expired";
-        session.closed_at_ms = connectedAtMs;
+        session.closed_at_ms = activatedAtMs;
         const publicView = this.#toPublicSession(session);
         this.#safeBroadcastWs({ type: "adb_session_updated", data: publicView });
+        this.#notifySessionEvent(session, "expired");
         return {
           status: 410,
           body: {
             ok: false,
             error_code: "ADB_SESSION_EXPIRED",
-            error_message: "ADB authorization expired while establishing tunnel",
+            error_message: "ADB authorization expired while probing tunnel",
             data: publicView,
           },
         };
       }
       effectiveExpiresAtMs = Math.min(maxAllowedExpiresAtMs, phoneExpiresAtMs);
     }
-    const activeDurationMs = Math.max(1, effectiveExpiresAtMs - connectedAtMs);
+    const activeDurationMs = Math.max(1, effectiveExpiresAtMs - activatedAtMs);
 
-    session.local_port = boundLocalPort;
-    session.pair_local_port = boundPairLocalPort;
-    session.relay_node_id = targetNode.node_id;
+    session.auto_pair = probeAutoPair;
+    session.auto_connect = probeAutoConnect;
     session.status = "active";
-    session.connected_at_ms = connectedAtMs;
+    session.connected_at_ms = activatedAtMs;
     session.expires_at_ms = effectiveExpiresAtMs;
 
     const durationTimer = setTimeout(() => {
@@ -1464,11 +2070,473 @@ export class CatLinkRemoteAdb {
       type: "adb_session_updated",
       data: publicView,
     });
+    this.#notifySessionEvent(session, "active");
 
     return {
       status: 200,
       body: { ok: true, data: publicView },
     };
+  }
+
+  /**
+   * POST /api/v1/adb/upgrade-to-pair
+   * Atomically upgrades an already-authorized 'connect' session (e.g. after 7-day key expiry)
+   * into a fresh one-shot 'pair' session inheriting purpose, remaining duration, requester_machine, and notify_target.
+   * Strictly restricted to authenticated phone channels ('lan_tls' / 'remote_rpc') so local_http can neither
+   * extract hostTickets nor tear down active tunnels into orphaned phone-unaware pair sessions.
+   */
+  async handleUpgradeToPair({ body, source = "local_http" } = {}) {
+    if (this.#closed) {
+      return {
+        status: 503,
+        body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote ADB manager is shutting down" },
+      };
+    }
+    if (!PHONE_TICKET_SOURCES.has(source)) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          error_code: "PHONE_CHANNEL_ONLY",
+          error_message: "ADB upgrade-to-pair is restricted to authenticated phone channels ('lan_tls' or 'remote_rpc')",
+        },
+      };
+    }
+    if (!this.#checkRateLimit("adb_upgrade", UPGRADE_RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS)) {
+      return {
+        status: 429,
+        body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote ADB upgrade requests" },
+      };
+    }
+
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    const sessionId = typeof payload.session_id === "string" ? payload.session_id.trim() : "";
+    if (!ADB_SESSION_ID_RE.test(sessionId)) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "ADB_INVALID", error_message: "Invalid or missing session_id" },
+      };
+    }
+    const upgradeReason = sanitizeFreeText(payload.reason, 160) || "key_expired_upgrade";
+
+    const session = this.#sessions.get(sessionId);
+    if (!session) {
+      if (!payload._proxied && this.#peerSync && typeof this.#peerSync.callPeerRpc === "function") {
+        this.#pruneRemoteSessionRoutes();
+        const route = this.#remoteSessionRoutes.get(sessionId);
+        if (route) {
+          if (this.#isKnownPeerOffline(route.machine_id)) {
+            return {
+              status: 503,
+              body: {
+                ok: false,
+                error_code: "SOURCE_MACHINE_OFFLINE",
+                error_message: `Remote ADB machine '${route.machine_id}' is offline`,
+                source_machine: route.machine_id,
+              },
+            };
+          }
+          try {
+            const rpcRes = await this.#peerSync.callPeerRpc(route.machine_id, {
+              method: "POST",
+              path: "/api/v1/adb/upgrade-to-pair",
+              body: { session_id: sessionId, reason: upgradeReason, _proxied: true },
+              timeoutMs: 15_000,
+              skipUnseenCap: true,
+            });
+            const nowAfter = Date.now();
+            if (rpcRes?.status === 200 && rpcRes?.body?.ok && rpcRes?.body?.data) {
+              const newSid = typeof rpcRes.body.data.session_id === "string" ? rpcRes.body.data.session_id.trim() : "";
+              const approvalExp = Number(rpcRes.body.data.approval_expires_at_ms ?? 0) || 0;
+              // Keep old route briefly (60s) so short-lived status queries still resolve upgraded_to_session_id.
+              route.expires_at_ms = Math.min(route.expires_at_ms, nowAfter + 60_000);
+              if (newSid) {
+                // Guard against cross-machine clock skew so a slightly faster local clock never drops the new route.
+                const safeExp = Math.max(nowAfter + this.#approvalTimeoutMs + 30_000, approvalExp);
+                this.recordRemoteSessionRoute(newSid, route.machine_id, safeExp);
+              }
+            } else if (
+              rpcRes?.status === 409 &&
+              rpcRes?.body?.error_code === "ADB_ALREADY_UPGRADED" &&
+              typeof rpcRes?.body?.data?.upgraded_to_session_id === "string"
+            ) {
+              const existingNewSid = rpcRes.body.data.upgraded_to_session_id.trim();
+              if (existingNewSid) {
+                this.recordRemoteSessionRoute(
+                  existingNewSid,
+                  route.machine_id,
+                  nowAfter + this.#approvalTimeoutMs + 30_000
+                );
+              }
+            } else if (rpcRes?.status === 404 || rpcRes?.body?.error_code === "ADB_SESSION_NOT_FOUND") {
+              this.#remoteSessionRoutes.delete(sessionId);
+            }
+            return rpcRes;
+          } catch (err) {
+            return this.#formatPeerRpcError(err, route.machine_id);
+          }
+        }
+      }
+      return {
+        status: 404,
+        body: { ok: false, error_code: "ADB_SESSION_NOT_FOUND", error_message: "ADB session not found" },
+      };
+    }
+
+    const nowMs = Date.now();
+    this.#pruneExpiredSessions(nowMs);
+
+    if (session.mode !== "connect") {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error_code: "ADB_INVALID",
+          error_message: "Only 'connect' mode ADB sessions can be upgraded to 'pair'",
+          data: this.#toPublicSession(session),
+        },
+      };
+    }
+    if (session.upgraded_to_session_id) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error_code: "ADB_ALREADY_UPGRADED",
+          error_message: "ADB session has already been upgraded to a pair session",
+          data: {
+            ...this.#toPublicSession(session),
+            upgraded_to_session_id: session.upgraded_to_session_id,
+          },
+        },
+      };
+    }
+    if (session._upgrading) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error_code: "ADB_UPGRADE_IN_PROGRESS",
+          error_message: "ADB session upgrade is already in progress",
+        },
+      };
+    }
+    if (session._upgradeRevoked || session.revoked_at_ms !== null) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error_code: "ADB_SESSION_REVOKED",
+          error_message: "Revoked ADB session cannot be upgraded to pair",
+          data: this.#toPublicSession(session),
+        },
+      };
+    }
+    if (session.decided_at_ms === null || session.connected_at_ms === null) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error_code: "ADB_SESSION_NOT_AUTHORIZED",
+          error_message: "Only an already-authorized ADB connect session can be upgraded to pair",
+          data: this.#toPublicSession(session),
+        },
+      };
+    }
+    if (session.expires_at_ms !== null && nowMs > session.expires_at_ms) {
+      return {
+        status: 410,
+        body: {
+          ok: false,
+          error_code: "ADB_SESSION_EXPIRED",
+          error_message: "ADB session has expired and can no longer be upgraded",
+          data: this.#toPublicSession(session),
+        },
+      };
+    }
+    const withinClosedGrace =
+      session.status === "closed" && nowMs - (session.closed_at_ms ?? nowMs) <= UPGRADE_CLOSED_GRACE_MS;
+    if (session.status !== "active" && !withinClosedGrace) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error_code: "ADB_SESSION_NOT_UPGRADEABLE",
+          error_message: `ADB session in state '${session.status}' cannot be upgraded to pair`,
+          data: this.#toPublicSession(session),
+        },
+      };
+    }
+
+    let otherActiveCount = 0;
+    for (const s of this.#sessions.values()) {
+      if (s !== session && ACTIVE_STATUSES.has(s.status)) otherActiveCount += 1;
+    }
+    if (otherActiveCount >= MAX_ACTIVE_ADB_SESSIONS) {
+      return {
+        status: 429,
+        body: {
+          ok: false,
+          error_code: "ADB_BUSY",
+          error_message: `Max active remote ADB sessions (${MAX_ACTIVE_ADB_SESSIONS}) reached; revoke an existing session first`,
+        },
+      };
+    }
+    if (!this.#signSessionTicket) {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          error_code: "ADB_UNAVAILABLE",
+          error_message: "Session ticket signer is not configured",
+        },
+      };
+    }
+
+    const relayNodes = this.#extractPinnedRelayNodes();
+    if (relayNodes.length === 0) {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          error_code: "ADB_RELAY_UNAVAILABLE",
+          error_message: "No pinned remote relay nodes available for ADB tunnel",
+        },
+      };
+    }
+    if (session.relay_node_id) {
+      const idx = relayNodes.findIndex((n) => n.node_id === session.relay_node_id);
+      if (idx > 0) {
+        const [preferred] = relayNodes.splice(idx, 1);
+        relayNodes.unshift(preferred);
+      }
+    }
+
+    // Synchronous claim before any await to eliminate concurrent double-upgrade races.
+    session._upgrading = true;
+    try {
+      const remainingSec =
+        session.expires_at_ms !== null
+          ? Math.max(MIN_DURATION_SEC, Math.min(session.duration_sec, Math.ceil((session.expires_at_ms - nowMs) / 1000)))
+          : session.duration_sec;
+
+      const newSessionId = `adb_${nowMs.toString(36)}_${crypto.randomBytes(6).toString("hex")}`;
+      const iatSec = Math.floor(nowMs / 1000);
+      const ticketTtlSec = Math.max(APPROVAL_TICKET_TTL_SEC, Math.ceil(this.#approvalTimeoutMs / 1000) + 30);
+      const approvalDeadlineMs = nowMs + this.#approvalTimeoutMs;
+      const baseClaims = {
+        sid: newSessionId,
+        dev: this.#deviceId,
+        m: session.requester_machine,
+        iat: iatSec,
+        exp: iatSec + ticketTtlSec,
+        mode: "adb",
+      };
+
+      let hostTicket;
+      let clientTicket;
+      try {
+        hostTicket = this.#signSessionTicket({ ...baseClaims, role: "host" });
+        clientTicket = this.#signSessionTicket({ ...baseClaims, role: "client" });
+      } catch {
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: "ADB_UNAVAILABLE",
+            error_message: "Failed to sign upgraded ADB pair session tickets",
+          },
+        };
+      }
+      if (typeof hostTicket !== "string" || !hostTicket || typeof clientTicket !== "string" || !clientTicket) {
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: "ADB_UNAVAILABLE",
+            error_message: "Session ticket signer returned an invalid ticket",
+          },
+        };
+      }
+
+      const relayNodesCopy = relayNodes.map((n) => ({ ...n }));
+      const syncProofV2 = computeSyncProofV2(
+        this.#authToken,
+        CATLINK_OP_ADB_AUTH_REQUEST,
+        "adb",
+        newSessionId,
+        {
+          requester_machine: session.requester_machine,
+          purpose: session.purpose,
+          mode: "pair",
+          duration_sec: remainingSec,
+          requested_at_ms: nowMs,
+        }
+      );
+      const syncProofV3 = computeSyncProofV2(
+        this.#authToken,
+        CATLINK_OP_ADB_AUTH_REQUEST,
+        "adb",
+        newSessionId,
+        {
+          requester_machine: session.requester_machine,
+          purpose: session.purpose,
+          mode: "pair",
+          duration_sec: remainingSec,
+          requested_at_ms: nowMs,
+          expires_at_ms: approvalDeadlineMs,
+          ticket_sha256: crypto.createHash("sha256").update(hostTicket).digest("hex"),
+          relay: {
+            sni: this.#relaySni,
+            nodes: relayNodesCopy,
+          },
+        }
+      );
+
+      // Tear down old connect tunnel BEFORE inserting newSession into #sessions so a concurrent
+      // global handleRevoke during the await window cannot revoke newSession prematurely.
+      session.upgraded_to_session_id = newSessionId;
+      if (ACTIVE_STATUSES.has(session.status)) {
+        await this.#revokeSessionInternal(session, {
+          reason: "upgraded_to_pair",
+          notifyPhone: false,
+          suppressNotify: true,
+        });
+      } else {
+        this.#safeBroadcastWs({
+          type: "adb_session_updated",
+          data: this.#toPublicSession(session),
+        });
+      }
+
+      if (this.#closed) {
+        session.upgraded_to_session_id = null;
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: "GATEWAY_CLOSED",
+            error_message: "Remote ADB manager closed while upgrading session",
+          },
+        };
+      }
+      if (session._upgradeRevoked) {
+        session.upgraded_to_session_id = null;
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error_code: "ADB_SESSION_REVOKED",
+            error_message: "ADB session was revoked while upgrading",
+            data: this.#toPublicSession(session),
+          },
+        };
+      }
+
+      const newSession = {
+        session_id: newSessionId,
+        device_id: this.#deviceId,
+        requester_machine: session.requester_machine,
+        purpose: session.purpose,
+        mode: "pair",
+        duration_sec: remainingSec,
+        status: "pending_approval",
+        requested_at_ms: nowMs,
+        approval_expires_at_ms: approvalDeadlineMs,
+        decided_at_ms: null,
+        connected_at_ms: null,
+        expires_at_ms: null,
+        revoked_at_ms: null,
+        closed_at_ms: null,
+        relay_node_id: null,
+        adb_port: null,
+        adb_pair_port: null,
+        local_port: null,
+        pair_local_port: null,
+        auto_pair: null,
+        auto_connect: null,
+        upgraded_from_session_id: session.session_id,
+        upgraded_to_session_id: null,
+        reason: upgradeReason,
+        revoke_reason: null,
+        error_message: null,
+        _clientTicket: clientTicket,
+        _client: null,
+        _onClientClose: null,
+        _tunnelClosedEarly: false,
+        _approvalTimer: null,
+        _durationTimer: null,
+        _relayNodes: relayNodes.map((n) => ({ ...n })),
+        _notifyTarget: session._notifyTarget ? { ...session._notifyTarget } : null,
+        _notifiedEvents: new Set(),
+        _upgrading: false,
+        _upgradeRevoked: false,
+        _probeAbortController: null,
+      };
+
+      this.#sessions.set(newSessionId, newSession);
+      this.#evictRetainedSessionsIfNeeded();
+
+      const approvalTimer = setTimeout(() => {
+        newSession._approvalTimer = null;
+        if (this.#closed || this.#sessions.get(newSessionId) !== newSession) return;
+        if (newSession.status !== "pending_approval") return;
+        this.#expirePendingSession(newSession, Date.now());
+      }, this.#approvalTimeoutMs);
+      approvalTimer.unref?.();
+      newSession._approvalTimer = approvalTimer;
+
+      const publicNew = this.#toPublicSession(newSession);
+      this.#safeBroadcastWs(
+        {
+          type: "adb_session_updated",
+          data: publicNew,
+        },
+        { onlySources: ["local_http"] }
+      );
+      this.#notifySessionEvent(newSession, "upgraded_to_pair", {
+        upgradedFromSessionId: session.session_id,
+      });
+
+      const relayObj = {
+        sni: this.#relaySni,
+        nodes: relayNodesCopy.map((n) => ({ ...n })),
+      };
+      const mobilePayload = {
+        session_id: newSessionId,
+        requester_machine: newSession.requester_machine,
+        purpose: newSession.purpose,
+        mode: "pair",
+        duration_sec: newSession.duration_sec,
+        requested_at_ms: nowMs,
+        expires_at_ms: approvalDeadlineMs,
+        upgraded_from_session_id: session.session_id,
+        ticket: hostTicket,
+        relay: {
+          sni: this.#relaySni,
+          nodes: relayNodesCopy.map((n) => ({ ...n })),
+        },
+        sync_proof: syncProofV2,
+        sync_proof_v2: syncProofV2,
+        sync_proof_v3: syncProofV3,
+      };
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            ...publicNew,
+            upgraded_from_session_id: session.session_id,
+            relay: relayObj,
+            ticket: hostTicket,
+            auth_request: mobilePayload,
+          },
+        },
+      };
+    } finally {
+      session._upgrading = false;
+    }
   }
 
   /**
@@ -1552,6 +2620,9 @@ export class CatLinkRemoteAdb {
       for (const s of this.#sessions.values()) {
         if (ACTIVE_STATUSES.has(s.status)) {
           targets.push(s);
+        } else if (s.status === "closed") {
+          s._upgradeRevoked = true;
+          if (s.revoked_at_ms === null) s.revoked_at_ms = Date.now();
         }
       }
     }
@@ -1559,7 +2630,12 @@ export class CatLinkRemoteAdb {
     let revokedCount = 0;
     const publicSessions = [];
     for (const s of targets) {
+      s._upgradeRevoked = true;
       const revoked = await this.#revokeSessionInternal(s, { reason, notifyPhone });
+      if (!revoked && s.status === "closed") {
+        if (s.revoked_at_ms === null) s.revoked_at_ms = Date.now();
+        s.revoke_reason = s.revoke_reason || reason;
+      }
       if (revoked) revokedCount += 1;
       publicSessions.push(this.#toPublicSession(s));
     }
