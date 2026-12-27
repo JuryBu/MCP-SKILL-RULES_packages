@@ -9,6 +9,7 @@ import { throwIfRequestExpired, remainingRequestMs } from '../request-context.js
 import { detectHumanVerificationSignals } from "../human-verification.js";
 import { viewportSchema, assertViewportTarget, applyExplicitViewport } from "../viewport.js";
 import { withContentReadinessTarget } from "../readiness.js";
+import { capturePageHtmlWithShadowDom, detectPrimaryContentIframes, primeBilibiliCommentsIfNeeded } from "../shadow-dom.js";
 import { extractContent, prepareContentExtraction, truncateContent, compactContent, cleanFooterGarbage, detectSPAIssue, detectEncodingIssue, type OutputMode } from "../extractor.js";
 import { isLoopbackPageUrl, pageCache } from "../cache.js";
 import { touchActivity } from "../lifecycle.js";
@@ -361,27 +362,29 @@ export function registerFetchPage(server: McpServer): void {
                 }
                 await applyExplicitViewport(page, params.viewport);
 
-                // === iframe 内容智能提取 ===
+                // === iframe 内容智能提取（仅主文档为空壳且存在大面积可见主 iframe 时介入，免疫 0x0/广告 iframe） ===
                 let iframeHtmlParts: string[] = [];
                 let iframeDocumentVersion: number | undefined;
                 try {
-                    const topology = await readDuringNavigation<{ names: string[]; documentVersion: number }>(page, () => page!.evaluate(() => {
-                        const iframes = document.querySelectorAll("iframe");
-                        const names = Array.from(iframes)
-                            .map((el) => (el as HTMLIFrameElement).name || (el as HTMLIFrameElement).id)
-                            .filter((n) => n.length > 0);
-                        return { names, documentVersion: performance.timeOrigin };
-                    }), { phase: 'content.frames' });
-                    const iframeNames = topology.names;
+                    const topology = await readDuringNavigation(page, () => detectPrimaryContentIframes(page!), { phase: 'content.frames' });
+                    const iframeDescriptors = topology.frames;
                     iframeDocumentVersion = topology.documentVersion;
 
-                    if (iframeNames.length > 0) {
-                        console.error(`[web-fetcher] 检测到 ${iframeNames.length} 个 iframe: ${iframeNames.join(", ")}`);
+                    if (iframeDescriptors.length > 0) {
+                        console.error(`[web-fetcher] 检测到 ${iframeDescriptors.length} 个主内容 iframe: ${topology.names.join(", ")}`);
 
-                        for (const frameName of iframeNames) {
+                        for (const desc of iframeDescriptors) {
                             throwIfRequestExpired();
                             try {
-                                const frame = page.frame({ name: frameName });
+                                let frame = desc.name ? page.frame({ name: desc.name }) : null;
+                                if (!frame && desc.id) {
+                                    const safeId = desc.id.replace(/["\\]/g, "\\$&");
+                                    const handle = await page.locator(`iframe[id="${safeId}"]`).first().elementHandle({ timeout: 1500 }).catch(() => null);
+                                    if (handle) {
+                                        frame = await handle.contentFrame().catch(() => null);
+                                        await handle.dispose().catch(() => undefined);
+                                    }
+                                }
                                 if (!frame) continue;
 
                                 // 智能轮询等待 iframe 内容就绪
@@ -457,6 +460,14 @@ export function registerFetchPage(server: McpServer): void {
                 } catch { /* iframe 检测出错不影响正常功能 */ }
                 throwIfRequestExpired();
 
+                // 非借用页：针对 B 站视频页等需滚动触发开放 Shadow DOM 评论区懒加载的站点做轻量有界预热
+                if (!borrowedPage && iframeHtmlParts.length === 0) {
+                    const primed = await primeBilibiliCommentsIfNeeded(page).catch(() => ({ loaded: false, scrolled: false }));
+                    if (primed.scrolled) {
+                        browserManager.invalidateRecentVerifiedAccess(page);
+                    }
+                }
+
                 // === 内容提取 ===
                 let resultContent: string;
 
@@ -473,9 +484,15 @@ export function registerFetchPage(server: McpServer): void {
                     const documentInfo = await page!.evaluate(() => ({ title: document.title, documentVersion: performance.timeOrigin }));
                     const useIframes = iframeHtmlParts.length > 0 && documentInfo.documentVersion === iframeDocumentVersion;
                     const hasPdfText = pdfInfo?.texts && Object.keys(pdfInfo.texts).length > 0;
-                    const html = hasPdfText || useIframes ? '' : await page!.content();
-                    const access = await readFinalPageAccess(page, { url: sourceUrl, waitFor: params.waitFor });
-                    return { pdfInfo, title: documentInfo.title, useIframes, html, access, url: page!.url() };
+                    const html = hasPdfText || useIframes
+                        ? ''
+                        : (await capturePageHtmlWithShadowDom(page!)).html;
+                    const currentUrl = page!.url();
+                    const recentAccess = !borrowedPage && !params.waitFor && !useIframes
+                        ? browserManager.getRecentVerifiedAccess(page!, currentUrl, documentInfo.documentVersion)
+                        : undefined;
+                    const access = recentAccess ?? await readFinalPageAccess(page, { url: sourceUrl, waitFor: params.waitFor });
+                    return { pdfInfo, title: documentInfo.title, useIframes, html, access, url: currentUrl };
                 }, { phase: 'content.extract', requireDocumentReady: true });
                 await assertPageAccessible(page, { url: sourceUrl, waitFor: params.waitFor }, snapshot.access);
                 sourceUrl = snapshot.pdfInfo ? sourceUrl : snapshot.url;

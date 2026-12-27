@@ -105,6 +105,43 @@ after(async () => {
     await fs.rm(testRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
+liveTest("public borrowed Edge never copies private storage and close only detaches", { timeout: 40_000 }, async () => {
+    const { registerHumanBrowserTools } = await import("../src/tools/human-browser.ts");
+    const handlers = new Map();
+    registerHumanBrowserTools({ registerTool(name, _schema, handler) { handlers.set(name, handler); } });
+    const invoke = async (tool, params) => {
+        const result = await handlers.get(tool)({ ...params, ownerId });
+        assert.ok(!result.isError && result.structuredContent?.ok !== false, result.content[0].text);
+        assert.doesNotMatch(JSON.stringify(result), /borrowed-private-fixture/);
+        return JSON.parse(result.content[0].text.split("\n⏱")[0]);
+    };
+    const port = await freePort();
+    const context = await chromium.launchPersistentContext(path.join(testRoot, "borrowed-public"), {
+        channel: "msedge", headless: true, args: [`--remote-debugging-port=${port}`],
+    });
+    contexts.add(context);
+    try {
+        const before = await readSaved();
+        const page = context.pages()[0];
+        await page.goto(origin + "/?token=borrowed-private-fixture");
+        await syntheticLogin(page, "borrowed-private-fixture");
+        const info = await invoke("web_human_browser_attach", { port });
+        assert.equal(info.storageSync, "disabled");
+        assert.equal(humanBrowserManager.sessions.get(info.humanSessionId).tracker, undefined);
+        const params = { humanSessionId: info.humanSessionId };
+        const status = await invoke("web_human_browser_status", params);
+        assert.equal(status.storageSnapshot, undefined);
+        const closed = await invoke("web_human_browser_close", params);
+        assert.equal(closed.closed, true);
+        assert.equal(closed.storageSync, "disabled");
+        assert.equal(await page.evaluate(() => localStorage.fixture_auth), "borrowed-private-fixture");
+        assert.deepEqual(await readSaved(), before);
+    } finally {
+        await context.close();
+        contexts.delete(context);
+    }
+});
+
 liveTest("borrowed Edge CDP uses ongoing serial persistence and close only detaches", { timeout: 40_000 }, async () => {
     const port = await freePort();
     const profile = path.join(testRoot, "borrowed-edge");

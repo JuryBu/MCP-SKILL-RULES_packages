@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SUMMARY_CHAIN_VALUES } from "./constants.js";
 import { withRequestStage } from "./request-context.js";
 import { viewportSchema } from "./viewport.js";
+import { HumanBrowserOpenInputSchema, LoginBrowserInputSchema, humanCloseDescription, humanOpenDescription, loginBrowserDescription } from "./manual-login-input.js";
 
 /**
  * 33 个 MCP 工具的零重依赖轻量 Schema 注册表（v7.5.0）
@@ -334,14 +335,6 @@ const ListCookiesInputSchema = z.object({
         .describe("可选，过滤特定域名的 Cookie（如 'zhihu.com'）"),
 });
 
-// ========== 6. web_login_browser ==========
-const LoginBrowserInputSchema = z.object({
-    startUrl: z.string().url().optional().describe("可选，启动后打开的网址"),
-    background: z.boolean().optional().describe("推荐 true：返回 taskId，人工登录不占用同步 MCP 调用"),
-    taskId: z.string().optional().describe("查询已有后台登录任务"),
-    waitSeconds: z.number().int().min(0).max(600).optional().describe("轮询等待秒数，建议 30–45 秒"),
-});
-
 // ========== 7. web_interact ==========
 const InteractInputSchema = z.object({
     waitForEvents: z.boolean().optional().describe("click 时是否等待并收集下载/新窗口，默认 true（最长约 8 秒探测）；已知普通控件无此副作用时传 false 快速返回，不自动收集稍后发生的下载/弹窗，也不等待页面业务更新"),
@@ -568,7 +561,7 @@ const FetchDownloadInputSchema = z.object({
     url: z
         .string()
         .refine(s => /^(https?|file):\/\//i.test(s), "请提供有效的 URL（支持 http/https/file 协议）")
-        .describe("要下载的文件 URL"),
+        .describe("要下载的文件 URL 或 B 站视频页 URL（bilibili.com/video/BV...、b23.tv）"),
     savePath: z
         .string()
         .optional()
@@ -579,7 +572,21 @@ const FetchDownloadInputSchema = z.object({
         .min(1000)
         .max(120000)
         .optional()
-        .describe("超时毫秒数，默认 30000"),
+        .describe("超时毫秒数，普通下载默认 30000，视频下载默认 90000"),
+    referer: z
+        .string()
+        .optional()
+        .describe("可选，自定义 HTTP Referer；未提供时对 B 站、知乎、小红书、抖音等防盗链域名自动补全"),
+    quality: z
+        .enum(["best", "1080p", "720p", "480p", "360p", "audio"])
+        .optional()
+        .describe("可选，视频页下载清晰度偏好（best/1080p/720p/480p/360p/audio），默认 best；仅视频页 URL 生效"),
+    page: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .describe("可选，多 P 视频的分 P 编号（从 1 开始），仅 B 站多 P 视频生效"),
 });
 
 // ========== 13. web_convert ==========
@@ -808,15 +815,6 @@ const DesktopInteractInputSchema = DesktopWindowInputSchema.extend({
 });
 
 // ========== 18. web_human_browser_* (7 tools) ==========
-const HumanBrowserOpenInputSchema = z.object({
-    startUrl: z.string().optional().describe("打开真实 Chrome 后进入的 URL；默认 about:blank"),
-    ownerId: PersistentOwnerSchema,
-    waitMs: z.number().int().min(500).max(15000).optional().describe("等待 CDP 端点就绪的毫秒数，默认 2500"),
-    background: z.boolean().optional().describe("Codex 侧可设为 true：后台启动 Chrome 并返回 taskId"),
-    taskId: z.string().optional().describe("查询后台 open 任务的 taskId"),
-    waitSeconds: z.number().int().min(0).max(600).optional().describe("查询后台任务时等待秒数，最大 600 秒"),
-});
-
 const HumanBrowserAttachInputSchema = z.object({
     endpoint: z.string().optional().describe("已有 Chrome/CDP endpoint（支持 http://127.0.0.1:9222、ws://.../devtools/browser/<id> 或通道名如 chrome / msedge）；新版 Chrome 内置调试返回 /json/version 404 时会自动匹配同端口 DevToolsActivePort"),
     port: z.number().int().min(1).max(65535).optional().describe("本机 CDP 端口；自动探测 /json/version，若遇新版 Chrome 内置调试 404 则自动匹配同端口 DevToolsActivePort"),
@@ -1075,12 +1073,7 @@ export function registerAllLazyTools(server: McpServer): void {
         "web_login_browser",
         {
             title: "打开浏览器登录",
-            description: `打开专用系统 Chrome 窗口供用户手动登录，周期性保存 Cookie 与 localStorage。
-同步与后台模式都给予最多 600 秒人工操作时间，截止后先保存再关闭；手动关闭后会有界恢复本次专用 profile，失败则保留恢复来源。
-建议 background=true，取得 taskId 后每次 waitSeconds=30–45 轮询，不必让同步调用等待几分钟。
-返回每个 HTTP(S) 来源的读取/写入状态、失败阶段和恢复完整性；只包含来源地址，不返回存储内容或网址查询参数。
-关窗恢复读取自有 profile 的隔离副本，启动即阻网，使用受控空白页读取；原件保留到范围完整且退出确认。请实际访问目标页面核对账号和登录状态。
-后台任务可能在人工操作结束后短暂继续保存和清理，最终返回结果及警告。`,
+            description: loginBrowserDescription,
             inputSchema: LoginBrowserInputSchema.shape,
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         },
@@ -1326,20 +1319,26 @@ export function registerAllLazyTools(server: McpServer): void {
         "web_download",
         {
             title: "下载文件",
-            description: `通过浏览器下载文件（自动携带 Cookie），保存到本地。
-适用于下载需要登录态的文件（如知乎导出、Google Drive 等）。
+            description: `通过浏览器下载文件或视频（自动携带已登录 Cookie 与防盗链 Referer，原生流式落盘防大文件占内存）。
+适用于下载需要登录态的文件（如知乎导出、Google Drive、防盗链图片/附件）以及 B 站视频页（自动解析当前账号有权播放的 DASH 音视频流并在本机有 ffmpeg 时无损封装为完整 .mp4）。
 也支持 file:// 协议复制本地文件。
 
 参数:
-  - url (string, 必须): 要下载的文件 URL（支持 http/https/file 协议）
+  - url (string, 必须): 要下载的文件 URL 或 B 站视频页 URL（支持 http/https/file 协议）
   - savePath (string, 可选): 保存到指定路径。不指定则保存到临时目录
-  - timeout (number, 可选): 超时毫秒数，默认 30000
+  - timeout (number, 可选): 超时毫秒数，普通下载默认 30000，视频下载默认 90000
+  - referer (string, 可选): 自定义 HTTP Referer，未传时自动补全常见防盗链域名
+  - quality (string, 可选): 视频清晰度偏好 best/1080p/720p/480p/360p/audio（仅视频页生效，默认 best）
+  - page (number, 可选): 多 P 视频分 P 编号（默认 1，仅 B 站视频页生效）
 
-返回: 文件路径 + 大小 + 耗时`,
+返回: 文件路径 + 大小 + 耗时（视频另含清晰度、分辨率、音画合流与可用清晰度列表）`,
             inputSchema: {
                 url: FetchDownloadInputSchema.shape.url,
                 savePath: FetchDownloadInputSchema.shape.savePath,
                 timeout: FetchDownloadInputSchema.shape.timeout,
+                referer: FetchDownloadInputSchema.shape.referer,
+                quality: FetchDownloadInputSchema.shape.quality,
+                page: FetchDownloadInputSchema.shape.page,
             },
             annotations: {
                 readOnlyHint: false,
@@ -1649,18 +1648,8 @@ export function registerAllLazyTools(server: McpServer): void {
         "web_human_browser_open",
         {
             title: "打开人工辅助浏览器",
-            description: `打开一个可见系统 Chrome，供用户手动完成登录、人机验证或异常弹窗处理。
-
-这是 Plan 7 的显式旁路能力，默认不会影响 web_fetch_page / web_interact / web_pipeline 的 URL 主链路。
-返回 humanSessionId；后续可 list/register，把页面注册成普通 sessionId 后继续用 web_interact 操作。`,
-            inputSchema: {
-                startUrl: HumanBrowserOpenInputSchema.shape.startUrl,
-                ownerId: HumanBrowserOpenInputSchema.shape.ownerId,
-                waitMs: HumanBrowserOpenInputSchema.shape.waitMs,
-                background: HumanBrowserOpenInputSchema.shape.background,
-                taskId: HumanBrowserOpenInputSchema.shape.taskId,
-                waitSeconds: HumanBrowserOpenInputSchema.shape.waitSeconds,
-            },
+            description: humanOpenDescription,
+            inputSchema: HumanBrowserOpenInputSchema.shape,
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         },
         lazy("human-browser", "web_human_browser_open"),
@@ -1745,7 +1734,7 @@ export function registerAllLazyTools(server: McpServer): void {
         "web_human_browser_close",
         {
             title: "关闭人工辅助浏览器会话",
-            description: "关闭 human browser session。managed Chrome 会被终止并清理临时 profile；attach 外部浏览器只释放 MCP/CDP 引用。",
+            description: humanCloseDescription,
             inputSchema: {
                 humanSessionId: HumanBrowserSessionInputSchema.shape.humanSessionId,
                 ownerId: HumanBrowserSessionInputSchema.shape.ownerId,

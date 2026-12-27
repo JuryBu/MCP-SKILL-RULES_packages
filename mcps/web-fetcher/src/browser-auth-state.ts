@@ -2,6 +2,7 @@ import fs from "fs";
 import { createHash } from "node:crypto";
 import type { BrowserContext, Page } from "playwright";
 import { COOKIES_BACKUP_FILE } from "./constants.js";
+import { cookieFileVersion } from "./storage-delta.js";
 import {
     cookieStorageKey, getLocalStorageForOrigin, getMaxAutoLocalStorageOriginBytes,
     getMaxAutoLoopbackLocalStorageOriginBytes, isLoopbackOrigin, saveCookieChangesToBackup,
@@ -23,7 +24,8 @@ type StoredCookie = Awaited<ReturnType<BrowserContext["cookies"]>>[number];
 interface ContextState {
     baseline: Map<string, StoredCookie>;
     backupCookies: StoredCookie[];
-    backupText: string | null;
+    version?: string;
+    expiresAt: number;
 }
 
 function cookieSignature(cookie: StoredCookie | undefined): string {
@@ -50,7 +52,7 @@ export class BrowserAuthState {
     private state(context: BrowserContext): ContextState {
         let state = this.states.get(context);
         if (!state) {
-            state = { baseline: new Map(), backupCookies: [], backupText: null };
+            state = { baseline: new Map(), backupCookies: [], expiresAt: Infinity };
             this.states.set(context, state);
         }
         return state;
@@ -59,26 +61,49 @@ export class BrowserAuthState {
     async refresh(context: BrowserContext): Promise<void> {
         await this.serialized(context, async () => {
             const state = this.state(context);
-            let text: string;
-            try {
-                text = fs.readFileSync(COOKIES_BACKUP_FILE, "utf8");
-            } catch (error: any) {
-                if (error?.code !== "ENOENT") throw error;
-                text = "[]";
-            }
-            if (text === state.backupText) return;
-            const cookies: StoredCookie[] = JSON.parse(text);
-            if (!Array.isArray(cookies)) throw new Error("Cookie backup must be an array");
+            const version = cookieFileVersion(COOKIES_BACKUP_FILE);
+            const now = Date.now();
+            if (version === state.version && now < state.expiresAt) return;
+            if (version === "missing" && state.backupCookies.length) throw new Error("Cookie backup unavailable");
+            const backup: StoredCookie[] = version === "missing" ? [] : JSON.parse(fs.readFileSync(COOKIES_BACKUP_FILE, "utf8"));
+            if (!Array.isArray(backup)) throw new Error("Cookie backup must be an array");
+            let expiresAt = Infinity;
+            const cookies = backup.filter(cookie => {
+                if (!cookie || typeof cookie.name !== "string" || typeof cookie.domain !== "string"
+                    || typeof cookie.value !== "string" || !cookie.domain) throw new Error("Invalid cookie record");
+                if (cookie.expires === undefined || cookie.expires === -1) return true;
+                if (!Number.isFinite(cookie.expires)) throw new Error("Invalid cookie expiry");
+                if (cookie.expires * 1000 <= now) return false;
+                expiresAt = Math.min(expiresAt, cookie.expires * 1000);
+                return true;
+            });
             const previous = new Map(state.backupCookies.map(cookie => [cookieStorageKey(cookie), cookie]));
             const current = new Map(cookies.map(cookie => [cookieStorageKey(cookie), cookie]));
             const changed = cookies.filter(cookie => cookieSignature(cookie) !== cookieSignature(previous.get(cookieStorageKey(cookie))));
-            if (changed.length) await context.addCookies(changed);
-            for (const [key, cookie] of previous) {
-                if (current.has(key)) continue;
-                await context.clearCookies({ name: cookie.name, domain: cookie.domain, path: cookie.path });
-                state.baseline.delete(key);
+            const removed = [...previous].filter(([key]) => !current.has(key));
+            if (removed.length) {
+                const actual = new Map((await context.cookies()).map(cookie => [cookieStorageKey(cookie), cookie]));
+                const expired = removed.flatMap(([key]) => {
+                    const local = actual.get(key);
+                    return local && cookieSignature(local) === cookieSignature(state.baseline.get(key))
+                        ? [{ ...local, value: "", expires: 1 }] : [];
+                });
+                if (expired.length) {
+                    await context.addCookies(expired);
+                    const remaining = await context.cookies();
+                    const removedKeys = new Set(expired.map(cookieStorageKey));
+                    const stale = remaining.filter(item => removedKeys.has(cookieStorageKey(item)) && item.expires === 1);
+                    for (const cookie of stale) {
+                        const siblings = remaining.filter(item => item.name === cookie.name && item.domain === cookie.domain
+                            && item.path === cookie.path && !removedKeys.has(cookieStorageKey(item)));
+                        await context.clearCookies({ name: cookie.name, domain: cookie.domain, path: cookie.path });
+                        if (siblings.length) await context.addCookies(siblings);
+                    }
+                }
+                for (const [key] of removed) state.baseline.delete(key);
             }
             if (changed.length) {
+                await context.addCookies(changed);
                 const actual = new Map((await context.cookies()).map(cookie => [cookieStorageKey(cookie), cookie]));
                 for (const cookie of changed) {
                     const key = cookieStorageKey(cookie);
@@ -87,23 +112,30 @@ export class BrowserAuthState {
                 }
             }
             state.backupCookies = cookies;
-            state.backupText = text;
+            state.version = version;
+            state.expiresAt = expiresAt;
         });
     }
 
-    async save(context: BrowserContext): Promise<void> {
+    async save(context: BrowserContext): Promise<boolean> {
+        let allSaved = true;
         await this.serialized(context, async () => {
             const state = this.state(context);
             const cookies = await context.cookies();
             const changed = cookies.filter(cookie => cookieSignature(cookie) !== cookieSignature(state.baseline.get(cookieStorageKey(cookie))));
             if (changed.length) {
                 const result = saveCookieChangesToBackup(changed, state.backupCookies);
+                allSaved = result.acceptedCookies.length === changed.length;
                 const updated = new Map(state.backupCookies.map(cookie => [cookieStorageKey(cookie), cookie]));
-                for (const cookie of result.acceptedCookies) updated.set(cookieStorageKey(cookie), cookie);
+                for (const cookie of result.acceptedCookies) {
+                    const key = cookieStorageKey(cookie);
+                    updated.set(key, cookie);
+                    state.baseline.set(key, cookie);
+                }
                 state.backupCookies = [...updated.values()];
             }
-            state.baseline = new Map(cookies.map(cookie => [cookieStorageKey(cookie), cookie]));
         });
+        return allSaved;
     }
 
     async saveLocalStorage(context: BrowserContext): Promise<boolean> {

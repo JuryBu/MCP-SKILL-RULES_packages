@@ -121,8 +121,15 @@ export const ANTI_BOT_DELAY_MIN = 500;
 export const ANTI_BOT_DELAY_MAX = 1500;
 
 // ========== 域名限速配置 ==========
-// 域名级请求最小间隔（毫秒）— 防止高频请求触发 IP 级封禁
-export const DOMAIN_REQUEST_COOLDOWN = 3000;
+// 域名级请求最小间隔（毫秒）— 防止高频请求触发 IP 级封禁（高风控域名自动翻倍）
+export const DOMAIN_REQUEST_COOLDOWN = 1500;
+
+// ========== 无头浏览器空闲与低内存自适应回收 ==========
+// 默认 3 分钟无活动即优雅关闭无头浏览器释放几百 MB 内存（下次调用自动按需秒启）
+export const DEFAULT_BROWSER_IDLE_TIMEOUT_MS = 3 * 60 * 1000;
+// 可用物理内存低于阈值时，空闲 45 秒即主动释放无头浏览器
+export const LOW_MEMORY_BROWSER_IDLE_TIMEOUT_MS = 45 * 1000;
+export const LOW_MEMORY_IDLE_THRESHOLD_MB = 2560;
 
 // 高风控域名列表 — 这些站点对无头浏览器检测严格，需要额外延迟
 export const HIGH_RISK_DOMAINS = [

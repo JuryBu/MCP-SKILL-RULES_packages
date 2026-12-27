@@ -1,11 +1,13 @@
 import { touchActivity } from "./lifecycle.js";
 import {
-    launchSystemChrome, connectCDP, waitForChromeClose, terminateOwnedChrome, cleanupTempProfile,
+    launchSystemChrome, connectCDP, waitForChromeClose, terminateOwnedChrome, cleanupTempProfile, releaseChromeRegistration,
     recoverClosedChromeStorage, StorageWriteState, type BrowserStorageSnapshotResult,
     type ChromeLaunchResult,
 } from "./chrome-helper.js";
 import { StorageSnapshotTracker } from "./storage-snapshot-tracker.js";
 import { mergeStorageSnapshots } from "./storage-snapshot.js";
+import { loginPageAvailable, loginTarget, restoreManualLogin } from "./manual-login-restore.js";
+import { cookiesForOrigin } from "./storage-delta.js";
 
 export interface LoginSessionResult {
     snapshot: BrowserStorageSnapshotResult;
@@ -27,6 +29,9 @@ async function bounded<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
 
 interface LoginSessionOptions {
     initialCookies?: any[]; profilePrefix?: string; maxRunMs?: number;
+    restoreState?: boolean;
+    signal?: AbortSignal;
+    onProgress?: (message: string) => void;
 }
 
 interface LoginSessionDependencies {
@@ -36,7 +41,9 @@ interface LoginSessionDependencies {
 }
 
 async function runSession(startUrl: string, options: LoginSessionOptions | undefined, dependencies: LoginSessionDependencies): Promise<LoginSessionResult> {
-    const maxRunMs = Math.max(1, Math.min(600_000, options?.maxRunMs ?? 600_000));
+    options?.signal?.throwIfAborted();
+    const restoreTarget = options?.restoreState ? loginTarget(startUrl) : undefined;
+    const maxRunMs = options?.maxRunMs === undefined ? undefined : Math.max(1, Math.min(600_000, options.maxRunMs));
     const prefix = options?.profilePrefix === "mcp-chrome-uav" ? "mcp-chrome-uav" : "mcp-chrome-login";
     const writeState = new StorageWriteState();
     const launching = (dependencies.launch ?? launchSystemChrome)({ startUrl: "about:blank", profilePrefix: prefix, storageWriteState: writeState });
@@ -44,13 +51,22 @@ async function runSession(startUrl: string, options: LoginSessionOptions | undef
     try {
         chrome = await bounded(launching, 15_000);
     } catch (error) {
-        void launching.then(lateChrome => terminateOwnedChrome(lateChrome)).catch(() => undefined);
+        void launching.then(lateChrome => {
+            terminateOwnedChrome(lateChrome);
+            releaseChromeRegistration(lateChrome);
+        }).catch(() => undefined);
         throw error;
     }
-    const deadline = Date.now() + maxRunMs;
+    const deadline = maxRunMs === undefined ? Infinity : Date.now() + maxRunMs;
     const closed = waitForChromeClose(chrome.process);
-    let timeoutTimer: ReturnType<typeof setTimeout>;
-    const expired = new Promise<"timeout">(resolve => { timeoutTimer = setTimeout(() => resolve("timeout"), Math.max(1, deadline - Date.now())); });
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const interrupted = new Promise<"timeout" | "cancelled">(resolve => {
+        if (maxRunMs !== undefined) timeoutTimer = setTimeout(() => resolve("timeout"), maxRunMs);
+        onAbort = () => resolve("cancelled");
+        if (options?.signal?.aborted) onAbort();
+        else options?.signal?.addEventListener("abort", onAbort, { once: true });
+    });
     const heartbeat = setInterval(touchActivity, 20_000);
     heartbeat.unref();
     let browser: any;
@@ -63,7 +79,7 @@ async function runSession(startUrl: string, options: LoginSessionOptions | undef
     try {
       try {
         const attachDeadline = Math.min(deadline, Date.now() + 10_000);
-        while (Date.now() < attachDeadline && chrome.process.exitCode === null && chrome.process.signalCode === null) {
+        while (!options?.signal?.aborted && Date.now() < attachDeadline && chrome.process.exitCode === null && chrome.process.signalCode === null) {
             try {
                 browser = await (dependencies.connect ?? connectCDP)(chrome.cdpPort, Math.min(1000, attachDeadline - Date.now()));
                 break;
@@ -73,35 +89,54 @@ async function runSession(startUrl: string, options: LoginSessionOptions | undef
         }
         if (browser?.contexts()[0]) {
             const context = browser.contexts()[0];
-            tracker = dependencies.createTracker?.(context) ?? new StorageSnapshotTracker(context, { reasonPrefix: prefix, intervalMs: 2000, writeState });
-            await tracker.start();
-            if (options?.initialCookies) {
-                await bounded(context.addCookies(options.initialCookies), 3000).catch(() => {
+            let preparedUrl = "about:blank";
+            if (!loginPageAvailable(context)) {
+                warnings.push("登录窗口已开始操作，未导入旧值或跳转页面。");
+            } else if (restoreTarget) {
+                try {
+                    preparedUrl = await restoreManualLogin(context, restoreTarget, writeState);
+                    if (!preparedUrl) warnings.push("登录窗口已开始操作，未继续导入或跳转。");
+                } catch {
+                    warnings.push("未能完整恢复原登录信息，请在本次窗口核对账号。");
+                }
+            } else if (options?.initialCookies) {
+                const initial = cookiesForOrigin(options.initialCookies, loginTarget(startUrl));
+                await bounded(context.addCookies(initial), 3000).catch(() => {
                     warnings.push("初始 Cookie 导入失败，人工窗口继续保留，可直接完成登录");
                 });
             }
-            if (startUrl !== "about:blank") {
+            tracker = dependencies.createTracker?.(context) ?? new StorageSnapshotTracker(context, {
+                reasonPrefix: prefix, intervalMs: 2000, writeState,
+                live: () => chrome.process.exitCode === null && chrome.process.signalCode === null
+                    && browser.isConnected() && context.pages().some((page: any) => !page.isClosed()),
+            });
+            await tracker.start();
+            if (!options?.signal?.aborted && startUrl !== "about:blank" && loginPageAvailable(context, preparedUrl)) {
                 const page = context.pages()[0] ?? await bounded<any>(context.newPage(), 1000);
-                await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: Math.max(1, Math.min(5000, deadline - Date.now())) }).catch(() => undefined);
+                if (loginPageAvailable(context, preparedUrl)) {
+                    await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: Math.max(1, Math.min(5000, deadline - Date.now())) })
+                        .catch(() => options?.onProgress?.("目标网页尚未确认打开，请在本次窗口内检查或手动访问。"));
+                }
             }
         } else {
-            warnings.push("CDP 未连接，关闭后将尝试从本次专用 profile 恢复；尚未确认保存");
+            warnings.push("CDP 未连接，请在本次专用窗口手动访问目标页；关闭后尝试恢复，尚未确认保存");
         }
       } catch {
           warnings.push("登录采样准备失败，人工窗口继续保留；关闭后尝试恢复本次专用 profile");
       }
-        const outcome = await Promise.race([closed.then(() => "closed" as const), expired]);
+        if (warnings.length) options?.onProgress?.(warnings.join(" "));
+        const outcome = await Promise.race([closed.then(() => "closed" as const), interrupted]);
         timedOut = outcome === "timeout";
         if (tracker) {
             try {
-                snapshot = await tracker.stop(timedOut ? "login-timeout-before-close" : undefined);
-                finalStateSaved = timedOut && snapshot.errors.length === 0 && Boolean(snapshot.savedAt);
+                snapshot = await tracker.stop(outcome === "closed" ? undefined : `login-${outcome}-before-close`);
             } catch {
                 warnings.push("最终采样失败，将保留未确认的恢复来源");
             }
         }
     } finally {
-        clearTimeout(timeoutTimer!);
+        clearTimeout(timeoutTimer);
+        if (onAbort) options?.signal?.removeEventListener("abort", onAbort);
         clearInterval(heartbeat);
         if (chrome.process.exitCode === null && chrome.process.signalCode === null) {
             if (browser) {
@@ -118,6 +153,7 @@ async function runSession(startUrl: string, options: LoginSessionOptions | undef
     }
     const originalClosed = chrome.process.exitCode !== null || chrome.process.signalCode !== null;
     if (originalClosed) {
+        const liveIncomplete = snapshot.errors.length > 0;
         const recovered = await recoverClosedChromeStorage(chrome, startUrl, {
             origins: snapshot.observedOrigins,
             originTrackingComplete: snapshot.originTrackingComplete ?? false,
@@ -125,7 +161,8 @@ async function runSession(startUrl: string, options: LoginSessionOptions | undef
         });
         snapshot = mergeStorageSnapshots(snapshot, recovered);
         recoveryClosed = recovered.recoveryBrowserClosed !== false;
-        finalStateSaved = recovered.recoveryComplete === true && snapshot.errors.length === 0 && Boolean(recovered.savedAt) && recoveryClosed;
+        finalStateSaved = !liveIncomplete && snapshot.recoveryComplete === true && snapshot.errors.length === 0 && recoveryClosed
+            && Boolean(snapshot.savedAt || snapshot.originTrackingComplete);
     }
     snapshot.errors.push(...warnings);
     const browserClosed = originalClosed && recoveryClosed;
@@ -134,6 +171,7 @@ async function runSession(startUrl: string, options: LoginSessionOptions | undef
         profileRemoved = cleanupTempProfile(chrome.tempProfile);
         if (!profileRemoved) snapshot.errors.push("recovery: cleanup failed (original-profile-retained)");
     }
+    if (browserClosed) releaseChromeRegistration(chrome);
     return {
         snapshot, timedOut, browserClosed,
         recoveryProfile: profileRemoved ? undefined : chrome.tempProfile,

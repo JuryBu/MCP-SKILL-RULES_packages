@@ -113,6 +113,7 @@ function toolFixture(expectedResult = modelResult(), screenshotFailure = 'naviga
     },
     async waitForVisualReady() { return { complete: true }; },
     async checkAndHandleVerification() {}, async scrollPage() {},
+    getRecentVerifiedAccess: () => undefined, invalidateRecentVerifiedAccess() {},
   };
   const memoryFs = { writeFileSync: (filename, value) => files.set(filename, value), existsSync: filename => files.has(filename) };
   const extractor = {
@@ -143,9 +144,15 @@ function toolFixture(expectedResult = modelResult(), screenshotFailure = 'naviga
     async waitForBackgroundTask(taskId) { return tasks.find(task => task.id === taskId) ?? null; },
     formatBackgroundTask: backgroundFormatter.formatBackgroundTask,
   };
+  const shadowDom = {
+    async capturePageHtmlWithShadowDom() { return { html: '<article>fixture</article>', shadowFlattened: false, shadowRootCount: 0, shadowTextChars: 0 }; },
+    async detectPrimaryContentIframes() { return { names: [], frames: [], documentVersion: 0, mainVisibleTextLength: 500 }; },
+    async primeBilibiliCommentsIfNeeded() { return { loaded: false, scrolled: false }; },
+  };
   const common = {
     '../constants.js': constants, '../browser.js': { browserManager }, '../session.js': { sessionManager: { get: () => page } },
     '../viewport.js': viewport, '../request-context.js': requestContext, '../extractor.js': extractor,
+    '../shadow-dom.js': shadowDom,
     '../model-bridge.js': modelBridge, '../lifecycle.js': { touchActivity() {} }, '../temp-store.js': tempStore,
     '../background-tasks.js': background,
   };
@@ -160,12 +167,13 @@ function toolFixture(expectedResult = modelResult(), screenshotFailure = 'naviga
   });
   const fetchPage = loadSource('tools/fetch-page', {
     ...common, fs: memoryFs, child_process: childProcess,
-    '../page-access.js': {}, '../navigation-read.js': {}, '../human-verification.js': {},
+    '../page-access.js': {}, '../navigation-read.js': { readDuringNavigation: async (_p, fn) => fn() }, '../human-verification.js': {},
     '../readiness.js': { withContentReadinessTarget: (_target, run) => run() },
     '../cache.js': { pageCache: { get: () => null, set() {}, delete() {} }, isLoopbackPageUrl: () => false },
   }, ['formatAiSummary']);
   const rich = loadSource('tools/fetch-rich', {
     ...common, '../page-access.js': { samePageTarget: () => true },
+    '../navigation-read.js': { readDuringNavigation: async (_p, fn) => fn() },
     '../image-output.js': { inlineImageContent: async () => [{ type: 'image', mimeType: 'image/png', data: picture.toString('base64') }] },
   });
   const handlers = new Map();
@@ -402,10 +410,15 @@ test('review regression: fetch-page ai_summary gracefully falls back to compact 
   };
   const fetchPage = loadSource('tools/fetch-page', {
     '../constants.js': constants,
-    '../browser.js': { browserManager: { lastRetryCount: 0, async navigateTo() { return page; } } },
+    '../browser.js': { browserManager: { lastRetryCount: 0, async navigateTo() { return page; }, getRecentVerifiedAccess: () => undefined, invalidateRecentVerifiedAccess() {} } },
     '../session.js': { sessionManager: { get: () => page } },
     '../viewport.js': viewport,
     '../request-context.js': requestContext,
+    '../shadow-dom.js': {
+      async capturePageHtmlWithShadowDom() { return { html: '<article>fixture</article>', shadowFlattened: false, shadowRootCount: 0, shadowTextChars: 0 }; },
+      async detectPrimaryContentIframes() { return { names: [], frames: [], documentVersion: 0, mainVisibleTextLength: 500 }; },
+      async primeBilibiliCommentsIfNeeded() { return { loaded: false, scrolled: false }; },
+    },
     '../extractor.js': {
       extractContent: () => ({ content: article }),
       prepareContentExtraction: async () => undefined,
@@ -437,10 +450,15 @@ test('review regression: fetch-page ai_summary gracefully falls back to compact 
   // Dynamic import failure path (e.g. module load error) also degrades cleanly without unhandled throw
   const importFailPage = loadSource('tools/fetch-page', {
     '../constants.js': constants,
-    '../browser.js': { browserManager: { lastRetryCount: 0, async navigateTo() { return page; } } },
+    '../browser.js': { browserManager: { lastRetryCount: 0, async navigateTo() { return page; }, getRecentVerifiedAccess: () => undefined, invalidateRecentVerifiedAccess() {} } },
     '../session.js': { sessionManager: { get: () => page } },
     '../viewport.js': viewport,
     '../request-context.js': requestContext,
+    '../shadow-dom.js': {
+      async capturePageHtmlWithShadowDom() { return { html: '<article>fixture</article>', shadowFlattened: false, shadowRootCount: 0, shadowTextChars: 0 }; },
+      async detectPrimaryContentIframes() { return { names: [], frames: [], documentVersion: 0, mainVisibleTextLength: 500 }; },
+      async primeBilibiliCommentsIfNeeded() { return { loaded: false, scrolled: false }; },
+    },
     '../extractor.js': {
       extractContent: () => ({ content: article }),
       prepareContentExtraction: async () => undefined,

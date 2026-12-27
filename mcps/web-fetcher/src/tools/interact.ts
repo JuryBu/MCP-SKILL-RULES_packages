@@ -4,7 +4,9 @@ import { browserManager } from "../browser.js";
 import { viewportSchema, assertViewportTarget, applyExplicitViewport } from "../viewport.js";
 import { touchActivity } from "../lifecycle.js";
 import { formatPoolPressureHint, sessionManager } from "../session.js";
-import { extractContent, safePageEvaluate, safePageContent } from "../extractor.js";
+import { extractContent, safePageEvaluate } from "../extractor.js";
+import { capturePageHtmlWithShadowDom } from "../shadow-dom.js";
+import { readDuringNavigation } from "../navigation-read.js";
 import { QUALITY_PRESETS, appendTiming } from "../constants.js";
 import { saveTempFile, generateCacheKey, splitOversizedImage } from "../temp-store.js";
 import { buildPageSnapshot } from "./page-snapshot.js";
@@ -450,7 +452,7 @@ export function registerInteract(server: McpServer): void {
                             const pageTitle = await page.title() || "无标题";
                             resultText = `# ${pageTitle}\n\n${parts.join("\n\n---\n\n")}`;
                         } else {
-                            const html = await safePageContent(page);
+                            const html = await readDuringNavigation(page, () => capturePageHtmlWithShadowDom(page!).then(r => r.html), { phase: 'content.html' });
                             const { content: extractedContent } = extractContent(html, page.url());
                             resultText = extractedContent;
                         }

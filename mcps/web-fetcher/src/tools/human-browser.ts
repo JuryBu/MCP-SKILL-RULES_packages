@@ -5,17 +5,10 @@ import { touchActivity } from "../lifecycle.js";
 import { humanBrowserManager } from "../human-browser/manager.js";
 import { startBackgroundTask, waitForBackgroundTask, formatBackgroundTask } from "../background-tasks.js";
 import { CDP_BROWSER_CHANNELS, formatCdpAttachErrorResult } from "../cdp-endpoint.js";
+import { HumanBrowserOpenInputSchema, humanOpenDescription, humanCloseDescription } from "../manual-login-input.js";
+import { loginTarget } from "../manual-login-restore.js";
 
 const OwnerSchema = z.string().optional().describe("持久资源所有者标识；Antigravity/Codex 共享 MCP 后端时建议显式传入");
-
-const HumanBrowserOpenInputSchema = z.object({
-    startUrl: z.string().optional().describe("打开真实 Chrome 后进入的 URL；默认 about:blank"),
-    ownerId: OwnerSchema,
-    waitMs: z.number().int().min(500).max(15000).optional().describe("等待 CDP 端点就绪的毫秒数，默认 2500"),
-    background: z.boolean().optional().describe("Codex 侧可设为 true：后台启动 Chrome 并返回 taskId"),
-    taskId: z.string().optional().describe("查询后台 open 任务的 taskId"),
-    waitSeconds: z.number().int().min(0).max(600).optional().describe("查询后台任务时等待秒数，最大 600 秒"),
-});
 
 const HumanBrowserAttachInputSchema = z.object({
     endpoint: z.string().optional().describe("已有 Chrome/CDP endpoint（支持 http://127.0.0.1:9222、ws://.../devtools/browser/<id> 或通道名如 chrome / msedge）；新版 Chrome 内置调试返回 /json/version 404 时会自动匹配同端口 DevToolsActivePort"),
@@ -40,9 +33,13 @@ function jsonText(value: unknown): string {
 }
 
 function formatHumanSessionBusinessError(toolName: string, error: unknown, startMs: number) {
-    const message = error instanceof Error ? error.message : String(error);
-    const needsPageId = /pageId|选择页面|页面列表/.test(message);
-    const notFound = /不存在|已关闭|ownerId 不匹配/.test(message);
+    const detail = error instanceof Error ? error.message : String(error);
+    const notFound = /不存在|已关闭|ownerId 不匹配/.test(detail);
+    const needsPageId = !notFound && /pageId|选择页面|页面列表/.test(detail);
+    const message = notFound ? "会话或页面不存在、已关闭或 ownerId 不匹配。"
+        : needsPageId ? "借用浏览器时需要明确指定仍在打开的页面。"
+        : toolName === "web_human_browser_open" ? detail
+        : "本次操作未能确认，请先检查原窗口和保存状态。";
     const code = needsPageId ? "PAGE_ID_REQUIRED" : notFound ? "SESSION_OR_PAGE_NOT_FOUND" : "HUMAN_BROWSER_ERROR";
     const category = needsPageId ? "validation" : notFound ? "not_found" : "state";
     const hint = needsPageId
@@ -68,27 +65,13 @@ function formatHumanSessionBusinessError(toolName: string, error: unknown, start
     }, startMs);
 }
 
-function errorResult(message: string) {
-    return { isError: true, content: [{ type: "text" as const, text: message }] };
-}
-
 export function registerHumanBrowserTools(server: McpServer): void {
     server.registerTool(
         "web_human_browser_open",
         {
             title: "打开人工辅助浏览器",
-            description: `打开一个可见系统 Chrome，供用户手动完成登录、人机验证或异常弹窗处理。
-
-这是 Plan 7 的显式旁路能力，默认不会影响 web_fetch_page / web_interact / web_pipeline 的 URL 主链路。
-返回 humanSessionId；后续可 list/register，把页面注册成普通 sessionId 后继续用 web_interact 操作。`,
-            inputSchema: {
-                startUrl: HumanBrowserOpenInputSchema.shape.startUrl,
-                ownerId: HumanBrowserOpenInputSchema.shape.ownerId,
-                waitMs: HumanBrowserOpenInputSchema.shape.waitMs,
-                background: HumanBrowserOpenInputSchema.shape.background,
-                taskId: HumanBrowserOpenInputSchema.shape.taskId,
-                waitSeconds: HumanBrowserOpenInputSchema.shape.waitSeconds,
-            },
+            description: humanOpenDescription,
+            inputSchema: HumanBrowserOpenInputSchema.shape,
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         },
         async (params: z.infer<typeof HumanBrowserOpenInputSchema>) => {
@@ -96,14 +79,29 @@ export function registerHumanBrowserTools(server: McpServer): void {
             const start = Date.now();
             try {
                 if (params.taskId) {
-                    const task = await waitForBackgroundTask(params.taskId, params.waitSeconds || 0);
+                    const task = await waitForBackgroundTask(params.taskId, Math.min(45, params.waitSeconds ?? 0), params.ownerId);
+                    if (!task || task.kind !== "human-browser-open") {
+                        return formatHumanSessionBusinessError("web_human_browser_open", new Error("任务不存在、已关闭或 ownerId 不匹配"), start);
+                    }
                     return appendTiming({ content: [{ type: "text" as const, text: formatBackgroundTask(task) }] }, start);
                 }
+                if (params.restoreState) loginTarget(params.startUrl);
                 if (params.background) {
+                    let pending: ReturnType<typeof humanBrowserManager.open> | undefined;
                     const task = startBackgroundTask(
                         "human-browser-open",
-                        async () => jsonText(await humanBrowserManager.open(params)),
-                        { maxRunMs: Math.max(30_000, (params.waitMs ?? 2500) + 30_000) },
+                        async control => {
+                            pending = humanBrowserManager.open({ ...params, signal: control.signal });
+                            return jsonText(await pending);
+                        },
+                        {
+                            ownerId: params.ownerId, strictOwner: Boolean(params.ownerId && params.ownerId !== "global"),
+                            maxRunMs: (params.waitMs ?? 2500) + 55_000,
+                            onCancel: async () => {
+                                const opened = await pending?.catch(() => undefined);
+                                if (opened) await humanBrowserManager.close(opened.humanSessionId, params.ownerId);
+                            },
+                        },
                     );
                     return appendTiming({
                         content: [{
@@ -118,7 +116,9 @@ export function registerHumanBrowserTools(server: McpServer): void {
                 }
                 return appendTiming({ content: [{ type: "text" as const, text: jsonText(await humanBrowserManager.open(params)) }] }, start);
             } catch (error) {
-                return errorResult(error instanceof Error ? error.message : String(error));
+                const message = error instanceof Error && error.message.startsWith("请提供不含账号")
+                    ? error.message : "打开人工窗口或恢复起始站点失败，请核对系统浏览器与保留资料";
+                return formatHumanSessionBusinessError("web_human_browser_open", new Error(message), start);
             }
         },
     );
@@ -166,7 +166,7 @@ export function registerHumanBrowserTools(server: McpServer): void {
             try {
                 return appendTiming({ content: [{ type: "text" as const, text: jsonText(await humanBrowserManager.describe(params.humanSessionId, params.ownerId)) }] }, start);
             } catch (error) {
-                return errorResult(error instanceof Error ? error.message : String(error));
+                return formatHumanSessionBusinessError("web_human_browser_status", error, start);
             }
         },
     );
@@ -188,7 +188,7 @@ export function registerHumanBrowserTools(server: McpServer): void {
             try {
                 return appendTiming({ content: [{ type: "text" as const, text: jsonText(await humanBrowserManager.describe(params.humanSessionId, params.ownerId)) }] }, start);
             } catch (error) {
-                return errorResult(error instanceof Error ? error.message : String(error));
+                return formatHumanSessionBusinessError("web_human_browser_list_pages", error, start);
             }
         },
     );
@@ -235,7 +235,7 @@ export function registerHumanBrowserTools(server: McpServer): void {
             try {
                 return appendTiming({ content: [{ type: "text" as const, text: jsonText({ detached: await humanBrowserManager.detach(params.humanSessionId, params.ownerId) }) }] }, start);
             } catch (error) {
-                return errorResult(error instanceof Error ? error.message : String(error));
+                return formatHumanSessionBusinessError("web_human_browser_detach", error, start);
             }
         },
     );
@@ -244,7 +244,7 @@ export function registerHumanBrowserTools(server: McpServer): void {
         "web_human_browser_close",
         {
             title: "关闭人工辅助浏览器会话",
-            description: "关闭 human browser session。managed Chrome 会被终止并清理临时 profile；attach 外部浏览器只释放 MCP/CDP 引用。",
+            description: humanCloseDescription,
             inputSchema: {
                 humanSessionId: HumanBrowserSessionInputSchema.shape.humanSessionId,
                 ownerId: HumanBrowserSessionInputSchema.shape.ownerId,
@@ -255,9 +255,18 @@ export function registerHumanBrowserTools(server: McpServer): void {
             touchActivity();
             const start = Date.now();
             try {
-                return appendTiming({ content: [{ type: "text" as const, text: jsonText({ closed: await humanBrowserManager.close(params.humanSessionId, params.ownerId) }) }] }, start);
+                const result = await humanBrowserManager.closeWithReport(params.humanSessionId, params.ownerId);
+                const snapshot = result.storageSnapshot;
+                if (snapshot && (snapshot.errors.length || result.profileRetained || snapshot.recoveryComplete !== true)) {
+                    const message = "窗口已关闭，但登录资料尚未全部确认，请先重新访问目标页面核对，并保留本次恢复目录。";
+                    return appendTiming({
+                        content: [{ type: "text" as const, text: `### 人工窗口保存待确认\n\n${message}\n\n${jsonText(result)}` }],
+                        structuredContent: { ...result, ok: false, error: { code: "LOGIN_SAVE_INCOMPLETE", message, retryable: false } },
+                    }, start);
+                }
+                return appendTiming({ content: [{ type: "text" as const, text: jsonText(result) }] }, start);
             } catch (error) {
-                return errorResult(error instanceof Error ? error.message : String(error));
+                return formatHumanSessionBusinessError("web_human_browser_close", error, start);
             }
         },
     );

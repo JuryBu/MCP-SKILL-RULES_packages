@@ -4,6 +4,7 @@ import {
     connectCDP,
     launchSystemChrome,
     recoverClosedChromeStorage,
+    releaseChromeRegistration,
     terminateOwnedChrome,
     type BrowserStorageSnapshotResult,
     type ChromeLaunchResult,
@@ -21,7 +22,7 @@ import { getRequestContext } from "../request-context.js";
 import { CLEANUP_PRIORITIES, registerCleanupHook } from "../runtime-registry.js";
 import { detectHumanVerificationSignals, type HumanVerificationDetection } from "../human-verification.js";
 import { logHumanVerificationAudit } from "../human-audit.js";
-import { BrowserAuthState, installOriginStorage } from '../browser-auth-state.js';
+import { loginPageAvailable, loginTarget, restoreManualLogin } from "../manual-login-restore.js";
 
 export interface HumanBrowserPageInfo {
     humanSessionId: string;
@@ -43,6 +44,7 @@ export interface HumanBrowserSessionInfo {
     connectionMode?: ControlledCdpConnection["connectionMode"];
     diagnostics?: CdpConnectionDiagnostics;
     storageSync: "enabled" | "disabled";
+    preparationWarning?: string;
     createdAt: number;
     lastAccess: number;
     alive: boolean;
@@ -83,6 +85,8 @@ interface HumanBrowserSession {
     recovery?: Promise<void>;
     recoveredSnapshot?: BrowserStorageSnapshotResult;
     recoveryPending: boolean;
+    profileRetained?: boolean;
+    preparationWarning?: string;
     removeListeners: () => void;
     closing?: Promise<boolean>;
 }
@@ -91,7 +95,11 @@ export class HumanBrowserManager {
     private sessions = new Map<string, HumanBrowserSession>();
     private readonly readChallenge = boundedPageRead(page => this.detectPageChallenge(page));
 
-    constructor(private readonly connect: CdpConnector = connectControlledCdp, private readonly desktop = desktopManager) {}
+    constructor(
+        private readonly connect: CdpConnector = connectControlledCdp,
+        private readonly desktop = desktopManager,
+        private readonly cleanupProfile = cleanupTempProfile,
+    ) {}
 
     async open(params: {
         startUrl?: string;
@@ -102,6 +110,7 @@ export class HumanBrowserManager {
         headless?: boolean;
     }): Promise<HumanBrowserSessionInfo> {
         const ownerId = normalizeOwnerId(params.ownerId);
+        const restoreTarget = params.restoreState ? loginTarget(params.startUrl) : undefined;
         params.signal?.throwIfAborted();
         const chrome = await launchSystemChrome({
             startUrl: "about:blank",
@@ -115,6 +124,18 @@ export class HumanBrowserManager {
             await waitForCdpReady(chrome.cdpPort, params.waitMs ?? 2500);
             cdpBrowser = await connectCDP(chrome.cdpPort);
             params.signal?.throwIfAborted();
+            let preparedUrl = "about:blank";
+            let preparationWarning: string | undefined;
+            if (restoreTarget) {
+                try {
+                    if (!chrome.storageWriteState) throw new Error("登录恢复基线不可用");
+                    preparedUrl = await restoreManualLogin(cdpBrowser.contexts()[0], restoreTarget, chrome.storageWriteState);
+                    if (!preparedUrl) preparationWarning = "登录窗口已开始操作，未继续导入或跳转。";
+                } catch {
+                    preparationWarning = "原登录信息未完整导入，窗口仍可操作。请在本次窗口内核对目标站点和账号。";
+                }
+                params.signal?.throwIfAborted();
+            }
             desktopSessionId = this.desktop.borrowCdp(cdpBrowser, ownerId, false);
             session = await this.createSession({
                 ownerId,
@@ -126,17 +147,17 @@ export class HumanBrowserManager {
                 endpoint: `http://127.0.0.1:${chrome.cdpPort}`,
                 startUrl: params.startUrl ?? "about:blank",
             });
-            if (params.restoreState && params.startUrl) {
-                const context = cdpBrowser.contexts()[0];
-                await new BrowserAuthState().refresh(context);
-                const page = context.pages()[0] ?? await context.newPage();
-                await installOriginStorage(page, params.startUrl);
-                params.signal?.throwIfAborted();
-            }
-            if (params.startUrl && params.startUrl !== "about:blank") {
+            session.preparationWarning = preparationWarning;
+            if (params.startUrl && params.startUrl !== "about:blank" && loginPageAvailable(cdpBrowser.contexts()[0], preparedUrl)) {
                 const context = cdpBrowser.contexts()[0];
                 const page = context.pages()[0] ?? await context.newPage();
-                await page.goto(params.startUrl, { waitUntil: 'domcontentloaded', timeout: 10_000 }).catch(() => undefined);
+                if (loginPageAvailable(context, preparedUrl)) {
+                    try {
+                        await page.goto(params.startUrl, { waitUntil: "domcontentloaded", timeout: 10_000 });
+                    } catch {
+                        session.preparationWarning ??= "目标网站尚未确认打开，请在本次窗口检查或手动访问。";
+                    }
+                }
             }
             params.signal?.throwIfAborted();
             return await this.describe(session.id, ownerId);
@@ -153,6 +174,7 @@ export class HumanBrowserManager {
                     if (cdpBrowser) await cdpBrowser.close().catch(() => undefined);
                     terminateOwnedChrome(chrome);
                     if (!await this.waitForOwnedExit(chrome)) throw new Error('owned process exit unconfirmed');
+                    releaseChromeRegistration(chrome);
                     if (session) this.sessions.delete(session.id);
                 })().finally(() => { cleanupAttempt = undefined; });
                 return cleanupAttempt;
@@ -219,6 +241,7 @@ export class HumanBrowserManager {
             connectionMode: session.connection?.connectionMode,
             diagnostics: session.connection && { ...publicCdpDiagnostics(session.connection), defaultSyncStorage: !!session.tracker },
             storageSync: session.tracker ? "enabled" : "disabled",
+            ...(session.preparationWarning ? { preparationWarning: session.preparationWarning } : {}),
             createdAt: session.createdAt,
             lastAccess: session.lastAccess,
             alive: pages.some(page => page.alive),
@@ -296,6 +319,15 @@ export class HumanBrowserManager {
         return session.closing ??= this.finishSession(session, true).catch(error => { session.closing = undefined; throw error; });
     }
 
+    async closeWithReport(humanSessionId: string, ownerId?: string) {
+        const session = this.sessions.get(humanSessionId);
+        if (!session || session.ownerId !== normalizeOwnerId(ownerId)) return { closed: false };
+        const closed = await this.close(humanSessionId, ownerId);
+        if (!session.tracker) return { closed, storageSync: "disabled" as const };
+        const storageSnapshot = this.publicStorageSnapshot(this.storageSummary(session));
+        return { closed, storageSnapshot, profileRetained: session.profileRetained };
+    }
+
     async detach(humanSessionId: string, ownerId?: string): Promise<boolean> {
         const session = this.sessions.get(humanSessionId);
         if (!session || session.ownerId !== normalizeOwnerId(ownerId)) return false;
@@ -342,11 +374,12 @@ export class HumanBrowserManager {
             if (exited && !disconnectedWhileRunning && onlineStorageErrors === 0 && cleanupErrors.length === 0
                 && session.recoveredSnapshot?.recoveryComplete === true
                 && finalSnapshot.errors.length === 0 && session.recoveredSnapshot?.recoveryBrowserClosed === true) {
-                profileRetained = !cleanupTempProfile(session.chrome.tempProfile);
+                profileRetained = !this.cleanupProfile(session.chrome.tempProfile);
                 if (profileRetained) cleanupErrors.push(`owned profile cleanup failed; retained ${session.chrome.tempProfile}`);
             }
         }
         const snapshot = this.storageSummary(session);
+        session.profileRetained = profileRetained;
         if (!terminate && session.chrome) session.chrome.process.unref();
         logHumanVerificationAudit({
             phase: "detached",
@@ -356,6 +389,7 @@ export class HumanBrowserManager {
                 profileRetained },
         });
         if (cleanupErrors.length) throw new Error(`人工浏览器清理未确认：${cleanupErrors.join('; ')}`);
+        if (session.chrome) releaseChromeRegistration(session.chrome);
         this.sessions.delete(session.id);
         return true;
     }
@@ -387,7 +421,7 @@ export class HumanBrowserManager {
             if (!params.cdpBrowser.isConnected()) throw new Error("human browser disconnected");
             const active = params.cdpBrowser.contexts();
             if (!active.length) throw new Error("human browser contexts unavailable");
-            return active;
+            return params.chrome ? active.slice(0, 1) : active;
         };
         let session: HumanBrowserSession;
         const tracker = !params.chrome && !params.syncStorage ? undefined : new StorageSnapshotTracker({
@@ -410,7 +444,11 @@ export class HumanBrowserManager {
             removeListener: (event: string, listener: (...args: any[]) => void) => {
                 for (const context of params.cdpBrowser.contexts()) context.removeListener(event, listener);
             },
-        }, { reasonPrefix: "human-browser", writeState: params.chrome?.storageWriteState });
+        }, {
+            reasonPrefix: "human-browser", writeState: params.chrome?.storageWriteState,
+            live: params.chrome ? () => params.chrome!.process.exitCode === null && params.chrome!.process.signalCode === null
+                && params.cdpBrowser.isConnected() && contexts()[0].pages().some((page: any) => !page.isClosed()) : undefined,
+        });
         session = {
             id,
             createdAt: Date.now(),
@@ -549,6 +587,8 @@ export class HumanBrowserManager {
             }).finally(() => {
                 session.recoveryPending = false;
                 session.removeListeners();
+                tracker.releasePrivateState();
+                if (session.recoveredSnapshot) session.recoveredSnapshot.cookies = [];
             });
         }
         let timer: ReturnType<typeof setTimeout> | undefined;

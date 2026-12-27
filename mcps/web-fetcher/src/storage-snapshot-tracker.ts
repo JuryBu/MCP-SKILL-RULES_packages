@@ -1,5 +1,6 @@
 import { getStorageWriteState, snapshotBrowserStorage, StorageWriteState, type BrowserStorageSnapshotResult } from "./chrome-helper.js";
 import { addStorageIssue, mergeStorageSnapshots, storageOrigin } from "./storage-snapshot.js";
+import { touchActivity } from "./lifecycle.js";
 
 export class StorageSnapshotTracker {
     private timer?: ReturnType<typeof setTimeout>;
@@ -14,8 +15,11 @@ export class StorageSnapshotTracker {
     private trackingComplete = false;
     readonly writeState: StorageWriteState;
 
-    constructor(private readonly context: any, options?: { reasonPrefix?: string; intervalMs?: number; writeState?: StorageWriteState }) {
+    private readonly live?: () => boolean;
+
+    constructor(private readonly context: any, options?: { reasonPrefix?: string; intervalMs?: number; writeState?: StorageWriteState; live?: () => boolean }) {
         this.writeState = options?.writeState ?? getStorageWriteState(context);
+        this.live = options?.live;
         this.intervalMs = Math.max(10, options?.intervalMs ?? 2000);
         this.prefix = options?.reasonPrefix ?? "storage";
         this.state = { reason: this.prefix, cookieCount: 0, savedCookieCount: 0, cookies: [], localStorageDomains: [], errors: [] };
@@ -98,7 +102,8 @@ export class StorageSnapshotTracker {
         this.queue = this.queue.then(async () => {
             let sample: BrowserStorageSnapshotResult;
             try {
-                sample = await snapshotBrowserStorage(this.context, { reason }, this.writeState);
+                if (this.live?.()) touchActivity();
+                sample = await snapshotBrowserStorage(this.context, { reason }, this.writeState, this.live ? "managed" : "observed", this.live);
             } catch {
                 sample = { reason, cookieCount: 0, savedCookieCount: 0, cookies: [], localStorageDomains: [], errors: ["snapshot: unavailable"], capturedAt: new Date().toISOString() };
             }
@@ -118,6 +123,13 @@ export class StorageSnapshotTracker {
         for (const page of this.pageListeners.keys()) this.detachPage(page);
         this.pageListener = undefined;
         return this.summary();
+    }
+
+    releasePrivateState(): void {
+        if (!this.stopped) throw new Error("storage tracker is still active");
+        this.writeState.retire();
+        this.state.cookies = [];
+        this.queue = Promise.resolve(this.summary());
     }
 
     summary(): BrowserStorageSnapshotResult {

@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { after, test } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
 import { mkdtemp, readdir, rmdir } from "node:fs/promises";
+import { rmdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -28,7 +29,7 @@ function deferred() {
     return { resolve, promise };
 }
 
-function fixture(testContext, mode = "devtools-active-port") {
+function fixture(testContext, mode = "devtools-active-port", cleanupProfile) {
     const counts = { connections: 0, releases: 0, storage: 0, reads: 0, closes: 0 };
     const recordClose = async () => { counts.closes++; };
     const pages = ["chosen", "busy"].map(label => ({
@@ -68,7 +69,7 @@ function fixture(testContext, mode = "devtools-active-port") {
         return connection;
     };
     const desktop = new DesktopManager(connect);
-    const human = new HumanBrowserManager(connect, desktop);
+    const human = new HumanBrowserManager(connect, desktop, cleanupProfile);
     testContext.after(async () => {
         await human.closeAll();
         await desktop.closeAll();
@@ -348,10 +349,26 @@ test("desktop registration cannot race a pending close", async testContext => {
     assert.equal(sessionManager.list(ownerId).length, 0);
 });
 
+test("real profile cleanup rejects an unregistered fixture even when it is empty", async () => {
+    const { cleanupTempProfile } = await import("../src/chrome-helper.ts");
+    const directory = await mkdtemp(path.join(os.tmpdir(), "mcp-chrome-human-fixture-"));
+    try {
+        assert.equal(cleanupTempProfile(directory), false);
+        assert.deepEqual(await readdir(directory), []);
+    } finally {
+        await rmdir(directory);
+    }
+});
+
 for (const scenario of ["clean", "live-capture-failed", "disconnected-running", "incomplete-recovery"]) {
     test(`managed profile cleanup checks live and recovered evidence independently: ${scenario}`, async testContext => {
-        const { human } = fixture(testContext);
         const tempProfile = await mkdtemp(path.join(profile, "owned-"));
+        const { human } = fixture(testContext, "devtools-active-port", directory => {
+            assert.equal(directory, tempProfile);
+            assert.equal(ownedProcess.exitCode, 0);
+            rmdirSync(directory);
+            return true;
+        });
         const retained = async () => (await readdir(profile)).includes(path.basename(tempProfile));
         testContext.after(async () => { if (await retained()) await rmdir(tempProfile); });
         const live = {

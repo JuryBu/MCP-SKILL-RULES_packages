@@ -123,56 +123,129 @@ const AD_TRACKING_DOMAINS = [
 ];
 
 // ======== 平台专用 CSS 选择器配置 ========
+interface PlatformSectionConfig {
+    heading?: string;
+    selectors: string[];
+    maxItems?: number;
+    mode?: "markdown" | "bilibili-recommend";
+}
+
 interface PlatformConfig {
     /** URL 匹配规则 */
     match: (url: string) => boolean;
     /** 优先提取的内容区域选择器（按优先级排序） */
     contentSelectors: string[];
+    /** 可选分段提取配置（按段落标题有序输出，适合视频页/社交页） */
+    sections?: PlatformSectionConfig[];
     /** 额外需要移除的噪音元素选择器 */
     removeSelectors: string[];
+    /** 平台允许的最小有效字符数（短推文/短笔记可低于默认 100） */
+    minContentLength?: number;
+    /** 图文卡片/视频流平台允许较多封面/头像图片 URL（剥离图片 URL 后仍须满足有效文本下限） */
+    allowHighMediaUrlDensity?: boolean;
 }
 
 const PLATFORM_CONFIGS: PlatformConfig[] = [
-    // B站 视频页
+    // B站 视频页（支持新版开放 Shadow DOM 评论区、分P/合集、简介与推荐视频）
     {
         match: (url) => /bilibili\.com\/video\//.test(url),
+        allowHighMediaUrlDensity: true,
         contentSelectors: [
-            "#viewbox_report",          // 视频标题区
-            "#v_desc",                  // 视频简介
-            ".video-desc",             // 视频描述（备用）
-            ".video-info-detail",      // 视频详情
-            "#comment",                // 评论区
-            ".bb-comment",             // 评论区（旧版）
+            "#viewbox_report",
+            ".up-info-container",
+            "#v_desc",
+            ".video-desc-container",
+            ".video-desc",
+            ".tag-panel",
+            ".video-tag-container",
+            "#multi_page",
+            ".multi-page-v1",
+            ".video-pod",
+            ".base-video-sections-v1",
+            'section[data-shadow-host="bili-comments"]',
+            "#comment",
+            ".bb-comment",
+        ],
+        sections: [
+            {
+                selectors: [
+                    "#viewbox_report",
+                    ".up-info-container",
+                    "#v_desc",
+                    ".video-desc-container",
+                    ".video-desc",
+                    ".video-info-detail",
+                    ".tag-panel",
+                    ".video-tag-container",
+                ],
+            },
+            {
+                heading: "分P / 合集列表",
+                selectors: [
+                    "#multi_page",
+                    ".multi-page-v1",
+                    ".video-pod",
+                    ".base-video-sections-v1",
+                ],
+            },
+            {
+                heading: "相关推荐视频",
+                selectors: [
+                    ".next-play",
+                    ".recommend-list-v1",
+                    ".rec-list",
+                ],
+                maxItems: 25,
+                mode: "bilibili-recommend",
+            },
+            {
+                heading: "评论区",
+                selectors: [
+                    'section[data-shadow-host="bili-comments"]',
+                    "#comment",
+                    ".bb-comment",
+                ],
+            },
         ],
         removeSelectors: [
             ".ad-report",
+            ".bili-ad-card",
+            ".video-card-ad-small",
+            '[class^="ad-"]',
+            '[class*=" ad-"]',
             ".bili-header",
             ".bili-footer",
             "#biliMainFooter",
             ".pop-live-small-mode",
             ".bili-mini-mask",
-            ".bpx-player-container",   // 播放器本身（无文本价值）
-            '[class*="ad-"]',
-            '[class*="Ad-"]',
+            ".bpx-player-container",
             ".slide-ad-exp",
             ".activity-banner",
             ".eva-banner",
             ".banner-card",
-            ".floor-single-card",      // 首页广告卡片
+            ".floor-single-card",
             ".bili-header__banner",
+            ".right-bottom-banner",
+            ".vcd",
+            ".login-tip",
         ],
     },
     // B站 首页/分区
     {
         match: (url) => /bilibili\.com\/?($|\?|#)/.test(url) || /bilibili\.com\/v\//.test(url),
+        allowHighMediaUrlDensity: true,
         contentSelectors: [
-            ".recommended-container",   // 推荐容器
-            ".feed-card",              // Feed 卡片
-            ".bili-video-card",        // 视频卡片
-            ".video-list",             // 视频列表
+            ".recommended-container",
+            ".feed-card",
+            ".bili-video-card",
+            ".video-list",
         ],
         removeSelectors: [
             ".ad-report",
+            ".bili-ad-card",
+            ".video-card-ad-small",
+            '[class^="ad-"]',
+            '[class*=" ad-"]',
             ".bili-header",
             ".bili-footer",
             "#biliMainFooter",
@@ -182,8 +255,21 @@ const PLATFORM_CONFIGS: PlatformConfig[] = [
             ".banner-card",
             ".floor-single-card",
             ".bili-header__banner",
-            '[class*="ad-"]',
-            '[class*="Ad-"]',
+        ],
+    },
+    // 知乎 专栏文章
+    {
+        match: (url) => /zhuanlan\.zhihu\.com\/p\//i.test(url),
+        contentSelectors: [
+            ".Post-Header",
+            ".Post-RichTextContainer",
+            ".Comments-container",
+        ],
+        removeSelectors: [
+            ".ColumnPageHeader",
+            ".Recommendations-Main",
+            ".AdblockBanner",
+            ".Post-SideActions",
         ],
     },
     // 知乎 问题/回答页
@@ -235,18 +321,113 @@ const PLATFORM_CONFIGS: PlatformConfig[] = [
             ".AdblockBanner",
         ],
     },
+    // X / Twitter 推文与时间线
+    {
+        match: (url) => /(?:^|\/\/)(?:www\.)?(?:x|twitter)\.com\//i.test(url),
+        minContentLength: 30,
+        allowHighMediaUrlDensity: true,
+        contentSelectors: [
+            'article[data-testid="tweet"]',
+            '[data-testid="primaryColumn"]',
+            "main",
+        ],
+        removeSelectors: [
+            '[data-testid="sidebarColumn"]',
+            '[data-testid="BottomBar"]',
+            '[data-testid="sheetDialog"]',
+            '[data-testid="placementTracking"]',
+            'nav[role="navigation"]',
+            '[data-testid="DMDrawer"]',
+        ],
+    },
+    // 小红书 笔记详情与发现流
+    {
+        match: (url) => /xiaohongshu\.com\//i.test(url),
+        minContentLength: 30,
+        allowHighMediaUrlDensity: true,
+        contentSelectors: [
+            "#detail-title",
+            "#detail-desc",
+            ".note-content",
+            ".comments-container",
+            "section.note-item",
+            ".feeds-container",
+        ],
+        removeSelectors: [
+            ".side-bar",
+            ".header-container",
+            ".login-container",
+            ".mask-paper",
+            ".interaction-container .buttons",
+        ],
+    },
+    // 抖音 视频详情与信息流
+    {
+        match: (url) => /douyin\.com\//i.test(url),
+        minContentLength: 30,
+        allowHighMediaUrlDensity: true,
+        contentSelectors: [
+            '[data-e2e="detail-video-info"]',
+            '[data-e2e="video-desc"]',
+            '[data-e2e="comment-list"]',
+            '[data-e2e="video-detail"]',
+            '[data-e2e="feed-active-video"]',
+            '[data-e2e="scroll-list"]',
+            "main",
+        ],
+        removeSelectors: [
+            '[data-e2e="douyin-navigation"]',
+            ".login-guide-container",
+            "xg-controls",
+            ".xgplayer-controls",
+            "video",
+        ],
+    },
+    // YouTube 视频播放页
+    {
+        match: (url) => /youtube\.com\/watch/i.test(url),
+        minContentLength: 40,
+        contentSelectors: [
+            "#above-the-fold",
+            "ytd-watch-metadata",
+            "#description-inner",
+            "#comments",
+            'section[data-shadow-host*="ytd"]',
+        ],
+        removeSelectors: [
+            "#masthead-container",
+            "ytd-player",
+            "#movie_player",
+            "ytd-merch-shelf-renderer",
+            "ytd-ad-slot-renderer",
+            ".ytp-chrome-bottom",
+        ],
+    },
 ];
 
 // ======== 通用噪音移除选择器 ========
 const UNIVERSAL_REMOVE_SELECTORS = [
     "script", "style", "noscript",
-    "nav", "header", "footer",
-    ".nav", ".navbar", ".header", ".footer", ".sidebar",
+    "nav", ".nav", ".navbar", ".sidebar",
     ".ad", ".ads", ".advertisement",
     '[role="navigation"]', '[role="banner"]', '[role="contentinfo"]',
     '[style*="display:none"]', '[style*="display: none"]',
     '[aria-hidden="true"]',
 ];
+
+// 仅移除全站顶层页眉/页脚，保护文章或信息流卡片内部承载标题/作者的 .footer/.header（如小红书 .note-item > .footer > a.title）
+const SITE_CHROME_EDGE_SELECTORS = ["header", "footer", ".header", ".footer"];
+const CARD_OR_ARTICLE_ANCESTOR_SELECTOR = [
+    "article",
+    "section.note-item",
+    ".note-item",
+    ".feeds-container",
+    ".feed-card",
+    '[data-testid="tweet"]',
+    ".bili-video-card",
+    ".HotItem",
+    ".ContentItem",
+].join(", ");
 
 // ======== 页脚垃圾特征 ========
 const FOOTER_PATTERNS = [
@@ -285,14 +466,28 @@ function preCleanDOM(document: Document): void {
             document.querySelectorAll(selector).forEach((el) => el.remove());
         } catch { /* 某些选择器可能在 JSDOM 中不支持 */ }
     }
+
+    // 3) 移除顶层全站页眉/页脚，但不误删文章/卡片内部承载标题或作者的 .footer/.header
+    for (const selector of SITE_CHROME_EDGE_SELECTORS) {
+        try {
+            document.querySelectorAll(selector).forEach((el) => {
+                if (el.parentElement?.closest(CARD_OR_ARTICLE_ANCESTOR_SELECTOR)) return;
+                el.remove();
+            });
+        } catch { /* 某些选择器可能在 JSDOM 中不支持 */ }
+    }
 }
 
 /**
  * 检测提取结果是否是垃圾内容
  * 返回 true 表示内容质量差，应该尝试其他提取策略
  */
-function isGarbageContent(markdown: string): boolean {
-    if (!markdown || markdown.trim().length < 100) return true;
+function isGarbageContent(
+    markdown: string,
+    minLength = 100,
+    options?: { allowMediaUrls?: boolean },
+): boolean {
+    if (!markdown || markdown.trim().length < minLength) return true;
 
     const text = markdown.trim();
 
@@ -300,20 +495,36 @@ function isGarbageContent(markdown: string): boolean {
     const hasFooterJunk = FOOTER_PATTERNS.some((p) => text.includes(p));
     if (hasFooterJunk && text.length < 2000) return true;
 
-    // 2) URL 密度检测 — 如果超过40%的字符在URL中，内容基本是链接垃圾
-    const urlMatches = text.match(/https?:\/\/\S{20,}/g) || [];
-    const totalUrlChars = urlMatches.reduce((sum, u) => sum + u.length, 0);
-    const urlDensity = totalUrlChars / text.length;
-    if (urlDensity > 0.4) {
-        console.error(`[web-fetcher] 垃圾检测: URL密度 ${(urlDensity * 100).toFixed(1)}% (${urlMatches.length} 个长URL)`);
-        return true;
+    // 2) URL 密度检测 — 图文卡片/视频流平台先剥离 Markdown 图片与链接目标 URL，核验真实可读文本达标后再判密度，
+    // 彻底避免 X 头像/配图、小红书封面图 CDN 链接误触发 40% URL 密度把整页推文/笔记退化成导航壳。
+    if (options?.allowMediaUrls) {
+        const visibleText = text
+            .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+            .replace(/\[([^\]]*)\]\([^)]+\)/g, "$1")
+            .replace(/https?:\/\/\S+/g, "")
+            .replace(/[#*_`>|~\-\s]+/g, " ")
+            .trim();
+        if (visibleText.length < minLength) {
+            console.error(`[web-fetcher] 垃圾检测: 剥离媒体URL后可见文本不足 (${visibleText.length} < ${minLength})`);
+            return true;
+        }
+    } else {
+        const urlMatches = text.match(/https?:\/\/\S{20,}/g) || [];
+        const totalUrlChars = urlMatches.reduce((sum, u) => sum + u.length, 0);
+        const urlDensity = totalUrlChars / text.length;
+        if (urlDensity > 0.4) {
+            console.error(`[web-fetcher] 垃圾检测: URL密度 ${(urlDensity * 100).toFixed(1)}% (${urlMatches.length} 个长URL)`);
+            return true;
+        }
     }
 
-    // 3) Base64/追踪数据密度检测
-    const base64Chunks = text.match(/[A-Za-z0-9+/=]{100,}/g) || [];
+    // 3) Base64/追踪数据密度检测 — 仅检查剥离正规 http(s) URL 后的文本，保留对 data: URI 与纯乱码 Base64 的拦截
+    const textWithoutHttpUrls = text.replace(/https?:\/\/[^\s)]+/g, " ");
+    const base64Chunks = textWithoutHttpUrls.match(/[A-Za-z0-9+/=]{100,}/g) || [];
     const totalBase64Chars = base64Chunks.reduce((sum, c) => sum + c.length, 0);
-    if (totalBase64Chars > text.length * 0.3) {
-        console.error(`[web-fetcher] 垃圾检测: base64密度 ${((totalBase64Chars / text.length) * 100).toFixed(1)}%`);
+    const base64BaseLen = Math.max(1, textWithoutHttpUrls.trim().length);
+    if (totalBase64Chars > base64BaseLen * 0.3) {
+        console.error(`[web-fetcher] 垃圾检测: base64密度 ${((totalBase64Chars / base64BaseLen) * 100).toFixed(1)}%`);
         return true;
     }
 
@@ -323,13 +534,46 @@ function isGarbageContent(markdown: string): boolean {
 /**
  * 尝试使用平台专用选择器提取内容
  */
+function platformConsumesShadowHost(config: PlatformConfig, hostTag: string): boolean {
+    const needle = `data-shadow-host="${hostTag}"`;
+    if (config.contentSelectors.some((s) => s.includes(needle))) return true;
+    if (config.sections?.some((sec) => sec.selectors.some((s) => s.includes(needle)))) return true;
+    return false;
+}
+
 function extractByPlatformSelectors(
     document: Document,
     config: PlatformConfig,
     docTitle: string,
-): string | null {
-    const detached: Array<{ element: Element; parent: Node; next: ChildNode | null }> = [];
+    shadowContainer: Element | null,
+): { content: string; consumedShadow: boolean } | null {
+    const detached: Array<{ element: Node; parent: Node; next: ChildNode | null }> = [];
+    let reattachedShadow = false;
+    let consumedShadow = false;
     try {
+        // 若平台配置显式消费某个 Shadow DOM 展平宿主（如 B 站 bili-comments），
+        // 临时挂回展平容器并清空原 Light DOM 宿主子节点，避免同一宿主的 <slot> 投影被平台选择器提取两遍。
+        if (shadowContainer && document.body) {
+            const shadowSections = Array.from(shadowContainer.querySelectorAll('section[data-web-fetcher-shadow-flattened="true"]'));
+            const consumedHosts = shadowSections
+                .map((sec) => (sec.getAttribute("data-shadow-host") || "").trim().toLowerCase())
+                .filter((host) => host && platformConsumesShadowHost(config, host));
+            if (consumedHosts.length > 0) {
+                consumedShadow = true;
+                for (const hostTag of new Set(consumedHosts)) {
+                    try {
+                        for (const hostEl of Array.from(document.querySelectorAll(hostTag))) {
+                            for (const child of Array.from(hostEl.childNodes)) {
+                                detached.push({ element: child, parent: hostEl, next: child.nextSibling });
+                                child.remove();
+                            }
+                        }
+                    } catch { /* ignore invalid tag selector */ }
+                }
+                document.body.appendChild(shadowContainer);
+                reattachedShadow = true;
+            }
+        }
         for (const selector of config.removeSelectors) {
             try {
                 document.querySelectorAll(selector).forEach(element => {
@@ -339,8 +583,13 @@ function extractByPlatformSelectors(
                 });
             } catch { /* 可能不支持的选择器 */ }
         }
-        return extractPlatformContent(document, config, docTitle);
+        const extracted = extractPlatformContent(document, config, docTitle);
+        if (!extracted) return null;
+        return { content: extracted, consumedShadow };
     } finally {
+        if (reattachedShadow && shadowContainer?.parentNode) {
+            shadowContainer.remove();
+        }
         for (let index = detached.length - 1; index >= 0; index--) {
             const { element, parent, next } = detached[index];
             parent.insertBefore(element, next);
@@ -348,36 +597,403 @@ function extractByPlatformSelectors(
     }
 }
 
-function extractPlatformContent(document: Document, config: PlatformConfig, docTitle: string): string | null {
-    // 收集所有匹配到的内容元素
-    const contentParts: string[] = [];
-    for (const selector of config.contentSelectors) {
+function normalizeSlotCompareText(text: string): string {
+    return text
+        .replace(/[#*_`>~]/g, " ")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function countLiteralOccurrences(haystack: string, needle: string): number {
+    if (!haystack || !needle) return 0;
+    let count = 0;
+    let pos = 0;
+    while (pos <= haystack.length - needle.length) {
+        const idx = haystack.indexOf(needle, pos);
+        if (idx === -1) break;
+        count++;
+        pos = idx + needle.length;
+    }
+    return count;
+}
+
+function getShadowHostTags(shadowContainer: Element): string[] {
+    const tags = new Set<string>();
+    for (const sec of Array.from(shadowContainer.querySelectorAll('section[data-web-fetcher-shadow-flattened="true"]'))) {
+        const host = (sec.getAttribute("data-shadow-host") || "").trim().toLowerCase();
+        if (host) tags.add(host);
+    }
+    return Array.from(tags);
+}
+
+/**
+ * 在一般站点（Readability）或未显式消费 Shadow DOM 的平台提取之后，
+ * 以原正文为先附加分离出来的 Shadow DOM 内容，并仅对「确实由 <slot> 分配自 Light DOM 且已在主正文中展示」的节点精确去重，
+ * 绝不误删用户真实重复段落或 Shadow DOM 自身内容。
+ */
+function renderShadowSupplementaryMarkdown(
+    shadowContainer: Element,
+    primaryMarkdown: string,
+    withoutHostMarkdown: string | null,
+    articleHtmlFallback: string | null,
+): string {
+    const shadowClone = shadowContainer.cloneNode(true) as Element;
+    const slottedNodes = Array.from(shadowClone.querySelectorAll('[data-wf-slotted="true"]'));
+
+    if (slottedNodes.length > 0 && primaryMarkdown.trim().length > 0) {
+        const primaryNorm = normalizeSlotCompareText(primaryMarkdown);
+        const withoutNorm = withoutHostMarkdown !== null ? normalizeSlotCompareText(withoutHostMarkdown) : null;
+        const canUseDelta = withoutNorm !== null && (withoutNorm.length > 0 || primaryNorm.length > 0);
+        const articleHtmlNorm = articleHtmlFallback ? normalizeSlotCompareText(articleHtmlFallback.replace(/<[^>]+>/g, " ")) : "";
+
+        const budgetByText = new Map<string, number>();
+        for (const node of slottedNodes) {
+            const slotNorm = normalizeSlotCompareText(node.textContent || "");
+            if (!slotNorm) continue;
+            if (!budgetByText.has(slotNorm)) {
+                if (canUseDelta && withoutNorm !== null) {
+                    const countWith = countLiteralOccurrences(primaryNorm, slotNorm);
+                    const countWithout = countLiteralOccurrences(withoutNorm, slotNorm);
+                    budgetByText.set(slotNorm, Math.max(0, countWith - countWithout));
+                } else if (slotNorm.length >= 6 && countLiteralOccurrences(articleHtmlNorm, slotNorm) > 0) {
+                    budgetByText.set(slotNorm, 1);
+                } else {
+                    budgetByText.set(slotNorm, 0);
+                }
+            }
+            const remaining = budgetByText.get(slotNorm) ?? 0;
+            if (remaining > 0) {
+                budgetByText.set(slotNorm, remaining - 1);
+                node.remove();
+            }
+        }
+    }
+
+    const md = turndown.turndown(shadowClone.innerHTML).trim();
+    return md.length >= 5 ? md : "";
+}
+
+/**
+ * 单趟线性 O(N) HTML 状态机预瘦身：
+ * 在进入 JSDOM 解析前剥离 <script>/<style>/<noscript>/HTML 注释及纯装饰大 <svg>（>512 字符且不含 <text>/aria-label）。
+ * 严格规避正则多遍扫描导致的“<script> 内字面 <style> 跨正文吞噬”、属性值内标签误匹配、
+ * <pre>/<code>/<textarea>/<title> 代码示例误删及畸形未闭合标签引发的 O(N^2) 回溯。
+ */
+export function stripHeavyNonContentTags(html: string): string {
+    if (!html || html.length < 256) return html;
+    const len = html.length;
+    const lower = html.toLowerCase();
+    const out: string[] = [];
+    const unclosedPreserved = new Set<string>();
+    let i = 0;
+
+    const findTagEnd = (start: number): number => {
+        let j = start;
+        let quote = 0;
+        while (j < len) {
+            const ch = html.charCodeAt(j);
+            if (quote !== 0) {
+                if (ch === quote) quote = 0;
+            } else if (ch === 34 || ch === 39) { // " or '
+                quote = ch;
+            } else if (ch === 62) { // >
+                return j;
+            }
+            j++;
+        }
+        return -1;
+    };
+
+    const findCloseTag = (tagName: string, from: number): number => {
+        const needle = `</${tagName}`;
+        let pos = from;
+        while (pos < len) {
+            const idx = lower.indexOf(needle, pos);
+            if (idx === -1) return -1;
+            let k = idx + needle.length;
+            while (k < len && /\s/.test(lower[k])) k++;
+            if (k < len && lower[k] === ">") {
+                return k + 1;
+            }
+            pos = idx + needle.length;
+        }
+        return -1;
+    };
+
+    const isBoundary = (idx: number): boolean => {
+        if (idx >= len) return true;
+        const c = lower[idx];
+        return c === ">" || c === "/" || /\s/.test(c);
+    };
+
+    while (i < len) {
+        const lt = html.indexOf("<", i);
+        if (lt === -1) {
+            out.push(html.slice(i));
+            break;
+        }
+        if (lt > i) {
+            out.push(html.slice(i, lt));
+        }
+
+        // 1. HTML 注释 <!-- ... -->
+        if (lower.startsWith("<!--", lt)) {
+            const endComment = html.indexOf("-->", lt + 4);
+            if (endComment === -1) {
+                // 未闭合注释：原样保留并停止，杜绝 O(N^2) 扫描
+                out.push(html.slice(lt));
+                break;
+            }
+            i = endComment + 3;
+            continue;
+        }
+
+        // 2. 完整原样保留的文本/代码容器（<textarea>/<title>/<pre>/<code>）
+        let preservedTag: string | null = null;
+        for (const t of ["textarea", "title", "pre", "code"]) {
+            if (lower.startsWith(`<${t}`, lt) && isBoundary(lt + 1 + t.length)) {
+                preservedTag = t;
+                break;
+            }
+        }
+        if (preservedTag) {
+            const openEnd = findTagEnd(lt + 1 + preservedTag.length);
+            if (openEnd === -1) {
+                out.push(html.slice(lt));
+                break;
+            }
+            if (unclosedPreserved.has(preservedTag)) {
+                out.push(html.slice(lt, openEnd + 1));
+                i = openEnd + 1;
+                continue;
+            }
+            const closeAfter = findCloseTag(preservedTag, openEnd + 1);
+            if (closeAfter === -1) {
+                unclosedPreserved.add(preservedTag);
+                out.push(html.slice(lt, openEnd + 1));
+                i = openEnd + 1;
+            } else {
+                out.push(html.slice(lt, closeAfter));
+                i = closeAfter;
+            }
+            continue;
+        }
+
+        // 3. 剥离 <script>/<style>/<noscript>
+        let stripTag: string | null = null;
+        for (const t of ["script", "style", "noscript"]) {
+            if (lower.startsWith(`<${t}`, lt) && isBoundary(lt + 1 + t.length)) {
+                stripTag = t;
+                break;
+            }
+        }
+        if (stripTag) {
+            const openEnd = findTagEnd(lt + 1 + stripTag.length);
+            if (openEnd === -1) {
+                out.push(html.slice(lt));
+                break;
+            }
+            if (html[openEnd - 1] === "/") {
+                i = openEnd + 1;
+                continue;
+            }
+            const closeAfter = findCloseTag(stripTag, openEnd + 1);
+            if (closeAfter === -1) {
+                // 未闭合标签不跨正文吞噬：原样保留剩余并停止
+                out.push(html.slice(lt));
+                break;
+            }
+            i = closeAfter;
+            continue;
+        }
+
+        // 4. 嵌套感知 <svg>：仅剥离 >512 字符且不含 <text> / aria-label 的纯装饰矢量
+        if (lower.startsWith("<svg", lt) && isBoundary(lt + 4)) {
+            const openEnd = findTagEnd(lt + 4);
+            if (openEnd === -1) {
+                out.push(html.slice(lt));
+                break;
+            }
+            if (html[openEnd - 1] === "/") {
+                const chunk = html.slice(lt, openEnd + 1);
+                if (chunk.length <= 512 || /aria-label\s*=/i.test(chunk)) out.push(chunk);
+                i = openEnd + 1;
+                continue;
+            }
+            let depth = 1;
+            let cursor = openEnd + 1;
+            let closedEnd = -1;
+            while (cursor < len && depth > 0) {
+                const nextLt = html.indexOf("<", cursor);
+                if (nextLt === -1) break;
+                if (lower.startsWith("<svg", nextLt) && isBoundary(nextLt + 4)) {
+                    const subEnd = findTagEnd(nextLt + 4);
+                    if (subEnd === -1) break;
+                    if (html[subEnd - 1] !== "/") depth++;
+                    cursor = subEnd + 1;
+                } else if (lower.startsWith("</svg", nextLt)) {
+                    let k = nextLt + 5;
+                    while (k < len && /\s/.test(lower[k])) k++;
+                    if (k < len && lower[k] === ">") {
+                        depth--;
+                        cursor = k + 1;
+                        if (depth === 0) closedEnd = cursor;
+                    } else {
+                        cursor = nextLt + 5;
+                    }
+                } else {
+                    cursor = nextLt + 1;
+                }
+            }
+            if (closedEnd === -1) {
+                out.push(html.slice(lt));
+                break;
+            }
+            const svgChunk = html.slice(lt, closedEnd);
+            if (svgChunk.length <= 512 || /<text\b/i.test(svgChunk) || /aria-label\s*=/i.test(svgChunk)) {
+                out.push(svgChunk);
+            }
+            i = closedEnd;
+            continue;
+        }
+
+        // 5. 其它普通标签：先判断 `<` 后是否为合法标签起始字符，避免正文裸 `<`（如 `x < 5, it's ok`）误入属性值扫描
+        const nextCh = lt + 1 < len ? lower.charCodeAt(lt + 1) : 0;
+        const looksLikeTag = (nextCh >= 97 && nextCh <= 122) || nextCh === 47 || nextCh === 33 || nextCh === 63; // a-z / ! ?
+        if (!looksLikeTag) {
+            out.push("<");
+            i = lt + 1;
+            continue;
+        }
+        const tagEnd = findTagEnd(lt + 1);
+        if (tagEnd === -1) {
+            out.push(html.slice(lt));
+            break;
+        }
+        out.push(html.slice(lt, tagEnd + 1));
+        i = tagEnd + 1;
+    }
+
+    return out.join("");
+}
+
+function formatBilibiliRecommendList(containers: Element[], maxItems: number): string {
+    const lines: string[] = [];
+    const seenHref = new Set<string>();
+    for (const container of containers) {
+        const cards = Array.from(container.querySelectorAll(".video-page-card-small, .video-page-operator-card-small, .bili-video-card, .card-box"));
+        for (const card of cards) {
+            if (lines.length >= maxItems) break;
+            const linkEl = (card.querySelector('a[href*="/video/"]') || card.querySelector("a[href]")) as HTMLAnchorElement | null;
+            const titleEl = card.querySelector(".title, .info .title, .bili-video-card__info--tit, p[title]") as HTMLElement | null;
+            const title = (titleEl?.getAttribute("title") || titleEl?.textContent || linkEl?.getAttribute("title") || linkEl?.textContent || "")
+                .replace(/\s+/g, " ")
+                .trim();
+            if (!title || title.length < 2) continue;
+            let href = (linkEl?.getAttribute("href") || "").trim();
+            if (href.startsWith("//")) href = `https:${href}`;
+            else if (href.startsWith("/")) href = `https://www.bilibili.com${href}`;
+            const bvMatch = href.match(/(https?:\/\/[^?#]+\/video\/(?:BV[A-Za-z0-9]+|av\d+)\/?)/i);
+            const cleanHref = bvMatch ? bvMatch[1] : href.split("?")[0];
+            if (cleanHref && seenHref.has(cleanHref)) continue;
+            if (cleanHref) seenHref.add(cleanHref);
+            const upEl = card.querySelector(".upname, .name, .up, .bili-video-card__info--author") as HTMLElement | null;
+            const statEl = card.querySelector(".playinfo, .stat") as HTMLElement | null;
+            const up = (upEl?.textContent || "").replace(/\s+/g, " ").trim();
+            const stat = (statEl?.textContent || "").replace(/\s+/g, " ").trim();
+            const meta = [up ? `UP: ${up}` : "", stat].filter(Boolean).join(" | ");
+            const linkPart = cleanHref && /^https?:\/\//i.test(cleanHref) ? `[${title}](${cleanHref})` : title;
+            lines.push(`- ${linkPart}${meta ? ` (${meta})` : ""}`);
+        }
+        if (lines.length >= maxItems) break;
+    }
+    return lines.join("\n");
+}
+
+function collectMarkdownFromSelectors(
+    document: Document,
+    selectors: string[],
+    claimedElements: Element[],
+    maxItems?: number,
+): string[] {
+    const parts: string[] = [];
+    for (const selector of selectors) {
         try {
             const elements = document.querySelectorAll(selector);
             for (const el of Array.from(elements)) {
+                if (maxItems && parts.length >= maxItems) break;
+                // 双向包含去重：已被外层祖先收录的子节点，以及包含已提取精细子块的兜底大容器，均跳过不重复输出
+                if (claimedElements.some((prev) => prev === el || prev.contains(el) || el.contains(prev))) {
+                    continue;
+                }
                 const html = (el as HTMLElement).innerHTML;
-                if (html && html.trim().length > 50) {
-                    const md = turndown.turndown(html);
-                    if (md.trim().length > 30) {
-                        contentParts.push(md);
+                if (html && html.trim().length > 0) {
+                    const md = turndown.turndown(html).trim();
+                    if (md.length >= 2) {
+                        claimedElements.push(el);
+                        parts.push(md);
                     }
                 }
             }
         } catch { /* 选择器不匹配 */ }
     }
+    return parts;
+}
+
+function extractPlatformContent(document: Document, config: PlatformConfig, docTitle: string): string | null {
+    const claimedElements: Element[] = [];
+    const contentParts: string[] = [];
+
+    if (config.sections && config.sections.length > 0) {
+        for (const section of config.sections) {
+            if (section.mode === "bilibili-recommend") {
+                const containers: Element[] = [];
+                for (const selector of section.selectors) {
+                    try {
+                        for (const container of Array.from(document.querySelectorAll(selector))) {
+                            if (claimedElements.some((prev) => prev === container || prev.contains(container) || container.contains(prev))) {
+                                continue;
+                            }
+                            if (containers.some((prev) => prev === container || prev.contains(container) || container.contains(prev))) {
+                                continue;
+                            }
+                            containers.push(container);
+                        }
+                    } catch { /* ignore */ }
+                }
+                if (containers.length > 0) {
+                    const recMd = formatBilibiliRecommendList(containers, section.maxItems ?? 25);
+                    if (recMd.trim().length > 20) {
+                        claimedElements.push(...containers);
+                        contentParts.push(section.heading ? `## ${section.heading}\n\n${recMd}` : recMd);
+                    }
+                }
+                continue;
+            }
+            const sectionParts = collectMarkdownFromSelectors(document, section.selectors, claimedElements, section.maxItems);
+            if (sectionParts.length > 0) {
+                const body = sectionParts.join("\n\n");
+                contentParts.push(section.heading ? `## ${section.heading}\n\n${body}` : body);
+            }
+        }
+    } else {
+        contentParts.push(...collectMarkdownFromSelectors(document, config.contentSelectors, claimedElements));
+    }
 
     if (contentParts.length === 0) return null;
 
+    const minLen = config.minContentLength ?? 80;
     const combined = contentParts.join("\n\n---\n\n");
-    if (combined.trim().length < 100) return null;
+    if (combined.trim().length < minLen) return null;
 
     // 质量检查
-    if (isGarbageContent(combined)) {
+    if (isGarbageContent(combined, minLen, { allowMediaUrls: Boolean(config.allowHighMediaUrlDensity) })) {
         console.error(`[web-fetcher] 平台选择器提取的内容未通过质量检查`);
         return null;
     }
 
-    return truncateContent(`# ${docTitle}\n\n${combined}`);
+    return deduplicateHeadings(cleanFooterGarbage(truncateContent(`# ${docTitle}\n\n${combined}`)));
 }
 
 /**
@@ -494,8 +1110,8 @@ function detectLoadMore(document: Document): { selector: string; text: string } 
 
 // ===== SPA 框架指纹检测 (v6.8) =====
 
-function detectSPAFramework(document: Document): string | null {
-    const html = document.documentElement?.outerHTML || '';
+function detectSPAFramework(document: Document, rawHtml?: string): string | null {
+    const html = rawHtml ?? document.documentElement?.outerHTML ?? '';
     if (html.includes('data-v-') || html.includes('__vue')) return 'Vue';
     if (html.includes('data-reactroot') || html.includes('__next') || html.includes('_reactRoot')) return 'React';
     if (html.includes('ng-app') || html.includes('ng-version')) return 'Angular';
@@ -543,7 +1159,7 @@ interface ContentAnalysis {
 
 function analyzeContentCompleteness(document: Document, html: string, extractedText: string): ContentAnalysis {
     const loadMore = detectLoadMore(document);
-    const spaFramework = detectSPAFramework(document);
+    const spaFramework = detectSPAFramework(document, html);
     const hiddenContent = detectHiddenContent(document);
     const plainText = extractedText.replace(/[#*\-_\[\]()>|`\n\r]/g, '').replace(/\s+/g, '').trim();
     const htmlTextRatio = html.length > 0 ? plainText.length / html.length : 1;
@@ -594,7 +1210,8 @@ export function extractContent(
         }
         console.error(err);
     });
-    const dom = new jsdom.JSDOM(html, { url, virtualConsole });
+    const cleanedHtml = stripHeavyNonContentTags(html);
+    const dom = new jsdom.JSDOM(cleanedHtml, { url, virtualConsole });
     const window = dom.window;
     try {
         return extractDocument(window.document, html, url);
@@ -606,22 +1223,36 @@ export function extractContent(
 function extractDocument(document: Document, html: string, url: string): { title: string; content: string } {
     const docTitle = document.title || "无标题";
 
-    // === 第0步：预清洗 DOM ===
+    // === 第0步：预清洗 DOM 并分离 Shadow DOM 附加块 ===
+    // 将 #__web_fetcher_shadow_flattened__ 先从主文档摘出，确保一般站点的 Readability 永远以原正文为先，
+    // 彻底杜绝评论区/展开回复等开放 Shadow 组件在 Readability 打分中反超并替换主正文。
     preCleanDOM(document);
+    const shadowContainer = document.getElementById("__web_fetcher_shadow_flattened__");
+    const shadowHostTags = shadowContainer ? getShadowHostTags(shadowContainer) : [];
+    if (shadowContainer) {
+        shadowContainer.remove();
+    }
 
     // === 第1步：尝试平台专用选择器 ===
     const platformConfig = PLATFORM_CONFIGS.find((p) => p.match(url));
     if (platformConfig) {
         console.error(`[web-fetcher] 检测到平台配置，使用专用选择器提取`);
-        const platformResult = extractByPlatformSelectors(document, platformConfig, docTitle);
-        if (platformResult) {
-            console.error(`[web-fetcher] 平台选择器提取成功 (${platformResult.length} 字符)`);
-            return { title: docTitle, content: platformResult };
+        const platformOutcome = extractByPlatformSelectors(document, platformConfig, docTitle, shadowContainer);
+        if (platformOutcome) {
+            let finalPlatformContent = platformOutcome.content;
+            if (shadowContainer && !platformOutcome.consumedShadow) {
+                const extraMd = renderShadowSupplementaryMarkdown(shadowContainer, finalPlatformContent, null, finalPlatformContent);
+                if (extraMd) {
+                    finalPlatformContent = cleanFooterGarbage(truncateContent(`${finalPlatformContent}\n\n---\n\n${extraMd}`));
+                }
+            }
+            console.error(`[web-fetcher] 平台选择器提取成功 (${finalPlatformContent.length} 字符)`);
+            return { title: docTitle, content: finalPlatformContent };
         }
         console.error(`[web-fetcher] 平台选择器提取失败，降级到 Readability`);
     }
 
-    // === 第2步：Readability 提取 ===
+    // === 第2步：Readability 提取（在纯净原页面 DOM 上执行，原正文优先） ===
     try {
         const reader = new Readability(document.cloneNode(true) as Document);
         const article = reader.parse();
@@ -639,6 +1270,35 @@ function extractDocument(document: Document, html: string, url: string): { title
                 if (omittedMatch && !readabilityContent.includes(omittedMatch[0]) && !/!\[[^\]]*\]\([^)]+\)/.test(readabilityContent)) {
                     const noticeLine = `> [原页面未下发图片占位：${omittedMatch[0].trim()}]`;
                     readabilityContent = readabilityContent.replace(/^(# [^\n]+\n\n)/, `$1${noticeLine}\n\n`);
+                }
+
+                // 若存在分离出来的开放 Shadow DOM 附加内容，在主正文后附加，并仅对已在主正文中展示的 Light DOM 槽位投影去重
+                if (shadowContainer) {
+                    let withoutHostMarkdown: string | null = null;
+                    const hasSlotted = shadowContainer.querySelector('[data-wf-slotted="true"]') !== null;
+                    if (hasSlotted && shadowHostTags.length > 0) {
+                        try {
+                            const docWithoutHosts = document.cloneNode(true) as Document;
+                            for (const hostTag of shadowHostTags) {
+                                try {
+                                    docWithoutHosts.querySelectorAll(hostTag).forEach((el) => el.remove());
+                                } catch { /* ignore */ }
+                            }
+                            const altArticle = new Readability(docWithoutHosts).parse();
+                            withoutHostMarkdown = altArticle?.content ? turndown.turndown(altArticle.content) : "";
+                        } catch {
+                            withoutHostMarkdown = null;
+                        }
+                    }
+                    const shadowMd = renderShadowSupplementaryMarkdown(
+                        shadowContainer,
+                        markdown,
+                        withoutHostMarkdown,
+                        article.content,
+                    );
+                    if (shadowMd) {
+                        readabilityContent = cleanFooterGarbage(truncateContent(`${readabilityContent}\n\n---\n\n${shadowMd}`));
+                    }
                 }
 
                 // v6.8: 多信号内容完整性分析
@@ -671,16 +1331,43 @@ function extractDocument(document: Document, html: string, url: string): { title
     // === 第3步：body 全文 fallback ===
     const body = document.body;
     if (body) {
+        const bodyClone = body.cloneNode(true) as HTMLElement;
         // 平台特定噪音在 fallback 时也需要移除
         if (platformConfig) {
             for (const selector of platformConfig.removeSelectors) {
                 try {
-                    body.querySelectorAll(selector).forEach((el: Element) => el.remove());
+                    bodyClone.querySelectorAll(selector).forEach((el: Element) => el.remove());
                 } catch { /* ignore */ }
             }
         }
+        // 在 body fallback 中用展平后的 Shadow 节原地替换原宿主元素（多出的追加在末尾），天然 0 重复且保持原文顺序
+        if (shadowContainer) {
+            const sections = Array.from(shadowContainer.querySelectorAll('section[data-web-fetcher-shadow-flattened="true"]'));
+            const usedHosts = new Set<Element>();
+            for (const sec of sections) {
+                const hostTag = (sec.getAttribute("data-shadow-host") || "").trim().toLowerCase();
+                let targetHost: Element | null = null;
+                if (hostTag) {
+                    try {
+                        for (const candidate of Array.from(bodyClone.querySelectorAll(hostTag))) {
+                            if (!usedHosts.has(candidate)) {
+                                targetHost = candidate;
+                                usedHosts.add(candidate);
+                                break;
+                            }
+                        }
+                    } catch { /* ignore */ }
+                }
+                const clonedSec = sec.cloneNode(true) as Element;
+                if (targetHost && targetHost.parentNode) {
+                    targetHost.parentNode.replaceChild(clonedSec, targetHost);
+                } else {
+                    bodyClone.appendChild(clonedSec);
+                }
+            }
+        }
 
-        const markdown = turndown.turndown(body.innerHTML);
+        const markdown = turndown.turndown(bodyClone.innerHTML);
         // body fallback 也需要内容完整性分析
         const fallbackContent = deduplicateHeadings(cleanFooterGarbage(truncateContent(`# ${docTitle}\n\n${markdown}`)));
         const analysis = analyzeContentCompleteness(document, html, fallbackContent);

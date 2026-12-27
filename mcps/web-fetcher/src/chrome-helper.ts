@@ -14,8 +14,12 @@ import os from "os";
 import net from "net";
 import { createHash, randomUUID } from "crypto";
 import { COOKIES_BACKUP_FILE, LOCALSTORAGE_BACKUP_FILE } from "./constants.js";
+import { cookieDomainMatches, cookieFileVersion, cookieState, cookieStorageKey, cookiesForOrigin, planCookieChanges, StorageWitness, type StorageSource } from "./storage-delta.js";
+import type { PersistSnapshot, StorageCaptureEvidence } from "./storage-snapshot.js";
+import { computeJsonValueDigest, writeIndexedOrigins } from "./storage-index-write.js";
+export { cookieStorageKey, mergeCookies } from "./storage-delta.js";
 import {
-    addStorageIssue, captureBrowserStorage, mergeStorageSnapshots, storageFailureCode, storageOrigin,
+    addStorageIssue, captureBrowserStorage, storageFailureCode, storageOrigin,
     type BrowserStorageSnapshotResult, type BrowserStorageSnapshotOptions,
 } from "./storage-snapshot.js";
 export type { BrowserStorageSnapshotResult, BrowserStorageSnapshotOptions } from "./storage-snapshot.js";
@@ -164,34 +168,6 @@ export async function connectCDP(port: number, timeoutMs = 10_000): Promise<any>
     return browser;
 }
 
-/**
- * Cookie 合并策略：按 domain+name+path 为 key，新的覆盖旧的
- * @param existing 现有 Cookie 列表
- * @param incoming 新 Cookie 列表
- * @returns 合并后的 Cookie 列表
- */
-export function cookieStorageKey(cookie: any): string {
-    return `${cookie.domain}|${cookie.name}|${cookie.path || "/"}`;
-}
-
-function cookieState(cookie: any): string {
-    if (cookie === undefined) return "absent";
-    return JSON.stringify(Object.keys(cookie).sort().map(key => [key, cookie[key]]));
-}
-
-export function mergeCookies(existing: any[], incoming: any[]): any[] {
-    const cookieMap = new Map<string, any>();
-
-    for (const c of existing) {
-        cookieMap.set(cookieStorageKey(c), c);
-    }
-    for (const c of incoming) {
-        cookieMap.set(cookieStorageKey(c), c);
-    }
-
-    return Array.from(cookieMap.values());
-}
-
 function ensureBackupDir(filePath: string): void {
     const backupDir = path.dirname(filePath);
     if (!fs.existsSync(backupDir)) {
@@ -263,19 +239,26 @@ export function saveCookiesToBackup(newCookies: any[], expectedBase?: any[], wai
 }
 
 export function saveCookieChangesToBackup(newCookies: any[], expectedBase?: any[], waitBudgetMs?: number): { total: number; acceptedCookies: any[] } {
-    return withFileLock(COOKIES_BACKUP_FILE, () => {
+    const base = expectedBase && new Map(expectedBase.map(cookie => [cookieStorageKey(cookie), cookie]));
+    const saved = writeCookieDelta(newCookies, base, [], waitBudgetMs);
+    return { total: saved.next.length, acceptedCookies: saved.acceptedCookies };
+}
+
+function writeCookieDelta(newCookies: any[], base: Map<string, any> | undefined, removals: string[], waitBudgetMs?: number, pair?: LoginPair) {
+    const commit = () => {
         const existingCookies = readJsonFile<any[]>(COOKIES_BACKUP_FILE, []);
         if (!Array.isArray(existingCookies)) throw new Error("invalid cookie backup");
-        const existing = existingCookies;
-        const currentByKey = new Map(existing.map(cookie => [cookieStorageKey(cookie), cookie]));
-        const baseByKey = new Map(expectedBase?.map(cookie => [cookieStorageKey(cookie), cookie]));
-        const accepted = expectedBase === undefined ? newCookies : newCookies.filter(cookie =>
-            cookieState(currentByKey.get(cookieStorageKey(cookie))) === cookieState(baseByKey.get(cookieStorageKey(cookie)))
-        );
-        const merged = mergeCookies(existing, accepted);
-        writeJsonAtomic(COOKIES_BACKUP_FILE, merged);
-        return { total: merged.length, acceptedCookies: accepted.map(cookie => ({ ...cookie })) };
-    }, waitBudgetMs);
+        const delta = planCookieChanges(existingCookies, newCookies, base, removals, pair?.blockedKeys);
+        if (delta.changedCount || delta.next.length !== existingCookies.length) {
+            writeJsonAtomic(COOKIES_BACKUP_FILE, delta.next);
+            if (pair) {
+                pair.before = new Map(existingCookies.map(cookie => [cookieStorageKey(cookie), cookie]));
+                pair.committed = new Map(delta.next.map(cookie => [cookieStorageKey(cookie), cookie]));
+            }
+        }
+        return { ...delta, version: cookieFileVersion(COOKIES_BACKUP_FILE) };
+    };
+    return pair ? commit() : withFileLock(COOKIES_BACKUP_FILE, commit, waitBudgetMs);
 }
 
 /**
@@ -283,11 +266,18 @@ export function saveCookieChangesToBackup(newCookies: any[], expectedBase?: any[
  */
 export function cleanupTempProfile(tempProfile: string): boolean {
     try {
-        fs.rmSync(tempProfile, { recursive: true, force: true });
-        if (fs.existsSync(tempProfile)) return false;
-        for (const [token, owned] of ownedChromeLaunches) {
-            if (path.resolve(tempProfile) === owned.profile) ownedChromeLaunches.delete(token);
-        }
+        const profile = fs.realpathSync(tempProfile);
+        if (path.dirname(profile) !== fs.realpathSync(os.tmpdir()) || fs.lstatSync(tempProfile).isSymbolicLink()) return false;
+        const lockFile = path.join(profile, PROFILE_LOCK_FILE);
+        if (!fs.lstatSync(lockFile).isFile()) return false;
+        const lock = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+        const owned = ownedChromeLaunches.get(lock.ownerToken);
+        if (!owned || owned.profile !== profile || !owned.chromeProcess ||
+            (owned.chromeProcess.exitCode === null && owned.chromeProcess.signalCode === null) ||
+            lock.ownerPid !== process.pid || lock.cdpPort !== owned.cdpPort || lock.chromePath !== owned.chromePath) return false;
+        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        if (fs.existsSync(profile)) return false;
+        ownedChromeLaunches.delete(lock.ownerToken);
         console.error("[web-fetcher] 临时 profile 已清理");
         return true;
     } catch { return false; }
@@ -334,6 +324,12 @@ export function waitForChromeClose(chromeProcess: ChildProcess): Promise<void> {
         chromeProcess.once("exit", finish);
         chromeProcess.once("error", finish);
     });
+}
+
+export function releaseChromeRegistration(chrome: ChromeLaunchResult): void {
+    if (ownedChromeLaunches.get(chrome.ownerToken)?.chromeProcess === chrome.process) {
+        ownedChromeLaunches.delete(chrome.ownerToken);
+    }
 }
 
 // ========== v6.4 / v7.5: localStorage 持久化（流式字节索引 + 懒 baseline + 分层熔断） ==========
@@ -489,43 +485,6 @@ function isValidJsonEscape(byte: number): boolean {
     return byte === 0x22 || byte === 0x5c || byte === 0x2f
         || byte === 0x62 || byte === 0x66 || byte === 0x6e
         || byte === 0x72 || byte === 0x74 || byte === 0x75;
-}
-
-function computeJsonValueDigest(rawBytes: Buffer): string {
-    const hash = createHash("sha256");
-    let inString = false;
-    let escaped = false;
-    let runStart = -1;
-    const len = rawBytes.length;
-
-    for (let i = 0; i < len; i++) {
-        const b = rawBytes[i];
-        if (inString) {
-            if (runStart === -1) runStart = i;
-            if (escaped) {
-                escaped = false;
-            } else if (b === 0x5c) {
-                escaped = true;
-            } else if (b === 0x22) {
-                inString = false;
-            }
-        } else if (isJsonWhitespace(b)) {
-            if (runStart !== -1) {
-                hash.update(rawBytes.subarray(runStart, i));
-                runStart = -1;
-            }
-        } else {
-            if (runStart === -1) runStart = i;
-            if (b === 0x22) {
-                inString = true;
-                escaped = false;
-            }
-        }
-    }
-    if (runStart !== -1) {
-        hash.update(rawBytes.subarray(runStart, len));
-    }
-    return hash.digest("hex");
 }
 
 /**
@@ -1149,6 +1108,30 @@ function readIndexedOrigin(
     return { found: false, value: null };
 }
 
+function commitOrigin(origin: string, values: Record<string, string>, legacyHost?: string): void {
+    commitOrigins(new Map([[origin, values]]), legacyHost ? [legacyHost] : []);
+}
+
+function commitOrigins(changes: Map<string, Record<string, string>>, legacyHosts: string[]): void {
+    if (!changes.size) return;
+    const index = getLocalStorageIndex(LOCALSTORAGE_BACKUP_FILE);
+    if (!index) {
+        writeJsonAtomic(LOCALSTORAGE_BACKUP_FILE, Object.fromEntries(changes));
+        return;
+    }
+    const updates = new Map(changes);
+    for (const legacyHost of legacyHosts) {
+        if (updates.has(legacyHost) || !index.entries.has(legacyHost)) continue;
+        const legacy = readIndexedOrigin(LOCALSTORAGE_BACKUP_FILE, legacyHost).value;
+        if (legacy && Object.hasOwn(legacy, RESTORE_REVISION_MARKER)) {
+            delete legacy[RESTORE_REVISION_MARKER];
+            updates.set(legacyHost, legacy);
+        }
+    }
+    writeIndexedOrigins(index, updates);
+    invalidateLocalStorageIndex();
+}
+
 function readCurrentOriginForWrite(parsed: URL, origin: string): Record<string, string> {
     const exact = readIndexedOrigin(LOCALSTORAGE_BACKUP_FILE, origin);
     if (exact.found) {
@@ -1203,10 +1186,7 @@ export function saveLocalStorageToBackup(
             throw storageWriteError("origin-size-limit");
         }
 
-        const existing = readJsonFile<unknown>(LOCALSTORAGE_BACKUP_FILE, {});
-        if (!isPlainObject(existing)) throw new Error("invalid localStorage backup");
-        existing[domain] = mergedDomain;
-        writeJsonAtomic(LOCALSTORAGE_BACKUP_FILE, existing);
+        commitOrigin(domain, mergedDomain);
         console.error(`[web-fetcher] localStorage 已备份: ${domain} (${Object.keys(filtered).length} 个 key)`);
         return Object.keys(filtered).length;
     }, waitBudgetMs);
@@ -1230,14 +1210,19 @@ function saveLocalStorageChangesLocked(
     newValues: Record<string, string>,
     expectedBase: Record<string, string>,
     maxOriginBytes: number,
+    removals: string[] = [],
+    staged?: Map<string, Record<string, string>>,
 ): {
     acceptedValues: Record<string, string>;
     rejectedKeys: string[];
+    deletedKeys: string[];
     skippedTooLarge: boolean;
 } {
     const current = readCurrentOriginForWrite(parsed, origin);
     const acceptedValues: Record<string, string> = {};
     const rejectedKeys: string[] = [];
+    const deletedKeys: string[] = [];
+    let dirty = false;
     for (const [key, value] of Object.entries(filterLocalStorageValues(newValues))) {
         if (Object.hasOwn(expectedBase, key) && value === expectedBase[key]) {
             if (!Object.hasOwn(current, key) || current[key] !== value) rejectedKeys.push(key);
@@ -1245,34 +1230,42 @@ function saveLocalStorageChangesLocked(
         }
         const matchesBase = Object.hasOwn(current, key) === Object.hasOwn(expectedBase, key)
             && (!Object.hasOwn(current, key) || current[key] === expectedBase[key]);
-        if (matchesBase) Object.defineProperty(acceptedValues, key, { value, enumerable: true, configurable: true, writable: true });
-        else rejectedKeys.push(key);
+        const matchesValue = Object.hasOwn(current, key) && current[key] === value;
+        if (matchesBase || matchesValue) {
+            Object.defineProperty(acceptedValues, key, { value, enumerable: true, configurable: true, writable: true });
+            if (!matchesValue) dirty = true;
+        } else rejectedKeys.push(key);
+    }
+    for (const key of removals) {
+        if (Object.hasOwn(current, key)) {
+            if (!Object.hasOwn(expectedBase, key) || current[key] !== expectedBase[key]) {
+                rejectedKeys.push(key);
+                continue;
+            }
+            dirty = true;
+        }
+        deletedKeys.push(key);
     }
     const hasMarker = Object.hasOwn(current, RESTORE_REVISION_MARKER);
     const acceptedCount = Object.keys(acceptedValues).length;
-    if (acceptedCount === 0 && !hasMarker) {
-        return { acceptedValues, rejectedKeys, skippedTooLarge: false };
+    if (!dirty && !hasMarker) {
+        return { acceptedValues, rejectedKeys, deletedKeys, skippedTooLarge: false };
     }
 
     const nextOriginData = filterLocalStorageValues({ ...current, ...acceptedValues });
+    for (const key of deletedKeys) delete nextOriginData[key];
     const originBytes = Buffer.byteLength(JSON.stringify(nextOriginData), "utf8");
     if (originBytes > maxOriginBytes) {
-        if (acceptedCount === 0) {
-            return { acceptedValues: {}, rejectedKeys, skippedTooLarge: false };
+        if (!dirty && acceptedCount === 0) {
+            return { acceptedValues: {}, rejectedKeys, deletedKeys, skippedTooLarge: false };
         }
         console.error(`[web-fetcher] ⚠️ localStorage 单 origin 体积超限，跳过写入: ${origin} (${originBytes} bytes > ${maxOriginBytes} bytes)`);
-        return { acceptedValues: {}, rejectedKeys, skippedTooLarge: true };
+        return { acceptedValues: {}, rejectedKeys, deletedKeys: [], skippedTooLarge: true };
     }
 
-    const existing = readJsonFile<unknown>(LOCALSTORAGE_BACKUP_FILE, {});
-    if (!isPlainObject(existing)) throw new Error("invalid localStorage backup");
-    existing[origin] = nextOriginData;
-    const legacyEntry = parsed.protocol === "https:" && !parsed.port ? existing[parsed.hostname] : undefined;
-    if (isPlainObject(legacyEntry)) {
-        delete legacyEntry[RESTORE_REVISION_MARKER];
-    }
-    writeJsonAtomic(LOCALSTORAGE_BACKUP_FILE, existing);
-    return { acceptedValues, rejectedKeys, skippedTooLarge: false };
+    if (staged) staged.set(origin, nextOriginData);
+    else commitOrigin(origin, nextOriginData, parsed.protocol === "https:" && !parsed.port ? parsed.hostname : undefined);
+    return { acceptedValues, rejectedKeys, deletedKeys, skippedTooLarge: false };
 }
 
 function saveLocalStorageChangesInternal(
@@ -1316,21 +1309,39 @@ function storageWriteError(code: string): Error {
     return Object.assign(new Error("storage write not confirmed"), { code });
 }
 
+interface LoginPair {
+    blockedKeys: Set<string>;
+    blockedOrigins: Set<string>;
+    blockedDeletions: Set<string>;
+    acceptedKeys: string[];
+    deletedKeys: string[];
+    revertedKeys: Set<string>;
+    revertedDomains: Set<string>;
+    failedHosts: Set<string>;
+    staged: Map<string, Record<string, string>>;
+    confirmations: Map<string, () => void>;
+    before?: Map<string, any>;
+    committed?: Map<string, any>;
+}
+
 export class StorageWriteState {
-    private cookieBase: any[] = [];
+    private pair?: LoginPair;
+    private conflictedDomains = new Set<string>();
+    private cookieBase = new Map<string, any>();
+    private lastCookieVersion?: string;
+    private lastCookieTotal = 0;
     private readonly storageBase = new Map<string, Record<string, string>>();
     private readonly initialOriginDigests = new Map<string, string>();
     private cookieError?: unknown;
     private storageError?: unknown;
-    private previousCookies?: any[];
-    private readonly previousStorage = new Map<string, Record<string, string>>();
-    private cookieDeletionPending = false;
-    private readonly storageDeletionPending = new Set<string>();
+    private cookieHistory = new StorageWitness();
+    private readonly originHistory = new Map<string, StorageWitness>();
 
     constructor() {
         try {
-            this.cookieBase = readJsonFile<any[]>(COOKIES_BACKUP_FILE, []);
-            if (!Array.isArray(this.cookieBase)) throw new Error("invalid cookie backup");
+            const cookies = readJsonFile<any[]>(COOKIES_BACKUP_FILE, []);
+            if (!Array.isArray(cookies)) throw new Error("invalid cookie backup");
+            this.cookieBase = new Map(cookies.map(cookie => [cookieStorageKey(cookie), cookie]));
         } catch (error) { this.cookieError = error; }
         try {
             const index = getLocalStorageIndex(LOCALSTORAGE_BACKUP_FILE);
@@ -1374,52 +1385,311 @@ export class StorageWriteState {
         return currentLegacy.value ? { ...currentLegacy.value } : {};
     }
 
-    saveCookies(cookies: any[], budget: number): number {
-        if (this.cookieError) throw this.cookieError;
-        const incomingKeys = new Set(cookies.map(cookieStorageKey));
-        const removed = this.previousCookies?.some(cookie => !incomingKeys.has(cookieStorageKey(cookie)));
-        this.previousCookies = cookies.map(cookie => ({ ...cookie }));
-        this.cookieDeletionPending ||= Boolean(removed);
-        if (this.cookieDeletionPending) throw storageWriteError("deletion-unresolved");
-        if (!cookies.length) return this.cookieBase.length;
-        const saved = saveCookieChangesToBackup(cookies, this.cookieBase, budget);
-        this.cookieBase = mergeCookies(this.cookieBase, saved.acceptedCookies);
-        if (saved.acceptedCookies.length !== cookies.length) throw storageWriteError("backup-conflict");
-        return saved.total;
+    retire(): void {
+        this.conflictedDomains.clear();
+        this.cookieBase.clear();
+        this.storageBase.clear();
+        this.initialOriginDigests.clear();
+        this.originHistory.clear();
+        this.cookieHistory = new StorageWitness();
+        this.storageError = this.cookieError = storageWriteError("baseline-missing");
     }
 
-    saveLocalStorage(origin: string, values: Record<string, string>, budget: number): number {
+    cookiesForRestore(target: URL): any[] {
+        if (this.cookieError) throw this.cookieError;
+        return cookiesForOrigin([...this.cookieBase.values()], target);
+    }
+
+    storageForRestore(target: URL): Record<string, string> {
+        if (this.storageError) throw this.storageError;
+        const baseline = this.loadInitialBaseline(target.origin, target);
+        const values = filterLocalStorageValues(baseline);
+        if (Buffer.byteLength(JSON.stringify(values), "utf8") > getMaxLocalStorageOriginBytes()) {
+            throw storageWriteError("origin-size-limit");
+        }
+        this.storageBase.set(target.origin, baseline);
+        return values;
+    }
+
+    commitSnapshot(cookies: any[], origins: ReadonlyMap<string, Record<string, string>>, persist: PersistSnapshot, budget: number, source: StorageSource, failedOrigins: string[] = []): void {
+        if (!origins.size && !failedOrigins.length) return persist();
+        if (this.cookieError || this.storageError) throw this.cookieError ?? this.storageError;
+        const removing = source === "managed" ? this.cookieHistory.missing(new Set(cookies.map(cookieStorageKey))) : [];
+        if (!cookies.length && !removing.length) return persist();
+        const deadline = Date.now() + budget;
+        withFileLock(COOKIES_BACKUP_FILE, () => withFileLock(LOCALSTORAGE_BACKUP_FILE, () => {
+            const blockedKeys = new Set<string>();
+            const blockedOrigins = new Set<string>();
+            const blockedDeletions = new Set<string>();
+            const currentVersion = cookieFileVersion(COOKIES_BACKUP_FILE);
+            const currentCookies = this.lastCookieVersion && currentVersion === this.lastCookieVersion
+                ? this.cookieBase : new Map(readJsonFile<any[]>(COOKIES_BACKUP_FILE, []).map(cookie => [cookieStorageKey(cookie), cookie]));
+            for (const origin of failedOrigins) {
+                const host = new URL(origin).hostname;
+                for (const cookie of cookies) {
+                    const key = cookieStorageKey(cookie);
+                    if (cookieDomainMatches(cookie.domain, host) && cookieState(currentCookies.get(key)) !== cookieState(cookie)) blockedKeys.add(key);
+                }
+                for (const key of removing) {
+                    const previous = this.cookieBase.get(key);
+                    if (previous && cookieDomainMatches(previous.domain, host)) blockedKeys.add(key);
+                }
+            }
+            for (const [origin, values] of origins) {
+                const parsed = new URL(origin);
+                const related = cookies.filter(cookie => cookieDomainMatches(cookie.domain, parsed.hostname));
+                const removed = removing.filter(key => {
+                    const prior = this.cookieBase.get(key);
+                    return prior && cookieDomainMatches(prior.domain, parsed.hostname);
+                });
+                if (!related.length && !removed.length) continue;
+                const conflict = related.some(cookie => {
+                    const key = cookieStorageKey(cookie);
+                    const current = cookieState(currentCookies.get(key));
+                    return current !== cookieState(cookie) && current !== cookieState(this.cookieBase.get(key));
+                });
+                const changes = this.originChanges(origin, parsed, values, source);
+                const deletionConflict = removed.some(key => currentCookies.has(key)
+                    && cookieState(currentCookies.get(key)) !== cookieState(this.cookieBase.get(key)));
+                const replaceExisting = changes.replacesValue || related.some(cookie => {
+                    const key = cookieStorageKey(cookie);
+                    return this.cookieBase.has(key) && cookieState(this.cookieBase.get(key)) !== cookieState(cookie);
+                });
+                if (conflict || changes.writeConflict || (replaceExisting && (changes.deletionConflict || deletionConflict))) {
+                    blockedOrigins.add(origin);
+                    for (const cookie of related) {
+                        const key = cookieStorageKey(cookie);
+                        if (cookieState(currentCookies.get(key)) !== cookieState(cookie)) blockedKeys.add(key);
+                    }
+                }
+                if (conflict || changes.writeConflict || deletionConflict || changes.deletionConflict) {
+                    blockedDeletions.add(origin);
+                    for (const key of removed) blockedKeys.add(key);
+                }
+            }
+            const pair: LoginPair = {
+                blockedKeys, blockedOrigins, blockedDeletions, acceptedKeys: [], deletedKeys: [], revertedKeys: new Set(),
+                failedHosts: new Set(), revertedDomains: new Set(), staged: new Map(), confirmations: new Map(),
+            };
+            this.pair = pair;
+            try {
+                persist(origin => pair.failedHosts.add(new URL(origin).hostname));
+                const discardedOrigins = this.finishOrigins(pair);
+                this.cookieHistory.confirm(pair.acceptedKeys.filter(key => !pair.revertedKeys.has(key)),
+                    pair.deletedKeys.filter(key => !pair.revertedKeys.has(key)));
+                if (pair.revertedKeys.size) throw Object.assign(storageWriteError("paired-write-incomplete"), { discardedOrigins });
+            } finally {
+                this.pair = undefined;
+            }
+        }, Math.max(1, deadline - Date.now())), budget);
+    }
+
+    private originChanges(origin: string, parsed: URL, values: Record<string, string>, source: StorageSource) {
+        try {
+            const baseline = this.storageBase.get(origin) ?? this.loadInitialBaseline(origin, parsed);
+            const current = readCurrentOriginForWrite(parsed, origin);
+            const proposed = filterLocalStorageValues(values);
+            const writeConflict = Object.entries(proposed).some(([key, value]) =>
+                current[key] !== value && (Object.hasOwn(current, key) !== Object.hasOwn(baseline, key) || current[key] !== baseline[key]));
+            const missing = source === "managed" ? this.originHistory.get(origin)?.missing(new Set(Object.keys(proposed))) : [];
+            const deletionConflict = missing?.some(key => Object.hasOwn(current, key) && current[key] !== baseline[key]) ?? false;
+            const replacesValue = Object.entries(proposed).some(([key, value]) => Object.hasOwn(baseline, key) && baseline[key] !== value);
+            return { writeConflict, deletionConflict, replacesValue };
+        } catch (error) {
+            if (storageFailureCode(error) === "backup-conflict") return { writeConflict: true, deletionConflict: true, replacesValue: false };
+            throw error;
+        }
+    }
+
+    private finishOrigins(pair: LoginPair): string[] {
+        const hosts = new Map([...pair.confirmations.keys()].map(origin => [origin, new URL(origin).hostname]));
+        const discard = (fileFailed = false) => {
+            this.revertCookieUpdates(pair, hosts);
+            const rejected = [...hosts.keys()].filter(origin => {
+                if (fileFailed && pair.staged.has(origin)) return true;
+                const host = hosts.get(origin)!;
+                return [...pair.revertedDomains].some(domain => cookieDomainMatches(domain, host));
+            });
+            for (const origin of rejected) {
+                pair.staged.delete(origin);
+                pair.confirmations.delete(origin);
+            }
+            return rejected;
+        };
+        const discardedOrigins = discard();
+        try {
+            const legacyHosts = [...pair.staged.keys()].map(origin => new URL(origin))
+                .filter(parsed => parsed.protocol === "https:" && !parsed.port).map(parsed => parsed.hostname);
+            commitOrigins(pair.staged, legacyHosts);
+        } catch (error) {
+            for (const origin of pair.staged.keys()) pair.failedHosts.add(hosts.get(origin)!);
+            const affected = discard(true);
+            const code = pair.revertedKeys.size ? "paired-write-incomplete" : storageFailureCode(error);
+            throw Object.assign(storageWriteError(code), { discardedOrigins: affected, originFailureCode: storageFailureCode(error) });
+        }
+        for (const confirm of pair.confirmations.values()) confirm();
+        return discardedOrigins;
+    }
+
+    private revertCookieUpdates(pair: LoginPair, hosts: Map<string, string>): void {
+        if (!pair.before || !pair.committed || !pair.failedHosts.size) return;
+        const previous = pair.before;
+        const changed = [...new Set([...pair.acceptedKeys, ...pair.deletedKeys])].filter(key =>
+            cookieState(pair.committed!.get(key)) !== cookieState(previous.get(key)));
+        const keys: string[] = [];
+        let size: number;
+        do {
+            size = pair.failedHosts.size;
+            for (const key of changed) {
+                if (pair.revertedKeys.has(key)) continue;
+                const identity = pair.committed.get(key) ?? previous.get(key);
+                if (!identity || ![...pair.failedHosts].some(host => cookieDomainMatches(identity.domain, host))) continue;
+                for (const host of hosts.values()) if (cookieDomainMatches(identity.domain, host)) pair.failedHosts.add(host);
+                pair.revertedKeys.add(key);
+                pair.revertedDomains.add(identity.domain);
+                keys.push(key);
+            }
+        } while (size !== pair.failedHosts.size);
+        if (!keys.length) return;
+        this.lastCookieVersion = undefined;
+        for (const key of keys) {
+            if (previous.has(key)) {
+                pair.committed.set(key, previous.get(key));
+                this.cookieBase.set(key, previous.get(key));
+            } else {
+                pair.committed.delete(key);
+                this.cookieBase.delete(key);
+            }
+        }
+        writeJsonAtomic(COOKIES_BACKUP_FILE, [...pair.committed.values()]);
+    }
+
+    saveCookies(cookies: any[], budget: number, source: StorageSource = "observed", evidence?: StorageCaptureEvidence): number {
+        if (this.cookieError) throw this.cookieError;
+        const allowed = cookies.filter(cookie => this.cookieHistory.mayApply(cookieStorageKey(cookie), source));
+        const incoming = new Set(allowed.map(cookieStorageKey));
+        if (incoming.size !== allowed.length) throw storageWriteError("backup-conflict");
+        const missing = this.cookieHistory.missing(incoming);
+        if (!cookies.length && !missing.length) return this.cookieBase.size;
+        if (source === "managed" && !this.pair?.blockedKeys.size && !this.conflictedDomains.size && this.lastCookieVersion && this.cookieHistory.covers(incoming)
+            && this.lastCookieVersion === cookieFileVersion(COOKIES_BACKUP_FILE)
+            && allowed.every(cookie => cookieState(this.cookieBase.get(cookieStorageKey(cookie))) === cookieState(cookie))) {
+            if (evidence) evidence.acceptedCount = 0;
+            return this.lastCookieTotal;
+        }
+        let saved: ReturnType<typeof writeCookieDelta>;
+        try {
+            saved = writeCookieDelta(allowed, this.cookieBase, source === "managed" ? missing : [], budget, this.pair);
+        } catch (error) {
+            this.conflictedDomains = new Set(allowed.map(cookie => cookie.domain));
+            if (source === "managed") {
+                for (const key of missing) {
+                    const domain = this.cookieBase.get(key)?.domain;
+                    if (domain) this.conflictedDomains.add(domain);
+                }
+            }
+            throw error;
+        }
+        const accepted = new Set(saved.acceptedCookies.map(cookieStorageKey));
+        this.conflictedDomains = new Set(allowed.filter(cookie => !accepted.has(cookieStorageKey(cookie))).map(cookie => cookie.domain));
+        this.lastCookieVersion = undefined;
+        for (const cookie of saved.acceptedCookies) this.cookieBase.set(cookieStorageKey(cookie), cookie);
+        for (const key of saved.deletedKeys) this.cookieBase.delete(key);
+        if (this.pair) {
+            this.pair.acceptedKeys = [...accepted];
+            this.pair.deletedKeys = saved.deletedKeys;
+        } else if (source === "managed" || !saved.rejectedCount) {
+            this.cookieHistory.confirm(saved.acceptedCookies.map(cookieStorageKey), saved.deletedKeys);
+        }
+        if (evidence) {
+            evidence.acceptedCount = saved.changedCount;
+            if (saved.deletedKeys.length) evidence.deletedCount = saved.deletedKeys.length;
+        }
+        let unconfirmed = cookies.length - allowed.length;
+        if (source !== "managed" && missing.length) {
+            const current = new Map(saved.next.map(cookie => [cookieStorageKey(cookie), cookie]));
+            let retained = 0;
+            for (const key of missing) {
+                const previous = this.cookieBase.get(key);
+                if (source === "recovery" && previous?.expires === -1 && cookieState(current.get(key)) === cookieState(previous)) retained++;
+                else unconfirmed++;
+            }
+            if (retained && evidence) evidence.retainedSessionCount = retained;
+        }
+        if (evidence && (unconfirmed || saved.rejectedCount)) evidence.unconfirmedCount = unconfirmed + saved.rejectedCount;
+        if (saved.rejectedCount) throw storageWriteError("backup-conflict");
+        if (unconfirmed) throw storageWriteError(source === "recovery" ? "recovery-gap" : "deletion-unresolved");
+        this.lastCookieVersion = saved.version;
+        this.lastCookieTotal = saved.next.length;
+        return saved.next.length;
+    }
+
+    saveLocalStorage(origin: string, values: Record<string, string>, budget: number, source: StorageSource = "observed", evidence?: StorageCaptureEvidence): number {
         if (this.storageError) throw this.storageError;
         const parsed = new URL(origin);
         if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin !== origin) {
             throw new Error("localStorage changes require an exact HTTP(S) origin");
         }
+        if (this.pair?.blockedOrigins.has(origin) || [...this.conflictedDomains].some(domain => cookieDomainMatches(domain, parsed.hostname))) {
+            this.pair?.failedHosts.add(parsed.hostname);
+            throw storageWriteError("backup-conflict");
+        }
+        const history = this.originHistory.get(origin) ?? new StorageWitness();
         const filtered = filterLocalStorageValues(values);
-        const previous = this.previousStorage.get(origin);
-        if (previous && Object.keys(previous).some(key => !Object.hasOwn(filtered, key))) this.storageDeletionPending.add(origin);
-        if (this.storageDeletionPending.has(origin)) throw storageWriteError("deletion-unresolved");
+        let unconfirmed = 0;
+        for (const key of Object.keys(filtered)) {
+            if (!history.mayApply(key, source)) {
+                delete filtered[key];
+                unconfirmed++;
+            }
+        }
+        const incoming = Object.keys(filtered);
+        const missing = history.missing(new Set(incoming));
+        if (source !== "managed") unconfirmed += missing.length;
         const maxOriginBytes = getMaxLocalStorageOriginBytes();
-        return withFileLock(LOCALSTORAGE_BACKUP_FILE, () => {
-            if (Object.keys(filtered).length === 0) {
+        const commit = () => {
+            if (!incoming.length && !missing.length && !unconfirmed) {
                 const current = readCurrentOriginForWrite(parsed, origin);
-                if (!Object.hasOwn(current, RESTORE_REVISION_MARKER)) {
-                    this.previousStorage.set(origin, filtered);
-                    return 0;
-                }
+                if (!Object.hasOwn(current, RESTORE_REVISION_MARKER)) return 0;
             }
             let baseline = this.storageBase.get(origin);
             if (baseline === undefined) {
                 baseline = this.loadInitialBaseline(origin, parsed);
             }
-            const saved = saveLocalStorageChangesLocked(parsed, origin, filtered, baseline, maxOriginBytes);
+            const rejectedRemoval = source === "managed" && this.pair?.blockedDeletions.has(origin) && missing.length > 0;
+            const saved = saveLocalStorageChangesLocked(parsed, origin, filtered, baseline, maxOriginBytes, source === "managed" && !rejectedRemoval ? missing : [], this.pair?.staged);
             if (saved.skippedTooLarge) {
                 throw storageWriteError("origin-size-limit");
             }
-            this.storageBase.set(origin, filterLocalStorageValues({ ...baseline, ...saved.acceptedValues }));
-            if (saved.rejectedKeys.length) throw storageWriteError("backup-conflict");
-            this.previousStorage.set(origin, filtered);
-            return Object.keys(filtered).length;
-        }, budget);
+            const next = filterLocalStorageValues({ ...baseline, ...saved.acceptedValues });
+            for (const key of saved.deletedKeys) delete next[key];
+            const rejected = new Set(saved.rejectedKeys);
+            if (rejectedRemoval) for (const key of missing) rejected.add(key);
+            const confirm = () => {
+                this.storageBase.set(origin, next);
+                if (source === "managed" || !rejected.size) {
+                    history.confirm(incoming.filter(key => !rejected.has(key)), saved.deletedKeys);
+                }
+                this.originHistory.set(origin, history);
+            };
+            if (this.pair) this.pair.confirmations.set(origin, confirm);
+            else confirm();
+            if (evidence) {
+                evidence.acceptedCount = Object.keys(saved.acceptedValues).length;
+                if (saved.deletedKeys.length) evidence.deletedCount = saved.deletedKeys.length;
+                if (unconfirmed || rejected.size) evidence.unconfirmedCount = unconfirmed + rejected.size;
+            }
+            if (rejected.size) throw storageWriteError("backup-conflict");
+            if (unconfirmed) throw storageWriteError(source === "recovery" ? "recovery-gap" : "deletion-unresolved");
+            return incoming.length;
+        };
+        if (!this.pair) return withFileLock(LOCALSTORAGE_BACKUP_FILE, commit, budget);
+        try {
+            return commit();
+        } catch (error) {
+            if (storageFailureCode(error) !== "backup-conflict") this.pair.failedHosts.add(parsed.hostname);
+            throw error;
+        }
     }
 }
 
@@ -1583,14 +1853,8 @@ export async function recoverClosedChromeStorage(chrome: ChromeLaunchResult, sta
         verifiedEndpoint = true;
         const context = browser.contexts()[0];
         if (!context) throw new Error("recovery context unavailable");
-        result = await snapshotBrowserStorage(context, {
-            reason: "closed-profile-recovery", saveLocalStorage: false,
-            totalTimeoutMs: Math.min(5000, remaining(4000)),
-        }, writeState);
-        result.observedOrigins = requestedOrigins;
-        if (!requestedOrigins.length || origins.length > requestedOrigins.length || options?.originTrackingComplete === false) {
-            addStorageIssue(result, { area: "recovery", phase: "coverage", code: origins.length > 64 ? "origin-limit-exceeded" : "origin-tracking-incomplete" });
-        }
+        let recoveryPages: BrowserStorageSnapshotOptions["recoveryPages"];
+        let network: any;
         if (requestedOrigins.length) {
             let allowedOrigin: string | undefined;
             let page: any;
@@ -1607,38 +1871,35 @@ export async function recoverClosedChromeStorage(chrome: ChromeLaunchResult, sta
                 await route.abort().catch(() => undefined);
             }), Math.min(1000, remaining(4000)), "recovery interception");
             page = await withTimeout<any>(context.newPage(), Math.min(1500, remaining(4000)), "recovery page");
-            const network = await withTimeout<any>(context.newCDPSession(page), Math.min(1000, remaining(4000)), "recovery network session");
+            network = await withTimeout<any>(context.newCDPSession(page), Math.min(1000, remaining(4000)), "recovery network session");
             await withTimeout(network.send("Network.setBypassServiceWorker", { bypass: true }), Math.min(1000, remaining(4000)), "recovery service worker bypass");
-            let pendingOrigins = requestedOrigins.length;
-            for (const origin of requestedOrigins) {
-                const budget = Math.max(1, Math.floor(remaining(4000) / pendingOrigins--));
-                const originDeadline = Date.now() + budget;
-                try {
+            recoveryPages = {
+                origins: requestedOrigins,
+                visit: async (origin, budget) => {
                     if (Date.now() >= deadline - 4000) throw new Error("recovery origin timeout");
                     allowedOrigin = origin;
-                    await page.goto(`${origin}/`, { waitUntil: "domcontentloaded", timeout: Math.min(3000, budget) });
-                    const captured = await snapshotBrowserStorage({ pages: () => [page] }, {
-                        reason: "closed-profile-recovery", saveCookies: false,
-                        totalTimeoutMs: Math.max(1, originDeadline - Date.now()),
-                    }, writeState);
-                    result = mergeStorageSnapshots(result, captured);
-                    if (!captured.originEvidence?.some(entry => entry.origin === origin && (entry.status === "saved" || entry.status === "empty"))) {
-                        addStorageIssue(result, { area: "recovery", phase: "capture", code: "origin-unconfirmed", origin });
+                    try {
+                        await page.goto(`${origin}/`, { waitUntil: "domcontentloaded", timeout: Math.min(3000, budget) });
+                        return page;
+                    } finally {
+                        allowedOrigin = undefined;
                     }
-                } catch (error) {
-                    result.originEvidence ??= [];
-                    result.originEvidence.push({ origin, status: "pending", keyCount: 0 });
-                    addStorageIssue(result, { area: "recovery", phase: "navigate", code: storageFailureCode(error), origin });
-                } finally {
-                    allowedOrigin = undefined;
-                }
-            }
-            await withTimeout(network.detach(), Math.min(500, remaining(4000)), "recovery network detach").catch(() => undefined);
+                },
+            };
+        }
+        result = await snapshotBrowserStorage(context, {
+            reason: "closed-profile-recovery", saveLocalStorage: !!recoveryPages, recoveryPages,
+            totalTimeoutMs: remaining(4000),
+        }, writeState, "recovery");
+        if (network) await withTimeout(network.detach(), Math.min(500, remaining(4000)), "recovery network detach").catch(() => undefined);
+        if (!requestedOrigins.length || origins.length > requestedOrigins.length || options?.originTrackingComplete === false) {
+            addStorageIssue(result, { area: "recovery", phase: "coverage", code: origins.length > 64 ? "origin-limit-exceeded" : "origin-tracking-incomplete" });
         }
         if (chrome.process.signalCode !== null || chrome.process.exitCode !== 0) {
             addStorageIssue(result, { area: "recovery", phase: "capture", code: "original-browser-abnormal-exit" });
         }
         result.recoveryComplete = result.errors.length === 0 && Boolean(result.cookieEvidence)
+            && !result.cookieEvidence?.retainedSessionCount
             && (result.cookieEvidence!.status === "saved" || result.cookieEvidence!.status === "empty")
             && requestedOrigins.every(origin => result.originEvidence?.some(entry => entry.origin === origin && (entry.status === "saved" || entry.status === "empty")));
     } catch (error) {
@@ -1694,12 +1955,15 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
  * 这用于有头登录、UAV、人机验证和 Human Browser live session，避免用户主动关闭或超时关闭
  * 之后再导出时 CDP 页面已经不可用，造成同一登录态下 Cookie/localStorage 导出结果不一致。
  */
-export async function snapshotBrowserStorage(context: any, options?: BrowserStorageSnapshotOptions, writeState?: StorageWriteState): Promise<BrowserStorageSnapshotResult> {
+export async function snapshotBrowserStorage(context: any, options?: BrowserStorageSnapshotOptions, writeState?: StorageWriteState, source: StorageSource = "observed", stillLive?: () => boolean): Promise<BrowserStorageSnapshotResult> {
     const state = writeState ?? getStorageWriteState(context);
+    const currentSource = () => source === "managed" && stillLive && !stillLive() ? "observed" : source;
     const result = await captureBrowserStorage(context, {
-        saveCookies: (cookies, budget) => state.saveCookies(cookies, budget),
-        saveLocalStorage: (origin, values, budget) => state.saveLocalStorage(origin, values, budget),
+        commit: (cookies, origins, persist, budget, failed) => state.commitSnapshot(cookies, origins, persist, budget, currentSource(), failed),
+        saveCookies: (cookies, budget, evidence) => state.saveCookies(cookies, budget, currentSource(), evidence),
+        saveLocalStorage: (origin, values, budget, evidence) => state.saveLocalStorage(origin, values, budget, currentSource(), evidence),
     }, options);
+    result.source = source;
     console.error(
         `[web-fetcher] 存储快照(${result.reason}): Cookie ${result.cookieCount}`
         + (result.mergedCookieCount !== undefined ? ` -> 总 ${result.mergedCookieCount}` : "")

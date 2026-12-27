@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 
-test("default login grants 600 real seconds and restores the final authenticated synthetic page", {
-    skip: process.env.WEB_FETCHER_600S_TEST !== "1", timeout: 660000,
+test("default login stays open past 600 seconds and restores the last manually closed account", {
+    skip: process.env.WEB_FETCHER_600S_TEST !== "1", timeout: 720000,
 }, async () => {
     const parent = path.resolve(os.tmpdir());
     const root = await fs.mkdtemp(path.join(parent, "web-fetcher-600s-"));
@@ -44,12 +44,24 @@ test("default login grants 600 real seconds and restores the final authenticated
     const url = `http://127.0.0.1:${server.address().port}/login`;
     let connection;
     let verificationBrowser;
-    let lastWrite;
-    let writeFailure;
+    const { registerLoginBrowser } = await import("../src/tools/login-browser.ts");
+    const { waitForBackgroundTask } = await import("../src/background-tasks.ts");
+    let invoke;
+    let login;
+    registerLoginBrowser({ registerTool: (_name, _schema, handler) => { invoke = handler; } }, {
+        runSession: (startUrl, options) => {
+            login = runLoginBrowserSession(startUrl, options);
+            return login;
+        },
+    });
     const started = Date.now();
     const monotonicStarted = performance.now();
-    const login = runLoginBrowserSession(url);
+    const ownerId = "synthetic-long-login";
+    const initial = await invoke({ startUrl: url, ownerId });
+    const taskId = initial.structuredContent.taskId;
     try {
+        assert.match(taskId, /^web-login-/);
+        assert.ok(Date.now() - started < 5000);
         for (let attempt = 0; attempt < 100 && !connection; attempt++) {
             const entries = await fs.readdir(root, { withFileTypes: true });
             const profile = entries.find(entry => entry.isDirectory() && entry.name.startsWith(`mcp-chrome-login-${process.pid}-`));
@@ -67,21 +79,30 @@ test("default login grants 600 real seconds and restores the final authenticated
             document.cookie = "synthetic-auth=initial;path=/";
             localStorage.setItem("synthetic-token", "initial");
         });
-        console.log(JSON.stringify({ event: "600s-window-ready", startedAt: new Date(started).toISOString(), finalWriteAfterMs: 595000 }));
-        lastWrite = setTimeout(() => {
-            void page.evaluate(() => {
-                document.cookie = "synthetic-auth=final;path=/";
-                localStorage.setItem("synthetic-token", "final");
-            }).then(() => console.log("final synthetic credentials written near deadline"), error => { writeFailure = error; });
-        }, Math.max(1, 595000 - (Date.now() - started)));
+        console.log(JSON.stringify({ event: "600s-window-ready", startedAt: new Date(started).toISOString(), finalWriteAfterMs: 605000 }));
+        while (Date.now() - firstRequestAt < 605000) {
+            const remainingMs = 605000 - (Date.now() - firstRequestAt);
+            const poll = await invoke({ taskId, ownerId, waitSeconds: Math.min(45, Math.ceil(remainingMs / 1000)) });
+            assert.equal(poll.structuredContent.status, "running");
+            assert.equal(ownedClosedAt, undefined);
+        }
+        assert.equal((await waitForBackgroundTask(taskId, 0, ownerId)).deadlineAt, undefined);
+        await page.evaluate(() => {
+            document.cookie = "synthetic-auth=final;path=/";
+            localStorage.setItem("synthetic-token", "final");
+        });
+        console.log("final synthetic login recorded beyond 600s");
+        const control = await connection.newBrowserCDPSession();
+        await control.send("Browser.close").catch(() => undefined);
+        const completed = await invoke({ taskId, ownerId, waitSeconds: 45 });
+        assert.equal(completed.structuredContent.ok, true, completed.content[0].text);
         const result = await login;
         const elapsedMs = Date.now() - started;
         console.log(JSON.stringify({ event: "login-result", elapsedMs, monotonicElapsedMs: performance.now() - monotonicStarted, timedOut: result.timedOut, browserClosed: result.browserClosed, savedAt: result.snapshot.savedAt, errors: result.snapshot.errors }));
         assert.ok(elapsedMs >= 600000, `elapsed ${elapsedMs}`);
-        assert.ok(ownedClosedAt - ownedLaunchedAt >= 599900, "original browser itself must remain open for the complete manual-operation window");
-        assert.ok(Date.now() - firstRequestAt >= 599000, "page must retain almost the full human window");
-        assert.equal(writeFailure, undefined);
-        assert.equal(result.timedOut, true);
+        assert.ok(ownedClosedAt - ownedLaunchedAt >= 605000, "the original browser must survive beyond the old deadline");
+        assert.ok(ownedClosedAt - firstRequestAt >= 605000);
+        assert.equal(result.timedOut, false);
         assert.equal(result.browserClosed, true);
         assert.equal(result.recoveryProfile, undefined);
         assert.deepEqual(result.snapshot.errors, []);
@@ -97,7 +118,6 @@ test("default login grants 600 real seconds and restores the final authenticated
         assert.ok((await restoredPage.screenshot()).length > 1000);
         console.log(JSON.stringify({ event: "600s-real-test-passed", elapsedMs, savedAt: result.snapshot.savedAt, browserClosed: result.browserClosed, restoredAuthenticatedPage: true }));
     } finally {
-        clearTimeout(lastWrite);
         if (verificationBrowser) await verificationBrowser.close();
         if (connection) {
             if (connection.isConnected()) {
@@ -106,7 +126,8 @@ test("default login grants 600 real seconds and restores the final authenticated
             }
             await connection.close().catch(() => undefined);
         }
-        await login.catch(() => undefined);
+        if (taskId) await invoke({ taskId, ownerId, cancel: true, waitSeconds: 45 }).catch(() => undefined);
+        await login?.catch(() => undefined);
         await new Promise(resolve => server.close(resolve));
         await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }

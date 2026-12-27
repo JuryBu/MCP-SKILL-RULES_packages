@@ -7,6 +7,8 @@ import { samePageTarget } from "../page-access.js";
 import { randomUUID } from "node:crypto";
 import { viewportSchema, assertViewportTarget, applyExplicitViewport } from "../viewport.js";
 import { extractContent, prepareContentExtraction, compactContent, truncateContent, cleanFooterGarbage, detectSPAIssue, detectEncodingIssue, safePageContent, type OutputMode } from "../extractor.js";
+import { capturePageHtmlWithShadowDom, primeBilibiliCommentsIfNeeded } from "../shadow-dom.js";
+import { readDuringNavigation } from "../navigation-read.js";
 import { touchActivity } from "../lifecycle.js";
 import {
     QUALITY_PRESETS,
@@ -230,6 +232,7 @@ export function registerFetchRich(server: McpServer): void {
                 if (!borrowedPage && !params.viewport && !isLocalFile && qConfig.viewportWidth !== 1920) {
                     const currentSize = page.viewportSize();
                     if (currentSize && currentSize.width !== qConfig.viewportWidth) {
+                        browserManager.invalidateRecentVerifiedAccess(page);
                         await page.setViewportSize({
                             width: qConfig.viewportWidth,
                             height: currentSize.height,
@@ -242,7 +245,13 @@ export function registerFetchRich(server: McpServer): void {
                 // v6.1: 截图前等待视觉资源就绪
                 const readiness = await browserManager.waitForVisualReady(page, undefined, { fullPage: false });
                 const readinessWarning = readiness.complete === false && readiness.note ? `\n⚠️ ${readiness.note}` : "";
-                await browserManager.checkAndHandleVerification(page, page.url?.() ?? sourceUrl);
+                const preShotDocVersion = !borrowedPage
+                    ? await page.evaluate(() => performance.timeOrigin).catch(() => undefined)
+                    : undefined;
+                if (borrowedPage || typeof preShotDocVersion !== "number"
+                    || !browserManager.getRecentVerifiedAccess(page, page.url?.() ?? sourceUrl, preShotDocVersion)) {
+                    await browserManager.checkAndHandleVerification(page, page.url?.() ?? sourceUrl);
+                }
                 let screenshotBuffer = await page.screenshot({
                     type: "jpeg",
                     quality: qConfig.jpegQuality,
@@ -270,8 +279,16 @@ export function registerFetchRich(server: McpServer): void {
                     }
                 } catch { }
 
-                // 2) 文本提取
-                const html = await safePageContent(page);
+                // 2) 文本提取（支持 B 站等开放 Shadow DOM 评论区）
+                if (!borrowedPage && !isLocalFile) {
+                    const primed = await primeBilibiliCommentsIfNeeded(page).catch(() => ({ loaded: false, scrolled: false }));
+                    if (primed.scrolled) {
+                        browserManager.invalidateRecentVerifiedAccess(page);
+                    }
+                }
+                const html = isLocalFile
+                    ? await safePageContent(page)
+                    : await readDuringNavigation(page, () => capturePageHtmlWithShadowDom(page!).then(r => r.html), { phase: 'content.html' });
                 if (extractorPreparation) {
                     await extractorPreparation;
                 }
@@ -327,9 +344,16 @@ export function registerFetchRich(server: McpServer): void {
                 // v6.1: UAV 人机验证检测已下沉到 navigateTo 层级统一处理
                 // 所有工具（screenshot/rich/page/html/interact）自动受益
 
-                // v5.2: SPA 空壳检测
-                await browserManager.checkAndHandleVerification(page, page.url?.() ?? sourceUrl);
-                sourceUrl = page.url?.() ?? sourceUrl;
+                // v5.2: SPA 空壳检测（仅在页面 URL 或文档版本变化时复查，避免同页三次全页回流）
+                const postExtractUrl = page.url?.() ?? sourceUrl;
+                const postExtractDocVersion = !borrowedPage
+                    ? await page.evaluate(() => performance.timeOrigin).catch(() => undefined)
+                    : undefined;
+                if (borrowedPage || typeof postExtractDocVersion !== "number"
+                    || !browserManager.getRecentVerifiedAccess(page, postExtractUrl, postExtractDocVersion)) {
+                    await browserManager.checkAndHandleVerification(page, postExtractUrl);
+                }
+                sourceUrl = postExtractUrl;
                 const spaHint = detectSPAIssue(content, sourceUrl);
                 if (spaHint) {
                     content += spaHint;

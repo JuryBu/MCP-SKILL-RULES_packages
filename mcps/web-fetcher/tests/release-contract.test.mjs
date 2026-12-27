@@ -44,9 +44,9 @@ test('real server advertises additive 7.3 tool and resource contracts', { timeou
             }
         }
         await assert.rejects(fs.stat(staleVideo), { code: 'ENOENT' });
-        assert.equal(client.getServerVersion()?.version, '7.5.2');
+        assert.equal(client.getServerVersion()?.version, '7.6.0');
         const hello = await client.readResource({ uri: 'web-fetcher://test/hello' });
-        assert.ok(hello.contents.some(item => item.text?.includes('v7.5.2')));
+        assert.ok(hello.contents.some(item => item.text?.includes('v7.6.0')));
         const listed = await client.listTools();
         assert.equal(listed.tools.length, 33);
         const byName = new Map(listed.tools.map(tool => [tool.name, tool]));
@@ -66,12 +66,30 @@ test('real server advertises additive 7.3 tool and resource contracts', { timeou
         }
         const guide = await client.readResource({ uri: 'web-fetcher://guide' });
         const body = guide.contents.map(item => item.text ?? '').join('\n');
-        for (const marker of ['viewport', '600', 'candidate', '全局共享', 'partial', '_meta.webFetcherTiming', 'web_human_verification', 'pageAccess', 'runtime:status', '_meta.webFetcherLifecycle', 'web-fetcher://runtime']) {
+        for (const marker of ['viewport', '600', 'candidate', '全局共享', 'partial', '_meta.webFetcherTiming', 'web_human_verification', 'pageAccess', 'runtime:status', '_meta.webFetcherLifecycle', 'web-fetcher://runtime', 'restoreState', 'Shadow DOM', '3 分钟', 'WEB_FETCHER_BROWSER_IDLE_TIMEOUT_MS', 'ffmpeg']) {
             assert.ok(body.includes(marker), marker);
         }
         const verification = byName.get('web_human_verification');
         assert.equal(verification.inputSchema.properties.waitSeconds.maximum, 45);
         assert.ok(verification.inputSchema.required.includes('ownerId'));
+        const downloadTool = byName.get('web_download');
+        for (const prop of ['referer', 'quality', 'page']) {
+            assert.ok(downloadTool.inputSchema.properties[prop], `web_download.${prop}`);
+        }
+        for (const name of ['web_login_browser', 'web_human_browser_open']) {
+            assert.ok(byName.get(name).inputSchema.properties.restoreState, `${name}.restoreState`);
+        }
+        const loginTool = byName.get('web_login_browser');
+        for (const prop of ['ownerId', 'cancel']) {
+            assert.ok(loginTool.inputSchema.properties[prop], `web_login_browser.${prop}`);
+        }
+        const missingFileDownload = await client.callTool({
+            name: 'web_download',
+            arguments: { url: 'file:///C:/nonexistent-web-fetcher-contract-sentinel-760.bin' },
+        });
+        assert.notEqual(missingFileDownload.isError, true, 'regular web_download business error should not set MCP isError:true');
+        assert.equal(missingFileDownload.structuredContent?.ok, false);
+        assert.equal(missingFileDownload.structuredContent?.error?.code, 'FILE_NOT_FOUND');
         for (const name of ['web_fetch_page', 'web_fetch_rich', 'web_fetch_screenshot']) assert.ok(byName.get(name).inputSchema.properties.sessionId);
         const sessions = await client.callTool({ name: 'web_list_sessions', arguments: { ownerId: 'release-contract' } });
         assert.ok(!sessions.isError);

@@ -32,17 +32,25 @@
 
 强挑战页不再作为成功内容返回、缓存或送入摘要。原调用短返回明确的 `pageAccess` 状态，人工操作在独立后台任务中进行，窗口就绪后保留600秒。通过后直接复用同一页面读取，不依赖把 Cookie 复制给另一个浏览器。新增普通 MCP 工具 `web_human_verification`，并为三个只读抓取工具增加可选 `sessionId`，四宿主与原模型链路不变，详见 [docs/7.3-human-verification.md](docs/7.3-human-verification.md)。
 
-### 7.3.1 登录关窗后的存储恢复
+### 7.3.1 登录关窗后的存储恢复（7.6.0 升级）
 
-人工登录仍保留最多 600 秒，工具名和参数保持兼容。关窗后只读复制本次自有 profile，在无头隔离副本中恢复 session Cookie，并通过阻网的同源空白页读取已记录来源的 localStorage，避免重访慢站、重定向或重新执行页面脚本。
+7.6.0 根治了人工登录保存时因 OAuth 临时键清理或关窗 Session Cookie 消失触发 `deletion-unresolved` 永久锁死的问题：升级为三路增量 CAS 合并与会话态分离，只保留真实登录变化并防止并发覆写。
 
-结果按来源说明读取、写入及完整恢复状态。出现读取失败、备份冲突、未知来源或退出未确认时保留原件，已有备份继续可用。保存结束后应访问目标页确认账号与页面，详见 [docs/7.3.1-login-recovery.md](docs/7.3.1-login-recovery.md)。
+- `web_login_browser` 不再以 600 秒硬倒计时强制关闭人工窗口，默认短返回 `taskId`（`waitSeconds` 仅控制本次短查询时长，`background=false` 兼容快速同步，支持 `ownerId` 与精确 `cancel`）；`web_human_verification` 600 秒挑战租约与 UAV 期限独立保留。
+- `web_login_browser` 与 `web_human_browser_open` 均新增可选 `restoreState`（默认 `false`；传 `true` 时按明确 `startUrl` 先恢复匹配 Cookie 与精确 origin localStorage 再启动变化监控），方便多账号无损增补。
+- 关窗后只读复制本次自有 profile，在无头隔离副本中恢复存储；结果按来源说明读取、写入及完整恢复状态，异常或冲突时保留原件。详见 [docs/7.3.1-login-recovery.md](docs/7.3.1-login-recovery.md)。
 
-### 7.3.2 空闲状态与自动唤醒提示
+### 7.3.2 空闲状态与自动唤醒提示（7.6.0 升级）
 
-非 Antigravity LS 环境中，后端连续一小时没有工具活动且没有执行中的请求时，会按原有机制清理并退出；共享 broker 在下次调用时重新启动它。浏览器空闲二十分钟释放内存的策略保持原样。
+非 Antigravity LS 环境中，后端连续一小时没有工具活动且没有执行中的请求时，会按原有机制清理并退出；共享 broker 在下次调用时重新启动它。7.6.0 起无头浏览器默认 3 分钟无活动自动关闭释放内存（可用物理内存低于 2.5 GB 时空闲 45 秒主动释放，支持 `WEB_FETCHER_BROWSER_IDLE_TIMEOUT_MS` 覆盖），并在启动与关窗时自动清理已退出进程的孤儿 `profile-*` 与 `profile-*-bare` 目录。
 
 `npm run runtime:status` 只读查看保存的状态，不启动后端。连接后可通过 `web_list_sessions` 或资源 `web-fetcher://runtime` 获取诊断；确认为空闲退出后的首个成功工具结果会附带一次简短唤醒提示和后端启动耗时。缺失记录、启动失败和未知退出分别呈现，详见 [docs/7.3.2-runtime-status.md](docs/7.3.2-runtime-status.md)。
+
+### 7.6.0 复杂网页提取、B 站深度兼容与性能优化
+
+- **通用开放 Shadow DOM 穿透与严格主内容 iframe 识别**：无侵入只读展平 `<bili-comments>` 等开放 Web Components（支持多层楼中楼与 `<slot>` 不重复），完整提取 B 站视频页标题、UP 主、简介、分 P/合集、相关推荐视频与 Shadow DOM 评论区（`web_interact`/`web_pipeline` 全页 `content` 同步受益）；新增 X、小红书、抖音、YouTube、知乎专栏平台配置与双向去重；仅主文档空壳且存在大面积可见主 iframe 时介入 iframe 路线，彻底免疫 B 站 `0×0` 隐藏 iframe 空转与误吞。
+- **防盗链流式下载与 B 站视频直下**：`web_download` 新增可选 `referer`、`quality`（`best|1080p|720p|480p|360p|audio`）、`page` 参数，自动补全常见防盗链 Referer，原生流式落盘防大文件占内存，跨站重定向自动隔离 Cookie/Referer；传入 B 站视频页 URL 时自动读取当前登录账号有权播放的 DASH 流并在本机有 `ffmpeg` 时无损封装为 `.mp4`（常规业务错误输出脱敏 Markdown + `structuredContent: { ok: false, error }`）。
+- **提取提速与内存治理**：JSDOM 解析前以单趟线性状态机预剥离 `<style>`/`<script>`/`<noscript>`/注释与巨型纯装饰 `<svg>`（保留含 `<text>` 的图表/公式 SVG 与代码块示例），消除重复 `outerHTML` 序列化与紧邻重复校验，加载后延迟扣除就绪检测已等待时长；过期 Cookie 自动过滤与按文件版本跳过无变化刷新。
 
 ### 7.3.3 跳转中的安全读取
 
@@ -64,13 +72,13 @@ HTTP 重定向由浏览器沿原状态码和目标地址完成，最终页面地
 | `web_pipeline` | 多步操作流水线，可新建 URL 或复用已有 session |
 | `web_list_sessions` | 列出保留的网页/Electron renderer 会话 |
 | `web_close_sessions` | 关闭单个会话或清理指定 owner 的全部会话 |
-| `web_download` | 文件下载 |
+| `web_download` | 防盗链流式文件下载与 B 站视频 DASH 直下（支持 `referer`/`quality`/`page` 与 ffmpeg 无损合流） |
 | `web_convert` | 格式转换（Office→PDF/HTML/TXT） |
 | `web_batch_screenshot` | 批量截图 |
 | `web_record_video` | 视频录制/关键帧提取 |
 | `web_inspect` | 检查网页/PDF/PPTX/EPUB 的结构、重叠、溢出、可读性、一致性和 AI 视觉审查 |
 | `web_list_cookies` | 列出 Cookie 概要 |
-| `web_login_browser` | 打开有头浏览器登录 |
+| `web_login_browser` | 打开不限时有头浏览器登录（默认短返回 `taskId`，支持 `restoreState`/`ownerId`/`cancel`） |
 | `web_human_verification` | 后台人工验证任务、600秒窗口、状态查询与同页续接、取消/清理 |
 | `web_human_browser_open` | 打开可见 Chrome，供用户手动处理验证/登录/弹窗 |
 | `web_human_browser_attach` | 附着已有 CDP 浏览器为 human session |
@@ -222,7 +230,7 @@ web_fetch_page(taskId="...", waitSeconds=30)
 
 7.4.1新增可选`model`，page／rich／inspect均可固定本次型号，支持对应链路的slug、显示名或M编号；无法确定平台的名称须同时指定`modelChain`。`WEB_FETCHER_LS_MODEL`同样固定模型，图片和结构化文字均会传递，失败时不悄悄换平台。Codex不再固定退役型号，优先取24小时内本机`CODEX_HOME/models_cache.json`可见目录的首选型号，缺少目录时不传`-m`，使用CLI自身默认；默认推理`max`、速度`standard`，显式环境配置继续生效。`_meta.modelCall`记录实际型号与`modelSource`，结构化`400/model_not_found`准确归为明确拒绝。完整入口及历史验收边界见[反重力模型桥](docs/antigravity-model-bridge.md)。
 
-Codex 模型桥默认值保持 `gpt-5.5` + `model_reasoning_effort=medium` + `model_speed_tier=fast`，可覆盖 `WEB_FETCHER_CODEX_MODEL`、`WEB_FETCHER_CODEX_REASONING`、`WEB_FETCHER_CODEX_SPEED`。Claude Code CLI 默认值保持 `sonnet` + `--effort low`，可用 `WEB_FETCHER_CLAUDE_CODE_MODEL`、`WEB_FETCHER_CLAUDE_CODE_EFFORT`、`WEB_FETCHER_CLAUDE_CODE_TIMEOUT_MS`、`WEB_FETCHER_CLAUDE_CODE_MAX_BUDGET_USD` 覆盖；`auto` 末跳仍需 `WEB_FETCHER_CLAUDE_CODE_AUTO_FALLBACK=1`。
+Codex 模型桥支持通过 `WEB_FETCHER_CODEX_MODEL`、`WEB_FETCHER_CODEX_REASONING`、`WEB_FETCHER_CODEX_SPEED` 覆盖上述动态目录与默认推理/速度配置。Claude Code CLI 默认值保持 `sonnet` + `--effort low`，可用 `WEB_FETCHER_CLAUDE_CODE_MODEL`、`WEB_FETCHER_CLAUDE_CODE_EFFORT`、`WEB_FETCHER_CLAUDE_CODE_TIMEOUT_MS`、`WEB_FETCHER_CLAUDE_CODE_MAX_BUDGET_USD` 覆盖；`auto` 末跳仍需 `WEB_FETCHER_CLAUDE_CODE_AUTO_FALLBACK=1`。
 
 ### 7.4.2 正文等待、截图预检与内存
 
@@ -319,7 +327,7 @@ NGA（ngabbs.com）等使用 GBK 编码的站点现在可以正确显示中文�
 - ~~超时自杀~~：不再使用 30 分钟空闲超时自杀机制
 - **ppid 存活检测**：每 30 秒检测父 LS 进程是否存活，窗口关闭则自动退出
 - **双层防护**：stdin 管道断裂（秒级）+ ppid 检测（30s）+ `isClosing` 防重复清理
-- 浏览器空闲释放（20 分钟）保留，下次调用自动重启
+- 浏览器空闲释放保留，下次调用自动重启（早期为 20 分钟，7.6.0 起升级为默认 3 分钟 / 低可用物理内存 45 秒）
 
 ## v6.1: 多实例隔离 + UAV + SmartLoad
 
@@ -398,15 +406,15 @@ web_login_browser(startUrl="https://example.com/login", background=true)
 web_login_browser(taskId="web-login-...", waitSeconds=30)
 ```
 
-同步和后台登录共用600秒人工操作窗口。7.3访问中的人工验证改为独立后台任务，使用 Human Browser 的串行存储快照，窗口就绪后另计600秒，不受原抓取调用期限影响。截止时先等待保存再关闭；手动关闭后只允许有界恢复本次工具自有、已经退出的 Chrome profile，恢复失败保留来源并告警，不能把空导出报告成登录完成。纯 localStorage 登录也可报告保存成功，不以 Cookie 数量作为唯一判断。
+7.6.0 起 `web_login_browser` 取消 600 秒硬倒计时强关窗，默认短返回 `taskId`（`background=false` 兼容快速同步，支持 `ownerId` 与精确 `cancel`，`restoreState=true` 可按明确 `startUrl` 预载已有状态方便多账号增补）；`web_human_verification` 仍保留窗口就绪后 600 秒的强挑战租约。手动关闭后只允许有界恢复本次工具自有、已经退出的 Chrome profile，恢复失败保留来源并告警，不能把空导出报告成登录完成。纯 localStorage 登录也可报告保存成功，不以 Cookie 数量作为唯一判断。
 
 共享 Cookie 更新会刷新已有浏览器上下文，旧上下文未更新的认证值不能覆盖新备份。localStorage 按协议、主机和端口组成的 origin 隔离，在新页面导航时恢复；不会悄悄刷新用户正在操作的旧页面。旧版按主机保存的备份仅兼容该主机的默认 HTTPS 来源，不注入其它协议或端口。
 
 Human Browser 同样使用串行快照，关闭或解绑会等待在途保存；借用外部浏览器时只断开连接，不关闭浏览器或清理对方 profile。保存计数、最近成功写入时间和当前错误分开报告。若工具提示保留恢复来源，请勿删除该目录或反复扫码；先核查导出与目标站点访问结果。
 
-后台查询仍建议 `waitSeconds=30–45`，人工窗口结束后可能短暂继续保存和清理。`waitSeconds` 是本次查询等待时长，不是重新开启十分钟窗口。
+后台查询仍建议 `waitSeconds=30–45`，人工窗口结束后可能短暂继续保存和清理。`waitSeconds` 仅控制本次查询等待时长，不限制人工登录窗口存续时间。
 
-验证命令：`npm run test:login` 覆盖隔离存储、并发与来源规则。设置 `WEB_FETCHER_LIVE_LOGIN_TEST=1` 后运行 `npm run test:login:browser` 可用本地合成站点与临时 Chrome/Edge 验证关窗、超时、纯 localStorage 和失败保留；设置 `WEB_FETCHER_600S_TEST=1` 后运行 `npm run test:login:600s` 会实际等待十分钟，验证截止前最后修改的状态能在新浏览器恢复。测试不使用真实账号。
+验证命令：`npm run test:login` 覆盖隔离存储、增量 CAS、分块写入与并发规则。设置 `WEB_FETCHER_LIVE_LOGIN_TEST=1` 后运行 `npm run test:login:browser` 可用本地合成站点与临时 Chrome/Edge 验证关窗、多账号增补、纯 localStorage 与失败保留；设置 `WEB_FETCHER_600S_TEST=1` 后运行 `npm run test:login:600s` 会实际等待超过 600 秒，验证窗口不强制关闭且 605 秒后写入的状态可在手动关窗后于新浏览器恢复。测试不使用真实账号。
 
 ## MCP 配置
 

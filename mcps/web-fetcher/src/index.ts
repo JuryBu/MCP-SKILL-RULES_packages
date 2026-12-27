@@ -1,9 +1,15 @@
 #!/usr/bin/env node
 /**
- * MCP Web Fetcher Server v7.5.2
+ * MCP Web Fetcher Server v7.6.0
  *
  * 使用带 Cookie 的浏览器抓取网页内容，支持需要登录态的网站。
  * 通过 Playwright persistent context 复用专用 profile 中的 Cookie。
+ *
+ * v7.6.0: 登录流程全场景稳定化、复杂页与 B 站深度提取/视频直下、速度与内存性能优化
+ *   - 根治人工登录 Cookie/localStorage 保存 deletion-unresolved 粘死与关窗丢会话问题；web_login_browser 取消 600s 硬限时改为短返回 taskId，双人工登录入口支持 restoreState 按 startUrl 安全预载
+ *   - 新增只读有界限通用 Open Shadow DOM 穿透与严格主内容 iframe 识别，完整提取 B 站新版 Shadow DOM 评论区、分P/合集与推荐视频，并扩展 X/小红书/抖音/YouTube 平台配置
+ *   - 升级 web_download 支持自动防盗链 Referer、原生流式写盘与 B 站视频页 DASH 流直下 + ffmpeg 无损封装 MP4，常规业务错误返回脱敏 Markdown + structuredContent
+ *   - 新增 JSDOM 前置 <style>/<script>/大装饰 SVG 预剥离、就绪等待扣除、同页重复访问校验去重、3 分钟默认/低物理内存 45s 自适应关闭无头浏览器与孤儿 -bare profile 清理
  *
  * v7.5.2: 原生导航防死锁与防重放、慢 SPA 就绪与内嵌滚动容器兼容、4MB CDP 夹具清账
  *   - 普通 HTTP(S) 导航交由 Chromium 原生网络栈处理，消除跨站 301/302 拦截回填死锁与工具层回退/就绪失败重试引发的非幂等请求二次发出（传输层沿用浏览器原生语义）
@@ -46,11 +52,8 @@ import { initializeRuntimeLifecycle, shouldExitForIdle } from "./runtime-status.
 import { runIdleBrowserCheck, runRegisteredCleanups } from "./runtime-registry.js";
 import { registerAllLazyTools } from "./tool-schemas.js";
 
-const SERVER_VERSION = "7.5.2";
+const SERVER_VERSION = "7.6.0";
 const runtimeLifecycle = initializeRuntimeLifecycle();
-
-// === 进程生命周期常量 ===
-const HEARTBEAT_BROWSER_TIMEOUT = 20 * 60 * 1000; // 20 分钟无活动 → 关闭浏览器（下次调用自动重启）
 
 // 创建 MCP Server 实例
 const server = new McpServer({
@@ -132,8 +135,8 @@ server.registerResource(
             "- 图片默认以 MCP image 内容块与文本一起返回，多页/分片有序排列；每次最多 10 张、图片 base64 总长 12 MiB。超限请缩小 pages/截图范围或显式 file，不会静默漏图或回退路径。web_inspect/desktop_inspect 的 screenshotRef 对应随附图片，后台 check 也可指定 saveMode。",
             "- Cookie/localStorage 是全局共享网页登录态，写入时使用文件锁 + 临时文件 rename 合并，不能按对话隔离。",
             "- 登录/UAV 浏览器使用动态空闲 CDP 端口，只清理自有临时 profile/lockfile 对应的 Chrome。",
-            "- 7.3.1 关窗恢复只读复制自有已退出 profile；隔离副本启动即阻网，受控空白页按精确 origin 导出 Cookie/localStorage。结果按来源区分读取、写入与待确认；范围不完整、写入冲突或退出未确认时保留原件。",
-            "- web_login_browser 保留600秒登录/保存行为。访问中检测到强挑战后不再同步等人工：有明确ownerId时auto创建web_human_verification后台任务，原工具以isError和pageAccess短返回；humanAssistance=never或缺明确ownerId时不弹窗。后台查询最多45秒，人工窗口就绪后另给600秒。",
+            "- 7.3.1 / 7.6.0 关窗恢复只读复制自有已退出 profile；隔离副本启动即阻网，受控空白页按精确 origin 导出 Cookie/localStorage。7.6.0 升级为增量三路 CAS 合并与会话态分离，避免 OAuth 临时键清理或关窗 Session Cookie 消失触发 deletion-unresolved 锁死；范围不完整、写入冲突或退出未确认时保留原件。",
+            "- 7.6.0 起 `web_login_browser` 不再以 600 秒硬倒计时强制关闭人工登录窗口，默认短返回 `taskId`（`waitSeconds` 仅控制本次短查询时长，`background=false` 兼容快速同步，支持 `ownerId` 与精确 `cancel`）；`web_login_browser` 与 `web_human_browser_open` 均提供可选 `restoreState`（默认 `false`；传 `true` 时按明确 `startUrl` 先恢复匹配 Cookie 与精确 origin localStorage 再启动监控）。访问中检测到强挑战后仍走 `web_human_verification` 独立后台任务，原工具以 `isError` 和 `pageAccess` 短返回，`humanAssistance=never` 或缺明确 `ownerId` 时不弹窗，后台查询最多 45 秒，人工验证窗口就绪后另保留 600 秒挑战租约。",
             "- 新 Cookie 会同步到已有浏览器上下文，旧状态不能覆盖更新的备份；localStorage 按 origin 隔离并在新导航恢复，不自动刷新用户现有页面。纯 localStorage 登录不要求 Cookie 数量大于零。",
             "- 主 context 与 bareContext 在 close/closeBrowser 时都会关闭并清理 profile。",
             "",
@@ -145,9 +148,15 @@ server.registerResource(
             "- 读取失败的_meta.webFetcherReadFailure包含code、phase、requestedUrl、finalUrl、retries和cause；先核实际阶段和最终页面，挑战与登录状态仍看pageAccess，humanAssistance=never保持不开窗。",
             "- 自动恢复仅用于内部读取，不重放用户点击、输入、提交或任意evaluate；截图继续等待图片、字体和懒加载，partial仍说明未完成范围。",
             "",
-            "## 空闲休眠与自动唤醒（7.3.2）",
+            "## 复杂页面提取、B 站视频直下与性能优化（7.6.0）",
             "",
-            "- 非Antigravity LS后端一小时没有工具调用且没有正在处理的请求时，按现有规则退出释放资源；共享broker收到下一次调用会按需启动。20分钟浏览器空闲回收保持不变。",
+            "- 新增通用只读有界限开放 Shadow DOM 穿透与严格主内容 iframe 判定，支持 B 站视频页新版 Shadow DOM 评论区（含多层楼中楼回复）、分 P/合集、推荐视频及 X/小红书/抖音/YouTube/知乎专栏深度提取；`web_interact` / `web_pipeline` 的全页 `content` 同步支持 Shadow DOM。",
+            "- `web_download` 新增防盗链自动 Referer、原生流式落盘（跨站重定向自动隔离 Cookie/Referer、强制校验协议与完整性）与 B 站视频页合法 DASH 流下载 + `ffmpeg` 无损封装 MP4，常规业务错误返回脱敏 Markdown + `structuredContent: { ok: false, error }`。",
+            "- JSDOM 解析前以单趟线性状态机预剥离 `<style>`/`<script>`/`<noscript>`/注释与纯装饰大 `<svg>`（保留含 `<text>` 的图表 SVG 与 `<pre>`/`<code>` 代码示例），加载后延迟扣除就绪等待时长。",
+            "",
+            "## 空闲休眠与自动唤醒（7.3.2 / 7.6.0）",
+            "",
+            "- 非Antigravity LS后端一小时没有工具调用且没有正在处理的请求时，按现有规则退出释放资源；共享broker收到下一次调用会按需启动。7.6.0 起无头浏览器默认 3 分钟无活动自动关闭释放内存（可用物理内存低于 2.5 GB 时空闲 45 秒主动释放，可通过 `WEB_FETCHER_BROWSER_IDLE_TIMEOUT_MS` 覆盖）。",
             "- web_list_sessions显示当前后端状态和上一次退出原因；web-fetcher://runtime返回结构化诊断及本机stateFile。读取MCP工具/资源会连接后端，休眠期间用npm run runtime:status只读检查，命令不会启动后端或浏览器。",
             "- 诊断区分starting、ready、sleeping、startup-failed、stopped及未知退出，保留时间与原因。仅有明确idle-timeout记录才显示自动唤醒，connected=false/pid=null时先检查原因并尝试正常只读调用。",
             "- 空闲唤醒后的首个成功工具结果附带一次提示，_meta.webFetcherLifecycle保留状态和startupMs；该耗时从后端进程启动计到MCP就绪，不含broker排队和随后网页操作。原content和图片顺序保持。",
@@ -158,7 +167,7 @@ server.registerResource(
             "- 7.3新增web_human_verification(action=start/status/cancel/close)，是普通MCP工具，不要求宿主支持额外Tasks协议。auto只对强挑战启动，登录页/无权限/未知状态不能冒充正文成功或认证完成。",
             "- web_human_verification的ready表示原目标同页内容已确认；保留人工窗口，用同一ownerId和返回sessionId调用web_fetch_page/web_fetch_rich/web_fetch_screenshot继续只读任务，不重建浏览器、不复制Cookie代替同页。原有URL/file路径和inline/file图片语义不变。",
             "- 人工600秒租约包含ready后的读取时间，读完action=close；取消/超时先清理自有资源。手动关窗后只报告保存状态，不能保证认证成功。taskId属于当前后端代次，重启后失效，不会自动重开或重播动作。",
-            "- `web_human_browser_open` 仍可显式打开可见系统 Chrome，让用户手动完成验证/登录/异常弹窗；旧工具接口保留。",
+            "- `web_human_browser_open` 仍可显式打开可见系统 Chrome，让用户手动完成验证/登录/异常弹窗；7.6.0 新增可选 `restoreState`（默认 `false`；`true` 按明确 `startUrl` 预载匹配 Cookie 与精确 origin localStorage 后再跟踪变化），旧工具接口保留。",
             "- `web_human_browser_attach` 支持单连接附着已有本机 CDP 端点，兼容新版 Chrome `chrome://inspect/#remote-debugging`（直接传 `browser=\"chrome\"` 或 `port=9222` 自动解析 `DevToolsActivePort`，公开工具附着默认不同步站点存储、不扫描无关页正文与标题）；`web_human_browser_status` / `web_human_browser_list_pages` 返回页面列表与存活状态。",
             "- `web_human_browser_register_page` 把指定 `pageId`（外部附着 `storageSync=disabled` 时必传）注册为 borrowed `sessionId`，后续可用 `web_fetch_page` / `web_fetch_rich` / `web_fetch_screenshot(sessionId=...)` 只读提取正文截图，或用 `web_interact` / `web_pipeline(sessionId=...)` 操作。",
             "- 注册出的 session 是 borrowed/noop；`web_close_sessions` 只移除 alias，不关闭真实 Chrome 页面。",
@@ -302,9 +311,9 @@ async function heartbeatCheck(): Promise<void> {
         }
     }
 
-    // 浏览器空闲释放：20 分钟无工具调用 → 若浏览器已加载且无活跃页，关闭释放内存（未加载时不拉起 playwright）
+    // 浏览器空闲释放：默认 3 分钟无活动（低可用物理内存时 45 秒）关闭无头浏览器释放内存；未加载浏览器时零回调、不拉起 playwright
     const idle = getIdleTime();
-    if (idle > HEARTBEAT_BROWSER_TIMEOUT && getActiveRequestCount() === 0) {
+    if (getActiveRequestCount() === 0) {
         await runIdleBrowserCheck(idle);
     }
 }
@@ -373,7 +382,7 @@ async function initializeIdleGuard(): Promise<void> {
  */
 async function cleanStaleTempDirsAsync(): Promise<void> {
     const tmpBase = os.tmpdir();
-    const prefixes = ["mcp-video-"];
+    const prefixes = ["mcp-video-", "wf-bili-dl-"];
     const maxAge = 60 * 60 * 1000; // 1 小时
 
     try {

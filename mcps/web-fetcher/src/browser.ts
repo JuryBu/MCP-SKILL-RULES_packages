@@ -1,6 +1,8 @@
 import type { BrowserContext, Page } from "playwright";
 import { setTimeout as waitForRetry } from 'node:timers/promises';
 import fs from "fs";
+import fsp from "node:fs/promises";
+import os from "os";
 import path from "path";
 import { localCacheHeaders, observeNavigation } from "./native-navigation.js";
 import { getStealthScript, type StealthLevel } from "./stealth.js";
@@ -20,6 +22,9 @@ import {
     ANTI_BOT_DELAY_MIN,
     ANTI_BOT_DELAY_MAX,
     DOMAIN_REQUEST_COOLDOWN,
+    DEFAULT_BROWSER_IDLE_TIMEOUT_MS,
+    LOW_MEMORY_BROWSER_IDLE_TIMEOUT_MS,
+    LOW_MEMORY_IDLE_THRESHOLD_MB,
     HIGH_RISK_DOMAINS,
     HIGH_RISK_DELAY_MIN,
     HIGH_RISK_DELAY_MAX,
@@ -47,7 +52,8 @@ import { getRequestContext, getActiveRequestCount, remainingRequestMs, throwIfRe
 import { PageAdmissionController, type PageLease } from './page-admission.js';
 import { getRuntimeMemorySampler } from './memory-sampler.js';
 import { applyExplicitViewport, assertViewportTarget, type ResponsiveViewport } from './viewport.js';
-import { assertPageAccessible, PageAccessError } from './page-access.js';
+import { assertPageAccessible, isAssistedPage, PageAccessError, type PageAccessAssessment } from './page-access.js';
+import { getIdleTime } from './lifecycle.js';
 import { readDuringNavigation, NavigationReadError, pageReadFailure } from './navigation-read.js';
 import { RequestAdmissionError } from './request-context.js';
 import { isLoopbackPageUrl } from './cache.js';
@@ -58,6 +64,144 @@ function readPositiveIntEnv(name: string, fallback: number): number {
     if (!raw) return fallback;
     const parsed = Number.parseInt(raw, 10);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const SAFE_PROFILE_CACHE_DIRS = [
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "blob_storage",
+    "Crashpad",
+    "BrowserMetrics",
+    "shared_proto_db",
+    "optimization_guide_model_store",
+    "component_crx_cache",
+] as const;
+
+const STALE_RECOVERY_CACHE_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * 加载后反爬延迟扣除就绪检测已真实等待的时间，避免页面已等待就绪后再次无意义硬睡。
+ */
+export function computeRemainingPostLoadDelay(
+    targetDelayMs: number,
+    readinessWaitedMs: number,
+    isLocalDevUrl: boolean,
+): number {
+    if (isLocalDevUrl) return 0;
+    const waited = Number.isFinite(readinessWaitedMs) && readinessWaitedMs > 0 ? readinessWaitedMs : 0;
+    return Math.max(0, Math.round(targetDelayMs - waited));
+}
+
+/**
+ * 根据无活动时长与当前物理可用内存判定是否应优雅关闭无头浏览器释放内存。
+ */
+export function shouldReleaseIdleBrowser(params: {
+    idleMs: number;
+    normalTimeoutMs: number;
+    lowMemoryTimeoutMs: number;
+    physicalAvailableMB?: number;
+    lowMemoryThresholdMB: number;
+}): { shouldRelease: boolean; reason: "idle-timeout" | "low-memory-idle" | "active" } {
+    if (params.idleMs >= params.normalTimeoutMs) {
+        return { shouldRelease: true, reason: "idle-timeout" };
+    }
+    if (
+        typeof params.physicalAvailableMB === "number"
+        && Number.isFinite(params.physicalAvailableMB)
+        && params.physicalAvailableMB < params.lowMemoryThresholdMB
+        && params.idleMs >= params.lowMemoryTimeoutMs
+    ) {
+        return { shouldRelease: true, reason: "low-memory-idle" };
+    }
+    return { shouldRelease: false, reason: "active" };
+}
+
+/**
+ * 清理已退出进程遗留的孤儿 profile 目录（覆盖 profile-<PID> 与 profile-<PID>-bare）。
+ * 对带 .web-fetcher-recovery.json 且已超期（默认 >72h）的死进程恢复目录，保留登录态与恢复标记，仅回收纯 Chromium 缓存子目录。
+ */
+export function cleanupStaleProfileEntries(
+    baseDir: string,
+    options?: {
+        currentPid?: number;
+        isPidAlive?: (pid: number) => boolean;
+        nowMs?: number;
+        staleRecoveryCacheMaxAgeMs?: number;
+    },
+): { removedProfiles: number; cleanedRecoveryCaches: number } {
+    if (!fs.existsSync(baseDir)) return { removedProfiles: 0, cleanedRecoveryCaches: 0 };
+    const currentPid = options?.currentPid ?? process.pid;
+    const nowMs = options?.nowMs ?? Date.now();
+    const maxRecoveryAgeMs = options?.staleRecoveryCacheMaxAgeMs ?? STALE_RECOVERY_CACHE_MAX_AGE_MS;
+    const isPidAlive = options?.isPidAlive ?? ((pid: number) => {
+        try {
+            process.kill(pid, 0);
+            return true;
+        } catch (error: any) {
+            return error?.code !== "ESRCH";
+        }
+    });
+
+    let removedProfiles = 0;
+    let cleanedRecoveryCaches = 0;
+    try {
+        const entries = fs.readdirSync(baseDir);
+        for (const entry of entries) {
+            const match = entry.match(/^profile-(\d+)(?:-bare)?$/);
+            if (!match) continue;
+
+            const pid = Number.parseInt(match[1], 10);
+            if (!Number.isSafeInteger(pid) || pid <= 0 || pid === currentPid) continue;
+            const staleDir = path.join(baseDir, entry);
+            let lstat: fs.Stats;
+            try {
+                lstat = fs.lstatSync(staleDir);
+            } catch {
+                continue;
+            }
+            if (lstat.isSymbolicLink() || !lstat.isDirectory()) continue;
+            if (isPidAlive(pid)) continue;
+
+            const markerPath = path.join(staleDir, ".web-fetcher-recovery.json");
+            if (fs.existsSync(markerPath)) {
+                try {
+                    const markerLstat = fs.lstatSync(markerPath);
+                    if (markerLstat.isSymbolicLink() || !markerLstat.isFile()) continue;
+                    if (nowMs - markerLstat.mtimeMs >= maxRecoveryAgeMs) {
+                        for (const subRoot of [staleDir, path.join(staleDir, "Default")]) {
+                            if (!fs.existsSync(subRoot)) continue;
+                            const subLstat = fs.lstatSync(subRoot);
+                            if (subLstat.isSymbolicLink() || !subLstat.isDirectory()) continue;
+                            for (const dirName of SAFE_PROFILE_CACHE_DIRS) {
+                                const cachePath = path.join(subRoot, dirName);
+                                try {
+                                    if (fs.existsSync(cachePath)) {
+                                        const cacheLstat = fs.lstatSync(cachePath);
+                                        if (cacheLstat.isSymbolicLink()) continue;
+                                        fs.rmSync(cachePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+                                        cleanedRecoveryCaches++;
+                                    }
+                                } catch { /* 跳过 */ }
+                            }
+                        }
+                    }
+                } catch { /* 跳过 */ }
+                continue;
+            }
+
+            try {
+                fs.rmSync(staleDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+                removedProfiles++;
+            } catch { /* 文件锁等原因无法清理，跳过 */ }
+        }
+    } catch { /* readdir 失败，跳过 */ }
+
+    return { removedProfiles, cleanedRecoveryCaches };
 }
 
 /**
@@ -72,11 +216,14 @@ class BrowserManager {
     private activePages = new Set<Page>();
     private admission?: PageAdmissionController;
     private pageLeases = new WeakMap<Page, PageLease>();
+    private recentVerifiedAccess = new WeakMap<Page, { url: string; documentVersion: number; assessment: PageAccessAssessment; verifiedAt: number }>();
     private retryCounts = new WeakMap<object, number>();
     private fallbackRetryCount = 0;
     private static readonly PAGE_POOL_WARNING_THRESHOLD = readPositiveIntEnv("WEB_FETCHER_PAGE_POOL_WARNING_THRESHOLD", 3);
     private idleTimer: ReturnType<typeof setTimeout> | null = null;
-    private static readonly BROWSER_IDLE_TIMEOUT = 20 * 60 * 1000; // 20 分钟无活动关闭浏览器
+    private static readonly BROWSER_IDLE_TIMEOUT = readPositiveIntEnv("WEB_FETCHER_BROWSER_IDLE_TIMEOUT_MS", DEFAULT_BROWSER_IDLE_TIMEOUT_MS);
+    private static readonly LOW_MEMORY_IDLE_TIMEOUT = readPositiveIntEnv("WEB_FETCHER_LOW_MEMORY_IDLE_TIMEOUT_MS", LOW_MEMORY_BROWSER_IDLE_TIMEOUT_MS);
+    private static readonly LOW_MEMORY_IDLE_THRESHOLD_MB = readPositiveIntEnv("WEB_FETCHER_LOW_MEMORY_IDLE_THRESHOLD_MB", LOW_MEMORY_IDLE_THRESHOLD_MB);
     // 域名级请求时间记录 — 防止同域高频请求触发封禁
     private domainLastRequest: Map<string, number> = new Map();
     public get lastRetryCount(): number { const request = getRequestContext(); return request ? this.retryCounts.get(request) ?? 0 : this.fallbackRetryCount; }
@@ -727,7 +874,7 @@ class BrowserManager {
             }
 
             await assertPageAccessible(page, { url, waitFor: options?.waitFor, early: true });
-            await this.waitForContentReady(page, Math.max(1, Math.min(timeout, remainingRequestMs(timeout))), url);
+            const readinessResult = await this.waitForContentReady(page, Math.max(1, Math.min(timeout, remainingRequestMs(timeout))), url);
 
             if (response && [400, 403, 412].includes(response.status()) && response.url() === page.url()
                 && !navigation.hasSubmitted() && !this.domainStealthLevel.has(domain)) {
@@ -756,11 +903,12 @@ class BrowserManager {
                 }
             }
 
-            // 反爬随机延迟（高风控站点用更大延迟范围）
+            // 反爬随机延迟（扣除就绪检测已真实等待的时间，避免双重干等）
             const delayMin = isHighRisk ? HIGH_RISK_DELAY_MIN : ANTI_BOT_DELAY_MIN;
             const delayMax = isHighRisk ? HIGH_RISK_DELAY_MAX : ANTI_BOT_DELAY_MAX;
-            const delay = delayMin + Math.random() * (delayMax - delayMin);
-            if (!isLocalDevUrl) await page.waitForTimeout(Math.min(delay, remainingRequestMs(delay)));
+            const targetDelay = delayMin + Math.random() * (delayMax - delayMin);
+            const remainingDelay = computeRemainingPostLoadDelay(targetDelay, readinessResult.waited, isLocalDevUrl);
+            if (remainingDelay > 0) await page.waitForTimeout(Math.min(remainingDelay, remainingRequestMs(remainingDelay)));
 
             // 更新请求时间
             this.domainLastRequest.set(domain, Date.now());
@@ -911,8 +1059,56 @@ class BrowserManager {
         url: string,
         options?: { timeout?: number; scrollCount?: number; waitFor?: string }
     ): Promise<any> {
-        await assertPageAccessible(page, { url, waitFor: options?.waitFor });
+        const assessment = await assertPageAccessible(page, { url, waitFor: options?.waitFor });
+        if (
+            page
+            && typeof page.evaluate === "function"
+            && typeof page.url === "function"
+            && !isAssistedPage(page)
+            && assessment.status === "content_ready"
+            && assessment.contentConfirmed === true
+            && !assessment.blocked
+            && !assessment.provisional
+        ) {
+            const docVersion = await page.evaluate(() => performance.timeOrigin).catch(() => undefined);
+            if (typeof docVersion === "number") {
+                this.recentVerifiedAccess.set(page, {
+                    url: page.url(),
+                    documentVersion: docVersion,
+                    assessment,
+                    verifiedAt: Date.now(),
+                });
+            }
+        } else if (page) {
+            this.recentVerifiedAccess.delete(page);
+        }
         return page;
+    }
+
+    /**
+     * 显式使页面访问校验缓存失效（在滚动、改视口、视觉等待等可能触发无导航 SPA 弹窗的操作后必须调用）。
+     */
+    invalidateRecentVerifiedAccess(page: Page): void {
+        this.recentVerifiedAccess.delete(page);
+    }
+
+    /**
+     * 若当前页面在极短窗口（3 秒）内刚通过完整 content_ready 校验且 URL 与文档版本完全未变，
+     * 返回上次校验结论以避免紧邻只读工具步骤重复执行整页 innerText/outerHTML 回流扫描。
+     */
+    getRecentVerifiedAccess(
+        page: Page,
+        currentUrl: string,
+        currentDocumentVersion: number,
+        maxAgeMs = 3000,
+    ): PageAccessAssessment | undefined {
+        if (isAssistedPage(page)) return undefined;
+        const cached = this.recentVerifiedAccess.get(page);
+        if (!cached) return undefined;
+        if (Date.now() - cached.verifiedAt > maxAgeMs) return undefined;
+        if (cached.url !== currentUrl || cached.documentVersion !== currentDocumentVersion) return undefined;
+        if (cached.assessment.status !== "content_ready" || cached.assessment.contentConfirmed !== true) return undefined;
+        return cached.assessment;
     }
 
     private hasCookieBackupForDomain(domain: string): boolean {
@@ -939,6 +1135,7 @@ class BrowserManager {
      * @returns 检测结果（total/ready/waited/note）
      */
     async waitForVisualReady(page: Page, maxWait: number = IMAGE_LOAD_MAX_WAIT, options: { fullPage?: boolean } = {}): Promise<ReadinessResult> {
+        this.invalidateRecentVerifiedAccess(page);
         try { return await waitForPageReadiness(page, { mode: 'visual', maxWait, fullPage: options.fullPage }); }
         finally { this.pageLeases.get(page)?.markReady(); }
     }
@@ -971,15 +1168,17 @@ class BrowserManager {
      * 智能内容就绪检测：等待 DOM 稳定（元素数量不再增长）+ iframe 加载
      * 解决 SPA / iframe 页面（如网易云音乐）在 networkidle 后内容仍未渲染的问题
      */
-    private async waitForContentReady(page: Page, timeout: number, url?: string): Promise<void> {
-        await waitForContentReadiness(page, timeout, url);
+    private async waitForContentReady(page: Page, timeout: number, url?: string): Promise<ReadinessResult> {
+        const result = await waitForContentReadiness(page, timeout, url);
         if (!/screenshot|snapshot|inspect/.test(getRequestContext()?.intent ?? '')) this.pageLeases.get(page)?.markReady();
+        return result;
     }
 
     /**
      * 滚动页面以触发懒加载内容
      */
     async scrollPage(page: Page, count: number, direction: 'up' | 'down' = 'down'): Promise<void> {
+        this.invalidateRecentVerifiedAccess(page);
         await scrollPageContainerAware(page, count, direction);
     }
 
@@ -1082,7 +1281,8 @@ class BrowserManager {
     private async saveCookiesFromContext(context: BrowserContext, label: string): Promise<boolean> {
         let saved = true;
         try {
-            await this.authState.save(context);
+            const cookieSaved: unknown = await this.authState.save(context);
+            if (cookieSaved === false) saved = false;
         } catch {
             saved = false;
             console.error(`[web-fetcher] Cookie backup failed (${label})`);
@@ -1147,15 +1347,29 @@ class BrowserManager {
         await this.close();
     }
 
-    async releaseIdleBrowser(idleMs: number): Promise<void> {
-        if (idleMs < BrowserManager.BROWSER_IDLE_TIMEOUT || this.browserClosing || this.launching || this.bareLaunching
+    async releaseIdleBrowser(idleMs: number, physicalAvailableMB?: number): Promise<void> {
+        if (this.browserClosing || this.launching || this.bareLaunching
             || this.barePendingPages || getActiveRequestCount() > 0 || this.admission?.stats().queued) return;
         this.pruneClosedActivePages();
         if (this.activePages.size > 0) return;
-        if (this.context || this.bareContext) {
-            console.error(`[web-fetcher] ${Math.round(idleMs / 60000)} 分钟无活动，关闭浏览器释放内存`);
-            await this.closeBrowser();
+        if (!this.context && !this.bareContext) {
+            await this.suspendSamplerIfUnused();
+            return;
         }
+        const availMB = physicalAvailableMB ?? (os.freemem() / (1024 * 1024));
+        const decision = shouldReleaseIdleBrowser({
+            idleMs,
+            normalTimeoutMs: BrowserManager.BROWSER_IDLE_TIMEOUT,
+            lowMemoryTimeoutMs: BrowserManager.LOW_MEMORY_IDLE_TIMEOUT,
+            physicalAvailableMB: availMB,
+            lowMemoryThresholdMB: BrowserManager.LOW_MEMORY_IDLE_THRESHOLD_MB,
+        });
+        if (!decision.shouldRelease) return;
+        const label = decision.reason === "low-memory-idle"
+            ? `低可用内存 (${Math.round(availMB)}MB < ${BrowserManager.LOW_MEMORY_IDLE_THRESHOLD_MB}MB) 且空闲 ${Math.round(idleMs / 1000)}s，主动关闭浏览器释放内存`
+            : `${(idleMs / 60000).toFixed(1)} 分钟无活动，关闭浏览器释放内存`;
+        console.error(`[web-fetcher] ${label}`);
+        await this.closeBrowser();
         await this.suspendSamplerIfUnused();
     }
 
@@ -1186,8 +1400,18 @@ class BrowserManager {
 
     private async persistAndCloseContext(context: BrowserContext, profileDir: string, label: string): Promise<boolean> {
         const marker = path.join(profileDir, ".web-fetcher-recovery.json");
-        const alreadyRetained = fs.existsSync(marker);
-        let marked = alreadyRetained;
+        let alreadyRetainedForFailure = false;
+        let marked = false;
+        if (fs.existsSync(marker)) {
+            marked = true;
+            try {
+                const parsed = JSON.parse(fs.readFileSync(marker, "utf8"));
+                // 仅当原标记并非本进程正常关窗占位（例如明确写入失败/未恢复保留）时锁定不清理，避免旧关闭残留 EBUSY 导致永久粘死
+                alreadyRetainedForFailure = parsed?.reason !== "storage-close-pending";
+            } catch {
+                alreadyRetainedForFailure = true;
+            }
+        }
         try {
             if (!marked) {
                 fs.mkdirSync(profileDir, { recursive: true });
@@ -1205,13 +1429,18 @@ class BrowserManager {
         } catch {
             console.error(`[web-fetcher] context close failed (${label}); profile retained`);
         }
-        if (!saved || !closed || !marked || alreadyRetained) {
+        if (!saved || !closed || !marked || alreadyRetainedForFailure) {
+            if ((!saved || !closed) && marked) {
+                try {
+                    fs.writeFileSync(marker, JSON.stringify({ version: 1, createdAt: new Date().toISOString(), reason: !saved ? "storage-save-failed" : "context-close-failed" }), "utf8");
+                } catch { /* ignore */ }
+            }
             console.error(`[web-fetcher] recovery profile retained (${label}): ${profileDir}`);
             return closed;
         }
         try {
             if (path.dirname(path.resolve(profileDir)) !== path.resolve(BROWSER_PROFILES_BASE_DIR)) throw new Error("unexpected profile directory");
-            fs.rmSync(profileDir, { recursive: true, force: true });
+            await fsp.rm(profileDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
             console.error(`[web-fetcher] 已清理 profile: ${profileDir}`);
         } catch {
             console.error(`[web-fetcher] profile cleanup incomplete (${label}); recovery marker retained when available`);
@@ -1220,17 +1449,25 @@ class BrowserManager {
     }
 
     /**
-     * 重置浏览器空闲超时计时器
+     * 重置浏览器空闲超时计时器（支持默认 3 分钟与低物理内存 45 秒自适应快速回收）
      */
     private resetIdleTimer(): void {
         if (this.idleTimer) {
             clearTimeout(this.idleTimer);
         }
+        const checkInterval = Math.min(BrowserManager.BROWSER_IDLE_TIMEOUT, BrowserManager.LOW_MEMORY_IDLE_TIMEOUT);
         this.idleTimer = setTimeout(() => {
-            if (getActiveRequestCount() > 0 || this.activePages.size > 0) this.resetIdleTimer();
-            else void this.releaseIdleBrowser(BrowserManager.BROWSER_IDLE_TIMEOUT)
-                .catch(error => console.error('[web-fetcher] idle close failed', error));
-        }, BrowserManager.BROWSER_IDLE_TIMEOUT);
+            if (getActiveRequestCount() > 0 || this.activePages.size > 0) {
+                this.resetIdleTimer();
+                return;
+            }
+            const idle = getIdleTime();
+            void this.releaseIdleBrowser(idle)
+                .catch(error => console.error('[web-fetcher] idle close failed', error))
+                .finally(() => {
+                    if (this.context || this.bareContext) this.resetIdleTimer();
+                });
+        }, checkInterval);
         this.idleTimer.unref();
     }
 
@@ -1241,7 +1478,7 @@ class BrowserManager {
         if (!context || this.browserClosing || this.bareClosing) return;
         this.bareIdleTimer = setTimeout(() => {
             this.bareIdleTimer = undefined;
-            if (context !== this.bareContext || this.browserClosing || this.bareLaunching || this.barePendingPages) return;
+            if (context !== this.bareContext || this.browserClosing || this.bareLaunching || this.barePendingPages || getActiveRequestCount() > 0) return;
             this.pruneClosedActivePages();
             if ([...this.activePages].some(page => page.context() === context)) return;
             void this.closeBareContext()
@@ -1294,43 +1531,12 @@ class BrowserManager {
      * 如果对应 PID 的进程不存在，则清理该目录
      */
     private cleanStaleProfiles(): void {
-        if (!fs.existsSync(BROWSER_PROFILES_BASE_DIR)) return;
-
-        try {
-            const entries = fs.readdirSync(BROWSER_PROFILES_BASE_DIR);
-            let cleaned = 0;
-
-            for (const entry of entries) {
-                const match = entry.match(/^profile-(\d+)$/);
-                if (!match) continue;
-
-                const pid = parseInt(match[1]);
-                if (pid === process.pid) continue; // 不清理自己的
-                const staleDir = path.join(BROWSER_PROFILES_BASE_DIR, entry);
-                if (fs.existsSync(path.join(staleDir, ".web-fetcher-recovery.json"))) continue;
-                if (fs.lstatSync(staleDir).isSymbolicLink()) continue;
-
-                // 检查进程是否存活
-                let alive = false;
-                try {
-                    process.kill(pid, 0); // signal 0 只检测不杀
-                    alive = true;
-                } catch (error: any) {
-                    alive = error?.code !== "ESRCH";
-                }
-
-                if (!alive) {
-                    try {
-                        fs.rmSync(staleDir, { recursive: true, force: true });
-                        cleaned++;
-                    } catch { /* 文件锁等原因无法清理，跳过 */ }
-                }
-            }
-
-            if (cleaned > 0) {
-                console.error(`[web-fetcher] 已清理 ${cleaned} 个孤儿 profile 目录`);
-            }
-        } catch { /* readdir 失败，跳过 */ }
+        const { removedProfiles, cleanedRecoveryCaches } = cleanupStaleProfileEntries(BROWSER_PROFILES_BASE_DIR);
+        if (removedProfiles > 0 || cleanedRecoveryCaches > 0) {
+            console.error(
+                `[web-fetcher] 孤儿 profile 清理完成: 移除 ${removedProfiles} 个目录，瘦身 ${cleanedRecoveryCaches} 个超期恢复缓存子目录`
+            );
+        }
     }
 
     /**
@@ -1339,29 +1545,10 @@ class BrowserManager {
      * 注意：必须在浏览器启动前调用（运行时目录被锁定无法删除）
      */
     private cleanProfileCache(): void {
-        const SAFE_CLEAN_DIRS = [
-            "Service Worker",
-            "Cache",
-            "Code Cache",
-            "GPUCache",
-            "GrShaderCache",
-            "ShaderCache",
-            "DawnGraphiteCache",
-            "DawnWebGPUCache",
-            "blob_storage",
-            "Session Storage",
-            "Crashpad",
-            "BrowserMetrics",
-            "WebStorage",
-            "shared_proto_db",
-            "optimization_guide_model_store",
-            "component_crx_cache",
-        ];
-
         let cleanedCount = 0;
 
         const cleanDir = (basePath: string) => {
-            for (const dirName of SAFE_CLEAN_DIRS) {
+            for (const dirName of SAFE_PROFILE_CACHE_DIRS) {
                 const dirPath = path.join(basePath, dirName);
                 try {
                     if (fs.existsSync(dirPath)) {
