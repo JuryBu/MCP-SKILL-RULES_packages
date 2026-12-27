@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 /**
- * MCP Web Fetcher Server v7.6.1
+ * MCP Web Fetcher Server v7.7.0
  *
  * 使用带 Cookie 的浏览器抓取网页内容，支持需要登录态的网站。
  * 通过 Playwright persistent context 复用专用 profile 中的 Cookie。
+ *
+ * v7.7.0: 专用系统 Chrome 独立持久资料目录安全复用 + X 2026 结构化推文正文提取升级
+ *   - web_login_browser / web_human_browser_open 新增可选 dedicatedProfile="google"（须配显式非 global 稳定 ownerId、与 restoreState=true 互斥、仅限严格白名单 HTTPS Google 入口），首次登录返回本机私有 profileRef 与 reopen 参数，重开与增补须持同一 profileRef；专用重开默认无头（显式 headless=false 才显示窗口，普通入口默认不变）；pages[].landing 仅报告域名类别不读正文，专用页禁止自动回落普通人机验证窗（需本人验证时关掉自有会话并用同一引用经专用登录处理）；专用页注册另返随机 pageOwnerId 并在 web_list_sessions 脱敏，与通用备份物理隔离，关窗保留目录、冲突拒绝、明确退出有效
+ *   - 新增 src/x-extractor.ts 卡片级结构化提取，兼容旧版 data-testid 与 2026 无 data-testid/<time> 新版 X 前端，分离作者/链接/独立正文/引用帖/配图，滤除头像/内嵌回复框/互动栏噪音与长作者名空壳误判
  *
  * v7.6.1: 大 Cookie 池按需目标恢复防 Chromium 3300 驱逐、过期基线隔离与同时间戳内容指纹校验
  *   - 超过 2800 条的大 Cookie 池按导航/下载/录制目标 URL 及站族按需增量导入，避免全量 addCookies 触发 Chromium 全局 3300 上限静默驱逐核心登录态；同时保留未导入项的 list_cookies 视图与不删磁盘语义
@@ -56,7 +60,7 @@ import { initializeRuntimeLifecycle, shouldExitForIdle } from "./runtime-status.
 import { runIdleBrowserCheck, runRegisteredCleanups } from "./runtime-registry.js";
 import { registerAllLazyTools } from "./tool-schemas.js";
 
-const SERVER_VERSION = "7.6.1";
+const SERVER_VERSION = "7.7.0";
 const runtimeLifecycle = initializeRuntimeLifecycle();
 
 // 创建 MCP Server 实例
@@ -154,7 +158,7 @@ server.registerResource(
             "",
             "## 复杂页面提取、B 站视频直下与性能优化（7.6.0）",
             "",
-            "- 新增通用只读有界限开放 Shadow DOM 穿透与严格主内容 iframe 判定，支持 B 站视频页新版 Shadow DOM 评论区（含多层楼中楼回复）、分 P/合集、推荐视频及 X/小红书/抖音/YouTube/知乎专栏深度提取；`web_interact` / `web_pipeline` 的全页 `content` 同步支持 Shadow DOM。",
+            "- 新增通用只读有界限开放 Shadow DOM 穿透与严格主内容 iframe 判定，支持 B 站视频页新版 Shadow DOM 评论区（含多层楼中楼回复）、分 P/合集、推荐视频及 X/小红书/抖音/YouTube/知乎专栏深度提取；7.7.0 升级 X 卡片级结构化正文提取，兼容旧版 `data-testid` 与 2026 无 `data-testid`/`<time>` 新版前端，分离作者/规范 `/status/<id>` 链接/独立正文/引用帖/媒体图并剥离头像、内嵌回复框与互动计数噪音；`web_interact` / `web_pipeline` 的全页 `content` 同步支持。",
             "- `web_download` 新增防盗链自动 Referer、原生流式落盘（跨站重定向自动隔离 Cookie/Referer、强制校验协议与完整性）与 B 站视频页合法 DASH 流下载 + `ffmpeg` 无损封装 MP4，常规业务错误返回脱敏 Markdown + `structuredContent: { ok: false, error }`。",
             "- JSDOM 解析前以单趟线性状态机预剥离 `<style>`/`<script>`/`<noscript>`/注释与纯装饰大 `<svg>`（保留含 `<text>` 的图表 SVG 与 `<pre>`/`<code>` 代码示例），加载后延迟扣除就绪等待时长。",
             "",
@@ -171,7 +175,7 @@ server.registerResource(
             "- 7.3新增web_human_verification(action=start/status/cancel/close)，是普通MCP工具，不要求宿主支持额外Tasks协议。auto只对强挑战启动，登录页/无权限/未知状态不能冒充正文成功或认证完成。",
             "- web_human_verification的ready表示原目标同页内容已确认；保留人工窗口，用同一ownerId和返回sessionId调用web_fetch_page/web_fetch_rich/web_fetch_screenshot继续只读任务，不重建浏览器、不复制Cookie代替同页。原有URL/file路径和inline/file图片语义不变。",
             "- 人工600秒租约包含ready后的读取时间，读完action=close；取消/超时先清理自有资源。手动关窗后只报告保存状态，不能保证认证成功。taskId属于当前后端代次，重启后失效，不会自动重开或重播动作。",
-            "- `web_human_browser_open` 仍可显式打开可见系统 Chrome，让用户手动完成验证/登录/异常弹窗；7.6.0 新增可选 `restoreState`（默认 `false`；`true` 按明确 `startUrl` 预载匹配 Cookie 与精确 origin localStorage 后再跟踪变化），旧工具接口保留。",
+            "- `web_human_browser_open` 仍可显式打开可见系统 Chrome，让用户手动完成验证/登录/异常弹窗；7.6.0 新增可选 `restoreState`（默认 `false`；`true` 按明确 `startUrl` 预载匹配 Cookie 与精确 origin localStorage 后再跟踪变化）；7.7.0 在 `web_login_browser` 与 `web_human_browser_open` 新增可选 `dedicatedProfile=\"google\"`（须显式传非 `global` 稳定 `ownerId`、与 `restoreState=true` 互斥、仅限 `mail.google.com` 与 `accounts.google.com` 安全白名单入口，与通用共享备份物理隔离互不读写）：首次经 `web_login_browser` 在原生系统 Chrome 登录终态返回随机私有引用 `profileRef`（仅本机隔离用，非 Google 令牌，切勿写入公共日志）及 `reopen` 参数，后续 `web_human_browser_open(dedicatedProfile=\"google\", ownerId, profileRef)` 仅同引擎重开已有目录且**默认无头**（显式传 `headless=false` 才显示窗口，普通入口默认可见不变），增补登录亦须传同一 `profileRef`，缺引用不弹窗不回退普通浏览器；`web_human_browser_status` 的 `pages[].landing` 仅返回域名类别不读页面内容；专用页禁止自动回落普通人机验证窗，需本人验证时仅提示先关闭自有会话后用同一 `profileRef` 在专用登录处理；经 `web_human_browser_register_page` 用原 `ownerId`+`humanSessionId`+`pageId` 注册专用页后另返随机 `pageOwnerId`（无通用桌面别名且在 `web_list_sessions` 仅计占用数脱敏），后续网页读写交互须传 `sessionId` 与 `ownerId=pageOwnerId`，关窗 `web_human_browser_close` 仍用原 `ownerId` 并保留专用目录。",
             "- `web_human_browser_attach` 支持单连接附着已有本机 CDP 端点，兼容新版 Chrome `chrome://inspect/#remote-debugging`（直接传 `browser=\"chrome\"` 或 `port=9222` 自动解析 `DevToolsActivePort`，公开工具附着默认不同步站点存储、不扫描无关页正文与标题）；`web_human_browser_status` / `web_human_browser_list_pages` 返回页面列表与存活状态。",
             "- `web_human_browser_register_page` 把指定 `pageId`（外部附着 `storageSync=disabled` 时必传）注册为 borrowed `sessionId`，后续可用 `web_fetch_page` / `web_fetch_rich` / `web_fetch_screenshot(sessionId=...)` 只读提取正文截图，或用 `web_interact` / `web_pipeline(sessionId=...)` 操作。",
             "- 注册出的 session 是 borrowed/noop；`web_close_sessions` 只移除 alias，不关闭真实 Chrome 页面。",

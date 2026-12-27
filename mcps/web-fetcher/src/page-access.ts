@@ -15,6 +15,8 @@ export interface PageAccessAssessment {
 }
 
 export interface PageAccessIssue extends PageAccessAssessment {
+    dedicatedProfile?: "google";
+    landing?: string;
     taskId?: string;
     ownerId?: string;
     nextAction: string;
@@ -28,6 +30,11 @@ export class PageAccessError extends Error {
 }
 
 const assistedPages = new WeakMap<object, string>();
+const dedicatedPages = new WeakMap<object, typeof import('./dedicated-profile.js').dedicatedLanding>();
+
+export function registerDedicatedPage(page: object, describe: typeof import('./dedicated-profile.js').dedicatedLanding): void {
+    dedicatedPages.set(page, describe);
+}
 
 export function registerAssistedPage(page: object, targetUrl: string): void {
     assistedPages.set(page, targetUrl);
@@ -90,8 +97,19 @@ export function samePageTarget(actual: string, requested: string): boolean {
     } catch { return actual === requested; }
 }
 
+function accountGate(page: object, url: string): PageAccessAssessment | undefined {
+    const view = dedicatedPages.get(page)?.(url);
+    if (view?.url !== 'https://accounts.google.com') return;
+    return {
+        status: view.landing === 'challenge' ? 'challenge_required' : 'login_required',
+        blocked: true, url, targetMatched: false, contentConfirmed: false, reasonCodes: ['dedicated-account-page'],
+    };
+}
+
 export async function readPageAccess(page: any, options: { url?: string; waitFor?: string } = {}): Promise<PageAccessAssessment> {
     let url = typeof page.url === 'function' ? page.url() : options.url ?? '';
+    const gate = accountGate(page, url);
+    if (gate) return gate;
     try {
         const snapshot = await readDuringNavigation<Omit<AccessSnapshot, 'url'>>(page, () => page.evaluate((selector?: string) => {
                 const isVisible = (element: Element) => {
@@ -118,14 +136,24 @@ export async function readPageAccess(page: any, options: { url?: string; waitFor
                 };
             }, options.waitFor), { phase: 'access.sample', timeoutMs: 2500 });
         url = typeof page.url === 'function' ? page.url() : url;
-        return assessPageAccess({ ...snapshot, url, targetMatched: !options.url || samePageTarget(url, options.url) });
+        return accountGate(page, url) ?? assessPageAccess({ ...snapshot, url, targetMatched: !options.url || samePageTarget(url, options.url) });
     } catch (error) {
         if (error instanceof RequestAdmissionError || page.isClosed?.() || page.isDetached?.()) throw error;
+        if (dedicatedPages.has(page)) {
+            url = typeof page.url === 'function' ? page.url() : url;
+            return accountGate(page, url) ?? { url, status: 'unknown', blocked: true, reasonCodes: ['access-probe-unavailable'], targetMatched: false, contentConfirmed: false };
+        }
         return { url, status: 'unknown', blocked: false, reasonCodes: ['access-probe-unavailable'], targetMatched: false, contentConfirmed: false };
     }
 }
 
 export function pageAccessResult(issue: PageAccessIssue) {
+    if (issue.dedicatedProfile) {
+        return {
+            content: [{ type: 'text' as const, text: `### 专用网页暂不可用（${issue.status}）\n\n${issue.nextAction}` }],
+            structuredContent: { ok: false, error: { code: issue.status, retryable: false }, pageAccess: issue },
+        };
+    }
     return {
         isError: true,
         content: [{ type: 'text' as const, text: `页面内容尚不可用；没有将验证页当作正文成功。\n${JSON.stringify(issue, null, 2)}` }],
@@ -156,11 +184,25 @@ export async function readFinalPageAccess(page: any, options: { url?: string; wa
 export async function assertPageAccessible(page: any, options: { url?: string; waitFor?: string; early?: boolean } = {}, initialAssessment?: PageAccessAssessment): Promise<PageAccessAssessment> {
     throwIfRequestExpired();
     const assistedTarget = assistedPages.get(page);
-    const assessment = initialAssessment ?? await readFinalPageAccess(page, options);
+    const observed = initialAssessment ?? await readFinalPageAccess(page, options);
+    const assessment = dedicatedPages.has(page) && typeof page.url === 'function'
+        ? accountGate(page, page.url()) ?? observed : observed;
     if (options.early && assessment.provisional && !assistedTarget) return assessment;
-    if (!assessment.blocked) return assessment;
+    const describe = dedicatedPages.get(page);
+    if (!assessment.blocked && !(describe && assessment.status === 'login_required')) return assessment;
     const context = getRequestContext();
     const issue: PageAccessIssue = { ...assessment, nextAction: '页面受阻；不要重复抓取或自动重放写操作。' };
+    if (describe) {
+        const view = describe(assessment.url);
+        issue.dedicatedProfile = 'google';
+        issue.blocked = true;
+        issue.url = view.url;
+        issue.landing = view.landing;
+        issue.reasonCodes = ['dedicated-page-blocked'];
+        issue.nextAction = '没有打开其它窗口。需要本人登录或验证时，请先用原 ownerId 关闭本次专用窗口，再由本人用同一 ownerId 和 profileRef 调用 web_login_browser(dedicatedProfile="google")。请勿自动重放操作。';
+        if (context) context.pageAccessIssue = issue;
+        throw new PageAccessError(issue);
+    }
     if (assessment.status === 'login_required') issue.nextAction = '目标跳转到登录页；可用明确ownerId调用web_human_verification(action="start", url=原目标)完成登录后同页续接，不把登录页当正文。';
     if (assistedTarget) issue.nextAction = '原人工验证页面尚未恢复目标内容，请在已有窗口完成并返回原目标后重查；未另开窗口，不自动重放动作。';
     if (assessment.status === 'challenge_required') {

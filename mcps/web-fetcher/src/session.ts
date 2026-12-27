@@ -20,6 +20,7 @@ interface Session {
     ownership: SessionOwnership;
     closePolicy: SessionClosePolicy;
     browserSource: SessionBrowserSource;
+    privatePage?: boolean;
     closing?: boolean;
     closePromise?: Promise<boolean>;
 }
@@ -46,6 +47,7 @@ export interface SessionInfo {
 }
 
 export interface RegisterPageOptions {
+    privatePage?: boolean;
     ownsPage?: boolean;
     ownership?: SessionOwnership;
     closePolicy?: SessionClosePolicy;
@@ -152,8 +154,9 @@ export class SessionManager {
             ownership: resourcePolicy.ownership,
             closePolicy: resourcePolicy.closePolicy,
             browserSource: resourcePolicy.browserSource,
+            privatePage: resourcePolicy.privatePage,
         });
-        console.error(`[web-fetcher] 会话已注册: ${id} ${resourcePolicy.ownership}/${resourcePolicy.closePolicy}/${resourcePolicy.browserSource}`);
+        if (!options?.privatePage) console.error(`[web-fetcher] 会话已注册: ${id} ${resourcePolicy.ownership}/${resourcePolicy.closePolicy}/${resourcePolicy.browserSource}`);
         return id;
     }
 
@@ -174,14 +177,14 @@ export class SessionManager {
         const session = this.sessions.get(id);
         if (!session || session.closing) return null;
         if (session.ownerId !== normalizeOwnerId(ownerId)) {
-            console.error(`[web-fetcher] 会话 ${id} owner 校验失败`);
+            if (!session.privatePage) console.error(`[web-fetcher] 会话 ${id} owner 校验失败`);
             return null;
         }
 
         // 检测页面是否仍然存活（防止浏览器关闭后的僵尸引用）
         if (session.page.isClosed()) {
             this.forgetClosedSession(id, session);
-            console.error(`[web-fetcher] 会话 ${id} 页面已死亡，自动清理`);
+            if (!session.privatePage) console.error(`[web-fetcher] 会话 ${id} 页面已死亡，自动清理`);
             return null;
         }
 
@@ -282,7 +285,7 @@ export class SessionManager {
         const session = this.sessions.get(id);
         if (!session) return false;
         if (session.ownerId !== normalizeOwnerId(ownerId)) {
-            console.error(`[web-fetcher] 会话 ${id} owner 校验失败，拒绝关闭`);
+            if (!session.privatePage) console.error(`[web-fetcher] 会话 ${id} owner 校验失败，拒绝关闭`);
             return false;
         }
 
@@ -331,9 +334,9 @@ export class SessionManager {
             }
             if (!includeAllOwners && session.ownerId !== owner) continue;
             result.push({
-                id,
-                ownerId: session.ownerId,
-                url: pageListUrl(session.page, session.browserSource === "cdp-attach-live"),
+                id: session.privatePage ? "(private)" : id,
+                ownerId: session.privatePage ? "(private)" : session.ownerId,
+                url: session.privatePage ? "" : pageListUrl(session.page, session.browserSource === "cdp-attach-live"),
                 createdAt: session.createdAt,
                 lastAccess: session.lastAccess,
                 ageMs: now - session.createdAt,
@@ -373,7 +376,7 @@ export class SessionManager {
             if (state && (state.gate.getStats().active > 0 || state.gate.getStats().queued > 0)) continue;
             if (now - session.lastAccess > this.sessionTimeout || session.page.isClosed()) {
                 void this.close(id, session.ownerId).catch(error => console.error("[web-fetcher] 会话清理失败，保留记录", error));
-                console.error(`[web-fetcher] 会话清理: ${id}`);
+                if (!session.privatePage) console.error(`[web-fetcher] 会话清理: ${id}`);
             }
         }
     }
@@ -447,6 +450,7 @@ function normalizeResourcePolicy(options?: RegisterPageOptions): Required<Regist
     const browserSource = options?.browserSource ?? (ownership === "managed" ? "playwright-launch" : "external-page");
     return {
         ownsPage: closePolicy === "close-page",
+        privatePage: options?.privatePage === true,
         ownership,
         closePolicy,
         browserSource,

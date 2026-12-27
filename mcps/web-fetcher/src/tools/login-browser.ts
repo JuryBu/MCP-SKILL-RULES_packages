@@ -1,6 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { touchActivity } from "../lifecycle.js";
+import { runDedicatedLogin } from "../dedicated-browser.js";
+import { dedicatedTarget, DedicatedProfileError } from "../dedicated-profile.js";
 import { runLoginBrowserSession, type LoginSessionResult } from "../login-session.js";
 import { LoginBrowserInputSchema, loginBrowserDescription } from "../manual-login-input.js";
 import { loginTarget } from "../manual-login-restore.js";
@@ -65,10 +68,27 @@ function report(task: BackgroundTask | null) {
     }
     const taskId = task.id;
     if (task.status === "error" || task.cleanupStatus === "failed") {
+        if (task.metadata?.dedicatedProfile && typeof task.metadata.profileError === "string") {
+            return failure(task.metadata.profileError, String(task.metadata.profileReason), "请核对原窗口和专用资料，不要重复启动。", taskId);
+        }
         return failure("LOGIN_TASK_FAILED", "启动、保存或关闭未能确认。", "请核对原登录窗口和保留目录，先检查实际登录状态。", taskId);
     }
     if (task.status === "cancelled") {
         return failure("LOGIN_CANCELLED", "登录任务已取消。", "已结束本任务的等待，请核对实际保存状态。", taskId);
+    }
+    if (task.metadata?.dedicatedProfile === "google" && task.status === "done") {
+        return {
+            content: [{ type: "text" as const, text: task.result! }],
+            structuredContent: {
+                ok: true, taskId, status: task.status, dedicatedProfile: "google" as const,
+                profileRef: task.metadata.profileRef,
+                reopen: {
+                    ownerId: task.ownerId, dedicatedProfile: "google" as const, profileRef: task.metadata.profileRef, headless: true,
+                    ...(task.metadata.startUrl ? { startUrl: task.metadata.startUrl } : {}),
+                },
+                storageSync: "disabled", profileRetained: true, accountVerified: false,
+            },
+        };
     }
     if (task.status === "done") {
         if (task.metadata?.complete !== true) {
@@ -83,8 +103,11 @@ function report(task: BackgroundTask | null) {
         : task.phase === "queued" ? "登录任务已排队，尚未打开窗口。"
         : String(task.metadata?.loginMessage ?? "登录任务运行中。人工操作没有倒计时，完成后可以关闭本次专用窗口。");
     return {
-        content: [{ type: "text" as const, text: `${phase}\ntaskId: ${taskId}\n请沿用原 taskId 和 ownerId，每次 waitSeconds=30–45 查询，不用重复开窗。` }],
-        structuredContent: { taskId, status: task.status, phase: task.phase, completed: false },
+        content: [{ type: "text" as const, text: [phase, `taskId: ${taskId}`,
+            ...(task.metadata?.profileRef ? [`profileRef: ${task.metadata.profileRef}（本机私有，重开时沿用）`] : []),
+            "请沿用原 taskId 和 ownerId，每次 waitSeconds=30–45 查询，不用重复开窗。"].join("\n") }],
+        structuredContent: { taskId, status: task.status, phase: task.phase, completed: false,
+            ...(task.metadata?.profileRef ? { dedicatedProfile: "google", profileRef: task.metadata.profileRef } : {}) },
     };
 }
 
@@ -111,6 +134,14 @@ export function registerLoginBrowser(server: McpServer, options?: { runSession?:
             }
             return report(await waitForBackgroundTask(existing.id, wait(params.waitSeconds ?? 0), owner));
         }
+        if (params.dedicatedProfile !== undefined || params.profileRef !== undefined) {
+            try {
+                dedicatedTarget(params);
+            } catch (error) {
+                if (error instanceof DedicatedProfileError) return failure(error.code, error.message, "请按专用登录参数说明修改请求。");
+                throw error;
+            }
+        }
         const startUrl = params.startUrl || "about:blank";
         try {
             if (params.restoreState || startUrl !== "about:blank") loginTarget(startUrl);
@@ -119,13 +150,26 @@ export function registerLoginBrowser(server: McpServer, options?: { runSession?:
         }
         if (strictOwner) {
             const existing = listBackgroundTasks("web-login", owner).find(task => task.status === "running" || task.status === "cancelling");
-            if (existing) return report(existing);
+            if (existing) {
+                if (existing.metadata?.dedicatedProfile || params.dedicatedProfile) {
+                    return failure("PROFILE_BUSY", "该调用者已有登录窗口正在运行。", "请沿用最初返回的任务编号，或先完成原登录任务。");
+                }
+                return report(existing);
+            }
         }
         let running: Promise<LoginSessionResult> | undefined;
+        let dedicated: Promise<void> | undefined;
+        const profileRef = params.dedicatedProfile ? params.profileRef ?? "wf_google_" + randomUUID().replaceAll("-", "") : undefined;
         const task = startBackgroundTask("web-login", async control => {
             const context = getRequestContext();
             if (context?.toolName === "web-login.background") context.deadline = Infinity;
             try {
+                if (params.dedicatedProfile) {
+                    control.updateMetadata({ loginMessage: "Google 专用窗口正在打开或等待本人操作。完成后请正常关窗。" });
+                    dedicated = runDedicatedLogin({ ...params, ownerId: owner, profileRef, signal: control.signal }, !params.profileRef);
+                    await dedicated;
+                    return `Google 专用窗口已关闭，本机保留资料，不写入通用备份。请用相同 ownerId、dedicatedProfile=google、profileRef=${profileRef} 和 headless=true 调用 web_human_browser_open 核实账号状态。本引用只限当前调用方保管。`;
+                }
                 running = (options?.runSession ?? runLoginBrowserSession)(startUrl, {
                     restoreState: params.restoreState, signal: control.signal,
                     onProgress: loginMessage => control.updateMetadata({ loginMessage }),
@@ -134,14 +178,17 @@ export function registerLoginBrowser(server: McpServer, options?: { runSession?:
                 const formatted = await formatLogin(result);
                 control.updateMetadata({ complete: formatted.complete });
                 return formatted.text;
-            } catch {
+            } catch (error) {
+                if (error instanceof DedicatedProfileError) control.updateMetadata({ profileError: error.code, profileReason: error.message });
                 throw new Error("本人登录窗口未能完成，请核对专用目录和保存状态");
             } finally {
                 active.delete(task.id);
             }
         }, {
             ownerId: owner, strictOwner,
+            metadata: params.dedicatedProfile ? { dedicatedProfile: params.dedicatedProfile, profileRef, startUrl: params.startUrl } : undefined,
             onCancel: async () => {
+                if (dedicated) await dedicated;
                 active.delete(task.id);
                 const result = await running;
                 if (result && !result.browserClosed) throw new Error("登录窗口退出未确认");

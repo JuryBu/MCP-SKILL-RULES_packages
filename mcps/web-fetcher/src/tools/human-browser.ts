@@ -2,11 +2,13 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { appendTiming } from "../constants.js";
 import { touchActivity } from "../lifecycle.js";
+import { getRequestContext } from "../request-context.js";
 import { humanBrowserManager } from "../human-browser/manager.js";
 import { startBackgroundTask, waitForBackgroundTask, formatBackgroundTask } from "../background-tasks.js";
 import { CDP_BROWSER_CHANNELS, formatCdpAttachErrorResult } from "../cdp-endpoint.js";
 import { HumanBrowserOpenInputSchema, humanOpenDescription, humanCloseDescription } from "../manual-login-input.js";
 import { loginTarget } from "../manual-login-restore.js";
+import { dedicatedTarget, DedicatedProfileError } from "../dedicated-profile.js";
 
 const OwnerSchema = z.string().optional().describe("持久资源所有者标识；Antigravity/Codex 共享 MCP 后端时建议显式传入");
 
@@ -33,6 +35,14 @@ function jsonText(value: unknown): string {
 }
 
 function formatHumanSessionBusinessError(toolName: string, error: unknown, startMs: number) {
+    if (error instanceof DedicatedProfileError) {
+        const retryable = error.code === "PROFILE_BUSY";
+        const reason = { code: error.code, category: "profile", message: error.message, retryable };
+        return appendTiming({
+            content: [{ type: "text" as const, text: `### ${toolName} 未能执行（${error.code}）\n\n${error.message}` }],
+            structuredContent: { ok: false as const, error: reason },
+        }, startMs);
+    }
     const detail = error instanceof Error ? error.message : String(error);
     const notFound = /不存在|已关闭|ownerId 不匹配/.test(detail);
     const needsPageId = !notFound && /pageId|选择页面|页面列表/.test(detail);
@@ -83,19 +93,34 @@ export function registerHumanBrowserTools(server: McpServer): void {
                     if (!task || task.kind !== "human-browser-open") {
                         return formatHumanSessionBusinessError("web_human_browser_open", new Error("任务不存在、已关闭或 ownerId 不匹配"), start);
                     }
+                    if (task.metadata?.dedicatedProfile && (task.status === "error" || task.cleanupStatus === "failed")) {
+                        return formatHumanSessionBusinessError("web_human_browser_open", DedicatedProfileError.fromCode(task.metadata.profileError), start);
+                    }
                     return appendTiming({ content: [{ type: "text" as const, text: formatBackgroundTask(task) }] }, start);
                 }
-                if (params.restoreState) loginTarget(params.startUrl);
+                if (params.dedicatedProfile !== undefined || params.profileRef !== undefined) {
+                    dedicatedTarget(params);
+                    if (!params.profileRef) throw new DedicatedProfileError("PROFILE_REFERENCE_REQUIRED");
+                } else if (params.headless) throw new DedicatedProfileError("PROFILE_OPTIONS_INVALID");
+                else if (params.restoreState) loginTarget(params.startUrl);
                 if (params.background) {
                     let pending: ReturnType<typeof humanBrowserManager.open> | undefined;
                     const task = startBackgroundTask(
                         "human-browser-open",
                         async control => {
                             pending = humanBrowserManager.open({ ...params, signal: control.signal });
-                            return jsonText(await pending);
+                            try {
+                                return jsonText(await pending);
+                            } catch (error) {
+                                if (!params.dedicatedProfile) throw error;
+                                const failure = error instanceof DedicatedProfileError ? error : new DedicatedProfileError("PROFILE_BROWSER_FAILED");
+                                control.updateMetadata({ profileError: failure.code });
+                                throw failure;
+                            }
                         },
                         {
                             ownerId: params.ownerId, strictOwner: Boolean(params.ownerId && params.ownerId !== "global"),
+                            metadata: params.dedicatedProfile ? { dedicatedProfile: params.dedicatedProfile } : undefined,
                             maxRunMs: (params.waitMs ?? 2500) + 55_000,
                             onCancel: async () => {
                                 const opened = await pending?.catch(() => undefined);
@@ -104,6 +129,7 @@ export function registerHumanBrowserTools(server: McpServer): void {
                         },
                     );
                     return appendTiming({
+                        ...(params.dedicatedProfile ? { structuredContent: { taskId: task.id, completed: false } } : {}),
                         content: [{
                             type: "text" as const,
                             text: [
@@ -114,8 +140,10 @@ export function registerHumanBrowserTools(server: McpServer): void {
                         }],
                     }, start);
                 }
-                return appendTiming({ content: [{ type: "text" as const, text: jsonText(await humanBrowserManager.open(params)) }] }, start);
+                const session = await humanBrowserManager.open({ ...params, signal: getRequestContext()?.signal });
+                return appendTiming({ content: [{ type: "text" as const, text: jsonText(session) }] }, start);
             } catch (error) {
+                if (error instanceof DedicatedProfileError) return formatHumanSessionBusinessError("web_human_browser_open", error, start);
                 const message = error instanceof Error && error.message.startsWith("请提供不含账号")
                     ? error.message : "打开人工窗口或恢复起始站点失败，请核对系统浏览器与保留资料";
                 return formatHumanSessionBusinessError("web_human_browser_open", new Error(message), start);

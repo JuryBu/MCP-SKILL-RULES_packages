@@ -12,6 +12,7 @@ import {
     HUMAN_VERIFICATION_KEYWORDS,
     HUMAN_VERIFICATION_THRESHOLD,
 } from "./constants.js";
+import { extractXMarkdown, hasEmptyStatusTweetShell, isXUrl } from "./x-extractor.js";
 
 export type OutputMode = "full" | "compact" | "minimal" | "headings";
 
@@ -1234,6 +1235,30 @@ function extractDocument(document: Document, html: string, url: string): { title
     }
 
     // === 第1步：尝试平台专用选择器 ===
+    if (isXUrl(url)) {
+        const xOutcome = extractXMarkdown(document, url, docTitle);
+        if (xOutcome) {
+            let finalXContent = cleanFooterGarbage(truncateContent(xOutcome.content));
+            if (shadowContainer) {
+                const extraMd = renderShadowSupplementaryMarkdown(shadowContainer, finalXContent, null, finalXContent);
+                if (extraMd) {
+                    finalXContent = cleanFooterGarbage(truncateContent(`${finalXContent}\n\n---\n\n${extraMd}`));
+                }
+            }
+            console.error(
+                `[web-fetcher] X 结构化提取成功 (${xOutcome.result.stats.extractedTweets} 条推文, 含正文 ${xOutcome.result.stats.tweetsWithBody} 条, ${finalXContent.length} 字符)`
+            );
+            return { title: docTitle, content: finalXContent };
+        }
+        if (hasEmptyStatusTweetShell(document, url)) {
+            console.error(`[web-fetcher] X 检测到推文卡片外壳但未发现正文/引用/媒体，拒绝将作者名或导航壳误判为正文`);
+            return {
+                title: docTitle,
+                content: `# ${docTitle}\n\n> ⚠️ 检测到 X 推文卡片框架，但当前页面未包含可确认的独立推文正文、引用正文或媒体内容（仅含作者/链接/互动栏外壳），已避免将作者名或导航栏误作正文返回。`,
+            };
+        }
+    }
+
     const platformConfig = PLATFORM_CONFIGS.find((p) => p.match(url));
     if (platformConfig) {
         console.error(`[web-fetcher] 检测到平台配置，使用专用选择器提取`);

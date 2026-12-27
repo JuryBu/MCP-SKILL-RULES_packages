@@ -46,6 +46,11 @@
 
 `npm run runtime:status` 只读查看保存的状态，不启动后端。连接后可通过 `web_list_sessions` 或资源 `web-fetcher://runtime` 获取诊断；确认为空闲退出后的首个成功工具结果会附带一次简短唤醒提示和后端启动耗时。缺失记录、启动失败和未知退出分别呈现，详见 [docs/7.3.2-runtime-status.md](docs/7.3.2-runtime-status.md)。
 
+### 7.7.0 专用持久资料目录复用与 X 结构化正文提取
+
+- **专用系统 Chrome 独立持久资料目录与私有引用隔离（`dedicatedProfile: "google"`）**：`web_login_browser` 与 `web_human_browser_open` 新增可选 `dedicatedProfile: "google"`（须配合显式非 `global` 稳定 `ownerId`，且与 `restoreState: true` 互斥，仅允许严格白名单 HTTPS `mail.google.com` 与 `accounts.google.com` 入口），按需保留同一系统 Chrome 独立资料目录而不后台常驻、不读写通用共享 Cookie/localStorage 备份。首次经 `web_login_browser` 登录终态返回随机私有引用 `profileRef`（本机隔离凭据，非 Google 令牌，勿写入公共日志）与 `reopen` 参数；后续 `web_human_browser_open(..., profileRef)` 仅同引擎重开已初始化目录且默认无头（显式传 `headless: false` 方可见，普通入口默认可见不变），增补登录亦须传同一 `profileRef`，缺引用不弹窗不回退普通浏览器；`pages[].landing` 只报类别不读页面内容；专用页在强挑战时禁止自动回落普通人机验证窗，需本人验证时仅提示先关闭自有会话再用同一 `profileRef` 经专用登录处理；专用页经 `web_human_browser_register_page` 用原 `ownerId` 注册后另返 `pageOwnerId`（无通用桌面别名，且在 `web_list_sessions` 列举中脱敏仅计占用数），后续网页操作传 `sessionId` + `ownerId=pageOwnerId`，关窗 `web_human_browser_close` 仍用原 `ownerId` 并保留专用目录、同槽并发冲突拒绝、不反向恢复已退出账号。
+- **X / Twitter 2026 卡片级结构化正文提取**：新增独立 `src/x-extractor.ts`，同时兼容旧版 `data-testid="tweet"` / `tweetText` 与 2026 无 `data-testid`/`<time>` 新版前端（含旧卡与新卡同列混排场景），精准提取作者、规范 `/status/<id>` 链接、独立推文正文、嵌套引用帖（含 JS 跳转型引用卡片）与内容配图，自动过滤头像图、内嵌回复输入框、互动计数与隐藏折叠块，并阻止将仅含长作者显示名的空壳卡片误判为正文。
+
 ### 7.6.1 大 Cookie 池按需目标恢复与存储一致性加固
 
 - **突破 Chromium 3,300 条 Cookie 静默驱逐限制**：当共享备份中未过期 Cookie 超过 2,800 条时，主浏览器、`bareContext`、视频录制与同源普通下载改为按目标 URL 及已知站族（Google/YouTube/Gemini 短链、B 站/`b23.tv`、X/Twitter/`t.co`、小红书/`xhslink.com`、知乎、抖音）按需增量导入并在接近 3,000 上限时优先回收非活跃页未改动项，绝不删除磁盘未加载项；`web_list_cookies` 合并展示未导入有效项而不向浏览器灌入全池。
@@ -83,9 +88,9 @@ HTTP 重定向由浏览器沿原状态码和目标地址完成，最终页面地
 | `web_record_video` | 视频录制/关键帧提取 |
 | `web_inspect` | 检查网页/PDF/PPTX/EPUB 的结构、重叠、溢出、可读性、一致性和 AI 视觉审查 |
 | `web_list_cookies` | 列出 Cookie 概要 |
-| `web_login_browser` | 打开不限时有头浏览器登录（默认短返回 `taskId`，支持 `restoreState`/`ownerId`/`cancel`） |
+| `web_login_browser` | 打开不限时有头浏览器登录（默认短返回 `taskId`，支持 `restoreState`/`dedicatedProfile`/`profileRef`/`ownerId`/`cancel`） |
 | `web_human_verification` | 后台人工验证任务、600秒窗口、状态查询与同页续接、取消/清理 |
-| `web_human_browser_open` | 打开可见 Chrome，供用户手动处理验证/登录/弹窗 |
+| `web_human_browser_open` | 打开可见 Chrome（`dedicatedProfile="google"` + `profileRef` 专用重开默认无头，显式 `headless=false` 可见）供验证/登录/复用 |
 | `web_human_browser_attach` | 附着已有 CDP 浏览器为 human session |
 | `web_human_browser_status` / `web_human_browser_list_pages` | 查询 human session 页面、Cookie 数量和 challenge 状态 |
 | `web_human_browser_register_page` | 将 human browser 页面注册为 `web_interact` 可复用的 session |
