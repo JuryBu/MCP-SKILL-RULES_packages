@@ -71,12 +71,19 @@ test("Rust 2.2.0 schema-snapshot.json 完整收录 11 工具并与 OpenCode 13 �
     assert.match(guideText, /对外 11 工具协议/, "schema-snapshot guide banner should reflect 11 tools");
 });
 
-test("Rust 2.2.0 路由、冷桥 ownerId 边界、动态工具数与 Node OpenCode 出口规范", () => {
+test("Rust >=2.2.0 路由、冷桥 ownerId 边界、动态工具数与 Node OpenCode 出口规范", () => {
     const cargo = fs.readFileSync(path.join(sandboxRoot, "rust", "Cargo.toml"), "utf8");
-    assert.match(cargo, /^version\s*=\s*"2\.2\.0"$/m, "rust/Cargo.toml must be 2.2.0");
+    const verMatch = cargo.match(/^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"$/m);
+    assert.ok(verMatch, "rust/Cargo.toml must declare semver version");
+    const [maj, min] = [Number(verMatch[1]), Number(verMatch[2])];
+    assert.ok(maj > 2 || (maj === 2 && min >= 2), `rust/Cargo.toml version ${verMatch[0]} must be >= 2.2.0`);
 
     const cargoLock = fs.readFileSync(path.join(sandboxRoot, "rust", "Cargo.lock"), "utf8");
-    assert.match(cargoLock, /name = "sandbox-mcp"\r?\nversion = "2\.2\.0"/, "rust/Cargo.lock sandbox-mcp must be 2.2.0");
+    assert.match(
+        cargoLock,
+        new RegExp(`name = "sandbox-mcp"\\r?\\nversion = "${verMatch[1]}\\.${verMatch[2]}\\.${verMatch[3]}"`),
+        `rust/Cargo.lock sandbox-mcp must match Cargo.toml (${verMatch[1]}.${verMatch[2]}.${verMatch[3]})`
+    );
 
     const modRs = fs.readFileSync(path.join(sandboxRoot, "rust", "src", "tools", "mod.rs"), "utf8");
     assert.match(modRs, /"sandbox_opencode"\s*=>\s*\{[\s\S]*?validate_opencode_owner_id[\s\S]*?call_cold_bridge/, "mod.rs must guard ownerId and route sandbox_opencode to call_cold_bridge");

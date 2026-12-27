@@ -1,5 +1,10 @@
+use super::launch_events::{
+    derive_terminal_outcome, execute_delivery, resolve_sink_for_config, write_receipt_file,
+};
 use super::launch_process::{configure_worker, registry_start_id};
-use super::launch_registry::{read_json, write_json_atomic, ExitMarker, LaunchTask, TaskStatus};
+use super::launch_registry::{
+    event_receipt_path_in, read_json, write_json_atomic, ExitMarker, LaunchTask, TaskStatus,
+};
 use crate::win_job::{
     build_job_runner_args, get_process_creation_ticks, now_epoch_ms, read_job_metadata,
     run_job_runner_cli,
@@ -115,7 +120,7 @@ pub(super) fn run_worker(args: &[String]) -> i32 {
     };
     let wire_id = registry_start_id(ticks);
     let deadline = Instant::now() + COMMIT_LIMIT;
-    loop {
+    let committed_record = loop {
         if let Ok(record) = read_json::<LaunchTask>(&spec.registry_path) {
             if record.id == task.id
                 && record.pid == pid
@@ -125,16 +130,17 @@ pub(super) fn run_worker(args: &[String]) -> i32 {
                 && record.native_start_id == exact
                 && record
                     .process_identity
+                    .as_ref()
                     .is_some_and(|identity| identity.pid == pid && identity.start_id == wire_id)
             {
-                break;
+                break record;
             }
         }
         if Instant::now() >= deadline {
             return 124;
         }
         std::thread::sleep(COMMIT_POLL);
-    }
+    };
 
     let started_at = now_epoch_ms().max(task.started_at());
     let cancelled = fs::metadata(control).is_ok_and(|metadata| metadata.len() <= 64)
@@ -159,6 +165,10 @@ pub(super) fn run_worker(args: &[String]) -> i32 {
     };
     let confirmed = cancelled || memory.as_ref().is_some_and(|meta| meta.terminal_confirmed);
     let stopped = cancelled || memory.as_ref().is_some_and(|meta| meta.cancel_requested);
+    let start_error_type = error.clone();
+    let finished_at = now_epoch_ms().max(started_at);
+    let memory_limit_hit = memory.as_ref().is_some_and(|meta| meta.memory_limit_hit);
+    let peak_memory_bytes = memory.as_ref().map(|meta| meta.peak_memory_bytes);
     let report = ExitMarker {
         launch_token: Some(token.clone()),
         pid: Some(pid),
@@ -171,13 +181,72 @@ pub(super) fn run_worker(args: &[String]) -> i32 {
         signal: stopped.then(|| "stopped".into()),
         error: error.or_else(|| (!confirmed).then(|| "job cleanup unconfirmed".into())),
         started_at_ms: Some(started_at),
-        finished_at_ms: Some(now_epoch_ms().max(started_at)),
-        peak_memory_bytes: memory.as_ref().map(|meta| meta.peak_memory_bytes),
+        finished_at_ms: Some(finished_at),
+        peak_memory_bytes,
         memory_limit_hit: memory.as_ref().map(|meta| meta.memory_limit_hit),
     };
     if confirmed {
-        if let Err(error) = write_json_atomic(marker, &report) {
-            eprintln!("[sandbox launch] completion marker: {error}");
+        match write_json_atomic(marker, &report) {
+            Ok(()) => {
+                // 仅信任服务端私有 registry 中的权威记录，绝不信任 logDir 内可能被任务修改的 spec.json
+                if let Some(cfg) = committed_record
+                    .terminal_event
+                    .as_ref()
+                    .filter(|c| c.enabled)
+                {
+                    let reason = if memory_limit_hit {
+                        Some("memory_limit")
+                    } else {
+                        report.error.as_deref().or(report.signal.as_deref())
+                    };
+                    let status = if report.exit_code == Some(0) {
+                        TaskStatus::Done
+                    } else {
+                        TaskStatus::Failed
+                    };
+                    let outcome = derive_terminal_outcome(
+                        status,
+                        report.exit_code,
+                        report.signal.as_deref(),
+                        memory_limit_hit,
+                        start_error_type.as_deref(),
+                        reason,
+                        true,
+                    );
+                    let launches_dir = spec.registry_path.parent().and_then(Path::parent);
+                    let sink = launches_dir
+                        .and_then(|dir| {
+                            resolve_sink_for_config(dir, Some(&committed_record.cwd), cfg).ok()
+                        })
+                        .flatten();
+                    let audit_log = launches_dir.map(|dir| dir.join("events.jsonl"));
+                    let peak_mb = peak_memory_bytes
+                        .map(|bytes| bytes.saturating_add(512 * 1024) / (1024 * 1024));
+                    let delivery = execute_delivery(
+                        &committed_record,
+                        cfg,
+                        sink.as_ref(),
+                        outcome,
+                        started_at,
+                        finished_at,
+                        peak_mb,
+                        memory_limit_hit,
+                        report.exit_code,
+                        report.signal.as_deref(),
+                        0,
+                        audit_log.as_deref(),
+                        "worker",
+                        None,
+                    );
+                    if let Some(dir) = launches_dir {
+                        let receipt_path = event_receipt_path_in(dir, &committed_record.id);
+                        write_receipt_file(&receipt_path, Some(token.as_str()), &delivery);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("[sandbox launch] completion marker: {error}");
+            }
         }
     }
     exit

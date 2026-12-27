@@ -36,14 +36,265 @@ const DATA_ROOT = process.env.SANDBOX_DATA_ROOT
 const LAUNCH_DIR = process.env.SANDBOX_LAUNCH_DIR || path.join(DATA_ROOT, "launches");
 const REGISTRY_FILE = path.join(LAUNCH_DIR, "registry.json");
 const TASK_REGISTRY_DIR = path.join(LAUNCH_DIR, "tasks");
+const EVENT_RECEIPT_DIR = path.join(LAUNCH_DIR, "events");
 const WRAPPER_FILE = path.join(LAUNCH_DIR, "launch-wrapper.cjs");
 const BOOTSTRAP_FILE = path.join(LAUNCH_DIR, "launch-bootstrap.cjs");
+
+export type LaunchTerminalEventState = "done" | "failed" | "stopped" | "memory_limit";
+
+export interface LaunchTerminalEventConfig {
+    enabled: boolean;
+    topic?: string;
+    events?: LaunchTerminalEventState[];
+    sink?: string;
+    traceId?: string;
+    callerHost?: string;
+    callerConversationId?: string;
+    metadata?: Record<string, string | number | boolean>;
+}
+
+export interface LaunchTerminalEventDelivery {
+    eventId: string;
+    state: "pending" | "accepted" | "no_match" | "unmatched_or_deduped" | "backpressure" | "failed" | "skipped";
+    attempts: number;
+    topic?: string;
+    lastAttemptAtMs?: number;
+    emittedAtMs?: number;
+    evaluatedSubscriptions?: number;
+    matchedSubscriptions?: number;
+    queuedDeliveries?: number;
+    skippedBackpressure?: number;
+    lastErrorCode?: string;
+    emitterSource?: string;
+}
+
+const NODE_TOPIC_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const NODE_SINK_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const NODE_HOST_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const NODE_TRACE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+const NODE_CONV_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/;
+const NODE_SCALAR_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
+const NODE_SENSITIVE_KEY_RE = /(?:path|dir|file|secret|token|key|password|auth|prompt|content|body|text|summary|note|desc|label|memo|url|uri|cookie|credential|message|input|output)/i;
+const NODE_SENSITIVE_VAL_RE = /(?:[a-zA-Z]:[\\/]|\\\\|~[\\/]|\/(?:Users|home|etc|tmp)\/|\.env\b|AIza[0-9A-Za-z_-]{15,}|gh[pousr]_[0-9A-Za-z_]{10,}|github_pat_[0-9A-Za-z_]{10,}|sk-[a-zA-Z0-9]{10,}|Bearer\s+[a-zA-Z0-9._-]+|[?&](?:key|token|secret|auth)=)/i;
+
+function isNodeHomeOrAncestorCwd(realCwd: string): boolean {
+    const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+    if (!home) return false;
+    try {
+        const realHome = fs.realpathSync(home);
+        const rel = path.relative(realCwd, realHome);
+        return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !rel.startsWith("../") && !path.isAbsolute(rel));
+    } catch {
+        return false;
+    }
+}
+
+function hasNodeSymlinkAncestor(filePath: string): boolean {
+    let cur = path.dirname(filePath);
+    while (cur && cur !== path.dirname(cur)) {
+        try {
+            if (fs.lstatSync(cur).isSymbolicLink()) return true;
+        } catch {
+            return true;
+        }
+        cur = path.dirname(cur);
+    }
+    return false;
+}
+
+function isNodeTrustedRegularFile(filePath: string, taskCwd?: string, allowSystemRootOverlap = true): boolean {
+    if (!filePath || !path.isAbsolute(filePath)) return false;
+    try {
+        const st = fs.lstatSync(filePath);
+        if (st.isSymbolicLink() || !st.isFile()) return false;
+        if (hasNodeSymlinkAncestor(filePath)) return false;
+        if (taskCwd) {
+            let realCwd: string;
+            try {
+                realCwd = fs.realpathSync(taskCwd);
+            } catch {
+                return false; // fail-closed
+            }
+            const realFile = fs.realpathSync(filePath);
+            const rel = path.relative(realCwd, realFile);
+            const isOutside = rel === ".." || rel.startsWith(".." + path.sep) || rel.startsWith("../") || path.isAbsolute(rel);
+            if (!isOutside && !(allowSystemRootOverlap && isNodeHomeOrAncestorCwd(realCwd))) {
+                return false;
+            }
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function isNodeCommCoreName(filePath: string): boolean {
+    const base = path.basename(filePath);
+    return process.platform === "win32" ? base.toLowerCase() === "comm-core.exe" : base === "comm-core";
+}
+
+function resolveNodeTrustedCommCore(taskCwd?: string): { executable: string; facadeRegistry?: string } | null {
+    const envBin = process.env.SANDBOX_LAUNCH_COMM_CORE_BIN?.trim();
+    if (envBin) {
+        if (isNodeCommCoreName(envBin) && isNodeTrustedRegularFile(envBin, taskCwd)) {
+            const reg = process.env.COMMUNICATION_CORE_FACADE_REGISTRY?.trim();
+            return {
+                executable: envBin,
+                facadeRegistry: reg && isNodeTrustedRegularFile(reg, taskCwd) ? reg : undefined,
+            };
+        }
+        return null;
+    }
+    const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+    if (!home) return null;
+    for (const cfgPath of [
+        path.join(home, ".gemini", "config", "mcp_config.json"),
+        path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+    ]) {
+        if (!isNodeTrustedRegularFile(cfgPath, taskCwd)) continue;
+        try {
+            if (fs.statSync(cfgPath).size > 128 * 1024) continue;
+            const doc = JSON.parse(fs.readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, ""));
+            const cc = doc?.mcpServers?.["communication-core"];
+            const cmd = typeof cc?.command === "string" ? cc.command.trim() : "";
+            if (!cmd || !isNodeCommCoreName(cmd) || !isNodeTrustedRegularFile(cmd, taskCwd)) continue;
+            const reg = typeof cc?.env?.COMMUNICATION_CORE_FACADE_REGISTRY === "string"
+                ? cc.env.COMMUNICATION_CORE_FACADE_REGISTRY.trim()
+                : "";
+            return {
+                executable: cmd,
+                facadeRegistry: reg && isNodeTrustedRegularFile(reg, taskCwd) ? reg : undefined,
+            };
+        } catch {
+            continue;
+        }
+    }
+    return null;
+}
+
+export function validateNodeTerminalEventConfig(raw: unknown): { config: LaunchTerminalEventConfig | null; error?: string } {
+    if (raw === undefined || raw === null) return { config: null };
+    if (!isRecord(raw)) return { config: null, error: "onTerminalEvent 必须是对象" };
+    const allowedKeys = new Set(["enabled", "topic", "events", "sink", "traceId", "callerHost", "callerConversationId", "metadata"]);
+    for (const key of Object.keys(raw)) {
+        if (!allowedKeys.has(key)) return { config: null, error: `onTerminalEvent 包含未知字段: ${key}` };
+    }
+    if (typeof raw.enabled !== "boolean") {
+        return { config: null, error: "onTerminalEvent 必须显式指定布尔字段 enabled（true 启用 / false 关闭）" };
+    }
+    if (!raw.enabled) return { config: null };
+    const out: LaunchTerminalEventConfig = { enabled: true };
+    if (raw.topic !== undefined && raw.topic !== null) {
+        if (typeof raw.topic !== "string" || !NODE_TOPIC_RE.test(raw.topic.trim())) {
+            return { config: null, error: "onTerminalEvent.topic 须匹配 ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$" };
+        }
+        out.topic = raw.topic.trim();
+    }
+    if (raw.events !== undefined && raw.events !== null) {
+        if (!Array.isArray(raw.events) || raw.events.length === 0 || raw.events.length > 4) {
+            return { config: null, error: "onTerminalEvent.events 须为 1–4 项的非空数组" };
+        }
+        const validStates = new Set(["done", "failed", "stopped", "memory_limit"]);
+        const deduped: LaunchTerminalEventState[] = [];
+        for (const item of raw.events) {
+            if (typeof item !== "string" || !validStates.has(item)) {
+                return { config: null, error: `onTerminalEvent.events 不支持的状态: ${String(item)}` };
+            }
+            if (!deduped.includes(item as LaunchTerminalEventState)) deduped.push(item as LaunchTerminalEventState);
+        }
+        out.events = deduped;
+    }
+    if (raw.sink !== undefined && raw.sink !== null) {
+        if (typeof raw.sink !== "string" || !NODE_SINK_RE.test(raw.sink.trim())) {
+            return { config: null, error: "onTerminalEvent.sink 须为 1–64 位合法标识" };
+        }
+        out.sink = raw.sink.trim();
+    }
+    if (raw.traceId !== undefined && raw.traceId !== null) {
+        if (typeof raw.traceId !== "string" || !NODE_TRACE_RE.test(raw.traceId.trim()) || NODE_SENSITIVE_VAL_RE.test(raw.traceId.trim())) {
+            return { config: null, error: "onTerminalEvent.traceId 须匹配安全标识格式且不含敏感特征" };
+        }
+        out.traceId = raw.traceId.trim();
+    }
+    if (raw.callerHost !== undefined && raw.callerHost !== null) {
+        if (typeof raw.callerHost !== "string" || !NODE_HOST_RE.test(raw.callerHost.trim())) {
+            return { config: null, error: "onTerminalEvent.callerHost 须为合法宿主标识" };
+        }
+        out.callerHost = raw.callerHost.trim();
+    }
+    if (raw.callerConversationId !== undefined && raw.callerConversationId !== null) {
+        if (typeof raw.callerConversationId !== "string" || !NODE_CONV_RE.test(raw.callerConversationId.trim()) || NODE_SENSITIVE_VAL_RE.test(raw.callerConversationId.trim())) {
+            return { config: null, error: "onTerminalEvent.callerConversationId 须匹配安全对话标识格式" };
+        }
+        out.callerConversationId = raw.callerConversationId.trim();
+    }
+    if (raw.metadata !== undefined && raw.metadata !== null) {
+        if (!isRecord(raw.metadata)) return { config: null, error: "onTerminalEvent.metadata 必须是对象" };
+        const entries = Object.entries(raw.metadata);
+        if (entries.length > 16) return { config: null, error: "onTerminalEvent.metadata 最多允许 16 个字段" };
+        const cleanMeta: Record<string, string | number | boolean> = {};
+        for (const [k, v] of entries) {
+            const key = k.trim();
+            if (!NODE_SCALAR_RE.test(key) || NODE_SENSITIVE_KEY_RE.test(key)) {
+                return { config: null, error: `onTerminalEvent.metadata 禁止或非法键名: ${k}` };
+            }
+            if (typeof v === "string") {
+                const sv = v.trim();
+                if (!NODE_SCALAR_RE.test(sv) || NODE_SENSITIVE_VAL_RE.test(sv)) {
+                    return { config: null, error: `onTerminalEvent.metadata[${key}] 仅允许安全短标量` };
+                }
+                cleanMeta[key] = sv;
+            } else if ((typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean") {
+                cleanMeta[key] = v;
+            } else {
+                return { config: null, error: `onTerminalEvent.metadata[${key}] 仅支持短字符串、有限数值或布尔值` };
+            }
+        }
+        if (Buffer.byteLength(JSON.stringify(cleanMeta), "utf8") > 1024) {
+            return { config: null, error: "onTerminalEvent.metadata 序列化大小超过 1024 字节上限" };
+        }
+        out.metadata = cleanMeta;
+    }
+    return { config: out };
+}
+
+function eventReceiptPath(taskId: string): string {
+    return path.join(EVENT_RECEIPT_DIR, `${safeTaskFileName(taskId)}.event.json`);
+}
+
+function needsNodeEventDelivery(task: LaunchTask): boolean {
+    if (!task.terminalEvent?.enabled) return false;
+    const d = task.terminalEventDelivery;
+    // 纯 Node 路径无后台退避补发器：优先检查真正执行 emit 的 workerPid 是否仍存活，避免 child.pid 已退致提前清理
+    if (!d || (d.state === "pending" && d.attempts === 0)) {
+        return isPidAlive(task.workerPid ?? task.pid);
+    }
+    return false;
+}
+
+function syncNodeEventReceipt(task: LaunchTask): boolean {
+    if (task.status === "running" || !task.terminalEvent?.enabled) return false;
+    const p = eventReceiptPath(task.id);
+    try {
+        if (!fs.existsSync(p)) return false;
+        const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as { launchToken?: string; delivery?: LaunchTerminalEventDelivery };
+        if (task.launchToken && parsed.launchToken !== task.launchToken) return false;
+        if (!parsed.delivery || parsed.delivery.eventId !== `sandbox-launch:${task.id}`) return false;
+        const cur = task.terminalEventDelivery;
+        if (!cur || parsed.delivery.attempts > cur.attempts || (cur.state === "pending" && parsed.delivery.state !== "pending")) {
+            task.terminalEventDelivery = parsed.delivery;
+            return true;
+        }
+    } catch { /* ignore unreadable receipt */ }
+    return false;
+}
 
 // ── 类型 ──
 
 interface LaunchTask {
     id: string;
     pid: number;
+    workerPid?: number;
     command: string;
     commandHash?: string;
     processIdentity?: LaunchProcessIdentity;
@@ -67,6 +318,8 @@ interface LaunchTask {
     memoryLimitHit?: boolean;
     statusReason?: string;
     registryWriteError?: string;
+    terminalEvent?: LaunchTerminalEventConfig;
+    terminalEventDelivery?: LaunchTerminalEventDelivery;
 }
 
 const launchLeases = new Map<string, ManagedResourceLease>();
@@ -396,7 +649,9 @@ function ensureWrapperFile(): void {
     ensureLaunchDir();
     const worker = `const fs = require("fs");
 const path = require("path");
-const { spawn } = require("child_process");
+const os = require("os");
+const crypto = require("crypto");
+const { spawn, spawnSync } = require("child_process");
 
 const specPath = process.argv[2];
 const handshakePath = process.argv[3];
@@ -408,6 +663,201 @@ function writeMarker(markerPath, data) {
   const tmp = markerPath + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
   fs.renameSync(tmp, markerPath);
+}
+
+function isTrustedFile(p, taskCwd) {
+  if (!p || !path.isAbsolute(p)) return false;
+  try {
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    let cur = path.dirname(p);
+    while (cur && cur !== path.dirname(cur)) {
+      if (fs.lstatSync(cur).isSymbolicLink()) return false;
+      cur = path.dirname(cur);
+    }
+    if (taskCwd) {
+      let rc;
+      try { rc = fs.realpathSync(taskCwd); } catch { return false; }
+      const rf = fs.realpathSync(p);
+      const rel = path.relative(rc, rf);
+      const isOutside = rel === ".." || rel.startsWith(".." + path.sep) || rel.startsWith("../") || path.isAbsolute(rel);
+      const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+      let isHomeOrAnc = false;
+      if (home) {
+        try {
+          const rh = fs.realpathSync(home);
+          const hrel = path.relative(rc, rh);
+          isHomeOrAnc = hrel === "" || (hrel !== ".." && !hrel.startsWith(".." + path.sep) && !hrel.startsWith("../") && !path.isAbsolute(hrel));
+        } catch {}
+      }
+      if (!isOutside && !isHomeOrAnc) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+function resolveCommCore(taskCwd) {
+  const checkName = (p) => process.platform === "win32" ? path.basename(p).toLowerCase() === "comm-core.exe" : path.basename(p) === "comm-core";
+  const envBin = (process.env.SANDBOX_LAUNCH_COMM_CORE_BIN || "").trim();
+  if (envBin) {
+    if (checkName(envBin) && isTrustedFile(envBin, taskCwd)) {
+      const reg = (process.env.COMMUNICATION_CORE_FACADE_REGISTRY || "").trim();
+      return { executable: envBin, facadeRegistry: reg && isTrustedFile(reg, taskCwd) ? reg : undefined };
+    }
+    return null;
+  }
+  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  if (!home) return null;
+  for (const cfgPath of [
+    path.join(home, ".gemini", "config", "mcp_config.json"),
+    path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+  ]) {
+    if (!isTrustedFile(cfgPath, taskCwd)) continue;
+    try {
+      if (fs.statSync(cfgPath).size > 128 * 1024) continue;
+      const doc = JSON.parse(fs.readFileSync(cfgPath, "utf8").replace(/^\\uFEFF/, ""));
+      const cc = doc && doc.mcpServers && doc.mcpServers["communication-core"];
+      const cmd = cc && typeof cc.command === "string" ? cc.command.trim() : "";
+      if (!cmd || !checkName(cmd) || !isTrustedFile(cmd, taskCwd)) continue;
+      const reg = cc && cc.env && typeof cc.env.COMMUNICATION_CORE_FACADE_REGISTRY === "string" ? cc.env.COMMUNICATION_CORE_FACADE_REGISTRY.trim() : "";
+      return { executable: cmd, facadeRegistry: reg && isTrustedFile(reg, taskCwd) ? reg : undefined };
+    } catch {}
+  }
+  return null;
+}
+
+function sanitizeOwner(owner) {
+  const s = String(owner || "global").trim();
+  if (/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/.test(s) && !/(?:[a-zA-Z]:[\\\\/]|\\\\\\\\|~[\\\\/]|\\/(?:Users|home|etc|tmp)\\/|\\.env\\b|AIza[0-9A-Za-z_-]{15,}|gh[pousr]_[0-9A-Za-z_]{10,}|github_pat_[0-9A-Za-z_]{10,}|sk-[a-zA-Z0-9]{10,}|Bearer\\s+[a-zA-Z0-9._-]+|[?&](?:key|token|secret|auth)=)/i.test(s)) return s;
+  return "redacted:" + crypto.createHash("sha256").update(s).digest("hex").slice(0, 8);
+}
+
+function readCommittedRecordBounded(regPath, launchToken, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  const sleepArr = new Int32Array(new SharedArrayBuffer(4));
+  while (Date.now() < deadline) {
+    try {
+      const rec = JSON.parse(fs.readFileSync(regPath, "utf8"));
+      if (rec && rec.launchToken === launchToken) return rec;
+    } catch {}
+    Atomics.wait(sleepArr, 0, 0, 25);
+  }
+  return null;
+}
+
+function emitNodeTerminalEventIfEnabled(specObj, exitCode, signal, memory, startedMs, finishedMs, explicitStartErrorType) {
+  try {
+    if (!specObj.registryTaskPath || !specObj.eventReceiptDir) return;
+    const rec = readCommittedRecordBounded(specObj.registryTaskPath, specObj.launchToken, 10000);
+    if (!rec || !rec.terminalEvent || !rec.terminalEvent.enabled) return;
+    const cfg = rec.terminalEvent;
+    const memHit = Boolean(memory && memory.memoryLimitHit);
+    const confirmed = explicitStartErrorType ? true : (process.platform === "win32" ? Boolean(memory && memory.terminalConfirmed) : true);
+    const stopped = Boolean(signal === "stopped" || (memory && memory.cancelRequested) || rec.statusReason === "stopped");
+    const startErrType = explicitStartErrorType || (memory && typeof memory.startErrorType === "string" ? memory.startErrorType : null);
+    const terminalState = memHit ? "memory_limit" : (stopped ? "stopped" : (confirmed && !startErrType && exitCode === 0 ? "done" : "failed"));
+    const status = terminalState === "done" ? "done" : "failed";
+    const eventId = "sandbox-launch:" + rec.id;
+    const topic = cfg.topic || ("sandbox.launch." + terminalState);
+    const safeId = String(rec.id).replace(/[^a-zA-Z0-9._-]/g, "_") || "unknown";
+    const traceId = cfg.traceId || safeId;
+    const now = Date.now();
+    const receiptPath = path.join(specObj.eventReceiptDir, safeId + ".event.json");
+    if (Array.isArray(cfg.events) && !cfg.events.includes(terminalState)) {
+      fs.mkdirSync(specObj.eventReceiptDir, { recursive: true });
+      writeMarker(receiptPath, { launchToken: rec.launchToken, delivery: { eventId, state: "skipped", attempts: 0, topic, lastAttemptAtMs: now } });
+      return;
+    }
+    const resolved = resolveCommCore(rec.cwd);
+    if (!resolved) {
+      fs.mkdirSync(specObj.eventReceiptDir, { recursive: true });
+      writeMarker(receiptPath, { launchToken: rec.launchToken, delivery: { eventId, state: "failed", attempts: 1, topic, lastAttemptAtMs: now, lastErrorCode: "emitter_not_configured" } });
+      return;
+    }
+    const allowEnv = new Set(["path","pathext","systemroot","systemdrive","windir","comspec","userprofile","home","homedrive","homepath","tmp","temp","localappdata","appdata"]);
+    const env = {};
+    const seen = new Set();
+    for (const [k, v] of Object.entries(process.env)) {
+      const kl = k.toLowerCase();
+      if (allowEnv.has(kl) && v !== undefined && !seen.has(kl)) { seen.add(kl); env[k] = v; }
+    }
+    if (resolved.facadeRegistry) env.COMMUNICATION_CORE_FACADE_REGISTRY = resolved.facadeRegistry;
+    const errorCode = terminalState === "done" ? null
+      : (terminalState === "memory_limit" ? "memory_limit"
+      : (terminalState === "stopped" ? "stopped"
+      : (!confirmed ? "terminal_unconfirmed"
+      : (startErrType === "working_directory_missing" || startErrType === "payload_start_failed" ? startErrType
+      : (typeof exitCode === "number" ? "nonzero_exit" : "task_failed")))));
+    const payload = {
+      taskId: safeId, ownerId: sanitizeOwner(rec.ownerId), traceId, status, terminalState,
+      exitCode: confirmed && !startErrType && typeof exitCode === "number" ? (stopped ? -1 : exitCode) : null,
+      signal: stopped ? "stopped" : (signal || null),
+      durationMs: Math.max(0, finishedMs - startedMs),
+      peakMemoryMB: memory && typeof memory.peakMemoryBytes === "number" ? Math.round(memory.peakMemoryBytes / (1024 * 1024)) : null,
+      memoryLimitHit: memHit, terminalConfirmed: confirmed, errorCode,
+      ...(cfg.callerHost ? { callerHost: cfg.callerHost } : {}),
+      ...(cfg.callerConversationId ? { callerConversationId: cfg.callerConversationId } : {}),
+      ...(cfg.metadata && Object.keys(cfg.metadata).length ? { metadata: cfg.metadata } : {}),
+    };
+    const summaryParts = ["taskId=" + safeId, "state=" + terminalState, "dur=" + payload.durationMs + "ms"];
+    if (payload.exitCode !== null) summaryParts.push("exit=" + payload.exitCode);
+    if (errorCode) summaryParts.push("err=" + errorCode);
+    if (!confirmed) summaryParts.push("unconfirmed=true; check original taskId");
+    const res = spawnSync(resolved.executable, [
+      "emit", "--topic=" + topic, "--title=Sandbox Launch " + terminalState,
+      "--summary=" + summaryParts.join(" "),
+      "--event-id=" + eventId, "--trace-id=" + traceId,
+      "--caller-host=antigravity", "--caller-id=sandbox-launch",
+      "--payload=" + JSON.stringify(payload), "--timeout-ms=5000",
+    ], { cwd: path.dirname(resolved.executable), env, timeout: 5000, windowsHide: true, encoding: "utf8", maxBuffer: 64 * 1024 });
+    let state = "failed";
+    let errCode = res.error
+      ? (res.error.code === "ETIMEDOUT" ? "emitter_timeout" : "emitter_spawn_failed")
+      : (res.status === 0 ? "invalid_emitter_receipt" : "emitter_nonzero_exit");
+    let evalN, matchedN, queuedN, bpN;
+    if (!res.error) {
+      try {
+        const parsed = JSON.parse(String(res.stdout || "").trim());
+        const okFalse = parsed && parsed.ok === false;
+        const errObj = parsed && parsed.error && typeof parsed.error === "object" ? parsed.error : null;
+        const detailsObj = errObj && errObj.details && typeof errObj.details === "object" ? errObj.details : null;
+        const sc = (parsed && parsed.result && typeof parsed.result === "object" ? parsed.result : null) || detailsObj || (parsed && typeof parsed === "object" ? parsed : null);
+        if (sc) {
+          evalN = typeof sc.evaluated_subscriptions === "number" ? sc.evaluated_subscriptions : undefined;
+          matchedN = typeof sc.matched_subscriptions === "number" ? sc.matched_subscriptions : undefined;
+          queuedN = typeof sc.queued_deliveries === "number" ? sc.queued_deliveries : undefined;
+          bpN = typeof sc.skipped_backpressure === "number" ? sc.skipped_backpressure : 0;
+          const failedSubs = typeof sc.failed_subscriptions === "number" ? sc.failed_subscriptions : 0;
+          if (typeof sc.event_id === "string" && sc.event_id !== eventId) {
+            state = "failed"; errCode = "receipt_event_id_mismatch";
+          } else if ((bpN > 0 || sc.backpressure === true) && typeof sc.event_id === "string") {
+            state = "backpressure"; bpN = Math.max(1, bpN); errCode = "event_backpressure";
+          } else if ((errObj && errObj.code === "event_emit_partial_failure") || failedSubs > 0) {
+            if (sc.event_id === eventId && typeof queuedN === "number" && queuedN > 0) {
+              state = "accepted"; errCode = "partial_subscription_delivery_failed";
+            } else {
+              state = "failed"; errCode = "subscription_delivery_failed";
+            }
+          } else if (res.status !== 0 || okFalse || errObj) {
+            state = "failed"; errCode = res.status !== 0 ? "emitter_nonzero_exit" : "emitter_reported_error";
+          } else if (sc.event_id === eventId && typeof evalN === "number" && typeof matchedN === "number" && typeof queuedN === "number") {
+            if (queuedN > 0 || matchedN > 0) { state = "accepted"; errCode = undefined; }
+            else { state = evalN === 0 ? "no_match" : "unmatched_or_deduped"; errCode = undefined; }
+          }
+        }
+      } catch {}
+    }
+    fs.mkdirSync(specObj.eventReceiptDir, { recursive: true });
+    writeMarker(receiptPath, {
+      launchToken: rec.launchToken,
+      delivery: {
+        eventId, state, attempts: 1, topic, lastAttemptAtMs: now,
+        ...(state === "accepted" || state === "no_match" || state === "unmatched_or_deduped" ? { emittedAtMs: Date.now() } : {}),
+        evaluatedSubscriptions: evalN, matchedSubscriptions: matchedN, queuedDeliveries: queuedN, skippedBackpressure: bpN,
+        ...(errCode ? { lastErrorCode: errCode } : {}), emitterSource: "native_comm_core",
+      },
+    });
+  } catch {}
 }
 
 function writeHandshake(value) {
@@ -446,6 +896,7 @@ try {
   });
 
   child.on("error", (err) => {
+    const finishedAtMs = Date.now();
     try { writeHandshake({ error: err.message }); } catch {}
     writeMarker(spec.exitMarkerPath, {
       launchToken: spec.launchToken,
@@ -455,8 +906,9 @@ try {
       signal: null,
       error: err.message,
       startedAtMs,
-      finishedAtMs: Date.now(),
+      finishedAtMs,
     });
+    emitNodeTerminalEventIfEnabled(spec, null, null, null, startedAtMs, finishedAtMs, "payload_start_failed");
     process.exit(124);
   });
 
@@ -465,26 +917,31 @@ try {
       try { writeHandshake({ error: "command PID missing" }); } catch {}
       return;
     }
-    writeHandshake({ pid: child.pid });
+    writeHandshake({ pid: child.pid, workerPid: process.pid });
   });
 
   child.on("close", (code, signal) => {
     let memory = null;
     try { memory = spec.memoryMetadataPath ? JSON.parse(fs.readFileSync(spec.memoryMetadataPath, "utf8")) : null; } catch {}
+    const finishedAtMs = Date.now();
+    const confirmed = process.platform === "win32" ? Boolean(memory && memory.terminalConfirmed) : true;
     writeMarker(spec.exitMarkerPath, {
       launchToken: spec.launchToken,
       pid: child.pid,
       done: true,
-      exitCode: code,
+      exitCode: confirmed ? code : null,
       signal,
+      ...(confirmed ? {} : { error: "job cleanup unconfirmed" }),
       startedAtMs,
-      finishedAtMs: Date.now(),
+      finishedAtMs,
       peakMemoryBytes: memory && memory.peakMemoryBytes,
       memoryLimitHit: Boolean(memory && memory.memoryLimitHit),
     });
+    emitNodeTerminalEventIfEnabled(spec, code, signal, memory, startedAtMs, finishedAtMs, null);
     process.exit(typeof code === "number" ? code : 1);
   });
 } catch (err) {
+  const finishedAtMs = Date.now();
   try {
     writeMarker(spec.exitMarkerPath, {
       launchToken: spec.launchToken,
@@ -493,9 +950,10 @@ try {
       signal: null,
       error: err && err.message ? err.message : String(err),
       startedAtMs,
-      finishedAtMs: Date.now(),
+      finishedAtMs,
     });
   } catch {}
+  emitNodeTerminalEventIfEnabled(spec, null, null, null, startedAtMs, finishedAtMs, "payload_start_failed");
   process.exit(123);
 } finally {
   if (stdoutFd !== undefined) {
@@ -906,11 +1364,12 @@ export function reapLaunchTasksOnce(
     let adopted = 0;
     for (const task of tasks) {
         const changed = refreshTaskStatus(task, dependencies);
+        const synced = syncNodeEventReceipt(task);
         if (task.status === "running" && adoptMissingLeases && !launchLeases.has(task.id)) {
             launchLeases.set(task.id, adoptResourceLease(task.reservationMB || 256));
             adopted += 1;
         }
-        if (changed) writeTask(task);
+        if (changed || synced) writeTask(task);
     }
     return {
         running: tasks.filter(task => task.status === "running").length,
@@ -1170,6 +1629,25 @@ const LaunchParamsShape = {
         .describe(`长期任务进程树提交内存硬上限，默认256MB、服务端最高${PROCESS_TREE_MAX_MEMORY_MB}MB`),
     memoryRequestMB: z.number().int().min(16).max(PROCESS_TREE_MAX_MEMORY_MB).nullish()
         .describe("启动预计内存(MB)，16～maxMemoryMB；显式24MB按24MB。省略时取min(硬上限,max(64,ceil(硬上限/4)))；不代表长期实际占用，不要盲目低报"),
+    onTerminalEvent: z.object({
+        enabled: z.boolean()
+            .describe("必须显式传 true 才会开启终态唤醒；传 false 关闭"),
+        topic: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/).nullish()
+            .describe("可选事件主题（强烈建议每单换独有 topic，如 sandbox.launch.rust.<本次短号>；省略默认 sandbox.launch.<state>）"),
+        events: z.array(z.enum(["done", "failed", "stopped", "memory_limit"])).min(1).max(4).nullish()
+            .describe("可选终态白名单（默认全部 4 态：done/failed/stopped/memory_limit）"),
+        sink: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/).nullish()
+            .describe("可选受信任发射器名（省略走默认；native 强制本机受信任 comm-core.exe；显式未知 sink 拒收不降级）"),
+        traceId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/).nullish()
+            .describe("可选关联追踪号（省略默认完整 taskId，同时写入 payload.traceId 与信封 trace_id）"),
+        callerHost: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/).nullish()
+            .describe("推荐填写原调用方宿主（如 antigravity/codex），供订阅 match.conditions 过滤；不改变固定发射者身份 antigravity:sandbox-launch"),
+        callerConversationId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/).nullish()
+            .describe("推荐填写原调用方完整对话 ID，供订阅 match.conditions 精准过滤防跨对话串收"),
+        metadata: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).nullish()
+            .describe("可选脱敏短标量元数据（最多 16 键 / <=1024 B，禁路径/密钥/长文本）"),
+    }).strict().nullish()
+        .describe("可选终态事件唤醒（严格 opt-in）：先用 communication_events 订阅独有 topic + callerHost/callerConversationId 过滤，再在启动时开启本项，完整两步示例见工具说明与 sandbox://guide。仅发脱敏状态，不泄 cwd/命令/日志/凭据。"),
 };
 
 export function registerLaunch(server: McpServer): void {
@@ -1177,18 +1655,24 @@ export function registerLaunch(server: McpServer): void {
     server.tool(
         "sandbox_launch",
         `长任务脱离执行。进程完全独立于 MCP，可跑数小时~数天。
-适合：模型训练、大规模数据处理、长时间编译等。
+适合：Rust/Go/Android/C++ 编译、长单测、模型训练、大规模数据处理等。
 
 启动：sandbox_launch(command="python train.py", cwd="项目目录")
-查看：sandbox_launch(action="status", taskId="launch-001", tailLines=5, waitSeconds=45)
-终止：sandbox_launch(action="kill", taskId="launch-001")
-列表：sandbox_launch(action="list")
-清理：sandbox_launch(action="clean")
+编译/长命令结束自动唤醒（v2.2.1+，告别 timer 轮询；每单换独有 topic 并加 callerHost/callerConversationId 过滤防串收）：
+  1) 先订阅：communication_events(action="subscribe", alias="build-<短号>", provider="local_event", source={topic_pattern:"sandbox.launch.rust.<短号>", allowed_emitters:["antigravity:sandbox-launch"]}, match={conditions:[{field:"callerHost",op:"eq",value:"<宿主>"},{field:"callerConversationId",op:"eq",value:"<本对话ID>"}]}, max_triggers=1, coalesce_ms=0, notify_mode="instant", delivery_policy="next_model_boundary", caller={host:"<宿主>", conversation_id:"<本对话ID>"})
+     （注：allowed_emitters 固定为 antigravity:sandbox-launch，与宿主是 Codex 还是反重力无关；忙时及时收用 next_model_boundary，等完全空闲再回来改 when_idle）
+  2) 再启动：sandbox_launch(action="start", ownerId="<本对话ID>", cwd="项目目录", command="cargo build --release -j 1", maxMemoryMB=4096, onTerminalEvent={enabled:true, sink:"native", topic:"sandbox.launch.rust.<短号>", callerHost:"<宿主>", callerConversationId:"<本对话ID>"})
+  3) 收到唤醒后用原 ownerId + taskId 查 sandbox_launch(action="status", ownerId="<本对话ID>", taskId="<taskId>", tailLines=30)，用完按原 caller + subscription_id 退订。云端提交类命令若本地先退出，只能报提交结束，需阻塞等远端作业终态。
+查看：sandbox_launch(action="status", ownerId="<本对话ID>", taskId="launch-001", tailLines=5, waitSeconds=45)
+终止：sandbox_launch(action="kill", ownerId="<本对话ID>", taskId="launch-001")
+列表：sandbox_launch(action="list", ownerId="<本对话ID>")
+清理：sandbox_launch(action="clean", ownerId="<本对话ID>")
 
 特性：
 - 进程脱离 MCP，关闭 IDE / 换对话不影响
 - 日志写磁盘，按需读取尾部几行
 - 注册表持久化，新对话可用 list 找回任务
+- 支持 onTerminalEvent 原生终态事件自动唤醒（仅发脱敏状态，不外泄 cwd/命令/日志/凭据；clean 自动保护待发事件凭据）
 - waitSeconds主动等待后返回，Codex侧建议30～45秒短轮询
 - 启动按实时水位接纳；admission_timeout表示尚未启动，先看admissionDecision.blockedBy，不一概归因缺内存
 - 显式ownerId管理自己的任务，通信结果不确定时先按已有taskId查状态，勿重复启动或清理他人任务`,
@@ -1213,7 +1697,9 @@ export function registerLaunch(server: McpServer): void {
                 const initiallyRunning = visibleTasks.filter(task => task.status === "running").length;
                 for (const task of visibleTasks) {
                     const beforeRefresh = JSON.stringify(task);
-                    if (await refreshTaskStatusAsync(task) || task.registryWriteError) writeTaskIfUnchanged(task, beforeRefresh);
+                    const refreshed = await refreshTaskStatusAsync(task);
+                    const synced = syncNodeEventReceipt(task);
+                    if (refreshed || synced || task.registryWriteError) writeTaskIfUnchanged(task, beforeRefresh);
                 }
 
                 if (visibleTasks.length === 0) {
@@ -1247,7 +1733,13 @@ export function registerLaunch(server: McpServer): void {
                     : tasks.filter(t => t.status !== "running" && hasOwnerAccess(t.ownerId, ownerId));
 
                 let cleaned = 0;
+                let deferredPendingEvents = 0;
                 for (const t of toClean) {
+                    if (syncNodeEventReceipt(t)) writeTask(t);
+                    if (needsNodeEventDelivery(t)) {
+                        deferredPendingEvents++;
+                        continue;
+                    }
                     if (t.registryWriteError) {
                         writeTask(t);
                         if (t.registryWriteError) continue;
@@ -1257,12 +1749,16 @@ export function registerLaunch(server: McpServer): void {
                     try { if (t.exitMarkerPath) fs.unlinkSync(t.exitMarkerPath); } catch { /* */ }
                     try { if (t.specPath) fs.unlinkSync(t.specPath); } catch { /* */ }
                     try { if (t.memoryMetadataPath) fs.unlinkSync(t.memoryMetadataPath); } catch { /* */ }
+                    try { fs.unlinkSync(eventReceiptPath(t.id)); } catch { /* */ }
                     deleteTask(t.id);
                     cleaned++;
                 }
 
+                const deferredNote = deferredPendingEvents > 0
+                    ? `\n⚠️ ${deferredPendingEvents} 个任务终态事件尚未完成投递，已保留凭据等待发送完毕后再清理`
+                    : "";
                 return appendTiming({
-                    content: [{ type: "text" as const, text: `🧹 清理了 ${cleaned} 个已完成任务（剩余 ${tasks.length - cleaned} 个）\n` }],
+                    content: [{ type: "text" as const, text: `🧹 清理了 ${cleaned} 个已完成任务（剩余 ${tasks.length - cleaned} 个）${deferredNote}\n` }],
                 });
             }
 
@@ -1325,6 +1821,7 @@ export function registerLaunch(server: McpServer): void {
                         await killProcessTree(task.pid);
                         task.status = "failed";
                         task.exitCode = -1;
+                        task.statusReason = "stopped";
                         task.finishedAtMs = Date.now();
                         releaseLaunchLease(task.id);
                         writeTaskIfUnchanged(task, beforeValidation);
@@ -1346,8 +1843,10 @@ export function registerLaunch(server: McpServer): void {
                 // 主动等待
                 const changedWhileWaiting = await waitForLaunchTask(task, waitSeconds);
 
-                // 刷新状态
-                if (changedWhileWaiting || await refreshTaskStatusAsync(task) || task.registryWriteError) {
+                // 刷新状态（无短路求值，确保任务刚完成时也同步吸收服务端事件回执）
+                const refreshed = await refreshTaskStatusAsync(task);
+                const receiptSynced = syncNodeEventReceipt(task);
+                if (changedWhileWaiting || refreshed || receiptSynced || task.registryWriteError) {
                     writeTaskIfUnchanged(task, beforeWaiting);
                 }
 
@@ -1356,11 +1855,15 @@ export function registerLaunch(server: McpServer): void {
                 const stdoutSize = getFileSize(task.stdoutLog);
                 const stderrSize = getFileSize(task.stderrLog);
 
+                const d = task.terminalEventDelivery;
+                const eventLine = d
+                    ? `\n🔔 终态事件: state=${d.state} | attempts=${d.attempts} | eventId=${d.eventId}${typeof d.matchedSubscriptions === "number" && typeof d.queuedDeliveries === "number" ? ` | matched=${d.matchedSubscriptions} queued=${d.queuedDeliveries}` : ""}${d.lastErrorCode ? ` | err=${d.lastErrorCode}` : ""}`
+                    : "";
                 if (task.status === "running") {
                     return appendTiming({
                         content: [{
                             type: "text" as const,
-                            text: `🔄 ${taskId} 运行中 | owner=${task.ownerId || "global"} | ${elapsed} | PID ${task.pid}\n📄 stdout ${stdoutSize} bytes | stderr ${stderrSize} bytes\n📋 最近 ${tailLines} 行:\n${logTail}\n${registryWriteWarning(task)}`,
+                            text: `🔄 ${taskId} 运行中 | owner=${task.ownerId || "global"} | ${elapsed} | PID ${task.pid}${eventLine}\n📄 stdout ${stdoutSize} bytes | stderr ${stderrSize} bytes\n📋 最近 ${tailLines} 行:\n${logTail}\n${registryWriteWarning(task)}`,
                         }],
                     });
                 } else {
@@ -1368,7 +1871,7 @@ export function registerLaunch(server: McpServer): void {
                     return appendTiming({
                         content: [{
                             type: "text" as const,
-                            text: `${icon} ${taskId} ${task.status === "done" ? "已完成" : "已失败"} | ${elapsed} | exitCode=${task.exitCode}${task.statusReason ? `\n⚠️ 状态说明: ${task.statusReason}` : ""}\n📄 stdout ${stdoutSize} bytes | stderr ${stderrSize} bytes\n📋 最近 ${tailLines} 行:\n${logTail}\n${registryWriteWarning(task)}`,
+                            text: `${icon} ${taskId} ${task.status === "done" ? "已完成" : "已失败"} | ${elapsed} | exitCode=${task.exitCode}${task.statusReason ? `\n⚠️ 状态说明: ${task.statusReason}` : ""}${eventLine}\n📄 stdout ${stdoutSize} bytes | stderr ${stderrSize} bytes\n📋 最近 ${tailLines} 行:\n${logTail}\n${registryWriteWarning(task)}`,
                         }],
                     });
                 }
@@ -1423,6 +1926,43 @@ export function registerLaunch(server: McpServer): void {
                     content: [{ type: "text" as const, text: `❌ ${memoryValidationError}\n` }],
                 });
             }
+            const validatedEvent = validateNodeTerminalEventConfig(params.onTerminalEvent);
+            if (validatedEvent.error) {
+                return appendTiming(buildBusinessToolError({
+                    code: "invalid_launch_arguments",
+                    message: validatedEvent.error,
+                    retryable: false,
+                    text: `❌ ${validatedEvent.error}\n`,
+                }));
+            }
+            const terminalEvent = validatedEvent.config ?? undefined;
+            let resolvedNativeCommCore: { executable: string; facadeRegistry?: string } | null = null;
+            if (terminalEvent?.enabled) {
+                resolvedNativeCommCore = resolveNodeTrustedCommCore(cwd);
+                if (terminalEvent.sink && terminalEvent.sink !== "default" && terminalEvent.sink !== "native") {
+                    return appendTiming(buildBusinessToolError({
+                        code: "invalid_launch_event_sink",
+                        message: `onTerminalEvent.sink="${terminalEvent.sink}" 未在受信任 launch hook 配置中注册，已拒绝改走其他目的地`,
+                        retryable: false,
+                        text: `❌ onTerminalEvent.sink="${terminalEvent.sink}" 未在受信任 launch hook 配置中注册，已拒绝改走其他目的地\n`,
+                    }));
+                }
+                if (terminalEvent.sink === "native" && !resolvedNativeCommCore) {
+                    return appendTiming(buildBusinessToolError({
+                        code: "invalid_launch_event_sink",
+                        message: 'onTerminalEvent.sink="native" 未找到受信任的 comm-core.exe，已拒绝降级到其他目的地',
+                        retryable: false,
+                        text: '❌ onTerminalEvent.sink="native" 未找到受信任的 comm-core.exe，已拒绝降级到其他目的地\n',
+                    }));
+                }
+            }
+            const initialDelivery: LaunchTerminalEventDelivery | undefined = terminalEvent?.enabled ? {
+                eventId: `sandbox-launch:${taskId}`,
+                state: "pending",
+                attempts: 0,
+                topic: terminalEvent.topic,
+                emitterSource: resolvedNativeCommCore ? "native_comm_core" : undefined,
+            } : undefined;
             fs.writeFileSync(specPath, JSON.stringify({
                 command,
                 cwd,
@@ -1431,6 +1971,8 @@ export function registerLaunch(server: McpServer): void {
                 exitMarkerPath,
                 launchToken,
                 memoryMetadataPath,
+                registryTaskPath: taskRegistryPath(taskId),
+                eventReceiptDir: EVENT_RECEIPT_DIR,
                 windowsJobRunner: process.platform === "win32" ? getWindowsJobRunnerPath() : null,
                 maxMemoryMB,
                 env: { PYTHONUNBUFFERED: "1" },
@@ -1465,12 +2007,14 @@ export function registerLaunch(server: McpServer): void {
 
                 const handshake = await waitForLaunchWorkerHandshake(handshakePath);
                 workerPid = Number(handshake?.pid);
+                const wrapperPid = Number((handshake as Record<string, unknown> | null)?.workerPid);
                 if (!Number.isInteger(workerPid) || workerPid <= 0) {
                     throw new Error(`launch bootstrap 未返回 worker PID${handshake?.error ? `: ${handshake.error}` : ""}`);
                 }
                 task = {
                     id: taskId,
                     pid: workerPid,
+                    ...(Number.isInteger(wrapperPid) && wrapperPid > 0 ? { workerPid: wrapperPid } : {}),
                     command,
                     commandHash: hash,
                     ownerId,
@@ -1487,6 +2031,7 @@ export function registerLaunch(server: McpServer): void {
                     reservationMB,
                     maxMemoryMB,
                     memoryMetadataPath,
+                    ...(terminalEvent ? { terminalEvent, terminalEventDelivery: initialDelivery } : {}),
                 };
                 launchLeases.set(taskId, acquiredLease);
                 acquiredLease.markStarted();
@@ -1500,17 +2045,25 @@ export function registerLaunch(server: McpServer): void {
                     throw new Error("launch bootstrap 未在 1 秒内退出，worker 已登记并保留，等待状态确认");
                 }
                 task.processIdentity = await waitForLaunchProcessIdentity(task);
-                if (readExitMarker(task)?.done) refreshTaskStatus(task);
+                if (readExitMarker(task)?.done) {
+                    refreshTaskStatus(task);
+                    syncNodeEventReceipt(task);
+                }
                 else if (!task.processIdentity) task.statusReason = "无法读取 PID 启动标识，保留任务与资源等待确认，未终止进程";
                 try { fs.unlinkSync(handshakePath); } catch { }
                 writeTask(task);
                 const outcome = task.status === "running"
                     ? task.statusReason ? `⚠️ 长任务启动状态待确认: ${task.statusReason}` : "🚀 长任务已启动"
                     : `${task.status === "done" ? "✅ 长任务已完成" : "❌ 长任务已失败"} | exitCode=${task.exitCode}`;
+                const eventNotice = terminalEvent?.enabled
+                    ? (resolvedNativeCommCore
+                        ? `🔔 终态唤醒: 已启用 | topic=${terminalEvent.topic || "sandbox.launch.<state>"} | eventId=sandbox-launch:${taskId} | emitter=antigravity:sandbox-launch\n`
+                        : `⚠️ 终态唤醒: 已启用但本机未检测到可用发射器（comm-core.exe），请保留原 taskId 查询 | topic=${terminalEvent.topic || "sandbox.launch.<state>"} | eventId=sandbox-launch:${taskId}\n`)
+                    : "";
                 return appendTiming({
                     content: [{
                         type: "text" as const,
-                        text: `${outcome}${registryWriteWarning(task)}\n📋 taskId: ${taskId}\n👤 ownerId: ${ownerId}\n📂 PID: ${task.pid}\n📁 cwd: ${cwd}\n调度请求: ${reservationMB}MB\n内存硬上限: ${maxMemoryMB}MB\n📄 stdout: ${stdoutLog}\n📄 stderr: ${stderrLog}\n📄 exitMarker: ${exitMarkerPath}\n\n💡 用法:\n  sandbox_launch(action="status", taskId="${taskId}", tailLines=5, waitSeconds=60)\n  sandbox_launch(action="kill", taskId="${taskId}")\n`,
+                        text: `${outcome}${registryWriteWarning(task)}\n📋 taskId: ${taskId}\n👤 ownerId: ${ownerId}\n📂 PID: ${task.pid}\n📁 cwd: ${cwd}\n调度请求: ${reservationMB}MB\n内存硬上限: ${maxMemoryMB}MB\n${eventNotice}📄 stdout: ${stdoutLog}\n📄 stderr: ${stderrLog}\n📄 exitMarker: ${exitMarkerPath}\n\n💡 用法:\n  sandbox_launch(action="status", taskId="${taskId}", tailLines=5, waitSeconds=60)\n  sandbox_launch(action="kill", taskId="${taskId}")\n`,
                     }],
                 });
             } catch (err) {

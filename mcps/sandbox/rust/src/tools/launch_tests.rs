@@ -42,6 +42,8 @@ fn sample(root: &Path, id: &str, owner: &str) -> LaunchTask {
         owner.to_owned(),
         128,
         24,
+        None,
+        None,
     )
     .task;
     task.id = id.to_owned();
@@ -802,4 +804,522 @@ async fn failed_clean_does_not_suppress_background_verification() {
 
     // 后台验真绝不可因为失败的 clean 而跳过该文件，必须精准检出篡改
     assert!(mgr2.verify_all_pending_cache().is_some());
+}
+
+#[test]
+fn terminal_event_owner_redaction_and_single_pass_template_interpolation() {
+    let root = TestDirectory::new();
+    let mut task = sample(&root.0, "tmpl-task-1", r"C:\Users\Alice\secret\owner");
+    task.status = TaskStatus::Done;
+    task.exit_code = Some(0);
+    let cfg = launch_events::parse_and_validate_config(Some(json!({
+        "enabled": true,
+        "topic": "sandbox.launch.tmpl-check",
+        "traceId": "trace-001",
+    })))
+    .unwrap()
+    .unwrap();
+    let outcome = launch_events::derive_task_outcome(&task);
+    let (event_id, topic, trace_id, title, summary, payload) = launch_events::build_envelope_for_test(
+        &task,
+        &cfg,
+        outcome,
+        1_000,
+        2_500,
+        Some(42),
+        false,
+        Some(0),
+        None,
+    );
+    assert_eq!(event_id, "sandbox-launch:tmpl-task-1");
+    assert_eq!(topic, "sandbox.launch.tmpl-check");
+    assert_eq!(trace_id, "trace-001");
+    let owner_out = payload["ownerId"].as_str().unwrap();
+    assert!(owner_out.starts_with("redacted:"), "sensitive owner must be redacted: {owner_out}");
+    assert!(!owner_out.contains("Alice"));
+    assert_eq!(payload["traceId"], "trace-001");
+    assert!(payload.get("cwd").is_none());
+    assert!(payload.get("command").is_none());
+
+    // 验证单遍扫描：若 payloadJson 字面含 {taskId} / {ownerId}，绝不做二次展开
+    let fake_payload_json = r#"{"literal":"{taskId}-{ownerId}"}"#;
+    let rendered = launch_events::interpolate_template_for_test(
+        "--payload={payloadJson} --id={taskId}",
+        &event_id,
+        &topic,
+        &trace_id,
+        &title,
+        &summary,
+        fake_payload_json,
+        &task,
+        outcome,
+    );
+    assert_eq!(
+        rendered,
+        r#"--payload={"literal":"{taskId}-{ownerId}"} --id=tmpl-task-1"#
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn terminal_event_timeout_kills_grandchild_inheriting_stdout_within_deadline() {
+    let root = TestDirectory::new();
+    let project_cwd = root.0.join("project");
+    fs::create_dir_all(&project_cwd).unwrap();
+    let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_owned());
+    let cmd_path = PathBuf::from(&comspec);
+    let args = vec![
+        "/C".to_owned(),
+        // 拉起真正继承 stdout 且存活 29s 的孙进程（ping），父 cmd 立刻退出，验证单截止时间 + Job 树强杀返回 emitter_timeout
+        r#"start /B "" C:\Windows\System32\PING.EXE -n 30 127.0.0.1 & echo partial"#.to_owned(),
+    ];
+    let env = launch_events::minimal_hook_env_for_test(None);
+    let started = Instant::now();
+    let res = launch_events::run_command_with_timeout_for_test(
+        &cmd_path,
+        &args,
+        &env,
+        600,
+        Some(&project_cwd),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "grandchild inheriting stdout must not hang past deadline; elapsed={elapsed:?}"
+    );
+    assert_eq!(
+        res,
+        Err("emitter_timeout"),
+        "grandchild holding stdout past deadline must return emitter_timeout, never Ok"
+    );
+}
+
+#[tokio::test]
+async fn terminal_event_rejects_invalid_config_or_sink_before_spawn() {
+    let root = TestDirectory::new();
+    let mgr = manager(&root.0);
+    mgr.reap();
+
+    let missing_enabled = mgr
+        .handle(
+            json!({
+                "action": "start",
+                "command": "echo hi",
+                "cwd": root.0.to_string_lossy(),
+                "onTerminalEvent": { "topic": null }
+            }),
+            "owner-alpha",
+        )
+        .await;
+    assert_eq!(
+        missing_enabled.structured.as_ref().unwrap()["error"]["code"],
+        "invalid_launch_arguments"
+    );
+
+    let unknown_sink = mgr
+        .handle(
+            json!({
+                "action": "start",
+                "command": "echo hi",
+                "cwd": root.0.to_string_lossy(),
+                "onTerminalEvent": { "enabled": true, "sink": "nonexistent_sink_xyz" }
+            }),
+            "owner-alpha",
+        )
+        .await;
+    assert_eq!(
+        unknown_sink.structured.as_ref().unwrap()["error"]["code"],
+        "invalid_launch_event_sink"
+    );
+    assert_eq!(mgr.overview_stats().total_tasks, 0);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn terminal_event_reap_waits_for_live_worker_then_absorbs_receipt_or_fallbacks_once() {
+    let root = TestDirectory::new();
+    let project_cwd = root.0.join("project-secret-dir");
+    let hook_dir = root.0.join("hooks");
+    fs::create_dir_all(&project_cwd).unwrap();
+    fs::create_dir_all(&hook_dir).unwrap();
+
+    // Case A：活 worker 绝不抢发；worker 退后若服务端 events/<id>.event.json 已结案则直接吸收零双发
+    let mut alive_child = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 20"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+    let alive_pid = alive_child.id();
+    let alive_ticks = crate::win_job::get_process_creation_ticks(alive_pid).unwrap();
+
+    let mgr = manager(&root.0);
+    let mut task_a = sample(&root.0, "live-worker-no-dup", "owner-alpha");
+    task_a.cwd = project_cwd.clone();
+    task_a.pid = alive_pid;
+    task_a.native_start_id = Some(alive_ticks.to_string());
+    task_a.process_identity = Some(ProcessIdentity {
+        pid: alive_pid,
+        start_id: registry_start_id(alive_ticks),
+    });
+    task_a.status = TaskStatus::Done;
+    task_a.exit_code = Some(0);
+    task_a.finished_at_ms = Some(now_epoch_ms());
+    task_a.terminal_event = launch_events::parse_and_validate_config(Some(json!({
+        "enabled": true,
+        "topic": "sandbox.launch.case-a",
+        "sink": "test_hook",
+    })))
+    .unwrap();
+    task_a.terminal_event_delivery = Some(launch_events::TerminalEventDelivery {
+        event_id: launch_events::stable_event_id(&task_a.id),
+        state: launch_events::DeliveryState::Pending,
+        attempts: 0,
+        topic: Some("sandbox.launch.case-a".into()),
+        last_attempt_at_ms: None,
+        emitted_at_ms: None,
+        evaluated_subscriptions: None,
+        matched_subscriptions: None,
+        queued_deliveries: None,
+        skipped_backpressure: None,
+        last_error_code: None,
+        emitter_source: Some("hook_config".into()),
+    });
+    mgr.registry.save(&task_a).unwrap();
+
+    let (_sleep, pending_while_alive) = mgr.reap_step();
+    assert!(
+        pending_while_alive.is_empty(),
+        "live worker must not be preempted by manager fallback"
+    );
+    assert!(matches!(
+        mgr.state.lock().tasks.get(&task_a.id),
+        Some(IndexedEntry::Full(_))
+    ));
+
+    // 模拟 worker 在退出前把服务端回执写盘并退出
+    let receipt_a = launch_events::TerminalEventDelivery {
+        event_id: launch_events::stable_event_id(&task_a.id),
+        state: launch_events::DeliveryState::Accepted,
+        attempts: 1,
+        topic: Some("sandbox.launch.case-a".into()),
+        last_attempt_at_ms: Some(now_epoch_ms()),
+        emitted_at_ms: Some(now_epoch_ms()),
+        evaluated_subscriptions: Some(1),
+        matched_subscriptions: Some(1),
+        queued_deliveries: Some(1),
+        skipped_backpressure: Some(0),
+        last_error_code: None,
+        emitter_source: Some("hook_config".into()),
+    };
+    launch_events::write_receipt_file(
+        &mgr.registry.event_receipt_path(&task_a.id),
+        task_a.launch_token.as_deref(),
+        &receipt_a,
+    );
+    let _ = alive_child.kill();
+    let _ = alive_child.wait();
+
+    let (_sleep2, pending_after_receipt) = mgr.reap_step();
+    assert!(
+        pending_after_receipt.is_empty(),
+        "settled worker receipt must be absorbed without fallback re-emit"
+    );
+    let (_sleep3, _) = mgr.reap_step();
+    assert!(matches!(
+        mgr.state.lock().tasks.get(&task_a.id),
+        Some(IndexedEntry::Finished(_))
+    ));
+
+    // Case B：worker 崩溃退出且无服务端回执 → manager 单飞补发恰好 1 次，且不泄露 cwd/command
+    let capture_file = hook_dir.join("captured.txt");
+    let hook_script = hook_dir.join("mock_hook.ps1");
+    fs::write(
+        &hook_script,
+        format!(
+            "param($eid, $payload)\n[System.IO.File]::AppendAllText('{}', \"$eid $payload`n\", [System.Text.UTF8Encoding]::new($false))\nWrite-Output ('{{\"event_id\":\"' + $eid + '\",\"evaluated_subscriptions\":1,\"matched_subscriptions\":1,\"queued_deliveries\":1,\"skipped_backpressure\":0}}')\n",
+            capture_file.display().to_string().replace('\'', "''")
+        ),
+    )
+    .unwrap();
+    let ps_exe = PathBuf::from(
+        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned()),
+    )
+    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let hook_cfg = json!({
+        "sinks": {
+            "test_hook": {
+                "type": "command",
+                "command": ps_exe,
+                "args": [
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    hook_script,
+                    "{eventId}",
+                    "{payloadJson}"
+                ],
+                "timeoutMs": 4000
+            }
+        }
+    });
+    fs::write(root.0.join("event-hooks.json"), hook_cfg.to_string()).unwrap();
+
+    let mut task_b = sample(&root.0, "crashed-worker-fallback", "owner-alpha");
+    task_b.cwd = project_cwd.clone();
+    task_b.command = "super-secret-cmd --token=TOPSECRET123".into();
+    task_b.pid = alive_pid; // 已退出的真实 PID
+    task_b.native_start_id = Some(alive_ticks.to_string());
+    task_b.process_identity = Some(ProcessIdentity {
+        pid: alive_pid,
+        start_id: registry_start_id(alive_ticks),
+    });
+    task_b.status = TaskStatus::Failed;
+    task_b.exit_code = None;
+    task_b.status_reason = Some("PID 已退出，未取得有效完成标记".into());
+    task_b.finished_at_ms = Some(now_epoch_ms());
+    task_b.terminal_event = launch_events::parse_and_validate_config(Some(json!({
+        "enabled": true,
+        "topic": "sandbox.launch.case-b",
+        "sink": "test_hook",
+        "traceId": "trace-case-b",
+    })))
+    .unwrap();
+    task_b.terminal_event_delivery = Some(launch_events::TerminalEventDelivery {
+        event_id: launch_events::stable_event_id(&task_b.id),
+        state: launch_events::DeliveryState::Pending,
+        attempts: 0,
+        topic: Some("sandbox.launch.case-b".into()),
+        last_attempt_at_ms: None,
+        emitted_at_ms: None,
+        evaluated_subscriptions: None,
+        matched_subscriptions: None,
+        queued_deliveries: None,
+        skipped_backpressure: None,
+        last_error_code: None,
+        emitter_source: Some("hook_config".into()),
+    });
+    mgr.registry.save(&task_b).unwrap();
+
+    // 重新触发冷扫描 + 补发
+    let mgr_reloaded = manager(&root.0);
+    mgr_reloaded.reap();
+    let captured = fs::read_to_string(&capture_file).unwrap();
+    let lines: Vec<&str> = captured.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "fallback must fire exactly once");
+    assert!(lines[0].contains("sandbox-launch:crashed-worker-fallback"));
+    assert!(lines[0].contains("trace-case-b"));
+    assert!(lines[0].contains("worker_exited_without_marker"));
+    assert!(!lines[0].contains("project-secret-dir"), "cwd must never leak");
+    assert!(!lines[0].contains("TOPSECRET123"), "command must never leak");
+
+    // 再次 reap 不得重发
+    mgr_reloaded.reap();
+    let captured_after = fs::read_to_string(&capture_file).unwrap();
+    assert_eq!(
+        captured_after.lines().filter(|l| !l.trim().is_empty()).count(),
+        1
+    );
+    let saved_receipt = launch_events::read_receipt_file(mgr_reloaded.registry.root(), &task_b).unwrap();
+    assert_eq!(saved_receipt.state, launch_events::DeliveryState::Accepted);
+    assert_eq!(saved_receipt.attempts, 1);
+}
+
+#[tokio::test]
+async fn terminal_event_clean_defers_pending_delivery_and_cleans_after_settled() {
+    let root = TestDirectory::new();
+    let boot_ms = now_epoch_ms().saturating_sub(30_000);
+    let mgr = manager_with_boot(&root.0, Some(boot_ms));
+
+    let mut task = sample(&root.0, "pending-clean-guard", "owner-alpha");
+    task.status = TaskStatus::Done;
+    task.exit_code = Some(0);
+    task.finished_at_ms = Some(now_epoch_ms());
+    task.stdout_log = root.0.join("pending-clean-guard.stdout.log");
+    fs::write(&task.stdout_log, "keep-me\n").unwrap();
+    task.terminal_event = launch_events::parse_and_validate_config(Some(json!({
+        "enabled": true,
+        "topic": "sandbox.launch.clean-guard",
+    })))
+    .unwrap();
+    task.terminal_event_delivery = Some(launch_events::TerminalEventDelivery {
+        event_id: launch_events::stable_event_id(&task.id),
+        state: launch_events::DeliveryState::Backpressure,
+        attempts: 1,
+        topic: Some("sandbox.launch.clean-guard".into()),
+        last_attempt_at_ms: Some(now_epoch_ms()),
+        emitted_at_ms: None,
+        evaluated_subscriptions: Some(1),
+        matched_subscriptions: Some(0),
+        queued_deliveries: Some(0),
+        skipped_backpressure: Some(1),
+        last_error_code: Some("event_backpressure".into()),
+        emitter_source: Some("native_comm_core".into()),
+    });
+    mgr.registry.save(&task).unwrap();
+    let task_file = mgr.registry.task_path(&task.id);
+    #[cfg(windows)]
+    set_file_preboot(&task_file, boot_ms, 180_000);
+
+    // 待发事件的任务不可压入扫描缓存，恢复后保留在 Full
+    mgr.reap_step();
+    assert!(matches!(
+        mgr.state.lock().tasks.get(&task.id),
+        Some(IndexedEntry::Full(_))
+    ));
+    assert_eq!(mgr.last_scan_cache_hits.load(Ordering::Relaxed), 0);
+
+    // 清理必须保护待发凭据
+    let deferred = mgr.clean(Some(task.id.clone()), "owner-alpha".into()).await;
+    let st = deferred.structured.unwrap();
+    assert_eq!(st["cleaned"], 0);
+    assert_eq!(st["deferredPendingEvents"], 1);
+    assert!(task.stdout_log.is_file());
+
+    // 结案后可正常连同服务端 events/<id>.event.json 一并清理
+    let settled = launch_events::TerminalEventDelivery {
+        event_id: launch_events::stable_event_id(&task.id),
+        state: launch_events::DeliveryState::Accepted,
+        attempts: 2,
+        topic: Some("sandbox.launch.clean-guard".into()),
+        last_attempt_at_ms: Some(now_epoch_ms()),
+        emitted_at_ms: Some(now_epoch_ms()),
+        evaluated_subscriptions: Some(1),
+        matched_subscriptions: Some(1),
+        queued_deliveries: Some(1),
+        skipped_backpressure: Some(0),
+        last_error_code: None,
+        emitter_source: Some("native_comm_core".into()),
+    };
+    let receipt_path = mgr.registry.event_receipt_path(&task.id);
+    launch_events::write_receipt_file(&receipt_path, task.launch_token.as_deref(), &settled);
+    assert!(receipt_path.is_file());
+
+    let cleaned = mgr.clean(Some(task.id.clone()), "owner-alpha".into()).await;
+    let st2 = cleaned.structured.unwrap();
+    assert_eq!(st2["cleaned"], 1);
+    assert_eq!(st2["deferredPendingEvents"], 0);
+    assert!(!task.stdout_log.exists());
+    assert!(!receipt_path.exists());
+}
+
+#[test]
+fn terminal_event_backpressure_retry_backoff_and_max_attempts_settlement() {
+    let root = TestDirectory::new();
+    let mut task = sample(&root.0, "retry-budget", "owner-alpha");
+    task.status = TaskStatus::Done;
+    task.exit_code = Some(0);
+    task.terminal_event = launch_events::parse_and_validate_config(Some(json!({
+        "enabled": true,
+    })))
+    .unwrap();
+    let base = 100_000u64;
+    task.terminal_event_delivery = Some(launch_events::TerminalEventDelivery {
+        event_id: launch_events::stable_event_id(&task.id),
+        state: launch_events::DeliveryState::Backpressure,
+        attempts: 1,
+        topic: Some("sandbox.launch.done".into()),
+        last_attempt_at_ms: Some(base),
+        emitted_at_ms: None,
+        evaluated_subscriptions: Some(1),
+        matched_subscriptions: Some(0),
+        queued_deliveries: Some(0),
+        skipped_backpressure: Some(1),
+        last_error_code: Some("event_backpressure".into()),
+        emitter_source: Some("native_comm_core".into()),
+    });
+    assert!(launch_events::needs_delivery(&task));
+    assert_eq!(launch_events::retry_due_in_ms(&task, base + 500), Some(1_500));
+    assert_eq!(launch_events::retry_due_in_ms(&task, base + 2_000), Some(0));
+
+    // attempts 达 MAX_DELIVERY_ATTEMPTS (3) 后停止重试结案
+    task.terminal_event_delivery.as_mut().unwrap().attempts = launch_events::MAX_DELIVERY_ATTEMPTS;
+    assert!(!launch_events::needs_delivery(&task));
+    assert_eq!(launch_events::retry_due_in_ms(&task, base + 60_000), None);
+}
+
+#[tokio::test]
+async fn terminal_event_background_reaper_does_not_hot_spin_during_backoff() {
+    let root = TestDirectory::new();
+    let mgr = manager(&root.0);
+    let mut task = sample(&root.0, "no-hot-spin", "owner-alpha");
+    task.status = TaskStatus::Done;
+    task.exit_code = Some(0);
+    task.finished_at_ms = Some(now_epoch_ms());
+    task.terminal_event = launch_events::parse_and_validate_config(Some(json!({
+        "enabled": true,
+        "topic": "sandbox.launch.no-spin",
+    })))
+    .unwrap();
+    task.terminal_event_delivery = Some(launch_events::TerminalEventDelivery {
+        event_id: launch_events::stable_event_id(&task.id),
+        state: launch_events::DeliveryState::Backpressure,
+        attempts: 1,
+        topic: Some("sandbox.launch.no-spin".into()),
+        last_attempt_at_ms: Some(now_epoch_ms()),
+        emitted_at_ms: None,
+        evaluated_subscriptions: Some(1),
+        matched_subscriptions: Some(0),
+        queued_deliveries: Some(0),
+        skipped_backpressure: Some(1),
+        last_error_code: Some("event_backpressure".into()),
+        emitter_source: Some("native_comm_core".into()),
+    });
+    mgr.registry.save(&task).unwrap();
+
+    mgr.start_background_reaper();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let cycles = mgr.reap_cycles.load(Ordering::Relaxed);
+    mgr.shutdown().await;
+    assert!(
+        cycles <= 3,
+        "background reaper must sleep during 2s backoff rather than hot-spinning; cycles={cycles}"
+    );
+}
+
+#[test]
+fn classify_emit_receipt_handles_comm_core_error_details_mismatch_and_null_result() {
+    let eid = "sandbox-launch:task-42";
+    // 1) 真实 comm-core event_emit_partial_failure (exit=1 + error.details + queued=1)
+    let partial_ok = br#"{"ok":false,"error":{"code":"event_emit_partial_failure","details":{"event_id":"sandbox-launch:task-42","evaluated_subscriptions":2,"matched_subscriptions":2,"queued_deliveries":1,"skipped_backpressure":0,"failed_subscriptions":1}}}"#;
+    let (st, eval, matched, queued, _, err) =
+        launch_events::classify_emit_receipt(1, partial_ok, eid, true);
+    assert_eq!(st, launch_events::DeliveryState::Accepted);
+    assert_eq!((eval, matched, queued), (Some(2), Some(2), Some(1)));
+    assert_eq!(err, Some("partial_subscription_delivery_failed"));
+
+    // 2) 真实 comm-core 全部订阅失败 (exit=1 + error.details + queued=0 + failed=1)
+    let all_fail = br#"{"ok":false,"error":{"code":"event_emit_partial_failure","details":{"event_id":"sandbox-launch:task-42","evaluated_subscriptions":1,"matched_subscriptions":1,"queued_deliveries":0,"skipped_backpressure":0,"failed_subscriptions":1}}}"#;
+    let (st2, .., err2) = launch_events::classify_emit_receipt(1, all_fail, eid, true);
+    assert_eq!(st2, launch_events::DeliveryState::Failed);
+    assert_eq!(err2, Some("subscription_delivery_failed"));
+
+    // 3) 错号 backpressure 必须先拒 event_id_mismatch，绝不伪造 Backpressure
+    let forged_bp = br#"{"event_id":"sandbox-launch:WRONG","skipped_backpressure":2}"#;
+    let (st3, .., err3) = launch_events::classify_emit_receipt(0, forged_bp, eid, true);
+    assert_eq!(st3, launch_events::DeliveryState::Failed);
+    assert_eq!(err3, Some("receipt_event_id_mismatch"));
+
+    // 4) "result": null 不得吞掉顶层合法回执
+    let null_res = br#"{"result":null,"event_id":"sandbox-launch:task-42","evaluated_subscriptions":1,"matched_subscriptions":1,"queued_deliveries":1,"skipped_backpressure":0}"#;
+    let (st4, .., err4) = launch_events::classify_emit_receipt(0, null_res, eid, true);
+    assert_eq!(st4, launch_events::DeliveryState::Accepted);
+    assert_eq!(err4, None);
+
+    // 5) 非严格 CommandHook 返回 ok:false 绝不滑落判 Accepted
+    let hook_err = br#"{"ok":false,"error":{"code":"auth_failed"}}"#;
+    let (st5, .., err5) = launch_events::classify_emit_receipt(0, hook_err, eid, false);
+    assert_eq!(st5, launch_events::DeliveryState::Failed);
+    assert_eq!(err5, Some("emitter_reported_error"));
+}
+
+#[cfg(windows)]
+#[test]
+fn minimal_hook_env_preserves_windows_mixed_case_vars() {
+    let env = launch_events::minimal_hook_env_for_test(None);
+    let keys_lower: Vec<String> = env.keys().map(|k| k.to_ascii_lowercase()).collect();
+    assert!(keys_lower.contains(&"systemroot".to_owned()));
+    assert!(keys_lower.contains(&"windir".to_owned()));
+    assert!(keys_lower.contains(&"systemdrive".to_owned()));
+    assert!(keys_lower.contains(&"userprofile".to_owned()));
 }

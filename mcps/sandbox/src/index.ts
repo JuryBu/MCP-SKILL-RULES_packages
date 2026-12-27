@@ -288,14 +288,63 @@ sandbox_codex(action="kill",  taskId="codex-001")  — 终止任务
 sandbox_launch(command="python train.py --epochs 100", cwd="D:/Projects/MyModel")
 → 返回 taskId + PID + 日志路径
 
+**终态事件自动唤醒（v2.2.1+，推荐！告别 timer 反复轮询）**：
+适合 Rust/Go/Android/C++ 编译、长单测、模型训练等长命令。先在 sandbox_status(action="overview") 核对 launch.terminalEvents.registeredSinks 包含 native，再按「先订阅、后启动」两步执行（防短任务竞态）；每次编译换独有 topic 并通过 callerHost/callerConversationId 过滤，避免多对话照抄同一示例互抢触发次数：
+
+第 1 步（先订阅一次通知；Codex 宿主把 caller.host 与 match 中的宿主值改为 codex，allowed_emitters 保持 antigravity:sandbox-launch 不变）：
+  communication_events(
+    action="subscribe",
+    alias="build-rust-<本次短号>",
+    provider="local_event",
+    source={
+      topic_pattern: "sandbox.launch.rust.<本次短号>",
+      allowed_emitters: ["antigravity:sandbox-launch"]
+    },
+    match={
+      conditions: [
+        { field: "callerHost", op: "eq", value: "antigravity" },
+        { field: "callerConversationId", op: "eq", value: "<本对话ID>" }
+      ]
+    },
+    max_triggers=1,
+    coalesce_ms=0,
+    notify_mode="instant",
+    delivery_policy="next_model_boundary",
+    caller={ host: "antigravity", conversation_id: "<本对话ID>" }
+  )
+  （说明：忙着干活也要及时收件用 next_model_boundary；希望把手头事做完、等彻底空闲再自动把对话叫回来用 when_idle。）
+
+第 2 步（启动长命令并开启 onTerminalEvent，topic 与 callerHost/callerConversationId 与上一步完全一致）：
+  sandbox_launch(
+    action="start",
+    ownerId="<本对话ID>",
+    cwd="<项目绝对目录>",
+    command="cargo build --release -j 1",
+    memoryRequestMB=512,
+    maxMemoryMB=4096,
+    onTerminalEvent={
+      enabled: true,
+      sink: "native",
+      topic: "sandbox.launch.rust.<本次短号>",
+      callerHost: "antigravity",
+      callerConversationId: "<本对话ID>"
+    }
+  )
+
+收到唤醒后，拿原 ownerId 与通知摘要里的完整 taskId 调 sandbox_launch(action="status", ownerId="<本对话ID>", taskId="<taskId>", tailLines=30) 查真实退出码与日志，用完（或启动前被拒）拿原 caller 与 subscription_id 调 communication_events(action="unsubscribe") 收尾。
+注意事项：
+- 云端编译/提交类命令若本地提交完立刻退出，收到的是本地「提交结束」而非远端编译完成；请让本地命令阻塞等待远端终态，或单独对接远端完成通知。
+- 事件仅携带脱敏结构化状态（taskId/ownerId/traceId/status/terminalState/exitCode/signal/durationMs/peakMemoryMB/memoryLimitHit/terminalConfirmed/errorCode），绝不外发绝对 cwd、完整命令、日志或凭据；terminalConfirmed=false 表示未获终态确认证据，须先查原任务。
+- 若本机未配置 comm-core.exe，普通任务（未传 sink="native"）仍正常执行，可继续按 status/waitSeconds 查询。
+
 **查看进度**（配合 waitSeconds 避免频繁轮询）：
 sandbox_launch(action="status", taskId="launch-001", tailLines=5, waitSeconds=45)
-→ 等 60s 后返回日志尾部（任务完成时提前返回）
+→ 等 45s 后返回日志尾部（任务完成时提前返回）
 
 **其他操作**：
 sandbox_launch(action="kill", taskId="launch-001")  — 终止
 sandbox_launch(action="list")  — 列出所有任务
-sandbox_launch(action="clean")  — 清理已完成任务
+sandbox_launch(action="clean")  — 清理已完成任务（待发终态事件的任务会自动保留凭据直至发完）
 
 **参数说明**：
 | 参数 | 默认值 | 说明 |
@@ -303,10 +352,11 @@ sandbox_launch(action="clean")  — 清理已完成任务
 | command | (启动时必须) | 要执行的命令 |
 | cwd | 当前目录 | 工作目录 |
 | logDir | sandbox-data/launches/ | 日志存放目录 |
-| action | 无 | status/kill/list/clean |
-| taskId | 无 | 任务 ID（status/kill 时使用） |
+| action | 无 | start/launch/status/kill/list/clean |
+| taskId | 无 | 任务 ID（status/kill/clean 时使用） |
 | tailLines | 10 | status 显示日志尾部行数 |
-| waitSeconds | 无 | status 前等待秒数（1-300） |
+| waitSeconds | 无 | status 前等待秒数（0-300） |
+| onTerminalEvent | 关闭(opt-in) | 终态事件唤醒配置：{ enabled: true, topic?, events?, sink?, traceId?, callerHost?, callerConversationId?, metadata? } |
 
 **与 sandbox_codex 的区别**：
 | | sandbox_codex | sandbox_launch |

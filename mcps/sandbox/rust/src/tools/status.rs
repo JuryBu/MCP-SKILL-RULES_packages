@@ -149,6 +149,7 @@ pub async fn handle(
 
 async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
     let cfg = ctx.config.clone();
+    let launch_manager = Arc::clone(&ctx.launch_manager);
     let probe = tokio::task::spawn_blocking(move || {
         let env_info = detect_environment().clone();
         let bg_summary = scan_bg_task_summary(&cfg.bg_tasks_dir);
@@ -163,6 +164,7 @@ async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
         let fallback_mem = query_system_memory_once().ok();
         let agent_home = resolve_agent_home();
         let agent_server = probe_agent_server_descriptor(&agent_home);
+        let launch_ev_probe = launch_manager.emitter_probe_summary();
         (
             env_info,
             bg_summary,
@@ -171,6 +173,7 @@ async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
             cold_entry_ready,
             fallback_mem,
             agent_server,
+            launch_ev_probe,
         )
     })
     .await;
@@ -183,6 +186,7 @@ async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
         cold_entry_ready,
         fallback_mem,
         agent_server,
+        (launch_ev_ok, launch_ev_src, launch_ev_id, launch_ev_json),
     ) =
         match probe {
             Ok(v) => v,
@@ -383,6 +387,16 @@ async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
         if launch_stats.recovery_done { "是" } else { "否" },
         launch_stats.legacy_zero_records
     ));
+    let launch_ev_label = if launch_ev_ok {
+        format!(
+            "就绪 ({} · {})",
+            launch_ev_src.unwrap_or("configured"),
+            launch_ev_id.unwrap_or("antigravity:sandbox-launch")
+        )
+    } else {
+        "未配置（仍可用 status/waitSeconds 查询）".to_string()
+    };
+    lines.push(format!("  脱离长任务终态事件: {launch_ev_label}"));
     lines.push(format!(
         "  后台任务 (bg-tasks): {}/{}（直读磁盘，零冷桥唤醒）",
         bg_summary.running, bg_summary.total
@@ -538,6 +552,7 @@ async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
             "legacyZeroRecords": launch_stats.legacy_zero_records,
             "runningTasks": launch_stats.running_tasks,
             "totalTasks": launch_stats.total_tasks,
+            "terminalEvents": launch_ev_json,
         },
         "backgroundTasks": {
             "running": bg_summary.running,

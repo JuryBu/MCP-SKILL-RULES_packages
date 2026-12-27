@@ -1,3 +1,5 @@
+#[path = "launch_events.rs"]
+mod launch_events;
 #[path = "launch_process.rs"]
 mod launch_process;
 #[path = "launch_registry.rs"]
@@ -42,6 +44,7 @@ const MARKER_GRACE_MS: u64 = 2_000;
 const STARTUP_LIMIT: Duration = Duration::from_secs(3);
 const SHORT_POLL: Duration = Duration::from_millis(100);
 const STATUS_POLL: Duration = Duration::from_millis(500);
+const MAX_CONCURRENT_EVENT_EMITS: usize = 4;
 const LAUNCH_TAG: &str = "launch";
 
 #[derive(Debug, Clone, Default)]
@@ -73,6 +76,20 @@ pub struct LaunchManager {
     closed: AtomicBool,
     first_scan: watch::Sender<bool>,
     wake_on_shutdown: Notify,
+    wake_reaper: Notify,
+    #[cfg(test)]
+    reap_cycles: AtomicUsize,
+}
+
+struct EmitPermit {
+    manager: Arc<LaunchManager>,
+    task: LaunchTask,
+}
+
+impl Drop for EmitPermit {
+    fn drop(&mut self) {
+        self.manager.state.lock().emitting_events.remove(&self.task.id);
+    }
 }
 
 struct MutationTracker<'a> {
@@ -120,6 +137,7 @@ impl Drop for MutationTracker<'_> {
 struct State {
     tasks: BTreeMap<String, IndexedEntry>,
     owners: HashSet<Arc<str>>,
+    emitting_events: HashSet<String>,
     recovery_done: bool,
     fault: Option<String>,
     ignored_historical: usize,
@@ -163,7 +181,7 @@ impl IndexedEntry {
         fingerprint: [u8; 32],
         owners: &mut HashSet<Arc<str>>,
     ) -> Self {
-        if record.status != TaskStatus::Running {
+        if record.status != TaskStatus::Running && !launch_events::needs_delivery(&record) {
             return Self::Finished(FinishedEntry::from_parts(
                 record.owner(),
                 command_preview(&record.command),
@@ -338,6 +356,9 @@ impl LaunchManager {
             closed: AtomicBool::new(false),
             first_scan: watch::channel(false).0,
             wake_on_shutdown: Notify::new(),
+            wake_reaper: Notify::new(),
+            #[cfg(test)]
+            reap_cycles: AtomicUsize::new(0),
         }
     }
 
@@ -376,14 +397,23 @@ impl LaunchManager {
         *handle = Some(tokio::spawn(async move {
             while !manager.closed.load(Ordering::Acquire) {
                 let current = Arc::clone(&manager);
-                let sleep = match tokio::task::spawn_blocking(move || current.reap()).await {
-                    Ok(sleep) => sleep,
-                    Err(error) => {
-                        manager.admission.set_recovery_state(true, true);
-                        eprintln!("[sandbox launch] reaper: {error}");
-                        REAPER_INTERVAL
+                let (sleep, pending_emits) =
+                    match tokio::task::spawn_blocking(move || current.reap_step()).await {
+                        Ok(res) => res,
+                        Err(error) => {
+                            manager.admission.set_recovery_state(true, true);
+                            eprintln!("[sandbox launch] reaper: {error}");
+                            (REAPER_INTERVAL, Vec::new())
+                        }
+                    };
+                if !manager.closed.load(Ordering::Acquire) {
+                    for permit in pending_emits {
+                        let emitter_mgr = Arc::clone(&manager);
+                        tokio::task::spawn_blocking(move || {
+                            emitter_mgr.execute_fallback_emit(permit);
+                        });
                     }
-                };
+                }
                 manager.first_scan.send_replace(true);
                 // 首次恢复放通后，利用空闲周期低优先级、无锁分片复核开机前缓存命中项
                 let deadline = tokio::time::Instant::now() + sleep;
@@ -427,6 +457,7 @@ impl LaunchManager {
                     tokio::select! {
                         _ = tokio::time::sleep(remaining) => {}
                         _ = manager.wake_on_shutdown.notified() => {}
+                        _ = manager.wake_reaper.notified() => {}
                     }
                 }
             }
@@ -445,6 +476,12 @@ impl LaunchManager {
                 .count(),
             total_tasks: state.tasks.len(),
         }
+    }
+
+    pub fn emitter_probe_summary(&self) -> (bool, Option<&'static str>, Option<&'static str>, Value) {
+        let probe = launch_events::probe_emitter(self.registry.root(), None);
+        let json = probe.to_json();
+        (probe.configured, probe.source, probe.emitter_id, json)
     }
 
     pub async fn shutdown(&self) {
@@ -567,12 +604,117 @@ impl LaunchManager {
         }
     }
 
-    fn reap(&self) -> Duration {
+    #[cfg(test)]
+    fn reap(self: &Arc<Self>) -> Duration {
+        let (sleep, pending_emits) = self.reap_step();
+        for permit in pending_emits {
+            self.execute_fallback_emit(permit);
+        }
+        sleep
+    }
+
+    fn execute_fallback_emit(&self, permit: EmitPermit) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let task = &permit.task;
+        let Some(cfg) = task.terminal_event.as_ref().filter(|c| c.enabled) else {
+            return;
+        };
+        let prev_attempts = task
+            .terminal_event_delivery
+            .as_ref()
+            .map(|d| d.attempts)
+            .unwrap_or(0);
+        // 双保险防双发与绕过退避：若服务端目录回执已推进（attempts > prev_attempts、或从 Pending 推进、或已结案），直接吸收返回
+        if let Some(disk_receipt) = launch_events::read_receipt_file(self.registry.root(), task) {
+            let advanced = disk_receipt.attempts > prev_attempts
+                || (prev_attempts == 0 && disk_receipt.state != launch_events::DeliveryState::Pending)
+                || disk_receipt.state.is_settled(disk_receipt.attempts);
+            if advanced {
+                self.apply_delivery_result(&task.id, disk_receipt);
+                return;
+            }
+        }
+        let outcome = launch_events::derive_task_outcome(task);
+        let sink = launch_events::resolve_sink_for_config(
+            self.registry.root(),
+            Some(&task.cwd),
+            cfg,
+        )
+        .ok()
+        .flatten();
+        let audit_log = self.registry.root().join("events.jsonl");
+        let started_at = task.started_at();
+        let finished_at = task.finished_at_ms.unwrap_or_else(now_epoch_ms).max(started_at);
+        let signal = (task.status_reason.as_deref() == Some("stopped")).then_some("stopped");
+        let delivery = launch_events::execute_delivery(
+            task,
+            cfg,
+            sink.as_ref(),
+            outcome,
+            started_at,
+            finished_at,
+            task.peak_memory_mb,
+            task.memory_limit_hit == Some(true),
+            task.exit_code,
+            signal,
+            prev_attempts,
+            Some(&audit_log),
+            "manager",
+            Some(&self.closed),
+        );
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let receipt_path = self.registry.event_receipt_path(&task.id);
+        launch_events::write_receipt_file(&receipt_path, task.launch_token.as_deref(), &delivery);
+        self.apply_delivery_result(&task.id, delivery);
+    }
+
+    fn apply_delivery_result(
+        &self,
+        task_id: &str,
+        delivery: launch_events::TerminalEventDelivery,
+    ) {
+        let mut state = self.state.lock();
+        let State { tasks, owners, .. } = &mut *state;
+        if let Some(indexed) = tasks.get_mut(task_id) {
+            if let IndexedEntry::Full(entry) = indexed {
+                let should_update = match &entry.record.terminal_event_delivery {
+                    None => true,
+                    Some(cur) => {
+                        delivery.attempts > cur.attempts
+                            || (cur.state == launch_events::DeliveryState::Pending
+                                && delivery.state != launch_events::DeliveryState::Pending)
+                    }
+                };
+                if should_update {
+                    entry.record.terminal_event_delivery = Some(delivery);
+                    entry.dirty = true;
+                    let _ = self.persist_entry(entry);
+                }
+                if entry.record.status != TaskStatus::Running
+                    && !entry.dirty
+                    && entry.lease_id.is_none()
+                    && !launch_events::needs_delivery(&entry.record)
+                {
+                    if let Ok(summary) = FinishedEntry::from_entry(entry, owners) {
+                        *indexed = IndexedEntry::Finished(summary);
+                    }
+                }
+            }
+        }
+    }
+
+    fn reap_step(self: &Arc<Self>) -> (Duration, Vec<EmitPermit>) {
+        #[cfg(test)]
+        self.reap_cycles.fetch_add(1, Ordering::Relaxed);
         let _reap_guard = self.reap_lock.lock();
         let recovering = {
             let state = self.state.lock();
             if self.closed.load(Ordering::Acquire) {
-                return REAPER_INTERVAL;
+                return (REAPER_INTERVAL, Vec::new());
             }
             !state.recovery_done
         };
@@ -643,16 +785,23 @@ impl LaunchManager {
         };
 
         // 阶段 2（短锁原子合并 + 同锁装载 pending_verify 后才发布 recovery_done）
-        let (sleep, recovery_done_now, post_cache_write) = {
+        let (
+            mut sleep,
+            recovery_done_now,
+            post_cache_write,
+            mut pending_emits,
+            worker_probes,
+        ) = {
             let mut state = self.state.lock();
             if self.closed.load(Ordering::Acquire) {
-                return REAPER_INTERVAL;
+                return (REAPER_INTERVAL, Vec::new());
             }
             let mut fault = None;
             let mut post_cache_write = None;
             let State {
                 tasks,
                 owners,
+                emitting_events,
                 ignored_historical,
                 ..
             } = &mut *state;
@@ -730,18 +879,63 @@ impl LaunchManager {
                     }
                 }
             }
+            let mut pending_emits: Vec<EmitPermit> = Vec::new();
+            let mut worker_probes: Vec<LaunchTask> = Vec::new();
+            let now = now_epoch_ms();
+            let mut event_sleep_ms: Option<u64> = None;
             for indexed in tasks.values_mut() {
                 let IndexedEntry::Full(entry) = indexed else {
                     continue;
                 };
-                if entry.record.status == TaskStatus::Running || entry.dirty {
-                    if let Err(error) = self.refresh_entry(entry) {
+                if entry.record.status == TaskStatus::Running
+                    || entry.dirty
+                    || launch_events::needs_delivery(&entry.record)
+                {
+                    if let Err(error) = self.refresh_entry_inner(entry, false) {
                         fault.get_or_insert_with(|| format!("{}: {error}", entry.record.id));
+                    }
+                }
+                if entry.record.status != TaskStatus::Running
+                    && launch_events::needs_delivery(&entry.record)
+                {
+                    let already_in_flight = emitting_events.contains(&entry.record.id);
+                    if already_in_flight {
+                        event_sleep_ms = Some(event_sleep_ms.map_or(250, |cur| cur.min(250)));
+                    } else {
+                        let attempts = entry
+                            .record
+                            .terminal_event_delivery
+                            .as_ref()
+                            .map(|d| d.attempts)
+                            .unwrap_or(0);
+                        if attempts == 0 && entry.record.pid > 0 {
+                            // 锁外探测 worker 是否已彻底退出（绝不按固定秒数抢发，兼容最长 15s 的合法慢 hook）
+                            worker_probes.push(entry.record.clone());
+                        } else if let Some(due_ms) =
+                            launch_events::retry_due_in_ms(&entry.record, now)
+                        {
+                            if due_ms == 0 {
+                                if emitting_events.len() < MAX_CONCURRENT_EVENT_EMITS {
+                                    emitting_events.insert(entry.record.id.clone());
+                                    pending_emits.push(EmitPermit {
+                                        manager: Arc::clone(self),
+                                        task: entry.record.clone(),
+                                    });
+                                }
+                                event_sleep_ms =
+                                    Some(event_sleep_ms.map_or(250, |cur| cur.min(250)));
+                            } else {
+                                let clamped = due_ms.max(50);
+                                event_sleep_ms =
+                                    Some(event_sleep_ms.map_or(clamped, |cur| cur.min(clamped)));
+                            }
+                        }
                     }
                 }
                 if entry.record.status != TaskStatus::Running
                     && !entry.dirty
                     && entry.lease_id.is_none()
+                    && !launch_events::needs_delivery(&entry.record)
                 {
                     if let Ok(summary) = FinishedEntry::from_entry(entry, owners) {
                         *indexed = IndexedEntry::Finished(summary);
@@ -759,7 +953,7 @@ impl LaunchManager {
             self.admission
                 .set_recovery_state(!state.recovery_done, !state.recovery_done);
             let now = now_epoch_ms();
-            let sleep = state
+            let mut sleep = state
                 .tasks
                 .values()
                 .filter_map(|entry| match entry {
@@ -776,8 +970,87 @@ impl LaunchManager {
                 .min()
                 .unwrap_or(REAPER_INTERVAL)
                 .min(REAPER_INTERVAL);
-            (sleep, state.recovery_done, post_cache_write)
+            if let Some(ev_ms) = event_sleep_ms {
+                sleep = sleep.min(Duration::from_millis(ev_ms));
+            }
+            (
+                sleep,
+                state.recovery_done,
+                post_cache_write,
+                pending_emits,
+                worker_probes,
+            )
         };
+
+        // 阶段 2.5（完全锁外）：探测 attempts==0 的 worker 进程是否已退出；
+        // - Evidence::Verified：worker 明确仍活，继续等，绝不抢发；
+        // - Evidence::Unknown：在 UNKNOWN_WORKER_WAIT_CAP_MS (30s) 内继续等，超限后兜底核回执防永久卡死；
+        // - Evidence::Gone/Changed（或 Unknown 超限）：先复读服务端回执，再在锁内复核最新记录仍为 attempts==0 才入队。
+        if !worker_probes.is_empty() && !self.closed.load(Ordering::Acquire) {
+            let mut still_waiting_worker = false;
+            let now_probe = now_epoch_ms();
+            for mut probe_task in worker_probes {
+                let can_fallback = match observe(&mut probe_task, false) {
+                    Evidence::Verified(_) => {
+                        still_waiting_worker = true;
+                        false
+                    }
+                    Evidence::Unknown => {
+                        let elapsed =
+                            now_probe.saturating_sub(probe_task.finished_at_ms.unwrap_or(0));
+                        if elapsed < launch_events::UNKNOWN_WORKER_WAIT_CAP_MS {
+                            still_waiting_worker = true;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    Evidence::Gone | Evidence::Changed => true,
+                };
+                if !can_fallback {
+                    continue;
+                }
+                if let Some(receipt) =
+                    launch_events::read_receipt_file(self.registry.root(), &probe_task)
+                {
+                    self.apply_delivery_result(&probe_task.id, receipt.clone());
+                    if !receipt.state.is_settled(receipt.attempts) {
+                        still_waiting_worker = true;
+                    }
+                    continue;
+                }
+                let mut state = self.state.lock();
+                if !state.emitting_events.contains(&probe_task.id) {
+                    let fresh_task = match state.tasks.get(&probe_task.id) {
+                        Some(IndexedEntry::Full(e))
+                            if e.record.status != TaskStatus::Running
+                                && launch_events::needs_delivery(&e.record)
+                                && e.record
+                                    .terminal_event_delivery
+                                    .as_ref()
+                                    .map_or(0, |d| d.attempts)
+                                    == 0 =>
+                        {
+                            Some(e.record.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(fresh) = fresh_task {
+                        if state.emitting_events.len() < MAX_CONCURRENT_EVENT_EMITS {
+                            state.emitting_events.insert(fresh.id.clone());
+                            pending_emits.push(EmitPermit {
+                                manager: Arc::clone(self),
+                                task: fresh,
+                            });
+                        }
+                        still_waiting_worker = true;
+                    }
+                }
+            }
+            if still_waiting_worker {
+                sleep = sleep.min(Duration::from_millis(250));
+            }
+        }
 
         // 阶段 3（锁外）：仅在代号未过时且未熔断时原子落盘派生缓存
         if recovery_done_now && !self.cache_disabled.load(Ordering::Acquire) {
@@ -795,11 +1068,16 @@ impl LaunchManager {
                 }
             }
         }
-        sleep
+        (sleep, pending_emits)
     }
 
     fn refresh_entry(&self, entry: &mut Entry) -> io::Result<()> {
-        if entry.record.status == TaskStatus::Running {
+        self.refresh_entry_inner(entry, true)
+    }
+
+    fn refresh_entry_inner(&self, entry: &mut Entry, allow_wake_reaper: bool) -> io::Result<()> {
+        let was_running = entry.record.status == TaskStatus::Running;
+        if was_running {
             let before = entry.record.clone();
             refresh(&mut entry.record);
             let stopped = entry.force_stop_sent
@@ -814,6 +1092,28 @@ impl LaunchManager {
             }
             entry.dirty |= entry.record != before;
         }
+        if entry.record.status != TaskStatus::Running
+            && entry
+                .record
+                .terminal_event
+                .as_ref()
+                .is_some_and(|c| c.enabled)
+        {
+            if let Some(receipt) = launch_events::read_receipt_file(self.registry.root(), &entry.record) {
+                let should_update = match &entry.record.terminal_event_delivery {
+                    None => true,
+                    Some(cur) => {
+                        receipt.attempts > cur.attempts
+                            || (cur.state == launch_events::DeliveryState::Pending
+                                && receipt.state != launch_events::DeliveryState::Pending)
+                    }
+                };
+                if should_update {
+                    entry.record.terminal_event_delivery = Some(receipt);
+                    entry.dirty = true;
+                }
+            }
+        }
         let persisted = self.persist_entry(entry);
         if entry.record.status == TaskStatus::Running {
             if entry.lease_id.is_none() {
@@ -825,6 +1125,10 @@ impl LaunchManager {
             }
         } else if persisted.is_ok() {
             self.release_entry(entry);
+            // 仅在非 reaper 路径首次把任务从 Running 转为终态且待发事件时唤醒 reaper，杜绝 0ms 热自旋
+            if allow_wake_reaper && was_running && launch_events::needs_delivery(&entry.record) {
+                self.wake_reaper.notify_one();
+            }
         }
         persisted
     }
@@ -937,6 +1241,30 @@ impl LaunchManager {
                 "memoryRequestMB 不能大于 maxMemoryMB",
             );
         }
+        let terminal_event = match launch_events::parse_and_validate_config(args.on_terminal_event) {
+            Ok(cfg) => cfg,
+            Err(message) => return failure("invalid_launch_arguments", message),
+        };
+        let resolved_event_sink = if let Some(cfg) = terminal_event.clone() {
+            let root = self.registry.root().to_owned();
+            let cwd_clone = cwd.clone();
+            match tokio::task::spawn_blocking(move || {
+                launch_events::resolve_sink_for_config(&root, Some(&cwd_clone), &cfg)
+            })
+            .await
+            {
+                Ok(Ok(sink)) => sink,
+                Ok(Err(message)) => return failure("invalid_launch_event_sink", message),
+                Err(err) => return failure("launch_operation_failed", err.to_string()),
+            }
+        } else {
+            None
+        };
+        let emitter_configured = resolved_event_sink.is_some();
+        let emitter_id = resolved_event_sink.as_ref().map(|s| s.emitter_id());
+        let emitter_source = resolved_event_sink
+            .as_ref()
+            .map(|s| s.source_label().to_owned());
         let acquire = self
             .leases
             .acquire_managed(
@@ -977,11 +1305,19 @@ impl LaunchManager {
             owner,
             maximum,
             reserved,
+            terminal_event,
+            emitter_source,
         );
-        blocking(move || manager.start_admitted(spec, lease_id)).await
+        blocking(move || manager.start_admitted(spec, lease_id, emitter_configured, emitter_id)).await
     }
 
-    fn start_admitted(&self, mut spec: WorkerSpec, lease_id: String) -> ToolCallOutput {
+    fn start_admitted(
+        &self,
+        mut spec: WorkerSpec,
+        lease_id: String,
+        emitter_configured: bool,
+        emitter_id: Option<&'static str>,
+    ) -> ToolCallOutput {
         let id = spec.task.id.clone();
         let mut attempt = LaunchAttempt::new(&self.leases, lease_id);
         let result = self.commit_launch(&mut spec, &mut attempt);
@@ -1015,9 +1351,13 @@ impl LaunchManager {
                         spec.task.owner(),
                         &mut LegacyRows::default(),
                     ) {
-                        Ok(record) => {
-                            launch_reply(&record, false, launched_command_started(&record))
-                        }
+                        Ok(record) => launch_reply(
+                            &record,
+                            false,
+                            launched_command_started(&record),
+                            emitter_configured,
+                            emitter_id,
+                        ),
                         Err(error) => error,
                     };
                 }
@@ -1032,7 +1372,13 @@ impl LaunchManager {
                 || self.closed.load(Ordering::Acquire)
                 || Instant::now() >= limit
             {
-                return launch_reply(&entry.record, entry.dirty, started);
+                return launch_reply(
+                    &entry.record,
+                    entry.dirty,
+                    started,
+                    emitter_configured,
+                    emitter_id,
+                );
             }
             drop(state);
             std::thread::sleep(SHORT_POLL);
@@ -1210,9 +1556,11 @@ impl LaunchManager {
                 })
                 .collect::<Vec<_>>();
             let mut cleaned = 0;
+            let mut deferred_pending_events = 0;
             let mut errors = Vec::new();
             let mut legacy_rows = LegacyRows::default();
             for id in allowed {
+                let event_in_flight = state.emitting_events.contains(&id);
                 let Some(indexed) = state.tasks.get_mut(&id) else {
                     continue;
                 };
@@ -1235,12 +1583,19 @@ impl LaunchManager {
                     }
                 };
                 if task.status != TaskStatus::Running {
+                    if event_in_flight || launch_events::needs_delivery(&task) {
+                        deferred_pending_events += 1;
+                        errors.push(format!(
+                            "{id}: 终态事件尚未完成投递，已保留凭据等待发送完毕后再清理"
+                        ));
+                        continue;
+                    }
                     // 写前记入 in_flight，写成功才推进 dirty_seq；写失败自动回滚，绝不免除后台验真
                     let tracker = MutationTracker::begin(&manager, &task.id);
                     match manager.registry.tombstone(&task, now_epoch_ms()) {
                         Ok(()) => {
                             tracker.commit();
-                            remove_task_artifacts(&task);
+                            remove_task_artifacts(&manager.registry, &task);
                             drop(task);
                             state.tasks.remove(&id);
                             cleaned += 1;
@@ -1263,7 +1618,11 @@ impl LaunchManager {
             ToolCallOutput::ok(
                 format!("🧹 清理了 {cleaned} 个已完成任务（剩余 {remaining} 个）{warning}\n"),
                 Some(launch_outcome(
-                    json!({"cleaned": cleaned, "remaining": remaining}),
+                    json!({
+                        "cleaned": cleaned,
+                        "remaining": remaining,
+                        "deferredPendingEvents": deferred_pending_events,
+                    }),
                     (!errors.is_empty())
                         .then_some(("launch_cleanup_incomplete", "部分任务未清理，请查看说明。")),
                 )),
@@ -1442,6 +1801,7 @@ struct LaunchParams {
     max_memory_mb: Option<u64>,
     #[serde(rename = "memoryRequestMB")]
     memory_request_mb: Option<u64>,
+    on_terminal_event: Option<Value>,
 }
 
 impl LaunchParams {
@@ -1514,6 +1874,7 @@ impl Drop for LaunchAttempt<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_spec(
     registry: &Registry,
     command: &str,
@@ -1522,10 +1883,30 @@ fn make_spec(
     owner: String,
     max_memory_mb: u64,
     reservation_mb: u64,
+    terminal_event: Option<launch_events::LaunchTerminalEventConfig>,
+    emitter_source: Option<String>,
 ) -> WorkerSpec {
     let id = uuid::Uuid::new_v4().to_string();
     let path = |suffix| log_dir.join(format!("{id}.{suffix}"));
     let now = now_epoch_ms();
+    let event_enabled = terminal_event.as_ref().is_some_and(|c| c.enabled);
+    let event_receipt = event_enabled.then(|| registry.event_receipt_path(&id));
+    let initial_delivery = terminal_event.as_ref().filter(|c| c.enabled).map(|cfg| {
+        launch_events::TerminalEventDelivery {
+            event_id: launch_events::stable_event_id(&id),
+            state: launch_events::DeliveryState::Pending,
+            attempts: 0,
+            topic: cfg.topic.clone(),
+            last_attempt_at_ms: None,
+            emitted_at_ms: None,
+            evaluated_subscriptions: None,
+            matched_subscriptions: None,
+            queued_deliveries: None,
+            skipped_backpressure: None,
+            last_error_code: None,
+            emitter_source,
+        }
+    });
     WorkerSpec {
         registry_path: registry.task_path(&id),
         handshake_path: path("worker.json"),
@@ -1546,6 +1927,9 @@ fn make_spec(
             exit_marker_path: Some(path("done.json")),
             memory_metadata_path: Some(path("memory.json")),
             native_control_path: Some(path("cancel")),
+            event_receipt_path: event_receipt,
+            terminal_event,
+            terminal_event_delivery: initial_delivery,
             launch_token: Some(uuid::Uuid::new_v4().to_string()),
             max_memory_mb: Some(max_memory_mb),
             reservation_mb: Some(reservation_mb),
@@ -1682,7 +2066,7 @@ fn owned_entry<'a>(
     Ok(entry)
 }
 
-fn remove_task_artifacts(task: &LaunchTask) {
+fn remove_task_artifacts(registry: &Registry, task: &LaunchTask) {
     for (path, suffix) in [
         (Some(task.stdout_log.as_path()), "stdout.log"),
         (Some(task.stderr_log.as_path()), "stderr.log"),
@@ -1698,6 +2082,7 @@ fn remove_task_artifacts(task: &LaunchTask) {
             let _ = fs::remove_file(path);
         }
     }
+    let _ = fs::remove_file(registry.event_receipt_path(&task.id));
 }
 
 fn command_preview(command: &str) -> &str {
@@ -1751,14 +2136,21 @@ fn registry_warning(dirty: bool) -> &'static str {
 }
 
 fn task_view(task: &LaunchTask) -> Value {
-    json!({
+    let mut view = json!({
         "taskId": task.id, "ownerId": task.owner(), "pid": task.pid,
         "status": task.status.as_str(), "exitCode": task.exit_code,
         "statusReason": task.status_reason, "finishedAtMs": task.finished_at_ms,
         "stdoutLog": task.stdout_log, "stderrLog": task.stderr_log,
         "memoryLimitHit": task.memory_limit_hit, "peakMemoryMB": task.peak_memory_mb,
         "maxMemoryMB": task.max_memory_mb, "reservationMB": task.reservation_mb,
-    })
+    });
+    if let Some(cfg) = &task.terminal_event {
+        view["terminalEvent"] = json!(cfg);
+    }
+    if let Some(delivery) = &task.terminal_event_delivery {
+        view["terminalEventDelivery"] = json!(delivery);
+    }
+    view
 }
 
 const TASK_FAILED_OUTPUT: (&str, &str) = (
@@ -1788,7 +2180,13 @@ fn already_finished(task: &LaunchTask) -> ToolCallOutput {
     )
 }
 
-fn launch_reply(task: &LaunchTask, dirty: bool, started: Option<bool>) -> ToolCallOutput {
+fn launch_reply(
+    task: &LaunchTask,
+    dirty: bool,
+    started: Option<bool>,
+    emitter_configured: bool,
+    emitter_id: Option<&'static str>,
+) -> ToolCallOutput {
     let label = match (task.status, started) {
         (TaskStatus::Done, _) => "✅ 长任务已完成",
         (TaskStatus::Failed, _) => "❌ 长任务已失败",
@@ -1806,12 +2204,32 @@ fn launch_reply(task: &LaunchTask, dirty: bool, started: Option<bool>) -> ToolCa
     let mut output = launch_outcome(task_view(task), error);
     output["commandStarted"] =
         json!(started.filter(|started| *started || task.status != TaskStatus::Running));
+    let event_line = if let Some(cfg) = task.terminal_event.as_ref().filter(|c| c.enabled) {
+        output["terminalEventEmitterConfigured"] = json!(emitter_configured);
+        let topic_label = cfg
+            .topic
+            .as_deref()
+            .unwrap_or("sandbox.launch.<state>");
+        let event_id = launch_events::stable_event_id(&task.id);
+        if emitter_configured {
+            format!(
+                "🔔 终态唤醒: 已启用 | topic={topic_label} | eventId={event_id} | emitter={}\n",
+                emitter_id.unwrap_or(launch_events::DEFAULT_EMITTER_DISPLAY_ID)
+            )
+        } else {
+            format!(
+                "⚠️ 终态唤醒: 已启用但本机未检测到可用发射器（comm-core.exe / launch hook），请保留原 taskId 查询 | topic={topic_label} | eventId={event_id}\n"
+            )
+        }
+    } else {
+        String::new()
+    };
     ToolCallOutput::ok(
         format!(
-            "{label}{}\n📋 taskId: {}\n👤 ownerId: {}\n📂 PID: {}\n📁 cwd: {}\n调度请求: {}MB\n内存硬上限: {}MB\n📄 stdout: {}\n📄 stderr: {}\n",
+            "{label}{}\n📋 taskId: {}\n👤 ownerId: {}\n📂 PID: {}\n📁 cwd: {}\n调度请求: {}MB\n内存硬上限: {}MB\n{}📄 stdout: {}\n📄 stderr: {}\n",
             registry_warning(dirty), task.id, task.owner(), task.pid, task.cwd.display(),
             task.reservation(), task.max_memory_mb.unwrap_or(DEFAULT_TOOL_MEMORY_MB),
-            task.stdout_log.display(), task.stderr_log.display(),
+            event_line, task.stdout_log.display(), task.stderr_log.display(),
         ),
         Some(output),
     )
@@ -1836,12 +2254,28 @@ fn status_reply(task: &LaunchTask, dirty: bool, lines: usize) -> ToolCallOutput 
         .status_reason
         .as_deref()
         .map_or(String::new(), |reason| format!("\n⚠️ 状态说明: {reason}"));
+    let event_delivery_line = task.terminal_event_delivery.as_ref().map_or(String::new(), |d| {
+        let mut extra = String::new();
+        if let (Some(m), Some(q)) = (d.matched_subscriptions, d.queued_deliveries) {
+            extra.push_str(&format!(" | matched={m} queued={q}"));
+        }
+        if let Some(err) = &d.last_error_code {
+            extra.push_str(&format!(" | err={err}"));
+        }
+        format!(
+            "\n🔔 终态事件: state={} | attempts={} | eventId={}{}",
+            d.state.as_str(),
+            d.attempts,
+            d.event_id,
+            extra
+        )
+    });
     ToolCallOutput::ok(
         format!(
-            "{} {label} | owner={} | {} | PID {} | exitCode={}{}\n📄 stdout {stdout_size} bytes | stderr {stderr_size} bytes\n📋 最近 {lines} 行:\n{log_tail}\n{}",
+            "{} {label} | owner={} | {} | PID {} | exitCode={}{}{}\n📄 stdout {stdout_size} bytes | stderr {stderr_size} bytes\n📋 最近 {lines} 行:\n{log_tail}\n{}",
             task.id, task.owner(), format_elapsed(elapsed_seconds(task)), task.pid,
             task.exit_code.map_or_else(|| "null".into(), |code| code.to_string()),
-            reason, registry_warning(dirty),
+            reason, event_delivery_line, registry_warning(dirty),
         ),
         Some(output),
     )

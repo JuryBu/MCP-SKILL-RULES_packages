@@ -90,6 +90,12 @@ pub(super) struct LaunchTask {
     pub native_start_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_control_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_receipt_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_event: Option<super::launch_events::LaunchTerminalEventConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_event_delivery: Option<super::launch_events::TerminalEventDelivery>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -273,6 +279,10 @@ impl Registry {
 
     pub(super) fn task_path(&self, id: &str) -> PathBuf {
         self.root.join("tasks").join(task_file_name(id))
+    }
+
+    pub(super) fn event_receipt_path(&self, id: &str) -> PathBuf {
+        event_receipt_path_in(&self.root, id)
     }
 
     pub(super) fn scan_cache_path(&self) -> PathBuf {
@@ -581,7 +591,10 @@ impl Registry {
                 Ok((TaskFile::Task(task), fp, handle_stamp))
                     if file_key(&task_file_name(&task.id)) == item.key =>
                 {
-                    let cached = if use_cache && item.allow_cache && task.status != TaskStatus::Running
+                    let cached = if use_cache
+                        && item.allow_cache
+                        && task.status != TaskStatus::Running
+                        && !super::launch_events::needs_delivery(&task)
                     {
                         handle_stamp
                             .as_ref()
@@ -812,6 +825,7 @@ impl Registry {
                     || task.owner() != owner.as_str()
                     || task.status != *status
                     || task.status == TaskStatus::Running
+                    || super::launch_events::needs_delivery(&task)
                     || task.pid != *pid
                     || actual_preview != *preview
                     || actual_duration != *duration
@@ -1183,6 +1197,22 @@ pub(super) fn task_file_name(id: &str) -> String {
     format!("{}.json", if safe.is_empty() { "unknown" } else { &safe })
 }
 
+pub(super) fn event_receipt_path_in(launches_root: &Path, id: &str) -> PathBuf {
+    let safe: String = id
+        .chars()
+        .map(|part| {
+            if part.is_ascii_alphanumeric() || matches!(part, '.' | '_' | '-') {
+                part
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    launches_root
+        .join("events")
+        .join(format!("{}.event.json", if safe.is_empty() { "unknown" } else { &safe }))
+}
+
 pub(super) fn file_key(name: &str) -> String {
     if cfg!(windows) {
         name.to_ascii_lowercase()
@@ -1221,6 +1251,19 @@ fn read_bounded(file: &File, max: u64) -> io::Result<Vec<u8>> {
 
 pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     let bytes = read_bounded(&File::open(path)?, MAX_RECORD_BYTES)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(super) fn read_json_regular_retry<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let meta = retry_win_transient_io(|| fs::symlink_metadata(path))?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launch receipt is not a regular file",
+        ));
+    }
+    let file = retry_win_transient_io(|| File::open(path))?;
+    let bytes = read_bounded(&file, MAX_RECORD_BYTES)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
