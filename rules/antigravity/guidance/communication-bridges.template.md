@@ -49,7 +49,7 @@
 ## 三、外部 IM 主动沟通、按意义自然发信与健康验收
 
 1. **外部 IM 与猫猫连线（CatLink）来信要立刻更新状态并经核心回送（别只在 IDE 窗口打字）**：
-   - **猫猫连线（`channel=catlink` / `source_ref=owner-catlink`）出站防坑**：别填 `host="catlink"`，也别把 CatLink 入站 `message_id` 填进 `in_reply_to`（跨 host 会报 `invalid_reply`）；正确做法是发给本机通讯录私聊别名（如 `target: {contact: "用户私聊"}`）且省略 `in_reply_to`（需展示关联且连接 Schema 已露出时改传软引用 `reference_message_id`，老进程继续省略；免等回复设 `reply_required=false`），发包后断流或 `catlink_receipt_unconfirmed` 按 Fail-Closed 查原投递不重发。首拍立刻 `ack_processing(processing)`，需要调查先简短应声、能秒答直接答、办妥回清晰结论并 `ack_processing(done)`。
+   - **猫猫连线（CatLink，用户平时可能简称「猫脸」，`channel=catlink` / `source_ref=owner-catlink`）出站防坑与手机调试复用**：别填 `host="catlink"`，也别把 CatLink 入站 `message_id` 填进 `in_reply_to`（跨 host 会报 `invalid_reply`）；正确做法是发给本机通讯录私聊别名（如 `target: {contact: "用户私聊"}`）且省略 `in_reply_to`（需展示关联且连接 Schema 已露出时改传软引用 `reference_message_id`，老进程继续省略；免等回复设 `reply_required=false`），发包后断流或 `catlink_receipt_unconfirmed` 按 Fail-Closed 查原投递不重发。首拍立刻 `ack_processing(processing)`，需要调查先简短应声、能秒答直接答、办妥回清晰结论并 `ack_processing(done)`。需要手机调试时优先复用猫脸内置无线/远程 ADB（安卓调试桥）隧道——走现成入口 `mcps/cloud-relay/src/catlink-remote-cli.mjs`（`adb-request`/`adb-sessions`/`adb-revoke`）或网关 `/api/v1/adb/*`，按次经手机授权并核会话状态，不重复造轮子。
    - **旧 QQ 等外部 IM 来信**：核原窗口沿原入站消息填 `in_reply_to`（自然中文不手搓 `[CQ:...]`、`reply_required=false`），全 Rust 核心在 `catlink_primary` 下自动还原原路回 QQ；发包后断流、正文已发附件失败或 `unknown` 按 Fail-Closed 查原投递不重投正文，同步推进 `ack_processing`。
 2. **外部 IM 按常识自然决定发或不发（既不是「非发不可」，也不是「一概不发」）**：
    - **时段与许可按私有约定优先**：用户已在 `personal-care.local.md` 明确全天候不打扰的渠道（如 QQ），夜间或休息不构成静默理由；没约定的渠道在休息时段只暂停普通提醒，后台代理协作仍按默认 `next_model_boundary` 照推。
