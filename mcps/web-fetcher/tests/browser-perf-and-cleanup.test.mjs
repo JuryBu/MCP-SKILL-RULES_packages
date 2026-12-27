@@ -168,3 +168,74 @@ test('cleanupStaleProfileEntries removes dead profile/-bare dirs, rejects profil
         await fs.rm(externalSafe, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
     }
 });
+
+test('saveCookiesFromContext skips saveLocalStorage when cookie save returns false or throws, but proceeds on success/void', async () => {
+    const manager = new browserManager.constructor();
+    const fakeContext = {};
+
+    let lsCallsOnFalse = 0;
+    manager.authState = {
+        async save() { return false; },
+        async saveLocalStorage() { lsCallsOnFalse++; return true; },
+    };
+    assert.equal(await manager.saveCookiesFromContext(fakeContext, 'test-false'), false);
+    assert.equal(lsCallsOnFalse, 0, 'must NOT overwrite localStorage when cookie save returned false');
+
+    let lsCallsOnThrow = 0;
+    manager.authState = {
+        async save() { throw new Error('synthetic-cookie-save-err'); },
+        async saveLocalStorage() { lsCallsOnThrow++; return true; },
+    };
+    assert.equal(await manager.saveCookiesFromContext(fakeContext, 'test-throw'), false);
+    assert.equal(lsCallsOnThrow, 0, 'must NOT overwrite localStorage when cookie save threw');
+
+    let lsCallsOnVoid = 0;
+    manager.authState = {
+        async save() { return undefined; },
+        async saveLocalStorage() { lsCallsOnVoid++; return true; },
+    };
+    assert.equal(await manager.saveCookiesFromContext(fakeContext, 'test-void'), true);
+    assert.equal(lsCallsOnVoid, 1, 'must continue saving localStorage on void/successful cookie save');
+});
+
+test('getCookies delegates to authState.cookiesForListing, filters by domain, and strips cookie values', async () => {
+    const manager = new browserManager.constructor();
+    const fakeContext = {
+        async cookies() { throw new Error('must not bypass cookiesForListing'); },
+    };
+    manager.getContext = async () => fakeContext;
+    manager.authState = {
+        async cookiesForListing(ctx) {
+            assert.equal(ctx, fakeContext);
+            return [
+                { name: 'SID', value: 'SECRET-VAL-1', domain: '.google.com', path: '/', expires: 1900000000, httpOnly: true, secure: true, sameSite: 'Lax' },
+                { name: 'SESSDATA', value: 'SECRET-VAL-2', domain: '.bilibili.com', path: '/', expires: 1900000000, httpOnly: true, secure: true, sameSite: 'None' },
+            ];
+        },
+    };
+
+    const googleOnly = await manager.getCookies('google.com');
+    assert.equal(googleOnly.length, 1);
+    assert.equal(googleOnly[0].name, 'SID');
+    assert.equal(googleOnly[0].domain, '.google.com');
+    assert.equal('value' in googleOnly[0], false, 'cookie value must be stripped');
+
+    const all = await manager.getCookies();
+    assert.equal(all.length, 2);
+});
+
+test('prepareAuthForUrl forwards target url to authState.refresh and isolates refresh failures', async () => {
+    const manager = new browserManager.constructor();
+    const calls = [];
+    const fakeContext = { tag: 'ctx' };
+    manager.authState = {
+        async refresh(ctx, url) { calls.push([ctx, url]); },
+    };
+    await manager.prepareAuthForUrl(fakeContext, 'https://mail.google.com/mail/u/0/');
+    assert.deepEqual(calls, [[fakeContext, 'https://mail.google.com/mail/u/0/']]);
+
+    manager.authState = {
+        async refresh() { throw new Error('synthetic-refresh-failure'); },
+    };
+    await assert.doesNotReject(() => manager.prepareAuthForUrl(fakeContext, 'https://mail.google.com/mail/u/0/'));
+});

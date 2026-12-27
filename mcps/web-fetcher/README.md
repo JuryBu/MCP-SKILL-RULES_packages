@@ -46,6 +46,11 @@
 
 `npm run runtime:status` 只读查看保存的状态，不启动后端。连接后可通过 `web_list_sessions` 或资源 `web-fetcher://runtime` 获取诊断；确认为空闲退出后的首个成功工具结果会附带一次简短唤醒提示和后端启动耗时。缺失记录、启动失败和未知退出分别呈现，详见 [docs/7.3.2-runtime-status.md](docs/7.3.2-runtime-status.md)。
 
+### 7.6.1 大 Cookie 池按需目标恢复与存储一致性加固
+
+- **突破 Chromium 3,300 条 Cookie 静默驱逐限制**：当共享备份中未过期 Cookie 超过 2,800 条时，主浏览器、`bareContext`、视频录制与同源普通下载改为按目标 URL 及已知站族（Google/YouTube/Gemini 短链、B 站/`b23.tv`、X/Twitter/`t.co`、小红书/`xhslink.com`、知乎、抖音）按需增量导入并在接近 3,000 上限时优先回收非活跃页未改动项，绝不删除磁盘未加载项；`web_list_cookies` 合并展示未导入有效项而不向浏览器灌入全池。
+- **过期基线隔离、内容指纹校验与双存储一致护栏**：分离磁盘全量比较基线与未过期可加载集合，修复站点自动续期补回过期键时保存报冲突或外部删键误写回的问题；对亚毫秒同时间戳等长快速改写按字节摘要判变；`saveCookiesFromContext` 在 Cookie 保存失败或冲突时停止续写 `localStorage` 并保留恢复 profile。
+
 ### 7.6.0 复杂网页提取、B 站深度兼容与性能优化
 
 - **通用开放 Shadow DOM 穿透与严格主内容 iframe 识别**：无侵入只读展平 `<bili-comments>` 等开放 Web Components（支持多层楼中楼与 `<slot>` 不重复），完整提取 B 站视频页标题、UP 主、简介、分 P/合集、相关推荐视频与 Shadow DOM 评论区（`web_interact`/`web_pipeline` 全页 `content` 同步受益）；新增 X、小红书、抖音、YouTube、知乎专栏平台配置与双向去重；仅主文档空壳且存在大面积可见主 iframe 时介入 iframe 路线，彻底免疫 B 站 `0×0` 隐藏 iframe 空转与误吞。

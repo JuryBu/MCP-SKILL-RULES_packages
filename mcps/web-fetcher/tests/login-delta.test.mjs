@@ -575,7 +575,23 @@ test("unchanged login snapshots avoid rewriting and notice unrelated changes bef
     assert.equal(cookies().find(item => item.name === "background").value, "new");
 });
 
-test("warm refresh of a large pool: exclude expired items, avoid repeated file reads and retain partition siblings", async context => {
+test("equal metadata cannot hide a conflicting login from paired storage", async testContext => {
+    const original = cookie("same-size", "one");
+    helper.saveCookiesToBackup([original]);
+    const state = new helper.StorageWriteState();
+    await capture(state, [original], { session: "one" });
+    const fixed = fs.statSync(COOKIES_BACKUP_FILE, { bigint: true });
+    const stat = fs.statSync;
+    testContext.mock.method(fs, "statSync", (file, options) =>
+        file === COOKIES_BACKUP_FILE && options?.bigint ? fixed : stat(file, options));
+    fs.writeFileSync(COOKIES_BACKUP_FILE, JSON.stringify([{ ...original, value: "two" }], null, 2));
+    const changed = await capture(state, [original], { session: "bad" });
+    assert.ok(changed.errors.length > 0);
+    assert.equal(cookies()[0].value, "two");
+    assert.equal(helper.getLocalStorageForOrigin(origin).session, "one");
+});
+
+test("warm refresh verifies bytes without repeated JSON decoding or reimporting expired and partitioned items", async context => {
     const { BrowserAuthState } = await import("../src/browser-auth-state.ts");
     const state = new BrowserAuthState();
     const source = Array.from({ length: 5186 }, (_, index) => cookie("pref-" + index, "synthetic", {
@@ -593,17 +609,19 @@ test("warm refresh of a large pool: exclude expired items, avoid repeated file r
             }
         },
     };
-    const read = fs.readFileSync;
-    let count = 0;
-    context.mock.method(fs, "readFileSync", (file, ...args) => {
-        if (file === COOKIES_BACKUP_FILE) count++;
-        return read(file, ...args);
+    const parse = JSON.parse;
+    let decoded = 0;
+    context.mock.method(JSON, "parse", (text, ...args) => {
+        if (typeof text === "string" && text.includes("pref-5185")) decoded++;
+        return parse(text, ...args);
     });
+    const imports = context.mock.method(target, "addCookies");
     await state.refresh(target);
     assert.equal(stored.size, 2594);
     const started = performance.now();
     for (let attempt = 0; attempt < 20; attempt++) await state.refresh(target);
-    assert.equal(count, 1);
+    assert.equal(decoded, 1);
+    assert.equal(imports.mock.callCount(), 1);
     context.diagnostic("5187 synthetic rows, 2594 valid; twenty warm refreshes (ms): " + (performance.now() - started).toFixed(3));
     fs.writeFileSync(COOKIES_BACKUP_FILE, JSON.stringify(source.slice(1)));
     await state.refresh(target);

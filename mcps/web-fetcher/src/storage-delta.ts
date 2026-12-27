@@ -1,12 +1,18 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 
 export type StorageSource = "observed" | "managed" | "recovery";
 
-export function cookieFileVersion(file: string): string {
+export function readCookieSnapshot(file: string): { version: string; bytes?: Buffer } {
     const stats = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-    if (!stats) return "missing";
+    if (!stats) return { version: "missing" };
     if (!stats.isFile()) throw new Error("Cookie backup is not a regular file");
-    return [stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(":");
+    const bytes = fs.readFileSync(file);
+    return { version: createHash("sha256").update(bytes).digest("hex"), bytes };
+}
+
+export function cookieFileVersion(file: string): string {
+    return readCookieSnapshot(file).version;
 }
 
 export function cookieStorageKey(cookie: any): string {

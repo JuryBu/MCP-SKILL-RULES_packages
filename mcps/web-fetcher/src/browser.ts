@@ -816,6 +816,7 @@ class BrowserManager {
         }
 
         const navigation = observeNavigation(page);
+        const releaseAuth = this.authState.reserveNavigation(page.context(), url);
         try {
             // ========== 域名级请求限速 ==========
             const domain = this.extractDomain(url);
@@ -840,6 +841,7 @@ class BrowserManager {
             });
 
             throwIfRequestExpired();
+            await this.restoreCookies(page.context(), url);
             try {
                 await installOriginStorage(page, url);
             } catch {
@@ -931,6 +933,7 @@ class BrowserManager {
             await this.closeFailedPage(page, "navigation-error");
             throw failure;
         } finally {
+            releaseAuth();
             navigation.dispose();
         }
     }
@@ -1238,7 +1241,7 @@ class BrowserManager {
         }>
     > {
         const context = await this.getContext();
-        const cookies = await context.cookies();
+        const cookies = await this.authState.cookiesForListing(context);
 
         let filtered = cookies;
         if (domain) {
@@ -1287,25 +1290,31 @@ class BrowserManager {
             saved = false;
             console.error(`[web-fetcher] Cookie backup failed (${label})`);
         }
-        try {
-            if (!await this.authState.saveLocalStorage(context)) saved = false;
-        } catch {
-            saved = false;
-            console.error(`[web-fetcher] localStorage backup failed (${label})`);
+        if (saved) {
+            try {
+                if (!await this.authState.saveLocalStorage(context)) saved = false;
+            } catch {
+                saved = false;
+                console.error(`[web-fetcher] localStorage backup failed (${label})`);
+            }
         }
         if (saved) console.error(`[web-fetcher] Cookie/localStorage changes saved (${label}); concurrent shared updates preserved`);
         return saved;
     }
 
     /**
-     * 从备份文件恢复 Cookie
+     * 从备份文件恢复 Cookie（传入 url 时大池仅按目标站族增量导入）
      */
-    private async restoreCookies(context: BrowserContext): Promise<void> {
+    private async restoreCookies(context: BrowserContext, url?: string): Promise<void> {
         try {
-            await this.authState.refresh(context);
+            await this.authState.refresh(context, url);
         } catch {
             console.error("[web-fetcher] Cookie restore unavailable; existing context preserved");
         }
+    }
+
+    async prepareAuthForUrl(context: BrowserContext, url: string): Promise<void> {
+        await this.restoreCookies(context, url);
     }
 
     async refreshAuthState(): Promise<void> {

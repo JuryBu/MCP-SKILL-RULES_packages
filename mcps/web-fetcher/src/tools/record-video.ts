@@ -2,9 +2,9 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Browser, BrowserContext } from "playwright";
 import { browserManager } from "../browser.js";
+import { BrowserAuthState } from "../browser-auth-state.js";
 import { touchActivity } from "../lifecycle.js";
 import {
-    COOKIES_BACKUP_FILE,
     DEFAULT_USER_AGENT,
     DEFAULT_TIMEOUT,
     QUALITY_PRESETS,
@@ -281,16 +281,10 @@ async function handleWebRecording(params: RecordVideoInput, startTime: number): 
             },
         }) as any;
 
-        // 恢复 Cookie
-        if (fs.existsSync(COOKIES_BACKUP_FILE)) {
-            try {
-                const cookieData = fs.readFileSync(COOKIES_BACKUP_FILE, "utf-8");
-                const cookies = JSON.parse(cookieData);
-                if (Array.isArray(cookies) && cookies.length > 0) {
-                    await context!.addCookies(cookies);
-                }
-            } catch { /* 忽略 */ }
-        }
+        // 按目标 URL 恢复 Cookie（大池按需导入，避免全量注入突破 Chromium 3300 上限）
+        try {
+            await new BrowserAuthState().refresh(context!, params.url);
+        } catch { /* 忽略 */ }
 
         const page = await browserManager.createOwnedPage(context!);
 

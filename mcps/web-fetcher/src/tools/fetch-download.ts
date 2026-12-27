@@ -199,7 +199,8 @@ export function registerFetchDownload(server: McpServer): void {
                 }
 
                 // 提前校验 HTTP(S) 与禁内嵌帐密
-                let downloadUrl = parseSafeHttpUrl(params.url, undefined, "INVALID_URL").href;
+                const initialDownloadUrl = parseSafeHttpUrl(params.url, undefined, "INVALID_URL");
+                let downloadUrl = initialDownloadUrl.href;
 
                 // 2. B 站视频页直下：读取已登录账号合法流并流式下载 + ffmpeg 无损合流
                 const wantsHtml = Boolean(params.savePath && /\.html?$/i.test(params.savePath));
@@ -244,6 +245,9 @@ export function registerFetchDownload(server: McpServer): void {
                 const timeout = params.timeout ?? 30000;
                 const deadline = startTime + timeout;
                 const targetParsed = parseSafeHttpUrl(downloadUrl, undefined, "INVALID_URL");
+                if (targetParsed.origin === initialDownloadUrl.origin) {
+                    await browserManager.prepareAuthForUrl(context, downloadUrl);
+                }
                 const referer = inferRefererForUrl(downloadUrl, params.referer);
 
                 const guessedFromUrl = sanitizeFilename(path.basename(targetParsed.pathname) || "download");

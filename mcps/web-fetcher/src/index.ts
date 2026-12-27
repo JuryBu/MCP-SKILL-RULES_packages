@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 /**
- * MCP Web Fetcher Server v7.6.0
+ * MCP Web Fetcher Server v7.6.1
  *
  * 使用带 Cookie 的浏览器抓取网页内容，支持需要登录态的网站。
  * 通过 Playwright persistent context 复用专用 profile 中的 Cookie。
+ *
+ * v7.6.1: 大 Cookie 池按需目标恢复防 Chromium 3300 驱逐、过期基线隔离与同时间戳内容指纹校验
+ *   - 超过 2800 条的大 Cookie 池按导航/下载/录制目标 URL 及站族按需增量导入，避免全量 addCookies 触发 Chromium 全局 3300 上限静默驱逐核心登录态；同时保留未导入项的 list_cookies 视图与不删磁盘语义
+ *   - 分离磁盘全量基线与未过期加载集，修正过期键自然补回保存冲突及同时间戳等长快速改写缓存命中；Cookie 保存失败时阻止单独覆写 localStorage 另一半
  *
  * v7.6.0: 登录流程全场景稳定化、复杂页与 B 站深度提取/视频直下、速度与内存性能优化
  *   - 根治人工登录 Cookie/localStorage 保存 deletion-unresolved 粘死与关窗丢会话问题；web_login_browser 取消 600s 硬限时改为短返回 taskId，双人工登录入口支持 restoreState 按 startUrl 安全预载
@@ -52,7 +56,7 @@ import { initializeRuntimeLifecycle, shouldExitForIdle } from "./runtime-status.
 import { runIdleBrowserCheck, runRegisteredCleanups } from "./runtime-registry.js";
 import { registerAllLazyTools } from "./tool-schemas.js";
 
-const SERVER_VERSION = "7.6.0";
+const SERVER_VERSION = "7.6.1";
 const runtimeLifecycle = initializeRuntimeLifecycle();
 
 // 创建 MCP Server 实例
@@ -137,7 +141,7 @@ server.registerResource(
             "- 登录/UAV 浏览器使用动态空闲 CDP 端口，只清理自有临时 profile/lockfile 对应的 Chrome。",
             "- 7.3.1 / 7.6.0 关窗恢复只读复制自有已退出 profile；隔离副本启动即阻网，受控空白页按精确 origin 导出 Cookie/localStorage。7.6.0 升级为增量三路 CAS 合并与会话态分离，避免 OAuth 临时键清理或关窗 Session Cookie 消失触发 deletion-unresolved 锁死；范围不完整、写入冲突或退出未确认时保留原件。",
             "- 7.6.0 起 `web_login_browser` 不再以 600 秒硬倒计时强制关闭人工登录窗口，默认短返回 `taskId`（`waitSeconds` 仅控制本次短查询时长，`background=false` 兼容快速同步，支持 `ownerId` 与精确 `cancel`）；`web_login_browser` 与 `web_human_browser_open` 均提供可选 `restoreState`（默认 `false`；传 `true` 时按明确 `startUrl` 先恢复匹配 Cookie 与精确 origin localStorage 再启动监控）。访问中检测到强挑战后仍走 `web_human_verification` 独立后台任务，原工具以 `isError` 和 `pageAccess` 短返回，`humanAssistance=never` 或缺明确 `ownerId` 时不弹窗，后台查询最多 45 秒，人工验证窗口就绪后另保留 600 秒挑战租约。",
-            "- 新 Cookie 会同步到已有浏览器上下文，旧状态不能覆盖更新的备份；localStorage 按 origin 隔离并在新导航恢复，不自动刷新用户现有页面。纯 localStorage 登录不要求 Cookie 数量大于零。",
+            "- 新 Cookie 会同步到已有浏览器上下文，旧状态不能覆盖更新的备份；7.6.1 起超过 2800 条的大 Cookie 池在导航、录像与同源下载前按目标 URL/站族按需增量导入（防止全量导入突破 Chromium 3300 上限驱逐登录态），`web_list_cookies` 合并未导入有效项不灌浏览器；localStorage 按 origin 隔离并在新导航恢复，不自动刷新用户现有页面。纯 localStorage 登录不要求 Cookie 数量大于零。",
             "- 主 context 与 bareContext 在 close/closeBrowser 时都会关闭并清理 profile。",
             "",
             "## 跳转中的安全读取（7.3.3）",
