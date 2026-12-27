@@ -73,7 +73,7 @@
 ## 四、防断定时、近况归档、压缩找回记忆与空间整理
 
 1. **周期防断（干活前挂上，结束前拿掉）与中断报修**：
-   - 复杂长工程第 1 拍干活前挂 `schedule(CronExpression="*/8 * * * *", Prompt="...")`（5～10 分钟，紧急 `*/5`），`manage_task(list)` 记 `TaskId`；专作断网或流超时续跑保护，不干等闹钟（恢复先核原 `TaskId` 防叠挂）；**跨压缩长任务的防断 Prompt 里顺带写明「跨压缩或每推进一阶段跑一次 `workflow_gate.py resume-check` 核近况鲜度、自建门禁执行与合同锚点」**，防多轮压缩后彻底忘跑；跨端交棒全线未完不提前撤定时。（本机 Codex 伙伴持续长活同样按「干活前挂上、结束前拿掉」走交流核心 `communication_events(provider="timer")` 守底，不因收尾偶发尾噪音弃用。）
+   - 复杂长工程第 1 拍干活前挂 `schedule(CronExpression="*/8 * * * *", Prompt="...")`（5～10 分钟，紧急 `*/5`），`manage_task(list)` 记 `TaskId`；**等编译/长命令结束改用 `sandbox_launch` 原生 `onTerminalEvent`、`comm-core.cmd emit` 或 `local_file` 一次性钩子精准唤醒（见 `SKILL.md`），不拿 5～8 分钟短 `timer` 轮询编译**；`*/8` 只作断网或流超时续跑兜底（恢复先核原 `TaskId` 防叠挂）；**跨压缩长任务的防断 Prompt 写明「跨压缩或每阶段跑 `workflow_gate.py resume-check`」**；跨端交棒全线未完不提前撤。（本机 Codex 长活走 `communication_events(provider="timer")` 守底，不因尾噪音弃用。）
    - 完工、只差用户操作/决定、外部真阻塞或用户明确暂停/停止时，末回前同拍拿掉对应防断定时（`manage_task(Action="kill")` 并 `list` 核对），同时 `update_steps` 全标 `done`/`skipped`；遗留无用旧定时核清归属后清理核对。
    - **区分精准停手与全线暂停**：明确叫停范围高于一切唤醒和建议（休息/离席不是暂停），按常识分清叫停特定越界动作和暂停全线——被叫停的动作立刻停死，无关的既有纯后台定时（纯后台采集/只读监控）照常稳跑；在用户刚喊停或发火的敏感窗口里，既有无关纯后台定时触发时静默执行落盘、对外不发消息，免常规「首拍应声 + 末回汇报」；拿不准叫停范围就停侵入/打扰项、留只读无侵入后台活，别发一串确认单烦人（没喊停时主线照常做完）。
    - **中断恢复顺手报一声**：本轮或搭档遇截停、代理保护终态或需叫回才续跑的底座/通道故障，核清影响照常续活，顺手按 `communication-bridges.md` 带最小证据报对应同宿主维护对话（`reply_required=false`，已报就在叫回信里提一句免重复）。
