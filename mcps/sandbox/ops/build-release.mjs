@@ -249,10 +249,12 @@ export function validateSafeSegment(value, label) {
         value === "."
         || value === ".."
         || value.includes("..")
+        || value.endsWith(".")
         || /^[.-]+$/.test(value)
         || !/^[a-zA-Z0-9._-]+$/.test(value)
+        || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value)
     ) {
-        throw new Error(`Invalid ${label}: "${value}" (must match [a-zA-Z0-9._-], cannot be ".", "..", contain "..", or consist only of "." / "-")`);
+        throw new Error(`Invalid ${label}: "${value}" (must match [a-zA-Z0-9._-], cannot be ".", "..", contain "..", end with ".", consist only of "." / "-", or use a Windows reserved device name)`);
     }
     return value;
 }
@@ -352,11 +354,17 @@ function compareExistingReleaseDirectory(releaseDir, expectedSumsMap, expectedSu
 function defaultCreateZipFromDirectory(sourceDir, zipFilePath) {
     const escapedSrc = sourceDir.replace(/'/g, "''");
     const escapedZip = zipFilePath.replace(/'/g, "''");
-    const psCmd = `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('${escapedSrc}', '${escapedZip}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`;
-    const res = spawnSync("powershell.exe", ["-NoLogo", "-NoProfile", "-Command", psCmd], {
-        encoding: "utf8",
-        timeout: 120_000,
-    });
+    const psScript = [
+        "$ErrorActionPreference='Stop'",
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+        `[System.IO.Compression.ZipFile]::CreateFromDirectory('${escapedSrc}', '${escapedZip}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`,
+    ].join("\n");
+    const res = spawnSync(
+        "powershell.exe",
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(psScript, "utf16le").toString("base64")],
+        { encoding: "utf8", timeout: 120_000 }
+    );
     if (res.status !== 0) {
         throw new Error(`Failed creating release zip (${zipFilePath}): ${res.stderr || res.stdout || `exit=${res.status}`}`);
     }
@@ -366,6 +374,7 @@ function defaultInspectZipChecksums(zipFilePath) {
     const escapedZip = zipFilePath.replace(/'/g, "''");
     const psScript = [
         "$ErrorActionPreference='Stop'",
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
         "Add-Type -AssemblyName System.IO.Compression.FileSystem",
         `$z = [System.IO.Compression.ZipFile]::OpenRead('${escapedZip}')`,
         "try {",
@@ -415,7 +424,7 @@ function compareExistingZip(zipPath, expectedSumsMap, expectedSumsSha, inspectZi
     const expectedAll = new Map(expectedSumsMap);
     expectedAll.set("SHA256SUMS.txt", expectedSumsSha);
     for (const [rel, expectedSha] of expectedAll.entries()) {
-        if (!(rel in entries)) {
+        if (!Object.prototype.hasOwnProperty.call(entries, rel)) {
             mismatches.push(`zip missing entry: ${rel}`);
         } else if (entries[rel] !== expectedSha) {
             mismatches.push(`zip sha256 mismatch: ${rel}`);
@@ -639,25 +648,26 @@ export function buildImmutableRelease(options) {
             try {
                 for (const item of payloadSources) {
                     const srcInRelease = path.join(releaseDir, item.rel);
-                    const actualSha = sha256File(srcInRelease);
+                    const dst = path.join(zipStageDir, item.rel);
+                    fs.mkdirSync(path.dirname(dst), { recursive: true });
+                    fs.copyFileSync(srcInRelease, dst);
+                    const actualSha = sha256File(dst);
                     if (actualSha !== expectedSumsMap.get(item.rel)) {
                         throw new ImmutableReleaseConflictError(
                             `Release file mutated before zip staging: ${item.rel}`,
                             { code: "IMMUTABLE_RELEASE_CONFLICT", releaseDir, releaseName, mismatches: [`sha256 mismatch: ${item.rel}`] }
                         );
                     }
-                    const dst = path.join(zipStageDir, item.rel);
-                    fs.mkdirSync(path.dirname(dst), { recursive: true });
-                    fs.copyFileSync(srcInRelease, dst);
                 }
                 fs.writeFileSync(path.join(zipStageDir, "SHA256SUMS.txt"), sumsText, "utf8");
                 createZip(zipStageDir, tmpZipPath);
+                let linked = false;
                 try {
                     // fs.linkSync 在同卷上若目标已存在会原子抛出 EEXIST，绝不静默覆写（renameSync 对普通文件会覆盖）
                     fs.linkSync(tmpZipPath, zipPath);
-                    fs.unlinkSync(tmpZipPath);
+                    linked = true;
                 } catch (linkErr) {
-                    if (linkErr && linkErr.code === "EEXIST" || pathExistsNoFollow(zipPath)) {
+                    if (!linked && ((linkErr && linkErr.code === "EEXIST") || pathExistsNoFollow(zipPath))) {
                         const zipMismatches = compareExistingZip(zipPath, expectedSumsMap, sumsSha, inspectZip);
                         if (zipMismatches.length > 0) {
                             throw new ImmutableReleaseConflictError(
@@ -670,6 +680,13 @@ export function buildImmutableRelease(options) {
                         throw linkErr;
                     }
                 }
+                if (linked) {
+                    try {
+                        fs.unlinkSync(tmpZipPath);
+                    } catch {
+                        // Windows 杀软短锁交由 finally 退避清理，绝不误标 reusedExisting 或推翻已成功发布
+                    }
+                }
                 zipResult = {
                     zipPath,
                     zipSha256: sha256File(zipPath),
@@ -677,8 +694,32 @@ export function buildImmutableRelease(options) {
                     reusedExisting: zipReusedExisting,
                 };
             } finally {
-                if (pathExistsNoFollow(zipStageDir)) fs.rmSync(zipStageDir, { recursive: true, force: true });
-                if (pathExistsNoFollow(tmpZipPath)) fs.rmSync(tmpZipPath, { force: true });
+                if (pathExistsNoFollow(zipStageDir)) {
+                    try {
+                        fs.rmSync(zipStageDir, { recursive: true, force: true });
+                    } catch (cleanErr) {
+                        console.error(`[build-release] warning: failed cleaning zip stage dir ${zipStageDir}: ${cleanErr instanceof Error ? cleanErr.message : String(cleanErr)}`);
+                    }
+                }
+                if (pathExistsNoFollow(tmpZipPath)) {
+                    let removed = false;
+                    let lastCleanErr = null;
+                    for (let attempt = 0; attempt < 5; attempt++) {
+                        try {
+                            fs.rmSync(tmpZipPath, { force: true });
+                            removed = true;
+                            break;
+                        } catch (cleanErr) {
+                            lastCleanErr = cleanErr;
+                            if (attempt < 4) {
+                                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40 * (attempt + 1));
+                            }
+                        }
+                    }
+                    if (!removed && pathExistsNoFollow(tmpZipPath)) {
+                        console.error(`[build-release] warning: temporary zip left behind after 5 retries (${tmpZipPath}): ${lastCleanErr instanceof Error ? lastCleanErr.message : String(lastCleanErr)}`);
+                    }
+                }
             }
         }
     }

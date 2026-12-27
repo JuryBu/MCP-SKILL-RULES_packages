@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * MCP Sandbox Server v1.20.1
+ * MCP Sandbox Server
  *
  * 代码执行沙箱，解决 Antigravity IDE 中 run_command 的痛点。
  *
- * 10 个 MCP 工具：
+ * MCP 工具：
  *   - sandbox_exec: 执行代码片段或系统命令（硬超时、内存限制、输出截断）
  *   - sandbox_session: 持久 REPL 会话（变量状态跨调用保持）
  *   - sandbox_batch: 一次调用并行执行多任务
@@ -15,6 +15,7 @@
  *   - sandbox_council: 多模型审议（主持模型控节奏、有限工具、讨论副本落盘）
  *   - sandbox_agent: 外部 API 模型会话与 Agent Server 控制
  *   - sandbox_grok: 现有 Progrok 链路的 Agent 会话入口
+ *   - sandbox_opencode: 本机 OpenCode 独立任务和续聊
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -38,6 +39,7 @@ import { registerSmartSearch } from "./tools/smart-search.js";
 import { registerCouncil } from "./tools/council.js";
 import { registerAgent, cleanupAgentClients } from "./tools/agent.js";
 import { registerGrok } from "./tools/grok.js";
+import { registerOpenCode, cleanupOpenCode } from "./tools/opencode.js";
 import { cleanOldCouncilTasks, scanCouncilTasksOnStartup } from "./council/background.js";
 import { runCouncilArtifactGc } from "./council/artifact-gc.js";
 import { initParentLs } from "./ls-client.js";
@@ -55,7 +57,6 @@ const server = new McpServer({
     version: serverVersion,
 });
 
-// 注册所有 10 个工具
 if (!coldWorkerMode) {
     registerExec(server);
     registerSession(server);
@@ -70,6 +71,7 @@ registerSmartSearch(server);
 registerCouncil(server);
 registerAgent(server);
 registerGrok(server);
+registerOpenCode(server);
 if (coldWorkerMode) registerColdWorkerControl(server);
 
 // === 使用指南 Resource ===
@@ -91,6 +93,18 @@ server.resource(
 参数与判断：memoryRequestMB合法范围为16～maxMemoryMB，显式24MB不会提升；普通工具省略时取min(硬上限,max(64,ceil(硬上限/4)))，Codex使用其单独配置的默认请求。admission_timeout只证明启动前等待超时，先看admissionDecision.blockedBy：水位、过期/不完整采样、后台恢复和显式fixed额度是不同原因。按有效retryAfterMs最多重试一次，不为排队而盲目低报估计；memory/execution_timeout等已启动失败先核对副作用。
 
 局部限制：batch仍有本次maxParallel与maxTotalMemoryMB预算，Session仍有会话数和请求总额限制；它们不代表系统缺内存，实时水位模式没有移除这些可配置工具限制。短命令优先exec/batch，持久资源显式传ownerId，不清理他人会话。长任务采用后台taskId，Codex宿主按30～45秒短轮询，不超过60秒。当前会话可能缓存旧说明，实际版本以新连接的tools/list与sandbox://guide为准，不因刷新说明重启整个Codex。
+
+## sandbox_opencode — 调用本机 OpenCode
+
+只在已获准使用外部模型时调用，先确认所选模型、可外发内容、任务范围和费用。安装支持 v2 的 OpenCode 后，使用本机已登录的模型；不在请求里传密码。未安装时其它工具照常可用。
+
+先用 opencode models --standalone 核对本机模型名称；能列出不等于有余额或服务空闲。新提问填当前对话的稳定 ownerId（不能填 global）、可信项目绝对路径 cwd、prompt 和 model（provider/model 或 provider/model#variant）。ownerId 用于本机协作，防止误接别人任务，不是身份认证。默认 mode=read；仅获准编辑时用 workspace。只开放 glob 定位和 read 读取，workspace 另允许文件编辑；仍须符合项目规则。需要手动审批的操作会直接拒绝，不开放全文 grep、命令、网页、子代理或移除工作树。只选择可供模型读取且不含敏感材料的项目。
+
+默认后台执行，建议每次新提问先指定唯一 requestId。收到 taskId 后，用原 ownerId 和 taskId 调 action=status 查询或 action=cancel 取消；没收到 taskId 可改传原 requestId，两者只填一个。断联或结果未知，先用 status、waitSeconds=30 核对原消息。暂未查到不等于没发出，不能用 run 查单。等待 0–45 秒，到期不终止任务，0 仅查本地。长回复用返回的 nextResponseOffset 作为下一次 status 的 responseOffset，直至没有下页。
+
+任务显示 succeeded 表示模型已回复。先看工具失败次数和文件修改回执。即使文件修改成功，此入口也不能运行命令做验收。请在原项目核对实际改动范围，运行对应的测试或实际入口后再交付。
+
+确认终态再续做：保留原 ownerId、cwd、mode 和回执里的 sessionId，换新的 requestId；换目录或读写权限请省略 sessionId 新开会话。已经写入的文件先核对，只补没做完的部分。同一调用方、权限和目录可短时复用独立本机服务。空闲最多保留一份，最长 60 秒；内存紧张会提前回收空闲服务，standalone=true 用后即回收。不会接管手动窗口。启动排队超时或排满时至多自动再等一次，不重投已发出的任务。出现 503 等原生退避提示时可查询或取消，不要另外发一次相同任务。
 
 ## 外部模型与 Sandbox Agent
 
@@ -543,6 +557,10 @@ process.stdin.on("end", async () => {
 });
 
 process.stdin.on("close", async () => {
+    if (coldWorkerMode) {
+        await cleanup();
+        process.exit(0);
+    }
     const parentAlive = isParentAlive();
     logStdinEvent(`stdin CLOSE — 父 LS ${parentAlive ? "仍存活" : "已死亡"}`);
     await cleanup();
@@ -699,7 +717,7 @@ let cleanupPromise: Promise<void> | undefined;
 const cleanup = () => cleanupPromise ??= (async () => {
     if (!coldWorkerMode) console.error("[sandbox] 正在关闭...");
     clearInterval(heartbeatTimer);
-    await cleanupAgentClients();
+    await Promise.allSettled([cleanupOpenCode(), cleanupAgentClients()]);
     if (!coldWorkerMode) {
         closeAllSessions();
         cleanupCodexTasks();

@@ -14,26 +14,30 @@ use crate::mcp::ToolCallOutput;
 use crate::win_job::{now_epoch_ms, read_job_metadata};
 use launch_process::{boot_started_at, observe, registry_start_id, start_bootstrap, Evidence};
 use launch_registry::{
-    command_hash, read_json, trim_owner, write_atomic, write_json_atomic, ExitMarker, LaunchTask,
-    LegacyRows, ProcessIdentity, Registry, TaskStatus,
+    bytes_fingerprint, command_hash, file_key, read_json, task_file_name, trim_owner, write_atomic,
+    write_json_atomic, CachedCheck, ExitMarker, LaunchTask, LegacyRows, ProcessIdentity,
+    RecoveryItem, Registry, TaskStatus, VerifyFailure,
 };
 use launch_worker::{control_path_for, Handshake, WorkerSpec};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{btree_map, BTreeMap, HashSet};
+use std::collections::{btree_map, BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
 const REAPER_INTERVAL: Duration = Duration::from_secs(15);
+const CACHE_VERIFY_BATCH_SIZE: usize = 64;
+const CACHE_VERIFY_YIELD: Duration = Duration::from_millis(10);
+const CACHE_VERIFY_TRANSIENT_RETRY_LIMIT: u8 = 6;
+const DIRTY_SEQ_COMPACT_THRESHOLD: usize = 2048;
 const MARKER_GRACE_MS: u64 = 2_000;
 const STARTUP_LIMIT: Duration = Duration::from_secs(3);
 const SHORT_POLL: Duration = Duration::from_millis(100);
@@ -53,12 +57,63 @@ pub struct LaunchManager {
     admission: Arc<AdmissionController>,
     leases: Arc<ManagedLeaseRegistry>,
     registry: Registry,
+    reap_lock: Mutex<()>,
     state: Mutex<State>,
+    pending_verify: Mutex<VecDeque<CachedCheck>>,
+    scan_epoch: AtomicU64,
+    mutation_seq: AtomicU64,
+    dirty_seq: Mutex<HashMap<String, u64>>,
+    in_flight_mutations: Mutex<HashMap<String, usize>>,
+    cache_disabled: AtomicBool,
+    verify_rescan_used: AtomicBool,
+    last_scan_cache_hits: AtomicUsize,
     boot_started_ms: Option<u64>,
+    boot_pinned_for_test: bool,
     reaper: Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
     first_scan: watch::Sender<bool>,
     wake_on_shutdown: Notify,
+}
+
+struct MutationTracker<'a> {
+    manager: &'a LaunchManager,
+    key: String,
+    committed: bool,
+}
+
+impl<'a> MutationTracker<'a> {
+    fn begin(manager: &'a LaunchManager, task_id: &str) -> Self {
+        let key = file_key(&task_file_name(task_id));
+        *manager
+            .in_flight_mutations
+            .lock()
+            .entry(key.clone())
+            .or_insert(0) += 1;
+        Self {
+            manager,
+            key,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        let seq = self.manager.mutation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.manager.dirty_seq.lock().insert(self.key.clone(), seq);
+        self.committed = true;
+    }
+}
+
+impl Drop for MutationTracker<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.manager.in_flight_mutations.lock();
+        if let Some(count) = inflight.get_mut(&self.key) {
+            if *count <= 1 {
+                inflight.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -75,6 +130,7 @@ struct Entry {
     lease_id: Option<String>,
     dirty: bool,
     force_stop_sent: bool,
+    disk_fingerprint: Option<[u8; 32]>,
 }
 
 enum IndexedEntry {
@@ -92,16 +148,32 @@ struct FinishedEntry {
     fingerprint: [u8; 32],
 }
 
+fn intern_owner(owners: &mut HashSet<Arc<str>>, owner: &str) -> Arc<str> {
+    owners.get(owner).cloned().unwrap_or_else(|| {
+        let interned = Arc::<str>::from(owner);
+        owners.insert(Arc::clone(&interned));
+        interned
+    })
+}
+
 impl IndexedEntry {
     fn recovered(
         record: LaunchTask,
         legacy_row: Option<usize>,
+        fingerprint: [u8; 32],
         owners: &mut HashSet<Arc<str>>,
     ) -> Self {
         if record.status != TaskStatus::Running {
-            if let Ok(summary) = FinishedEntry::new(&record, legacy_row, owners) {
-                return Self::Finished(summary);
-            }
+            return Self::Finished(FinishedEntry::from_parts(
+                record.owner(),
+                command_preview(&record.command),
+                elapsed_seconds(&record),
+                legacy_row,
+                record.status,
+                record.pid,
+                fingerprint,
+                owners,
+            ));
         }
         let dirty = legacy_row.is_some() && record.status == TaskStatus::Running;
         Self::Full(Box::new(Entry {
@@ -109,6 +181,7 @@ impl IndexedEntry {
             lease_id: None,
             dirty,
             force_stop_sent: false,
+            disk_fingerprint: Some(fingerprint),
         }))
     }
 
@@ -121,47 +194,70 @@ impl IndexedEntry {
 }
 
 impl FinishedEntry {
-    fn new(
-        record: &LaunchTask,
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        owner: &str,
+        preview: &str,
+        duration: Option<u64>,
         legacy_row: Option<usize>,
+        status: TaskStatus,
+        pid: u32,
+        fingerprint: [u8; 32],
         owners: &mut HashSet<Arc<str>>,
-    ) -> io::Result<Self> {
-        let fingerprint = record_fingerprint(record)?;
-        let owner = owners.get(record.owner()).cloned().unwrap_or_else(|| {
-            let owner = Arc::<str>::from(record.owner());
-            owners.insert(Arc::clone(&owner));
-            owner
-        });
-        Ok(Self {
-            owner,
-            preview: command_preview(&record.command).into(),
-            duration: elapsed_seconds(record),
+    ) -> Self {
+        Self {
+            owner: intern_owner(owners, owner),
+            preview: preview.into(),
+            duration,
             legacy_row,
-            status: record.status,
-            pid: record.pid,
+            status,
+            pid,
             fingerprint,
-        })
+        }
     }
 
-    fn load(
+    fn from_entry(entry: &Entry, owners: &mut HashSet<Arc<str>>) -> io::Result<Self> {
+        let fingerprint = match entry.disk_fingerprint {
+            Some(fp) => fp,
+            None => bytes_fingerprint(&serde_json::to_vec_pretty(&entry.record)?),
+        };
+        Ok(Self::from_parts(
+            entry.record.owner(),
+            command_preview(&entry.record.command),
+            elapsed_seconds(&entry.record),
+            None,
+            entry.record.status,
+            entry.record.pid,
+            fingerprint,
+            owners,
+        ))
+    }
+
+    fn load_owned(
         &self,
         registry: &Registry,
         id: &str,
+        expected_owner: &str,
         legacy_rows: &mut LegacyRows,
     ) -> Result<LaunchTask, ToolCallOutput> {
         let result = (|| {
-            let record = registry.load_finished(id, self.legacy_row, legacy_rows)?;
-            if record_fingerprint(&record)? != self.fingerprint {
+            let (record, disk_fp) = registry.load_finished(id, self.legacy_row, legacy_rows)?;
+            if disk_fp != self.fingerprint {
                 return Err(io::Error::other("launch record changed since recovery"));
             }
             Ok(record)
         })();
-        result.map_err(|error| failure("launch_registry_read_failed", format!("{id}: {error}")))
+        let record = result
+            .map_err(|error| failure("launch_registry_read_failed", format!("{id}: {error}")))?;
+        // 缓存绝不作为所有权证据：始终以磁盘原件中的 owner 做最终授权判定
+        if record.owner() != expected_owner {
+            return Err(failure(
+                "launch_owner_mismatch",
+                format!("launch 任务 {id} 不属于当前 owner，拒绝访问"),
+            ));
+        }
+        Ok(record)
     }
-}
-
-fn record_fingerprint(task: &LaunchTask) -> io::Result<[u8; 32]> {
-    Ok(Sha256::digest(serde_json::to_vec(task)?).into())
 }
 
 impl LaunchManager {
@@ -184,19 +280,91 @@ impl LaunchManager {
         lease_registry: Arc<ManagedLeaseRegistry>,
         registry: Registry,
     ) -> Self {
+        Self::with_registry_inner(
+            config,
+            admission,
+            lease_registry,
+            registry,
+            boot_started_at(),
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_registry_and_boot(
+        config: SandboxConfig,
+        admission: Arc<AdmissionController>,
+        lease_registry: Arc<ManagedLeaseRegistry>,
+        registry: Registry,
+        boot_started_ms: Option<u64>,
+    ) -> Self {
+        Self::with_registry_inner(
+            config,
+            admission,
+            lease_registry,
+            registry,
+            boot_started_ms,
+            true,
+        )
+    }
+
+    fn with_registry_inner(
+        config: SandboxConfig,
+        admission: Arc<AdmissionController>,
+        lease_registry: Arc<ManagedLeaseRegistry>,
+        registry: Registry,
+        boot_started_ms: Option<u64>,
+        boot_pinned_for_test: bool,
+    ) -> Self {
         admission.set_recovery_state(true, false);
         Self {
             config,
             admission,
             leases: lease_registry,
             registry,
+            reap_lock: Mutex::new(()),
             state: Mutex::new(State::default()),
-            boot_started_ms: boot_started_at(),
+            pending_verify: Mutex::new(VecDeque::new()),
+            scan_epoch: AtomicU64::new(0),
+            mutation_seq: AtomicU64::new(0),
+            dirty_seq: Mutex::new(HashMap::new()),
+            in_flight_mutations: Mutex::new(HashMap::new()),
+            cache_disabled: AtomicBool::new(false),
+            verify_rescan_used: AtomicBool::new(false),
+            last_scan_cache_hits: AtomicUsize::new(0),
+            boot_started_ms,
+            boot_pinned_for_test,
             reaper: Mutex::new(None),
             closed: AtomicBool::new(false),
             first_scan: watch::channel(false).0,
             wake_on_shutdown: Notify::new(),
         }
+    }
+
+    /// 计算保守开机时间下界：生产下取 `min(启动时采样, 当前实时采样)`，双向防御 NTP 正/反向校时跳变。
+    fn effective_boot_started_ms(&self) -> Option<u64> {
+        let startup = self.boot_started_ms?;
+        if self.boot_pinned_for_test {
+            return Some(startup);
+        }
+        let current = boot_started_at()?;
+        Some(startup.min(current))
+    }
+
+    fn is_key_superseded(&self, key: &str, snapshot_seq: u64) -> bool {
+        self.dirty_seq
+            .lock()
+            .get(key)
+            .copied()
+            .is_some_and(|seq| seq > snapshot_seq)
+    }
+
+    fn is_key_in_flight(&self, key: &str) -> bool {
+        self.in_flight_mutations
+            .lock()
+            .get(key)
+            .copied()
+            .is_some_and(|count| count > 0)
     }
 
     pub fn start_background_reaper(self: &Arc<Self>) {
@@ -217,9 +385,49 @@ impl LaunchManager {
                     }
                 };
                 manager.first_scan.send_replace(true);
-                tokio::select! {
-                    _ = tokio::time::sleep(sleep) => {}
-                    _ = manager.wake_on_shutdown.notified() => {}
+                // 首次恢复放通后，利用空闲周期低优先级、无锁分片复核开机前缓存命中项
+                let deadline = tokio::time::Instant::now() + sleep;
+                let mut verify_triggered_rescan = false;
+                while !manager.closed.load(Ordering::Acquire) {
+                    if manager.pending_verify.lock().is_empty() {
+                        manager.compact_dirty_seq_if_idle();
+                        break;
+                    }
+                    let verifier = Arc::clone(&manager);
+                    let mismatch =
+                        tokio::task::spawn_blocking(move || verifier.verify_cached_batch(CACHE_VERIFY_BATCH_SIZE))
+                            .await
+                            .ok()
+                            .flatten();
+                    if mismatch.is_some() {
+                        // 检测到缓存或磁盘同大小同时间戳漂移：立即跳出睡眠触发一次无缓存全量重扫自愈
+                        verify_triggered_rescan = true;
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(CACHE_VERIFY_YIELD.min(remaining)) => {}
+                        _ = manager.wake_on_shutdown.notified() => break,
+                    }
+                }
+                if manager.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                if verify_triggered_rescan
+                    && !manager.verify_rescan_used.swap(true, Ordering::AcqRel)
+                {
+                    // 仅允许后台验真检出缓存漂移后最多 1 次立刻无缓存重扫，彻底杜绝热自旋死循环
+                    continue;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(remaining) => {}
+                        _ = manager.wake_on_shutdown.notified() => {}
+                    }
                 }
             }
         }));
@@ -251,103 +459,343 @@ impl LaunchManager {
         self.leases.release_all_by_tag(LAUNCH_TAG);
     }
 
-    fn reap(&self) -> Duration {
-        let mut state = self.state.lock();
-        if self.closed.load(Ordering::Acquire) {
-            return REAPER_INTERVAL;
+    fn compact_dirty_seq_if_idle(&self) {
+        if self.dirty_seq.lock().len() <= DIRTY_SEQ_COMPACT_THRESHOLD {
+            return;
         }
-        let recovering = !state.recovery_done;
-        let mut fault = None;
-        let State {
-            tasks,
-            owners,
-            ignored_historical,
-            ..
-        } = &mut *state;
-        if recovering {
-            let mut scanned = BTreeMap::new();
-            let snapshot = self
-                .registry
-                .scan(self.boot_started_ms, |record, legacy_row| {
-                    scanned
-                        .entry(record.id.clone())
-                        .or_insert_with(|| IndexedEntry::recovered(record, legacy_row, owners));
-                });
-            *ignored_historical = snapshot.ignored_historical;
-            fault = snapshot.fault;
-            if fault.is_none() {
-                tasks.retain(|id, entry| {
-                    let present = scanned.contains_key(id);
-                    match entry {
-                        IndexedEntry::Full(entry) if !present && !entry.dirty => {
-                            self.release_entry(entry);
-                            false
-                        }
-                        IndexedEntry::Full(_) => true,
-                        IndexedEntry::Finished(_) => present,
-                    }
-                });
-            }
-            for (id, scanned_entry) in scanned {
-                match tasks.entry(id) {
-                    btree_map::Entry::Vacant(entry) => {
-                        entry.insert(scanned_entry);
-                    }
-                    btree_map::Entry::Occupied(mut entry)
-                        if matches!(entry.get(), IndexedEntry::Finished(_)) =>
-                    {
-                        entry.insert(scanned_entry);
-                    }
-                    _ => {}
-                }
-            }
+        let Some(_reap_guard) = self.reap_lock.try_lock() else {
+            return;
+        };
+        if !self.pending_verify.lock().is_empty() || !self.in_flight_mutations.lock().is_empty() {
+            return;
         }
-        for indexed in tasks.values_mut() {
-            let IndexedEntry::Full(entry) = indexed else {
+        self.dirty_seq.lock().clear();
+    }
+
+    fn verify_cached_batch(&self, batch_size: usize) -> Option<String> {
+        let checks: Vec<CachedCheck> = {
+            let mut queue = self.pending_verify.lock();
+            if queue.is_empty() {
+                return None;
+            }
+            let take = queue.len().min(batch_size.max(1));
+            queue.drain(..take).collect()
+        };
+        let boot_ms = self.effective_boot_started_ms();
+        let mut requeue = Vec::new();
+        let mut max_transient_retry: u8 = 0;
+        for mut check in checks {
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let current_epoch = self.scan_epoch.load(Ordering::Acquire);
+            if check.scan_epoch < current_epoch {
                 continue;
-            };
-            if entry.record.status == TaskStatus::Running || entry.dirty {
-                if let Err(error) = self.refresh_entry(entry) {
-                    fault.get_or_insert_with(|| format!("{}: {error}", entry.record.id));
+            }
+            let key = file_key(&check.entry.file_name);
+            if self.is_key_superseded(&key, check.snapshot_seq) {
+                continue;
+            }
+            if self.is_key_in_flight(&key) {
+                requeue.push(check);
+                continue;
+            }
+            match self.registry.verify_cached_entry(&check, boot_ms, |_, task| {
+                (command_preview(&task.command).to_owned(), elapsed_seconds(task))
+            }) {
+                Ok(()) => {}
+                Err(VerifyFailure::TransientIo(_))
+                    if check.transient_retries < CACHE_VERIFY_TRANSIENT_RETRY_LIMIT =>
+                {
+                    check.transient_retries += 1;
+                    max_transient_retry = max_transient_retry.max(check.transient_retries);
+                    requeue.push(check);
+                }
+                Err(VerifyFailure::TransientIo(reason) | VerifyFailure::Drift(reason)) => {
+                    // 二次复核：若验证间隙本进程已开始或完成了对该文件的合法写盘，不判为篡改
+                    if check.scan_epoch < self.scan_epoch.load(Ordering::Acquire)
+                        || self.is_key_superseded(&key, check.snapshot_seq)
+                    {
+                        continue;
+                    }
+                    if self.is_key_in_flight(&key) {
+                        requeue.push(check);
+                        continue;
+                    }
+                    // 内存熔断：即使磁盘删除缓存因 Win32 共享锁失败，本会话也绝不再信旧缓存
+                    self.cache_disabled.store(true, Ordering::Release);
+                    self.registry.invalidate_scan_cache();
+                    let message = format!("launch scan cache verification mismatch: {reason}");
+                    eprintln!("[sandbox launch] {message}");
+                    let mut state = self.state.lock();
+                    if self.scan_epoch.load(Ordering::Acquire) == check.scan_epoch {
+                        self.pending_verify.lock().clear();
+                        state.recovery_done = false;
+                        state.fault = Some(message.clone());
+                        self.admission.set_recovery_state(true, true);
+                    }
+                    return Some(message);
                 }
             }
-            if entry.record.status != TaskStatus::Running
-                && !entry.dirty
-                && entry.lease_id.is_none()
+        }
+        if !requeue.is_empty() && !self.closed.load(Ordering::Acquire) {
+            if max_transient_retry > 0 {
+                // 为杀软或并行写盘瞬态 Win32 共享锁留出渐进退避宽限（累计 >= 250ms），不与 10ms yield 耦合
+                let backoff_ms = u64::from(max_transient_retry).saturating_mul(15).min(80);
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+            }
+            let current_epoch = self.scan_epoch.load(Ordering::Acquire);
+            let mut queue = self.pending_verify.lock();
+            for item in requeue {
+                if item.scan_epoch == current_epoch {
+                    queue.push_back(item);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn verify_all_pending_cache(&self) -> Option<String> {
+        loop {
+            if self.pending_verify.lock().is_empty() {
+                return None;
+            }
+            if let Some(err) = self.verify_cached_batch(CACHE_VERIFY_BATCH_SIZE) {
+                return Some(err);
+            }
+        }
+    }
+
+    fn reap(&self) -> Duration {
+        let _reap_guard = self.reap_lock.lock();
+        let recovering = {
+            let state = self.state.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return REAPER_INTERVAL;
+            }
+            !state.recovery_done
+        };
+
+        // 阶段 1（全程无锁）：记录快照纪元与写序号水位，在锁外扫描并构建 FinishedEntry
+        let recovery_bundle = if recovering {
+            let snapshot_seq = self.mutation_seq.load(Ordering::Acquire);
+            let epoch = self.scan_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            let boot_ms = self.effective_boot_started_ms();
+            let use_cache = !self.cache_disabled.load(Ordering::Acquire);
+            let batch = self.registry.scan_for_recovery(
+                boot_ms,
+                use_cache,
+                epoch,
+                snapshot_seq,
+                |_, task| (command_preview(&task.command).to_owned(), elapsed_seconds(task)),
+            );
+            let mut local_owners = HashSet::new();
+            let mut scanned = BTreeMap::new();
+            for item in batch.items {
+                match item {
+                    RecoveryItem::Task {
+                        task,
+                        legacy_row,
+                        fingerprint,
+                    } => {
+                        scanned.entry(task.id.clone()).or_insert_with(|| {
+                            IndexedEntry::recovered(task, legacy_row, fingerprint, &mut local_owners)
+                        });
+                    }
+                    RecoveryItem::CachedFinished {
+                        id,
+                        owner,
+                        preview,
+                        duration,
+                        status,
+                        pid,
+                        fingerprint,
+                    } => {
+                        scanned.entry(id).or_insert_with(|| {
+                            IndexedEntry::Finished(FinishedEntry::from_parts(
+                                &owner,
+                                &preview,
+                                duration,
+                                None,
+                                status,
+                                pid,
+                                fingerprint,
+                                &mut local_owners,
+                            ))
+                        });
+                    }
+                }
+            }
+            self.last_scan_cache_hits
+                .store(batch.cache_hits.len(), Ordering::Relaxed);
+            Some((
+                epoch,
+                snapshot_seq,
+                scanned,
+                batch.ignored_historical,
+                batch.fault,
+                batch.cache_hits,
+                batch.cache_to_write,
+            ))
+        } else {
+            None
+        };
+
+        // 阶段 2（短锁原子合并 + 同锁装载 pending_verify 后才发布 recovery_done）
+        let (sleep, recovery_done_now, post_cache_write) = {
+            let mut state = self.state.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return REAPER_INTERVAL;
+            }
+            let mut fault = None;
+            let mut post_cache_write = None;
+            let State {
+                tasks,
+                owners,
+                ignored_historical,
+                ..
+            } = &mut *state;
+            if let Some((
+                epoch,
+                snapshot_seq,
+                scanned,
+                ignored,
+                scan_fault,
+                cache_hits,
+                cache_to_write,
+            )) = recovery_bundle
             {
-                if let Ok(summary) = FinishedEntry::new(&entry.record, None, owners) {
-                    *indexed = IndexedEntry::Finished(summary);
+                *ignored_historical = ignored;
+                fault = scan_fault;
+                if fault.is_none() {
+                    tasks.retain(|id, entry| {
+                        let key = file_key(&task_file_name(id));
+                        if self.is_key_superseded(&key, snapshot_seq)
+                            || self.is_key_in_flight(&key)
+                        {
+                            return true;
+                        }
+                        let present = scanned.contains_key(id);
+                        match entry {
+                            IndexedEntry::Full(entry) if !present && !entry.dirty => {
+                                self.release_entry(entry);
+                                false
+                            }
+                            IndexedEntry::Full(_) => true,
+                            IndexedEntry::Finished(_) => present,
+                        }
+                    });
+                }
+                for (id, mut scanned_entry) in scanned {
+                    let key = file_key(&task_file_name(&id));
+                    if self.is_key_superseded(&key, snapshot_seq) || self.is_key_in_flight(&key) {
+                        continue;
+                    }
+                    if let IndexedEntry::Finished(ref mut fin) = scanned_entry {
+                        fin.owner = intern_owner(owners, &fin.owner);
+                    }
+                    match tasks.entry(id) {
+                        btree_map::Entry::Vacant(entry) => {
+                            entry.insert(scanned_entry);
+                        }
+                        btree_map::Entry::Occupied(mut entry)
+                            if matches!(entry.get(), IndexedEntry::Finished(_)) =>
+                        {
+                            entry.insert(scanned_entry);
+                        }
+                        _ => {}
+                    }
+                }
+                if fault.is_none() {
+                    // 在发布 recovery_done = true 之前的同一把锁内原子装载待验队列，彻底消除 P2->P3 竞态窗口
+                    let filtered_hits: VecDeque<CachedCheck> = cache_hits
+                        .into_iter()
+                        .filter(|check| {
+                            let key = file_key(&check.entry.file_name);
+                            !self.is_key_superseded(&key, snapshot_seq)
+                        })
+                        .collect();
+                    *self.pending_verify.lock() = filtered_hits;
+                    if let Some(entries) = cache_to_write {
+                        let filtered_cache: Vec<_> = entries
+                            .into_iter()
+                            .filter(|entry| {
+                                let key = file_key(&entry.file_name);
+                                !self.is_key_superseded(&key, snapshot_seq)
+                                    && !self.is_key_in_flight(&key)
+                            })
+                            .collect();
+                        post_cache_write = Some((epoch, snapshot_seq, filtered_cache));
+                    }
+                }
+            }
+            for indexed in tasks.values_mut() {
+                let IndexedEntry::Full(entry) = indexed else {
+                    continue;
+                };
+                if entry.record.status == TaskStatus::Running || entry.dirty {
+                    if let Err(error) = self.refresh_entry(entry) {
+                        fault.get_or_insert_with(|| format!("{}: {error}", entry.record.id));
+                    }
+                }
+                if entry.record.status != TaskStatus::Running
+                    && !entry.dirty
+                    && entry.lease_id.is_none()
+                {
+                    if let Ok(summary) = FinishedEntry::from_entry(entry, owners) {
+                        *indexed = IndexedEntry::Finished(summary);
+                    }
+                }
+            }
+            owners.retain(|owner| Arc::strong_count(owner) > 1);
+            if state.fault != fault {
+                if let Some(reason) = &fault {
+                    eprintln!("[sandbox launch] recovery/registry: {reason}");
+                }
+            }
+            state.recovery_done = fault.is_none();
+            state.fault = fault;
+            self.admission
+                .set_recovery_state(!state.recovery_done, !state.recovery_done);
+            let now = now_epoch_ms();
+            let sleep = state
+                .tasks
+                .values()
+                .filter_map(|entry| match entry {
+                    IndexedEntry::Full(entry) => entry.record.missing_pid_since_ms,
+                    IndexedEntry::Finished(_) => None,
+                })
+                .map(|missing| {
+                    Duration::from_millis(
+                        MARKER_GRACE_MS
+                            .saturating_sub(now.saturating_sub(missing))
+                            .max(25),
+                    )
+                })
+                .min()
+                .unwrap_or(REAPER_INTERVAL)
+                .min(REAPER_INTERVAL);
+            (sleep, state.recovery_done, post_cache_write)
+        };
+
+        // 阶段 3（锁外）：仅在代号未过时且未熔断时原子落盘派生缓存
+        if recovery_done_now && !self.cache_disabled.load(Ordering::Acquire) {
+            if let Some((epoch, snapshot_seq, entries)) = post_cache_write {
+                if self.scan_epoch.load(Ordering::Acquire) == epoch {
+                    let final_entries: Vec<_> = entries
+                        .into_iter()
+                        .filter(|entry| {
+                            let key = file_key(&entry.file_name);
+                            !self.is_key_superseded(&key, snapshot_seq)
+                                && !self.is_key_in_flight(&key)
+                        })
+                        .collect();
+                    self.registry.write_scan_cache(&final_entries, now_epoch_ms());
                 }
             }
         }
-        owners.retain(|owner| Arc::strong_count(owner) > 1);
-        if state.fault != fault {
-            if let Some(reason) = &fault {
-                eprintln!("[sandbox launch] recovery/registry: {reason}");
-            }
-        }
-        state.recovery_done = fault.is_none();
-        state.fault = fault;
-        self.admission
-            .set_recovery_state(!state.recovery_done, !state.recovery_done);
-        let now = now_epoch_ms();
-        state
-            .tasks
-            .values()
-            .filter_map(|entry| match entry {
-                IndexedEntry::Full(entry) => entry.record.missing_pid_since_ms,
-                IndexedEntry::Finished(_) => None,
-            })
-            .map(|missing| {
-                Duration::from_millis(
-                    MARKER_GRACE_MS
-                        .saturating_sub(now.saturating_sub(missing))
-                        .max(25),
-                )
-            })
-            .min()
-            .unwrap_or(REAPER_INTERVAL)
-            .min(REAPER_INTERVAL)
+        sleep
     }
 
     fn refresh_entry(&self, entry: &mut Entry) -> io::Result<()> {
@@ -383,7 +831,10 @@ impl LaunchManager {
 
     fn persist_entry(&self, entry: &mut Entry) -> io::Result<()> {
         if entry.dirty {
-            self.registry.save(&entry.record)?;
+            let tracker = MutationTracker::begin(self, &entry.record.id);
+            let fp = self.registry.save(&entry.record)?;
+            tracker.commit();
+            entry.disk_fingerprint = Some(fp);
             entry.dirty = false;
         }
         Ok(())
@@ -558,7 +1009,12 @@ impl LaunchManager {
             let entry = match indexed {
                 IndexedEntry::Full(entry) => entry,
                 IndexedEntry::Finished(entry) => {
-                    return match entry.load(&self.registry, &id, &mut LegacyRows::default()) {
+                    return match entry.load_owned(
+                        &self.registry,
+                        &id,
+                        spec.task.owner(),
+                        &mut LegacyRows::default(),
+                    ) {
                         Ok(record) => {
                             launch_reply(&record, false, launched_command_started(&record))
                         }
@@ -665,7 +1121,9 @@ impl LaunchManager {
         if !matches!(observe(&mut spec.task, false), Evidence::Verified(_)) {
             return Err(io::Error::other("无法核实准备接管的 worker 身份"));
         }
-        self.registry.save(&spec.task)?;
+        let tracker = MutationTracker::begin(self, &spec.task.id);
+        let fp = self.registry.save(&spec.task)?;
+        tracker.commit();
         let lease_id = attempt
             .lease_id
             .take()
@@ -678,6 +1136,7 @@ impl LaunchManager {
                 lease_id: Some(lease_id),
                 dirty: false,
                 force_stop_sent: false,
+                disk_fingerprint: Some(fp),
             })),
         );
         let _ = fs::remove_file(&spec.handshake_path);
@@ -766,7 +1225,7 @@ impl LaunchManager {
                         Cow::Borrowed(&entry.record)
                     }
                     IndexedEntry::Finished(entry) => {
-                        match entry.load(&manager.registry, &id, &mut legacy_rows) {
+                        match entry.load_owned(&manager.registry, &id, &owner, &mut legacy_rows) {
                             Ok(task) => Cow::Owned(task),
                             Err(error) => {
                                 errors.push(error.text);
@@ -776,8 +1235,11 @@ impl LaunchManager {
                     }
                 };
                 if task.status != TaskStatus::Running {
+                    // 写前记入 in_flight，写成功才推进 dirty_seq；写失败自动回滚，绝不免除后台验真
+                    let tracker = MutationTracker::begin(&manager, &task.id);
                     match manager.registry.tombstone(&task, now_epoch_ms()) {
                         Ok(()) => {
+                            tracker.commit();
                             remove_task_artifacts(&task);
                             drop(task);
                             state.tasks.remove(&id);
@@ -852,7 +1314,7 @@ impl LaunchManager {
                 Ok((entry.record.clone(), entry.dirty))
             }
             IndexedEntry::Finished(entry) => entry
-                .load(&self.registry, id, &mut LegacyRows::default())
+                .load_owned(&self.registry, id, owner, &mut LegacyRows::default())
                 .map(|record| (record, false)),
         }
     }
@@ -912,7 +1374,8 @@ impl LaunchManager {
         let entry = match owned_entry(&mut state, id, owner)? {
             IndexedEntry::Full(entry) => entry,
             IndexedEntry::Finished(entry) => {
-                let task = entry.load(&self.registry, id, &mut LegacyRows::default())?;
+                let task =
+                    entry.load_owned(&self.registry, id, owner, &mut LegacyRows::default())?;
                 return Err(already_finished(&task));
             }
         };

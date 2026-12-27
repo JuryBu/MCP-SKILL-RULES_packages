@@ -61,9 +61,13 @@ test("Rust schema-snapshot.json 与 src/tools/agent.ts 及 src/index.ts 指南�
     assert.ok(!indexTs.includes("停止自动重发收费动作"), "src/index.ts guide still has stale sentence");
 });
 
-test("Cargo.toml 已升级至 2.1.3", () => {
+test("Cargo.toml 版本不低于 2.1.3", () => {
     const cargo = fs.readFileSync(path.join(sandboxRoot, "rust", "Cargo.toml"), "utf8");
-    assert.match(cargo, /^version\s*=\s*"2\.1\.3"$/m);
+    const m = cargo.match(/^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"$/m);
+    assert.ok(m, "Cargo.toml missing semver version");
+    const [major, minor, patch] = m.slice(1).map(Number);
+    const ge213 = major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 3)));
+    assert.ok(ge213, `Cargo.toml version ${m[0]} must be >= 2.1.3`);
 });
 
 test("buildBusinessToolError 与 ensureModelVisibleToolResult 严格遵循 12-04 常规业务错误契约", async () => {

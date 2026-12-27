@@ -22,6 +22,8 @@ export const RESOURCE_ADMISSION_DEFAULTS = Object.freeze({
 });
 
 export type ResourceAdmissionErrorCode =
+    | "admission_transport_failed"
+    | "admission_invalid_reply"
     | "admission_timeout"
     | "admission_aborted"
     | "admission_queue_full"

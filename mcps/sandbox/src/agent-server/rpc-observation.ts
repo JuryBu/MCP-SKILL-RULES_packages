@@ -51,15 +51,22 @@ function coalesceProgressGroup(group: AgentEvent[], maxDeltaChars: number): Agen
     let latestPartialSeq: unknown = undefined;
     let latestReceivedAt: unknown = undefined;
     let hasPartial = false;
+    let covered = 0;
+    let textTruncated = false;
+    let thoughtTruncated = false;
 
     for (const item of group) {
         const payload = object(item.payload);
+        const count = payload.coalescedCount;
+        covered += typeof count === 'number' && Number.isSafeInteger(count) && count > 1 ? count : 1;
         if (payload.phase !== undefined) latestPhase = payload.phase;
         if (payload.streamProgress !== undefined) latestStreamProgress = payload.streamProgress;
         if (payload.streamStallWarning !== undefined) latestStallWarning = payload.streamStallWarning;
         const partial = object(payload.partial);
         if (Object.keys(partial).length > 0) {
             hasPartial = true;
+            textTruncated ||= partial.textTruncated === true;
+            thoughtTruncated ||= partial.thoughtTruncated === true;
             if (typeof partial.textDelta === 'string') textDelta += partial.textDelta;
             if (typeof partial.thoughtDelta === 'string') thoughtDelta += partial.thoughtDelta;
             if (partial.seq !== undefined) latestPartialSeq = partial.seq;
@@ -84,15 +91,16 @@ function coalesceProgressGroup(group: AgentEvent[], maxDeltaChars: number): Agen
             textDelta: clampedText.text,
             ...(thoughtDelta ? { thoughtDelta: clampedThought.text } : {}),
         };
-        if (clampedText.truncated) nextPartial.textTruncated = true;
-        if (clampedThought.truncated) nextPartial.thoughtTruncated = true;
+        if (textTruncated || clampedText.truncated) nextPartial.textTruncated = true;
+        if (thoughtTruncated || clampedThought.truncated) nextPartial.thoughtTruncated = true;
         nextPayload.partial = nextPartial;
     }
 
     if (group.length > 1) {
-        nextPayload.coalescedCount = group.length;
-        nextPayload.firstOccurredAt = first.occurredAt;
-        nextPayload.lastOccurredAt = last.occurredAt;
+        const firstPayload = object(first.payload);
+        nextPayload.coalescedCount = covered;
+        nextPayload.firstOccurredAt = typeof firstPayload.firstOccurredAt === 'string' ? firstPayload.firstOccurredAt : first.occurredAt;
+        nextPayload.lastOccurredAt = typeof lastPayload.lastOccurredAt === 'string' ? lastPayload.lastOccurredAt : last.occurredAt;
     }
 
     return {

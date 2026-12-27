@@ -263,3 +263,114 @@ test("Real PowerShell ZipFile end-to-end creation, idempotent reuse, and corrupt
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test("Pre-audit A P2-5 & P3-6 guards: rejects Windows trailing dot & reserved device names, and isolates transient unlinkSync/rmSync lock after linkSync succeeds", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-build-release-win-"));
+    const origUnlinkSync = fs.unlinkSync;
+    const origRmSync = fs.rmSync;
+    try {
+        const { repo } = createFakeSandboxRepo(tmp);
+        const releasesRoot = path.join(tmp, "releases");
+        const zipOutDir = path.join(tmp, "zips");
+        const verifyStub = (_bin, ver) => `sandbox-mcp-server ${ver}`;
+
+        // P3-6: 拒绝 Windows 尾部点号 "." 及保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，含带扩展名）
+        for (const bad of ["rc1.", "2.2.0.", "CON", "prn", "AUX.txt", "nul.zip", "COM1", "com9.log", "LPT1", "lpt9"]) {
+            assert.throws(
+                () => buildImmutableRelease({
+                    repoSandbox: repo,
+                    releasesRoot,
+                    candidateSuffix: bad,
+                    verifyRustVersion: verifyStub,
+                }),
+                /Invalid candidateSuffix/,
+                `expected candidateSuffix "${bad}" to be rejected`
+            );
+            assert.throws(
+                () => buildImmutableRelease({
+                    repoSandbox: repo,
+                    releasesRoot,
+                    releaseNameOverride: bad,
+                    verifyRustVersion: verifyStub,
+                }),
+                /Invalid releaseNameOverride/,
+                `expected releaseNameOverride "${bad}" to be rejected`
+            );
+        }
+
+        // P2-5: 模拟 linkSync 成功但杀软短锁导致 tmpZipPath 的 unlinkSync 与 rmSync 均抛 EBUSY：
+        // 必须仍视为本次新建（reusedExisting === false），不触发假并发复用，不推翻已成功发布的 zipPath！
+        let inspectCalled = 0;
+        fs.unlinkSync = function patchedUnlink(p) {
+            if (String(p).includes(".tmp-") && String(p).endsWith(".zip")) {
+                const err = new Error("EBUSY: resource busy or locked");
+                err.code = "EBUSY";
+                throw err;
+            }
+            return origUnlinkSync.apply(fs, arguments);
+        };
+        fs.rmSync = function patchedRm(p, opts) {
+            if (String(p).includes(".tmp-") && String(p).endsWith(".zip")) {
+                const err = new Error("EBUSY: resource busy or locked");
+                err.code = "EBUSY";
+                throw err;
+            }
+            return origRmSync.apply(fs, arguments);
+        };
+
+        const built = buildImmutableRelease({
+            repoSandbox: repo,
+            releasesRoot,
+            zipOutDir,
+            verifyRustVersion: verifyStub,
+            createZip: (_stageDir, tmpZip) => {
+                fs.writeFileSync(tmpZip, "SYNTHETIC-ZIP-PAYLOAD", "utf8");
+            },
+            inspectZip: () => {
+                inspectCalled++;
+                return {};
+            },
+        });
+        assert.equal(built.status, "created");
+        assert.equal(built.zip.reusedExisting, false, "linkSync succeeded; transient unlink lock must NOT misclassify as reusedExisting");
+        assert.equal(inspectCalled, 0, "must not run inspectZip concurrent-reuse branch after linkSync already succeeded");
+        assert.equal(fs.readFileSync(built.zip.zipPath, "utf8"), "SYNTHETIC-ZIP-PAYLOAD");
+    } finally {
+        fs.unlinkSync = origUnlinkSync;
+        fs.rmSync = origRmSync;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("Audit A P2-3: default PowerShell ZIP creation and checksum inspection preserve UTF-8 non-ASCII Chinese filenames", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-build-release-utf8-"));
+    try {
+        const { repo } = createFakeSandboxRepo(tmp);
+        fs.writeFileSync(path.join(repo, "dist", "中文说明.txt"), "UTF-8 中文内容校验\n", "utf8");
+        const releasesRoot = path.join(tmp, "releases");
+        const zipOutDir = path.join(tmp, "zips");
+        const verifyStub = (_bin, ver) => `sandbox-mcp-server ${ver}`;
+
+        const first = buildImmutableRelease({
+            repoSandbox: repo,
+            releasesRoot,
+            zipOutDir,
+            verifyRustVersion: verifyStub,
+        });
+        assert.equal(first.status, "created");
+        assert.equal(first.zip.reusedExisting, false);
+
+        // 第二次复用同一 ZIP（经真实 PowerShell 5.1 defaultInspectZipChecksums），含中文路径不能误报 IMMUTABLE_ZIP_CONFLICT
+        const second = buildImmutableRelease({
+            repoSandbox: repo,
+            releasesRoot,
+            zipOutDir,
+            verifyRustVersion: verifyStub,
+        });
+        assert.equal(second.reusedExisting, true);
+        assert.equal(second.zip.reusedExisting, true);
+        assert.equal(second.zip.zipSha256, first.zip.zipSha256);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

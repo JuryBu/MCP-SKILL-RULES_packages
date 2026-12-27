@@ -12,6 +12,7 @@ import { coldWorkerMode } from "./cold-worker-mode.js";
 
 export interface ManagedResourceLease extends ResourceLease {
     readonly queueWaitMs: number;
+    probeIdle?(): Promise<boolean>;
     updateObservedMemoryMB(memoryMB: number): void;
 }
 
@@ -162,6 +163,16 @@ function manageLease(lease: ResourceLease, queueWaitMs: number): ManagedResource
 
 export function getResourceAdmissionState(): ResourceAdmissionState {
     return resourceAdmission.getState();
+}
+
+export function canKeepIdleService(): boolean {
+    const state = getResourceAdmissionState();
+    if (state.lowMemorySignaled || state.hardLimitExceeded || state.queued > 0
+        || os.freemem() / (1024 * 1024) <= state.limits.yellowPhysicalMemoryMB) return false;
+    if (coldWorkerMode) return true;
+    const fixedLimitReached = state.limits.admissionMode === "fixed"
+        && (state.activeReservedMB >= state.limits.admissionLimitMB || state.activeReservedMB >= state.limits.hardLimitMB);
+    return state.pressureLevel === "green" && !state.recoveryPending && !fixedLimitReached;
 }
 
 type AdmissionMemoryPressure = NonNullable<ReturnType<typeof serializeResourceAdmissionError>>["memoryPressure"];

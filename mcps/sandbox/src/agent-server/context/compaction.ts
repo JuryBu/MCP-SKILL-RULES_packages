@@ -8,6 +8,7 @@ import { derivedContextId, freezeValue, hashBytes, hashContext } from './config.
 import { checkAbort, contextFailure, ContextFault, ContextHistoryBuildLimit } from './errors.js';
 import { createSourceManifest, readSelectedHistory, selectCompactionRounds } from './rounds.js';
 import { readSourceFrame, utf8Boundary } from './sources.js';
+import { createReadPageProjection } from './read-page-projection.js';
 import { applySummaryFold, mergeRequirements, planSummaryFold, renderSummary, renderSummaryView, sealSummaryNode, validatePublication } from './view.js';
 import { feedbackSourceNodeIds } from './feedback.js';
 import { activeRequirements, boundedRequirementGuidance } from './requirements.js';
@@ -92,7 +93,7 @@ export async function prepareCompaction(input: {
             }
         }
     }
-    const snapshot: CompactionSnapshot = freezeValue({ candidateId, conversationId: capture.conversationId, foldLayout: 'packed-v1',
+    const snapshot: CompactionSnapshot = freezeValue({ candidateId, conversationId: capture.conversationId, foldLayout: 'packed-v1', readLayout: 'file-pages-v1',
         runId: execution.runId, runEpoch: execution.runEpoch, compressionGeneration: capture.compressionGeneration,
         historyEpoch: capture.historyEpoch, snapshotAppendSeq: capture.appendSeq, parentViewRevision: capture.viewRevision,
         startRoundId: selected.targets[0].roundId, endRoundId: selected.targets.at(-1)!.roundId,
@@ -133,18 +134,24 @@ export async function verifyManifestSources(manifest: SourceManifest, sources: C
 
 interface TextPart { text: string; span: SourceSpan; sourceRoundId: string }
 
+function decodeSource(bytes: Buffer, block: SourceBlock, offset: number): string {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+    catch { throw new ContextFault('SOURCE_GAP', '目标文本包含无效UTF-8', { itemId: block.itemId, blockId: block.blockId, offset }); }
+}
+
 function spanFor(block: SourceBlock, startByte: number, bytes: Buffer, purpose: SourceSpan['purpose']): SourceSpan {
     return { itemId: block.itemId, blockId: block.blockId, startByte, endByte: startByte + bytes.length,
         sha256: hashBytes(bytes), blockHash: block.sha256, purpose };
 }
 
 function compressionChunkBody(snapshot: CompactionSnapshot, guidance: () => string, references: TextPart[]) {
+    const project = snapshot.readLayout === 'file-pages-v1' ? createReadPageProjection() : (parts: TextPart[]) => parts;
     const outcomes = new Map(snapshot.manifest.rounds.filter(round => round.terminalOutcome).map(round => [round.roundId, round.terminalOutcome]));
     return (parts: TextPart[], anchors: SourceBlock[], semanticContext: Record<string, unknown> = {}) => canonicalJson({
         rules: snapshot.config.rules, ...semanticContext,
         taskStateOwner: 'main_model', legacyRequirementsReadOnly: true, taskPlanManaged: snapshot.config.policy.taskPlanManaged,
         ...(snapshot.requestBudget ? { requestBudget: snapshot.requestBudget } : {}),
-        priorGuidance: guidance(), references, targets: parts.map(part => outcomes.has(part.sourceRoundId)
+        priorGuidance: guidance(), references, targets: project(parts).map(part => outcomes.has(part.sourceRoundId)
             ? { ...part, sourceRoundOutcome: outcomes.get(part.sourceRoundId) } : part),
         anchors: anchors.map(anchor => ({ ...fullSpan(anchor), sourceRoundId: anchor.roundId,
             retrieval: anchor.retrieval, kind: anchor.kind, mediaType: anchor.mediaType ?? null })) });
@@ -161,7 +168,7 @@ async function readReferences(snapshot: CompactionSnapshot, sources: ContextSour
         let endByte = utf8Boundary(frame, frame.length);
         while (endByte > 0) {
             const bytes = frame.subarray(0, endByte);
-            const part = { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), span: spanFor(block, 0, bytes, 'reference'), sourceRoundId: block.roundId };
+            const part = { text: decodeSource(bytes, block, 0), span: spanFor(block, 0, bytes, 'reference'), sourceRoundId: block.roundId };
             if (countTokens(canonicalJson([...parts, part])) <= referenceBudget) { parts.push(part); break; }
             endByte = utf8Boundary(frame, Math.floor(endByte * 0.8));
         }
@@ -280,16 +287,16 @@ export async function* createCompressionChunks(input: {
                 const frame = await readSourceFrame(sources, { block, startByte: offset,
                     endByte: Math.min(block.byteLength, offset + Math.min(policy.readFrameBytes, remainingTargetBytes)),
                     maxBytes: policy.readFrameBytes, signal });
-                if (packedFold && !offset) {
+                if (!offset && (packedFold || snapshot.readLayout === 'file-pages-v1' && block.blockId === 'result')) {
                     if (frame.length === block.byteLength) {
-                        const whole = { text: new TextDecoder('utf-8', { fatal: true }).decode(frame),
+                        const whole = { text: decodeSource(frame, block, offset),
                             span: spanFor(block, 0, frame, 'target'), sourceRoundId: block.roundId };
                         if (countTokens(body([...parts, whole], anchors)) <= inputLimit) {
                             parts.push(whole);
                             break;
                         }
                     }
-                    if (parts.length) {
+                    if (packedFold && parts.length) {
                         yield finish(roundId, parts, anchors);
                         parts = [];
                         await prepare();
@@ -301,9 +308,7 @@ export async function* createCompressionChunks(input: {
                     let firstEnd = 1;
                     while (!utf8Boundary(frame, firstEnd)) firstEnd++;
                     const bytes = frame.subarray(0, firstEnd);
-                    let text: string;
-                    try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-                    catch { throw new ContextFault('SOURCE_GAP', '目标文本包含无效UTF-8', { itemId: block.itemId, blockId: block.blockId, offset }); }
+                    const text = decodeSource(bytes, block, offset);
                     const minimum = { text, span: spanFor(block, offset, bytes, 'target'), sourceRoundId: block.roundId };
                     if (countTokens(body([minimum], [])) > inputLimit) await prepare([minimum]);
                 }
@@ -315,9 +320,7 @@ export async function* createCompressionChunks(input: {
                     const endByte = utf8Boundary(frame, midpoint);
                     if (!endByte) { low = midpoint + 1; continue; }
                     const bytes = frame.subarray(0, endByte);
-                    let text: string;
-                    try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-                    catch { throw new ContextFault('SOURCE_GAP', '目标文本包含无效UTF-8', { itemId: block.itemId, blockId: block.blockId, offset }); }
+                    const text = decodeSource(bytes, block, offset);
                     const proposed = { text, span: spanFor(block, offset, bytes, 'target'), sourceRoundId: block.roundId };
                     if (countTokens(body([...parts, proposed], anchors)) <= inputLimit) { fitted = endByte; low = midpoint + 1; }
                     else high = midpoint - 1;
@@ -331,7 +334,7 @@ export async function* createCompressionChunks(input: {
                     continue;
                 }
                 const bytes = frame.subarray(0, fitted);
-                parts.push({ text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), span: spanFor(block, offset, bytes, 'target'), sourceRoundId: block.roundId });
+                parts.push({ text: decodeSource(bytes, block, offset), span: spanFor(block, offset, bytes, 'target'), sourceRoundId: block.roundId });
                 offset += fitted;
                 if (offset < block.byteLength) {
                     yield finish(roundId, parts, anchors);
@@ -469,7 +472,7 @@ function verifyReducedFoldPrefix(snapshot: CompactionSnapshot, blocks: SourceBlo
                 || chunk.roundId !== (snapshot.foldLayout === 'packed-v1' ? 'fold:packed-v1' : block.roundId)) throw fail();
             const bytes = bytesById.get(block.itemId)!.subarray(offset, span.endByte);
             if (hashBytes(bytes) !== span.sha256) throw fail();
-            parts.push({ text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), span, sourceRoundId: block.roundId });
+            parts.push({ text: decodeSource(bytes, block, offset), span, sourceRoundId: block.roundId });
             offset = span.endByte;
             if (offset === block.byteLength) { blockIndex++; offset = 0; }
         }

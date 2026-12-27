@@ -407,24 +407,35 @@ export function createProviderNetwork(options: ProviderNetworkOptions = {}): Pro
     const tcpKeepAliveInitialDelayMs = boundedTimeout(options.tcpKeepAliveInitialDelayMs, DEFAULT_TCP_KEEP_ALIVE_INITIAL_DELAY_MS);
     const largeProxyBodyBytes = boundedTimeout(options.largeProxyBodyBytes, DEFAULT_LARGE_PROXY_BODY_BYTES);
     const env = options.env ?? process.env;
-    const system = options.windowsProxySettings ?? readWindowsProxySettings(options.platform ?? process.platform);
-    const diagnostics: string[] = [];
-    if (system.pacConfigured) diagnostics.push('检测到系统 PAC，供应商网络仅支持固定代理，PAC 未执行');
-    const fixed = system.enabled && !system.pacConfigured ? parseWindowsProxyServer(system.server) : {};
-    const parts = system.server?.split(';').map(part => part.trim()).filter(Boolean) ?? [];
-    const common = parts.length === 1 && !parts[0].includes('=') ? fixed.all : undefined;
-    if (system.enabled && !system.pacConfigured && parts.some(part => /^(?:socks|ftp)\s*=/iu.test(part))) {
-        diagnostics.push('系统代理中的 SOCKS 或 FTP 专用项未用于供应商 HTTP 请求');
-    }
-    const proxies = {
-        'http:': environmentProxy(env, ['HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'], fixed.http ?? common),
-        'https:': environmentProxy(env, ['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'], fixed.https ?? common),
+    const configured = {
+        'http:': environmentProxy(env, ['HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']),
+        'https:': environmentProxy(env, ['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy']),
     };
-    const noProxy = [env.NO_PROXY?.trim() || env.no_proxy, system.override]
-        .flatMap(value => value?.split(/[,;\s]+/u).filter(Boolean) ?? []);
+    const exclusions = env.NO_PROXY?.trim() || env.no_proxy;
+    const loadProxy = () => {
+        const system = options.windowsProxySettings ?? readWindowsProxySettings(options.platform ?? process.platform);
+        const diagnostics: string[] = [];
+        if (system.pacConfigured) diagnostics.push('检测到系统 PAC，供应商网络仅支持固定代理，PAC 未执行');
+        const fixed = system.enabled && !system.pacConfigured ? parseWindowsProxyServer(system.server) : {};
+        const parts = system.server?.split(';').map(part => part.trim()).filter(Boolean) ?? [];
+        const common = parts.length === 1 && !parts[0].includes('=') ? fixed.all : undefined;
+        if (system.enabled && !system.pacConfigured && parts.some(part => /^(?:socks|ftp)\s*=/iu.test(part))) {
+            diagnostics.push('系统代理中的 SOCKS 或 FTP 专用项未用于供应商 HTTP 请求');
+        }
+        const proxies = {
+            'http:': configured['http:'].address ? configured['http:'] : environmentProxy({}, [], fixed.http ?? common),
+            'https:': configured['https:'].address ? configured['https:'] : environmentProxy({}, [], fixed.https ?? common),
+        };
+        const noProxy = [exclusions, system.override].flatMap(value => value?.split(/[,;\s]+/u).filter(Boolean) ?? []);
+        return { proxies, noProxy, diagnostics: Object.freeze(diagnostics) };
+    };
+    let resolvedProxy: ReturnType<typeof loadProxy> | undefined;
+    const proxyConfig = () => resolvedProxy ??= loadProxy();
     const selectRoute = (url: URL): { route: ProviderNetworkRoute; address?: string } => {
+        const local = loopback(url.hostname);
+        const proxies = local ? configured : proxyConfig().proxies;
         const proxy = proxies[url.protocol as keyof typeof proxies];
-        const reason = loopback(url.hostname) ? 'loopback' : matchesNoProxy(url, noProxy) ? 'no_proxy'
+        const reason = local ? 'loopback' : matchesNoProxy(url, proxyConfig().noProxy) ? 'no_proxy'
             : proxy.address ? 'configured_proxy' : 'no_proxy_configured';
         const route = Object.freeze({ route: reason === 'configured_proxy' ? 'proxy' as const : 'direct' as const,
             source: proxy.source, reason, proxyConfigured: Boolean(proxy.address) });
@@ -643,7 +654,7 @@ export function createProviderNetwork(options: ProviderNetworkOptions = {}): Pro
     return {
         fetch: fetchImpl,
         fetchWithTelemetry: (input, init, hooks) => executeFetch(input, init, hooks, true),
-        diagnostics: Object.freeze(diagnostics),
+        get diagnostics() { return proxyConfig().diagnostics; },
         routeFor: url => selectRoute(requestUrl(url)).route,
         stats: () => ({
             activePools: activePools.size,

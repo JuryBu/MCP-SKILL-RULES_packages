@@ -2329,18 +2329,24 @@ export function registerSmartSearch(server: McpServer): void {
                         content: [{ type: "text" as const, text: `❌ ${admissionError.type}: 搜索尚未启动；等待 ${admissionError.queueWaitMs}ms 后仍无资源，建议 ${admissionError.retryAfterMs}ms 后重试` }],
                     });
                 }
+                const errMessage = err instanceof Error
+                    ? err.message
+                    : (typeof err?.message === "string" && err.message.trim() ? err.message : String(err));
                 const modelFailure = serializeSmartModelFailure(err);
                 if (modelFailure) {
+                    const displayMsg = typeof modelFailure.message === "string" && modelFailure.message.trim()
+                        ? modelFailure.message
+                        : errMessage;
                     return ensureModelVisibleToolResult({
                         structuredContent: { ok: false, error: modelFailure },
-                        content: [{ type: "text" as const, text: `❌ 搜索失败: ${err.message}` }],
+                        content: [{ type: "text" as const, text: `❌ 搜索失败: ${displayMsg}` }],
                     });
                 }
                 return ensureModelVisibleToolResult(buildBusinessToolError({
                     code: "smart_search_failed",
-                    message: err instanceof Error ? err.message : String(err),
+                    message: errMessage,
                     retryable: false,
-                    text: `❌ 搜索失败: ${err.message}`,
+                    text: `❌ 搜索失败: ${errMessage}`,
                 }));
             }
         })

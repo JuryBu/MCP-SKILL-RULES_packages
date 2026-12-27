@@ -171,6 +171,7 @@ export interface PublishedHistoryFeedback {
 export interface CompactionSnapshot {
     candidateId: string;
     foldLayout?: 'packed-v1';
+    readLayout?: 'file-pages-v1';
     semanticCandidateId?: string;
     retryOf?: { candidateId: string; runId: string; runEpoch: number; rootBudgetId: string; sourceManifestHash: string; sourcePrefixHash: string };
     conversationId: string;

@@ -28,10 +28,10 @@ export function runCompactionStatusBadge(compaction: unknown): string | undefine
     const rec = record(compaction);
     if (typeof rec.candidateId !== 'string' || !rec.candidateId) return undefined;
     const state = typeof rec.state === 'string' ? rec.state : '';
-    const completed = typeof rec.completedChunks === 'number' && Number.isFinite(rec.completedChunks) ? Math.round(rec.completedChunks) : null;
-    const inFlightNum = typeof rec.inFlight === 'number' && Number.isFinite(rec.inFlight) ? Math.round(rec.inFlight) : null;
+    const completed = typeof rec.completedChunks === 'number' && Number.isSafeInteger(rec.completedChunks) && rec.completedChunks >= 0 ? rec.completedChunks : null;
+    const inFlightNum = typeof rec.inFlight === 'number' && Number.isSafeInteger(rec.inFlight) && rec.inFlight >= 0 ? rec.inFlight : null;
     const hasInFlight = (inFlightNum !== null && inFlightNum > 0) || rec.inFlight === true;
-    const draining = state === 'draining' || rec.stopNewChunks === true && ['snapshotting', 'generating', 'running', 'summarizing'].includes(state);
+    const draining = state === 'draining' || rec.stopNewChunks === true && ['snapshotting', 'generating', 'pending', 'running', 'summarizing'].includes(state);
     const label = draining ? '压缩收尾中' : compactionBadges.get(state)
         ?? (['pending', 'running', 'summarizing'].includes(state) || hasInFlight ? '后台压缩中' : undefined);
     if (!label) return undefined;
@@ -49,9 +49,9 @@ export function runProgressDetailLines(run: Record<string, unknown>, options: { 
     lines.push(...compactionLines, ...metricsLines);
     const streamProgress = record(run.streamProgress);
     if (streamProgress.stalled === true) {
-        const keepAliveCount = typeof streamProgress.keepAliveCount === 'number' && Number.isFinite(streamProgress.keepAliveCount)
-            ? Math.round(streamProgress.keepAliveCount) : null;
-        const keepAliveOnlyMs = typeof streamProgress.keepAliveOnlyMs === 'number' && Number.isFinite(streamProgress.keepAliveOnlyMs)
+        const keepAliveCount = typeof streamProgress.keepAliveCount === 'number' && Number.isSafeInteger(streamProgress.keepAliveCount)
+            && streamProgress.keepAliveCount >= 0 ? streamProgress.keepAliveCount : null;
+        const keepAliveOnlyMs = typeof streamProgress.keepAliveOnlyMs === 'number' && Number.isFinite(streamProgress.keepAliveOnlyMs) && streamProgress.keepAliveOnlyMs >= 0
             ? Math.max(1, Math.round(streamProgress.keepAliveOnlyMs / 1000)) : null;
         lines.push(terminalSafeText(
             `流式等待提示：已等待 ${keepAliveOnlyMs !== null ? `${keepAliveOnlyMs} 秒` : '较长时间'}（仅收到${keepAliveCount !== null ? ` ${keepAliveCount} 次` : ''}保活心跳，尚无新内容）`,

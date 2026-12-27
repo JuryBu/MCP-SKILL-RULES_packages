@@ -1200,10 +1200,10 @@ export function registerLaunch(server: McpServer): void {
             const action = params.action as string | undefined;
             const ownerId = normalizeOwnerId(params.ownerId ?? extra?.sessionId);
 
-            const appendTiming = (result: { content: Array<{ type: "text"; text: string }> }) => {
+            const appendTiming = <T extends { content: Array<{ type: "text"; text: string }>; structuredContent?: Record<string, unknown> }>(result: T) => {
                 const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
                 result.content[0].text += ` ⏱ 耗时 ${elapsed}s`;
-                return result;
+                return ensureModelVisibleToolResult(result);
             };
 
             // ── list ──

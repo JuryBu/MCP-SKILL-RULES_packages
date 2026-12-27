@@ -120,11 +120,16 @@ impl AdmissionLimits {
 #[serde(rename_all = "camelCase")]
 pub struct AdmissionDecision {
     pub admission_mode: AdmissionMode,
+    #[serde(rename = "startupReservedMB")]
     pub startup_reserved_mb: u64,
+    #[serde(rename = "reservedMB")]
     pub reserved_mb: u64,
+    #[serde(rename = "protectedReservationMB")]
     pub protected_reservation_mb: u64,
     pub physical_reservation_weight: f64,
+    #[serde(rename = "projectedPhysicalAvailableMB")]
     pub projected_physical_available_mb: Option<i64>,
+    #[serde(rename = "projectedCommitAvailableMB")]
     pub projected_commit_available_mb: Option<i64>,
     pub pressure_sample_age_ms: Option<u64>,
     pub blocked_by: Vec<String>,
@@ -497,12 +502,14 @@ impl AdmissionController {
                 if sample.low_memory {
                     blocked_by.push("windows_low_memory".to_string());
                 }
-                // 契约对齐：未观测启动预留按 phys_weight (0.25) 计入物理风险，新请求本身不打折
-                let deduct_phys =
-                    ((startup_reserved_mb as f64) * phys_weight).ceil() as i64 + req_mb as i64;
-                let deduct_commit = startup_reserved_mb.saturating_add(req_mb) as i64;
-                let pp = sample.physical_available_mb as i64 - deduct_phys;
-                let pc = sample.commit_available_mb as i64 - deduct_commit;
+                // 契约对齐：未观测启动预留按 phys_weight (0.25) 计入物理风险，新请求本身不打折；全程 i128 防极值回绕
+                let deduct_phys_i128 =
+                    ((startup_reserved_mb as f64) * phys_weight).ceil() as i128 + req_mb as i128;
+                let deduct_commit_i128 = (startup_reserved_mb as i128) + (req_mb as i128);
+                let pp = ((sample.physical_available_mb as i128) - deduct_phys_i128)
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                let pc = ((sample.commit_available_mb as i128) - deduct_commit_i128)
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
 
                 if sample.physical_available_mb < st.limits.system_headroom_mb
                     || pp < st.limits.system_headroom_mb as i64

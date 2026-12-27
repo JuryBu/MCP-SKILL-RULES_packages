@@ -288,6 +288,7 @@ internal static class WindowsJobRunner
         uint? childExitCode = null;
         string startErrorType = null;
         int? startErrorCode = null;
+        Exception primaryError = null;
         try
         {
             job = CreateJobObject(IntPtr.Zero, null);
@@ -323,18 +324,25 @@ internal static class WindowsJobRunner
             CloseHandle(process.hThread);
             process.hThread = IntPtr.Zero;
 
-            WriteMetadata(metadataPath, peakBytes, memoryLimitHit, null, true, null, null, false, null, "unconfirmed", false, null);
-            DateTime nextMetadataWrite = DateTime.UtcNow;
+            string initialJson = BuildMetadataJson(peakBytes, memoryLimitHit, null, true, null, null, false, null, "unconfirmed", false, null);
+            bool initialMetadataWritten = TryWriteMetadataWithRetry(metadataPath, initialJson, new[] { 0, 15, 30, 50 });
+            Stopwatch periodicClock = Stopwatch.StartNew();
+            long nextMetadataWriteMs = initialMetadataWritten ? 100 : 25;
             bool terminationRequested = false;
             while (true)
             {
                 uint wait = WaitForSingleObject(process.hProcess, 25);
                 DrainCompletionPort(completionPort, ref memoryLimitHit);
                 peakBytes = Math.Max(peakBytes, QueryPeakJobMemory(job));
-                if (DateTime.UtcNow >= nextMetadataWrite)
+                if (periodicClock.ElapsedMilliseconds >= nextMetadataWriteMs)
                 {
-                    WriteMetadata(metadataPath, peakBytes, memoryLimitHit, null, true, null, null, false, null, "unconfirmed", cancelRequested, null);
-                    nextMetadataWrite = DateTime.UtcNow.AddMilliseconds(100);
+                    string periodicJson = BuildMetadataJson(peakBytes, memoryLimitHit, null, true, null, null, false, null, "unconfirmed", cancelRequested, null);
+                    // 已发初态后的中间周期刷新仅用于进度观测：遇短共享冲突/访问占用时单次让步，绝不中断等待循环或误杀活任务。
+                    if (TryWriteMetadataWithRetry(metadataPath, periodicJson, initialMetadataWritten ? new[] { 0 } : new[] { 0, 10 }))
+                    {
+                        initialMetadataWritten = true;
+                    }
+                    nextMetadataWriteMs = periodicClock.ElapsedMilliseconds + 100;
                 }
                 if (memoryLimitHit && !terminationRequested)
                 {
@@ -361,6 +369,7 @@ internal static class WindowsJobRunner
         }
         catch (Exception error)
         {
+            primaryError = error;
             if (!commandStarted)
             {
                 startErrorType = !string.IsNullOrEmpty(currentDirectory) && !Directory.Exists(currentDirectory)
@@ -372,6 +381,7 @@ internal static class WindowsJobRunner
         }
         finally
         {
+            Stopwatch finalizeClock = Stopwatch.StartNew();
             bool handlesClosed = true;
             int? cleanupErrorCode = null;
             uint? activeProcessesAtRelease = null;
@@ -382,11 +392,17 @@ internal static class WindowsJobRunner
             }
             if (process.hThread != IntPtr.Zero && !CloseHandle(process.hThread)) handlesClosed = false;
             if (process.hProcess != IntPtr.Zero && !CloseHandle(process.hProcess)) handlesClosed = false;
-            bool jobReleased = ReleaseJob(job, memoryLimitHit ? 137U : cancelRequested ? 130U : 0U, out activeProcessesAtRelease, ref cleanupErrorCode);
+            bool jobReleased = (job == IntPtr.Zero && !resumeAttempted && process.hProcess == IntPtr.Zero)
+                ? true
+                : ReleaseJob(job, memoryLimitHit ? 137U : cancelRequested ? 130U : 0U, out activeProcessesAtRelease, ref cleanupErrorCode);
+            if (job == IntPtr.Zero && !resumeAttempted && process.hProcess == IntPtr.Zero) activeProcessesAtRelease = 0;
             if (completionPort != IntPtr.Zero && !CloseHandle(completionPort)) handlesClosed = false;
             bool terminalConfirmed = (runCompleted || !resumeAttempted) && handlesClosed && jobReleased && !cleanupErrorCode.HasValue;
-            WriteMetadata(metadataPath, peakBytes, memoryLimitHit, childExitCode, commandStarted, startErrorType, startErrorCode,
+            string finalJson = BuildMetadataJson(peakBytes, memoryLimitHit, childExitCode, commandStarted, startErrorType, startErrorCode,
                 terminalConfirmed, activeProcessesAtRelease, terminalConfirmed ? "released" : "unconfirmed", cancelRequested, cleanupErrorCode);
+            // 为终态写重试设置显式时间上限，结合 ReleaseJob 实耗，确保总清理+写重试在 5s 外层 SIGKILL 前体面落错并清完临时文件
+            int finalWriteBudgetMs = Math.Max(350, Math.Min(1100, 4200 - (int)Math.Min(4200L, finalizeClock.ElapsedMilliseconds)));
+            WriteFinalMetadataVerified(metadataPath, finalJson, finalWriteBudgetMs, primaryError, startErrorType, startErrorCode);
         }
     }
 
@@ -491,7 +507,9 @@ internal static class WindowsJobRunner
                 if (high != IntPtr.Zero) QueryMemoryResourceNotification(high, out highState);
                 ulong pageSize = performance.PageSize.ToUInt64();
                 ulong physicalAvailable = performance.PhysicalAvailable.ToUInt64() * pageSize;
-                ulong commitAvailable = (performance.CommitLimit.ToUInt64() - performance.CommitTotal.ToUInt64()) * pageSize;
+                ulong commitLimit = performance.CommitLimit.ToUInt64();
+                ulong commitTotal = performance.CommitTotal.ToUInt64();
+                ulong commitAvailable = (commitLimit > commitTotal ? commitLimit - commitTotal : 0UL) * pageSize;
                 Console.Out.WriteLine(
                     "{\"physicalAvailableMB\":" + ToMB(physicalAvailable) +
                     ",\"commitAvailableMB\":" + ToMB(commitAvailable) +
@@ -553,12 +571,12 @@ internal static class WindowsJobRunner
         }
     }
 
-    private static void WriteMetadata(string path, ulong peakBytes, bool memoryLimitHit, uint? childExitCode, bool commandStarted, string startErrorType, int? startErrorCode,
+    private static int metadataTempSequence = 0;
+
+    private static string BuildMetadataJson(ulong peakBytes, bool memoryLimitHit, uint? childExitCode, bool commandStarted, string startErrorType, int? startErrorCode,
         bool terminalConfirmed, uint? activeProcessesAtRelease, string cleanupState, bool cancelRequested, int? cleanupErrorCode)
     {
-        string directory = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-        string json = "{\"peakMemoryBytes\":" + peakBytes.ToString(CultureInfo.InvariantCulture) +
+        return "{\"peakMemoryBytes\":" + peakBytes.ToString(CultureInfo.InvariantCulture) +
             ",\"memoryLimitHit\":" + (memoryLimitHit ? "true" : "false") +
             ",\"childExitCode\":" + (childExitCode.HasValue ? childExitCode.Value.ToString(CultureInfo.InvariantCulture) : "null") +
             ",\"commandStarted\":" + (commandStarted ? "true" : "false") +
@@ -569,17 +587,143 @@ internal static class WindowsJobRunner
             ",\"cleanupState\":\"" + cleanupState + "\"" +
             ",\"cancelRequested\":" + (cancelRequested ? "true" : "false") +
             ",\"cleanupErrorCode\":" + (cleanupErrorCode.HasValue ? cleanupErrorCode.Value.ToString(CultureInfo.InvariantCulture) : "null") + "}";
-        string temporaryPath = path + ".tmp-" + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static bool IsTransientShareOrAccessError(Exception error, bool duringTargetReplace)
+    {
+        if (error is UnauthorizedAccessException) return duringTargetReplace;
+        IOException io = error as IOException;
+        if (io == null) return false;
+        if (error is DirectoryNotFoundException || error is PathTooLongException) return false;
+        int win32Code = io.HResult & 0xFFFF;
+        // 2=FILE_NOT_FOUND(竞态), 5=ACCESS_DENIED, 32=SHARING_VIOLATION, 33=LOCK_VIOLATION,
+        // 183=ALREADY_EXISTS(竞态), 1175/1176/1177=ReplaceFileW 共享占用
+        return win32Code == 2
+            || (win32Code == 5 && duringTargetReplace)
+            || win32Code == 32
+            || win32Code == 33
+            || win32Code == 183
+            || win32Code == 1175
+            || win32Code == 1176
+            || win32Code == 1177;
+    }
+
+    private static void WriteMetadataAtomicOnce(string path, string json, out bool failedDuringTargetReplace)
+    {
+        failedDuringTargetReplace = false;
+        string directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        int seq = Interlocked.Increment(ref metadataTempSequence);
+        string temporaryPath = path + ".tmp-" + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture) + "-" + seq.ToString(CultureInfo.InvariantCulture);
         try
         {
             File.WriteAllText(temporaryPath, json, new UTF8Encoding(false));
+            failedDuringTargetReplace = true;
             if (File.Exists(path)) File.Replace(temporaryPath, path, null);
             else File.Move(temporaryPath, path);
         }
         finally
         {
-            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+            try
+            {
+                if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
+    }
+
+    private static bool TryReadMetadataMatching(string path, string expectedJson, out Exception readError)
+    {
+        readError = null;
+        try
+        {
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (StreamReader reader = new StreamReader(stream, Encoding.UTF8, true))
+            {
+                return string.Equals(reader.ReadToEnd(), expectedJson, StringComparison.Ordinal);
+            }
+        }
+        catch (IOException error) { readError = error; return false; }
+        catch (UnauthorizedAccessException error) { readError = error; return false; }
+    }
+
+    private static bool TryWriteMetadataWithRetry(string path, string json, int[] retryDelaysMs)
+    {
+        for (int attempt = 0; attempt < retryDelaysMs.Length; attempt++)
+        {
+            if (retryDelaysMs[attempt] > 0) Thread.Sleep(retryDelaysMs[attempt]);
+            bool duringReplace = false;
+            try
+            {
+                WriteMetadataAtomicOnce(path, json, out duringReplace);
+                return true;
+            }
+            catch (IOException error)
+            {
+                if (!IsTransientShareOrAccessError(error, duringReplace)) return false;
+            }
+            catch (UnauthorizedAccessException error)
+            {
+                if (!IsTransientShareOrAccessError(error, duringReplace)) return false;
+            }
+        }
+        return false;
+    }
+
+    private static void WriteFinalMetadataVerified(string path, string json, int maxWaitMs, Exception primaryError, string startErrorType, int? startErrorCode)
+    {
+        int[] retryDelaysMs = new[] { 0, 15, 25, 40, 60, 80, 100, 120, 150, 180, 200 };
+        Stopwatch retryClock = Stopwatch.StartNew();
+        Exception lastError = null;
+        int attempts = 0;
+        for (int attempt = 0; attempt < retryDelaysMs.Length; attempt++)
+        {
+            int delayMs = retryDelaysMs[attempt];
+            if (delayMs > 0)
+            {
+                int remainingMs = maxWaitMs - (int)retryClock.ElapsedMilliseconds;
+                if (remainingMs <= 0) break;
+                Thread.Sleep(Math.Min(delayMs, remainingMs));
+            }
+            attempts = attempt + 1;
+            bool duringReplace = false;
+            try
+            {
+                WriteMetadataAtomicOnce(path, json, out duringReplace);
+                Exception readError;
+                if (TryReadMetadataMatching(path, json, out readError)) return;
+                lastError = readError ?? new IOException("Final metadata verification mismatch after write");
+                if (readError != null && !IsTransientShareOrAccessError(readError, true)) break;
+            }
+            catch (Exception error)
+            {
+                lastError = error;
+                if (!IsTransientShareOrAccessError(error, duringReplace)) break;
+            }
+            if (retryClock.ElapsedMilliseconds >= maxWaitMs) break;
+        }
+        if (primaryError != null)
+        {
+            Console.Error.WriteLine(
+                "WINDOWS_JOB_RUNNER_PRIMARY_ERROR: type=" + primaryError.GetType().Name +
+                " startErrorType=" + (startErrorType ?? "null") +
+                " startErrorCode=" + (startErrorCode.HasValue ? startErrorCode.Value.ToString(CultureInfo.InvariantCulture) : "null") +
+                " message=" + primaryError.Message);
+        }
+        int hresult = lastError != null ? lastError.HResult : unchecked((int)0x80004005);
+        string typeName = lastError != null ? lastError.GetType().Name : "IOException";
+        Console.Error.WriteLine(
+            "WINDOWS_JOB_RUNNER_METADATA_WRITE_ERROR: hresult=0x" + hresult.ToString("X8", CultureInfo.InvariantCulture) +
+            " type=" + typeName +
+            " attempts=" + attempts.ToString(CultureInfo.InvariantCulture));
+        string primarySuffix = primaryError != null
+            ? "; primaryError=" + primaryError.GetType().Name + ": " + primaryError.Message
+            : "";
+        throw new IOException(
+            "Final metadata write failed (hresult=0x" + hresult.ToString("X8", CultureInfo.InvariantCulture) +
+            ", attempts=" + attempts.ToString(CultureInfo.InvariantCulture) + ")" + primarySuffix,
+            lastError);
     }
 
     private static string QuoteArgument(string value)

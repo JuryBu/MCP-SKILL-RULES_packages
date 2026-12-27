@@ -147,23 +147,28 @@ function requestIdentity(request: CompressionRequest): string {
 }
 
 export const COMPRESSION_INSTRUCTIONS = [
-    'Create durable working memory for an ongoing task. Return exactly one JSON object using the required output shape below. Never emit tool calls or Markdown fences.',
-    'The body must preserve the current user goal, accepted constraints, key decisions and their reasons, exact identifiers, numbers, units, formulas, file/artifact locations, verified results, failures and unfinished work that later steps need.',
-    'Keep corrections, rejected proposals and superseded values distinguishable from the current decision. Preserve why a value changed. Do not present a plan, a test fixture result, an unverified claim or a failed action as a completed real result.',
-    'A sourceRoundOutcome closes a stopped local round, not its unfinished user goal. Preserve its actual failure/cancellation and outstanding requirements; never infer that requested work was performed merely because the round terminated.',
-    'Summarize tools by their relevant inputs, actual outputs, side effects and remaining uncertainty. Preserve the source item/block identifiers needed to retrieve exact details. Media bytes, native signatures and raw tool records remain in their original stores; retain their retrieval anchors without inventing their contents.',
-    'The title and skeleton must each be accurate on their own. Name the observed status, never infer it from a requested URL, a test goal or a filename. Keep essential current constraints, conclusions and source identifiers in the skeleton.',
-    'Keep conditions and scope: partial reads leave unseen behavior unverified. Distinguish earlier evidence, current receipts and hypotheses. Preserve exact lists and omit derived counts unless confirmed by the source. A stale file value does not undo a later correction.',
-    'The main model exclusively owns Task.md, Plan.md and all task completion states. Omit resolutions. Never create, edit or resolve a compression-owned task list, including when no entity files exist or simple QA needs no plan.',
-    'Existing requirement records are read-only handoff material. The host preserves them until workspace files take over their display. taskPlanManaged controls that display only; it never changes task-state ownership. Preserve actual user constraints as facts with their retrieval anchors.',
-    'Use references and priorGuidance only to understand the target delta and preserve continuity. Compress only targets; do not turn reference-only material into new facts. When folding summaries, preserve their still-active obligations, source anchors and relationships.',
-    'Read useful-history feedback as a relevance signal, retaining the facts that made that source useful. Keep unresolved obligations accessible even when their source has no hits. Follow the supplied rules and output budget.',
-    'When requestBudget is present, summaryBudget is the remaining TOTAL encoded summary allowance in the complete task request after retained originals, current input, rules and tool schemas. Share that allowance across all active summaries, including folds, titles, anchors and verbatim unresolved obligations. It is not a per-chunk output allowance. Preserve all still-active obligations while making body, skeleton and title concise enough for that complete request.',
-    'Do not replace concrete facts with generic statements such as details are stored elsewhere. Put the facts needed for the next task step in body and skeleton, then retain anchors for the remaining detail.',
+    'Create durable working memory. Return exactly one JSON object in the shape below. No tools or Markdown fences.',
+    'Keep the current user goal, constraints, decisions and reasons, exact identifiers, numbers, units, formulas, file/artifact locations, results, failures and unfinished work needed later.',
+    'Separate corrections, rejected proposals and superseded values from the current decision. Keep why it changed. Never report a plan, test fixture result, unverified claim or failed action as real success.',
+    'A sourceRoundOutcome ends a local round, not the user goal. Preserve its actual failure/cancellation and pending requirements.',
+    'Keep a new unanswered request pending without a matching receipt. A successful write confirms that write, not validation or permission to start reserved future work. If only a report is due, do not repeat the action.',
+    'Keep tool inputs, outputs, effects and uncertainty. A missing test report does not prove a test never ran. Preserve source itemId/blockId and retrieval anchors for media, signatures and raw tool records. Never invent contents.',
+    'The title and skeleton must each be accurate alone. Use observed status, not a requested URL, test goal or filename. Partial reads leave unseen behavior unverified. A stale file cannot undo a correction.',
+    'Keep in the skeleton the literal decision condition (field, operator, value), all joint prerequisites and their order. A candidate is not permission. Separate missing from invalid and IDs from grouping keys.',
+    'Name the changed field: fixed input vs derived result; keep earlier and corrected values. Pair baseline, retest and corrected result with scope, denominator, counted unit and source. One failed check may span events. Keep exact lists; omit unconfirmed counts.',
+    'The main model exclusively owns Task.md, Plan.md and task completion states. Omit resolutions. Never create, edit or resolve a compression-owned task list, even without workspace files or a plan.',
+    'Existing requirement records are read-only. The host preserves them until workspace files take over display. taskPlanManaged affects display only. Keep user constraints and their sources.',
+    'Compress only targets. References and priorGuidance explain the delta, not new facts. When folding, retain active obligations, anchors and relationships.',
+    'Use useful-history feedback for relevance. Retain useful facts and unresolved obligations even without hits. Follow the supplied rules and budget.',
+    'If present, requestBudget.summaryBudget is the remaining TOTAL encoded summary allowance after originals, current input, rules and tools. Share it across all active summaries, folds, titles, anchors and verbatim unresolved obligations, not per chunk.',
+    'In both body and skeleton preserve the concrete facts: active decision, constraints, unresolved work and lookup anchors. Each must stand alone. Cut background first.',
+    'Write the skeleton in short, complete sentences. Name failed actions and when, from the observer’s side; do not infer what the other side did. Include exact replacement path or value, verified scope and next concrete action. Disproved guesses are not decisions.',
+    'In both fields preserve prohibitions as prohibitions, with scope. “not observed” does not mean “did not happen”. Use an exact quote if uncertain.',
+    'Consolidate identical reads. Retain version, range and edits since; an old read cannot prove the current file version. Keep locations, not a read inventory.',
 ].join('\n');
 
 function digestShape(payload: { semanticTail?: { continuesPreviousRequired?: boolean } | null } | null): string {
-    const fields = '"body":"...","skeleton":"...","title":"..."';
+    const fields = '"skeleton":"...","body":"...","title":"..."';
     if (!payload) return `Fold these summaries. Return only {${fields}} with their facts and retrieval anchors.`;
     if (!payload.semanticTail) return `Return {${fields},"unresolved":[]} for the targets.`;
     const combined = `{"continuesPrevious":true,${fields},"unresolved":[]}`;
@@ -177,14 +182,21 @@ export function compressionRequestView(protocol: NativeSendView['protocol'], req
     const payload = request.reason === 'fold' ? null : JSON.parse(request.chunk.body);
     const requiredOutput = digestShape(payload);
     const size = request.chunk.digestByteLimit ?? payload?.digestBudget?.maxUtf8Bytes;
-    const target = typeof size === 'number' && Number.isSafeInteger(size) && size > 0
+    const budgetTarget = typeof size === 'number' && Number.isSafeInteger(size) && size > 0
         ? Math.max(1, Math.min(2400, Math.floor(size / 6))) : 2400;
+    const sourceChars = !payload?.semanticTail && Array.isArray(payload?.targets)
+        ? payload.targets.reduce((sum: number, part: { text?: unknown }) => sum + (typeof part?.text === 'string' ? part.text.length : 0), 0) : 0;
+    const target = sourceChars ? Math.min(budgetTarget, Math.max(720, sourceChars)) : budgetTarget;
     const instructions = [
         COMPRESSION_INSTRUCTIONS,
-        'Bind each restriction to the specific source turn that stated it. Never infer a prohibition from the absence of an action. Separate the current decision from earlier values.',
+        ...(Array.isArray(payload?.targets) && payload.targets.some((part: { sameContentAs?: unknown }) => part?.sameContentAs)
+            ? ['sameContentAs reuses only result.data.content from a full read earlier in these targets. Cite the relevant evidence once; unchanged reads are not new changes.'] : []),
+        'In both fields bind each affected object to its own result: allowed scope, actual action, what is unverified. State pending status beside its identifier. Keep restrictions local to their source. Do not add duties, infer prohibitions from silence or treat session settings as source facts.',
         ...(payload?.sealedPredecessor ? ['The preceding segment is already stored verbatim. Use sealedPredecessor only for orientation. Summarize the current targets independently, including any corrections. Do not repeat or rewrite the prior segment.'] : []),
-        `Rewrite, do not append. Aim for at most ${target} characters across all fields, with a short skeleton. Replace repeated details with the latest facts and source anchors.`,
+        `Rewrite, do not append. Aim for at most ${target} characters across all fields. Use about one third for the skeleton; give details in the body.`,
+        'In the skeleton alone keep a chronological evidence trail: one short clause per distinct stage, even before a correction. Label the numerator and denominator of each explicit ratio; separate the event count. Include ALL conditions, input vs result, prohibitions and next work. Do not repeat raw records.',
         'Use plain prose inside strings. Describe command results by key values and exit codes instead of copying logs, JSON objects or source code. Escape double quotes, backslashes and line breaks in JSON strings.',
+        ...(payload ? ['Keep pending facts in prose only. The unresolved field must be an empty array.'] : []),
         `Required output for THIS request (overrides generic field lists in the input): ${requiredOutput}`,
     ].join('\n');
     const view = appendPlainUser(injectSummaryText({ protocol }, instructions), request.chunk.body);

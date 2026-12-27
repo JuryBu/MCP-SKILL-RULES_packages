@@ -131,6 +131,8 @@ function isAlertState(data: Record<string, unknown> | undefined, nestedRun: Reco
 }
 
 function previewPrefix(value: string, limit: number): string {
+    if (limit <= 0) return '';
+    if (value.length <= limit) return value;
     return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, '');
 }
 
@@ -165,9 +167,18 @@ function minimalObserveEnvelope(result: RpcResult, data: Record<string, unknown>
     const artifacts = Array.isArray(data.resultArtifacts) ? data.resultArtifacts.map(rec) : [];
     const artifactRefs: Record<string, unknown>[] = [];
     const run: Record<string, unknown> = {};
+    const serverPreviewTruncated = data.resultPreviewTruncated === true;
+    const effectivePreviewTruncated = serverPreviewTruncated || visibleChars > 0
+        ? true
+        : (typeof data.resultPreviewTruncated === 'boolean' ? data.resultPreviewTruncated : undefined);
+    const effectivePartial = true;
+    const serverTotalChars = typeof data.resultTotalChars === 'number' && Number.isFinite(data.resultTotalChars)
+        ? data.resultTotalChars : undefined;
     const structuredData: Record<string, unknown> = {
-        run, view: data.view, source: 'runtime_event_log', final: data.final === true, partial: data.partial === true, hasMore: data.hasMore === true,
-        mcpPreviewTruncated: true, visibleTextOmitted: visibleChars > 0, visibleTextChars: visibleChars, events: [], eventsOmitted: eventCount,
+        run, view: data.view, source: 'runtime_event_log', final: data.final === true, partial: effectivePartial, hasMore: data.hasMore === true,
+        mcpPreviewTruncated: true,
+        ...(effectivePreviewTruncated !== undefined ? { resultPreviewTruncated: effectivePreviewTruncated } : {}),
+        visibleTextOmitted: visibleChars > 0, visibleTextChars: visibleChars, visibleTextRenderedChars: 0, events: [], eventsOmitted: eventCount,
         resultArtifacts: artifactRefs, resultArtifactCount: artifacts.length,
     };
     const structuredContent: RpcResult = { ok: true, data: structuredData };
@@ -188,6 +199,7 @@ function minimalObserveEnvelope(result: RpcResult, data: Record<string, unknown>
             method: 'conversations.readArtifact', conversationId: reference.conversationId ?? run.conversationId, artifactId: reference.artifactId,
         });
     }
+    keep(structuredData, 'resultTotalChars', serverTotalChars);
     for (const key of ['nextCursor', 'snapshotCursor', 'textThroughCursor'] as const) keep(structuredData, key, data[key]);
     for (const artifact of artifacts.slice(0, 8)) {
         if (typeof artifact.artifactId !== 'string' || !artifact.artifactId) continue;
@@ -212,7 +224,20 @@ function minimalObserveEnvelope(result: RpcResult, data: Record<string, unknown>
     }
     return fitsCompactMcpEnvelope(envelope) ? envelope : {
         content: [{ type: 'text' as const, text: '执行观察超出预览上限，请用原会话与执行号查询 full 视图。' }],
-        structuredContent: { ok: true, data: { mcpPreviewTruncated: true, events: [] } }, isError: false,
+        structuredContent: {
+            ok: true,
+            data: {
+                partial: true,
+                mcpPreviewTruncated: true,
+                ...(effectivePreviewTruncated !== undefined ? { resultPreviewTruncated: effectivePreviewTruncated } : {}),
+                visibleTextOmitted: visibleChars > 0,
+                visibleTextChars: visibleChars,
+                visibleTextRenderedChars: 0,
+                ...(serverTotalChars !== undefined ? { resultTotalChars: serverTotalChars } : {}),
+                events: [],
+            },
+        },
+        isError: false,
     };
 }
 
@@ -223,21 +248,63 @@ function presentCompactObserveResult(result: RpcResult, data: Record<string, unk
         ? compactTailEvents(rawEvents, { maxEvents: 10, maxBytes: 2200, maxDeltaChars: 240 })
         : [];
     const visibleRaw = typeof data.visibleText === 'string' ? data.visibleText : '';
+    const serverPreviewTruncated = data.resultPreviewTruncated === true;
+    const serverTotalChars = typeof data.resultTotalChars === 'number' && Number.isFinite(data.resultTotalChars)
+        ? data.resultTotalChars : undefined;
     const artifacts = Array.isArray(data.resultArtifacts) ? data.resultArtifacts.map(rec) : [];
     const resultRef = rec(data.resultRef);
     const failureArtifact = rec(data.failureArtifact);
 
-    const buildText = (maxVisibleChars: number, maxEventLines: number): string => {
+    const sliceVisible = (maxVisibleChars: number) => {
+        const visiblePrefix = visibleRaw ? previewPrefix(visibleRaw, maxVisibleChars) : '';
+        const renderedVisibleChars = visiblePrefix.length;
+        const mcpVisibleTruncated = visibleRaw.length > 0 && renderedVisibleChars < visibleRaw.length;
+        return { visiblePrefix, renderedVisibleChars, mcpVisibleTruncated };
+    };
+
+    const coveredEventCount = (items: AgentEvent[]): number => items.reduce((sum, ev) => {
+        const coalesced = rec(ev.payload).coalescedCount;
+        const count = typeof coalesced === 'number' && Number.isSafeInteger(coalesced) && coalesced > 1 ? coalesced : 1;
+        return sum + count;
+    }, 0);
+
+    const sumProgressDeltaChars = (items: AgentEvent[]): { text: number; thought: number } => items.reduce((acc, ev) => {
+        if (ev.type !== 'run.progress') return acc;
+        const partial = rec(rec(ev.payload).partial);
+        if (typeof partial.textDelta === 'string') acc.text += partial.textDelta.length;
+        if (typeof partial.thoughtDelta === 'string') acc.thought += partial.thoughtDelta.length;
+        return acc;
+    }, { text: 0, thought: 0 });
+
+    const rawCoveredCount = view === 'tail' ? coveredEventCount(rawEvents) : 0;
+    const rawDeltaChars = view === 'tail' ? sumProgressDeltaChars(rawEvents) : { text: 0, thought: 0 };
+    const compactedDeltaChars = view === 'tail' ? sumProgressDeltaChars(compactedEvents) : { text: 0, thought: 0 };
+    const rawById = view === 'tail'
+        ? new Map(rawEvents.map(ev => [ev.eventId, ev]))
+        : new Map<string, AgentEvent>();
+    const compactedShrunkContent = view === 'tail' && (
+        compactedDeltaChars.text < rawDeltaChars.text
+        || compactedDeltaChars.thought < rawDeltaChars.thought
+        || compactedEvents.some(ev => {
+            const p = rec(ev.payload);
+            const orig = rawById.get(ev.eventId);
+            const origP = orig ? rec(orig.payload) : {};
+            return p.compactedForBudget === true && origP.compactedForBudget !== true;
+        })
+    );
+
+    const buildText = (visible: ReturnType<typeof sliceVisible>, maxEventLines: number, eventsTruncated: boolean): string => {
         const state = typeof nestedRun.state === 'string' ? nestedRun.state : 'unknown';
         const phase = typeof nestedRun.phase === 'string' && nestedRun.phase ? nestedRun.phase : '';
         const stopReason = typeof nestedRun.stopReason === 'string' && nestedRun.stopReason ? nestedRun.stopReason : '';
         const runId = typeof nestedRun.runId === 'string' ? nestedRun.runId : '';
+        const effectivePartial = Boolean(data.partial) || visible.mcpVisibleTruncated || eventsTruncated;
         const lines: string[] = [
             `### 执行观察（${view}）· ${state}${phase ? ` · ${phase}` : ''}${stopReason ? ` · ${stopReason}` : ''}`,
             [
                 runId ? `runId=${runId}` : null,
                 `final=${Boolean(data.final)}`,
-                `partial=${Boolean(data.partial)}`,
+                `partial=${effectivePartial}`,
                 `hasMore=${Boolean(data.hasMore)}`,
                 nestedRun.resultStatus !== undefined && nestedRun.resultStatus !== null ? `resultStatus=${String(nestedRun.resultStatus)}` : null,
             ].filter(Boolean).join(' · '),
@@ -264,12 +331,16 @@ function presentCompactObserveResult(result: RpcResult, data: Record<string, unk
         }
 
         if (visibleRaw) {
-            const visiblePrefix = previewPrefix(visibleRaw, maxVisibleChars);
-            const snippet = visiblePrefix.length < visibleRaw.length
-                ? `${visiblePrefix}\n...（可见正文已裁剪至 ${visiblePrefix.length}/${visibleRaw.length} 字符${typeof resultRef.artifactId === 'string' ? `，完整原件见 ${resultRef.artifactId}` : ''}）`
-                : visibleRaw;
+            const totalHint = serverTotalChars !== undefined && serverTotalChars > visibleRaw.length
+                ? `，原件共 ${serverTotalChars} 字符` : '';
+            const refHint = typeof resultRef.artifactId === 'string' ? `，完整原件见 ${resultRef.artifactId}` : '';
+            const snippet = visible.mcpVisibleTruncated
+                ? `${visible.visiblePrefix}\n...（可见正文已裁剪至 ${visible.renderedVisibleChars}/${visibleRaw.length} 字符${totalHint}${refHint}）`
+                : serverPreviewTruncated
+                    ? `${visibleRaw}\n...（服务端预览已裁剪至 ${visibleRaw.length}${serverTotalChars !== undefined ? `/${serverTotalChars}` : ''} 字符${refHint}）`
+                    : visibleRaw;
             lines.push(`#### 可见正文\n${snippet}`);
-        } else if (data.resultPreviewTruncated === true && typeof resultRef.artifactId === 'string') {
+        } else if (serverPreviewTruncated && typeof resultRef.artifactId === 'string') {
             lines.push(`可见正文未内联展开，完整原件见 \`${resultRef.artifactId}\`。`);
         }
 
@@ -303,25 +374,63 @@ function presentCompactObserveResult(result: RpcResult, data: Record<string, unk
         return { ...nestedRun, metrics: compactMetrics };
     };
 
-    const buildStructured = (opts: { omitVisibleText: boolean; maxEvents: number; stripStepSamples: boolean }) => {
+    const buildStructured = (opts: {
+        omitVisibleText: boolean;
+        eventsForStruct: AgentEvent[];
+        eventsOmitted: number;
+        eventsTruncated: boolean;
+        stripStepSamples: boolean;
+        renderedVisibleChars: number;
+        mcpVisibleTruncated: boolean;
+    }) => {
         const { presentation: _ignoredPresentation, ...restResult } = result;
-        const { visibleText: _vt, events: _ev, run: _run, ...restData } = data;
-        const eventsForStruct = view === 'tail' && opts.maxEvents > 0 ? compactedEvents.slice(-opts.maxEvents) : [];
+        const { visibleText: _vt, events: _ev, run: _run, partial: _partial, resultPreviewTruncated: _rpt, ...restData } = data;
+        const effectiveResultPreviewTruncated = serverPreviewTruncated || opts.mcpVisibleTruncated
+            ? true
+            : (typeof data.resultPreviewTruncated === 'boolean' ? data.resultPreviewTruncated : undefined);
+        const mcpPreviewTruncated = opts.mcpVisibleTruncated || opts.eventsTruncated;
+        const effectivePartial = Boolean(data.partial) || mcpPreviewTruncated;
+        const omitInStructured = opts.omitVisibleText && visibleRaw.length > 0;
         return {
             ...restResult,
             data: {
                 ...restData,
+                partial: effectivePartial,
+                ...(effectiveResultPreviewTruncated !== undefined ? { resultPreviewTruncated: effectiveResultPreviewTruncated } : {}),
+                mcpPreviewTruncated,
                 run: compactRunForStructured(opts.stripStepSamples),
-                events: eventsForStruct,
-                ...(opts.omitVisibleText
-                    ? { visibleTextInContent: true, visibleTextChars: visibleRaw.length }
-                    : { visibleText: visibleRaw }),
+                events: opts.eventsForStruct,
+                ...(opts.eventsOmitted > 0 ? { eventsOmitted: opts.eventsOmitted } : {}),
+                ...(omitInStructured
+                    ? {
+                        visibleTextInContent: true,
+                        visibleTextChars: visibleRaw.length,
+                        visibleTextRenderedChars: opts.renderedVisibleChars,
+                    }
+                    : {
+                        visibleText: visibleRaw,
+                        ...(visibleRaw.length > 0 ? { visibleTextRenderedChars: opts.renderedVisibleChars } : {}),
+                    }),
             },
         };
     };
 
+    const computeEventTruncation = (maxEventLines: number, structEvents: number) => {
+        const eventsForStruct = view === 'tail' && structEvents > 0 ? compactedEvents.slice(-structEvents) : [];
+        const shownEvents = view === 'tail' && maxEventLines > 0 ? compactedEvents.slice(-maxEventLines) : [];
+        const eventsOmitted = view === 'tail' ? Math.max(0, rawCoveredCount - coveredEventCount(eventsForStruct)) : 0;
+        const textEventsOmitted = view === 'tail' ? Math.max(0, rawCoveredCount - coveredEventCount(shownEvents)) : 0;
+        const eventsTruncated = view === 'tail' && (
+            eventsOmitted > 0
+            || textEventsOmitted > 0
+            || compactedShrunkContent
+            || (rawEvents.length > 0 && eventsForStruct.length === 0)
+        );
+        return { eventsForStruct, eventsOmitted, eventsTruncated };
+    };
+
     const attempts: Array<{ maxVisible: number; maxEventLines: number; omitVisibleText: boolean; structEvents: number; stripSamples: boolean }> = [
-        { maxVisible: 3200, maxEventLines: 10, omitVisibleText: false, structEvents: 10, stripSamples: false },
+        { maxVisible: Math.max(3200, visibleRaw.length), maxEventLines: 10, omitVisibleText: false, structEvents: 10, stripSamples: false },
         { maxVisible: 3200, maxEventLines: 10, omitVisibleText: true, structEvents: 10, stripSamples: true },
         { maxVisible: 2400, maxEventLines: 8, omitVisibleText: true, structEvents: 6, stripSamples: true },
         { maxVisible: 1600, maxEventLines: 5, omitVisibleText: true, structEvents: 3, stripSamples: true },
@@ -329,21 +438,37 @@ function presentCompactObserveResult(result: RpcResult, data: Record<string, unk
     ];
 
     for (const plan of attempts) {
-        const text = buildText(plan.maxVisible, plan.maxEventLines);
+        const visible = sliceVisible(plan.maxVisible);
+        const ev = computeEventTruncation(plan.maxEventLines, plan.structEvents);
+        const text = buildText(visible, plan.maxEventLines, ev.eventsTruncated);
         const structuredContent = buildStructured({
             omitVisibleText: plan.omitVisibleText,
-            maxEvents: plan.structEvents,
+            eventsForStruct: ev.eventsForStruct,
+            eventsOmitted: ev.eventsOmitted,
+            eventsTruncated: ev.eventsTruncated,
             stripStepSamples: plan.stripSamples,
+            renderedVisibleChars: visible.renderedVisibleChars,
+            mcpVisibleTruncated: visible.mcpVisibleTruncated,
         });
         const envelope = { content: [{ type: 'text' as const, text }], structuredContent, isError: false };
         if (fitsCompactMcpEnvelope(envelope)) return envelope;
     }
 
-    const fallbackText = buildText(600, 2);
-    const fallbackStructured = buildStructured({ omitVisibleText: true, maxEvents: 0, stripStepSamples: true });
+    const fallbackVisible = sliceVisible(600);
+    const fallbackEv = computeEventTruncation(2, 0);
+    const fallbackText = buildText(fallbackVisible, 2, fallbackEv.eventsTruncated);
+    const fallbackStructured = buildStructured({
+        omitVisibleText: true,
+        eventsForStruct: fallbackEv.eventsForStruct,
+        eventsOmitted: fallbackEv.eventsOmitted,
+        eventsTruncated: fallbackEv.eventsTruncated,
+        stripStepSamples: true,
+        renderedVisibleChars: fallbackVisible.renderedVisibleChars,
+        mcpVisibleTruncated: fallbackVisible.mcpVisibleTruncated,
+    });
     const fallback = { content: [{ type: 'text' as const, text: fallbackText }], structuredContent: fallbackStructured, isError: false };
     return fitsCompactMcpEnvelope(fallback)
-        ? fallback : minimalObserveEnvelope(result, data, nestedRun, visibleRaw.length, rawEvents.length);
+        ? fallback : minimalObserveEnvelope(result, data, nestedRun, visibleRaw.length, rawCoveredCount);
 }
 
 function presentExportResult(result: RpcResult, data: Record<string, unknown>) {
