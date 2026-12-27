@@ -12,6 +12,7 @@ use chrono::{SecondsFormat, Utc};
 use http::Method;
 use serde_json::{json, Value};
 
+use crate::serve::config::PrincipalConfig;
 use crate::serve::engine::messaging::{
     spawn_relay_inbound_terminal_ack, DeliveryExecOutcome,
 };
@@ -308,8 +309,21 @@ async fn check_confirmed_codex_busy_retry_async(
     true
 }
 
+fn is_configured_catlink_bridge_principal(
+    principals: &[PrincipalConfig],
+    principal_id: &str,
+) -> bool {
+    principals.iter().any(|p| {
+        p.id == principal_id
+            && p.caller_scope.is_none()
+            && p.identity.host == "catlink"
+            && p.identity.surface == "bridge"
+    })
+}
+
 /// Build the canonical Codex delivery/query context shared by POST submission and GET reconciliation.
 pub(crate) fn build_codex_delivery_context(
+    principals: &[PrincipalConfig],
     message: &Value,
     delivery: &Value,
 ) -> Result<CodexDeliveryContext, (&'static str, String)> {
@@ -475,7 +489,7 @@ pub(crate) fn build_codex_delivery_context(
     let is_catlink_agent_notify = orig_kind_raw == "agent_message"
         && caller.host == "catlink"
         && caller.surface == "bridge"
-        && (principal_id == "authorized-catlink-owner"
+        && (is_configured_catlink_bridge_principal(principals, principal_id)
             || (message.get("relay_inbound").and_then(Value::as_bool) == Some(true)
                 && principal_id.starts_with("relay-peer:")));
 
@@ -922,7 +936,7 @@ pub(crate) async fn execute_codex_delivery(
         );
     }
 
-    let ctx = match build_codex_delivery_context(message, delivery) {
+    let ctx = match build_codex_delivery_context(&engine.config.principals, message, delivery) {
         Ok(c) => c,
         Err((code, msg)) => return DeliveryExecOutcome::FailedBeforeSend(code.to_string(), msg),
     };
@@ -1187,7 +1201,9 @@ pub async fn reconcile_unknown_codex_deliveries_once(engine: &Arc<CoreEngine>) -
                 }
             }
 
-            let Ok(ctx) = build_codex_delivery_context(&message, &delivery) else {
+            let Ok(ctx) =
+                build_codex_delivery_context(&engine.config.principals, &message, &delivery)
+            else {
                 engine.record_codex_query_not_found_backoff(&delivery_id);
                 continue;
             };
@@ -1445,14 +1461,90 @@ pub async fn reconcile_unknown_codex_deliveries_once(engine: &Arc<CoreEngine>) -
 #[cfg(test)]
 mod catlink_agent_notify_tests {
     use super::*;
+    use crate::serve::config::{IdentityConfig, ScopeConfig};
 
-    fn sample_delivery() -> Value {
+    fn make_principal(
+        id: &str,
+        machine_id: &str,
+        host: &str,
+        surface: &str,
+        conversation_id: &str,
+        caller_scope: Option<ScopeConfig>,
+    ) -> PrincipalConfig {
+        PrincipalConfig {
+            id: id.to_string(),
+            token: "tok-test".to_string(),
+            identity: IdentityConfig {
+                machine_id: machine_id.to_string(),
+                host: host.to_string(),
+                surface: surface.to_string(),
+                conversation_id: conversation_id.to_string(),
+            },
+            caller_scope,
+            address_book_identity_bound: false,
+            allowed_targets: Vec::new(),
+            allowed_target_scopes: Vec::new(),
+            origin_kinds: vec!["human_message".to_string(), "agent_message".to_string()],
+            allowed_channel_reads: Vec::new(),
+            allowed_channel_downloads: Vec::new(),
+            allowed_host_lists: Vec::new(),
+            allowed_host_snapshots: Vec::new(),
+            channel_component: None,
+        }
+    }
+
+    fn sample_principals() -> Vec<PrincipalConfig> {
+        vec![
+            make_principal(
+                "authorized-catlink-owner",
+                "development",
+                "catlink",
+                "bridge",
+                "owner-catlink",
+                None,
+            ),
+            make_principal(
+                "catlink-bridge-training",
+                "training",
+                "catlink",
+                "bridge",
+                "owner-catlink",
+                None,
+            ),
+            make_principal(
+                "authorized-antigravity-host",
+                "development",
+                "antigravity",
+                "desktop",
+                "*",
+                Some(ScopeConfig {
+                    machine_id: "development".to_string(),
+                    host: "antigravity".to_string(),
+                    surface: "desktop".to_string(),
+                }),
+            ),
+            make_principal(
+                "scoped-catlink-spoof",
+                "development",
+                "catlink",
+                "bridge",
+                "*",
+                Some(ScopeConfig {
+                    machine_id: "development".to_string(),
+                    host: "catlink".to_string(),
+                    surface: "bridge".to_string(),
+                }),
+            ),
+        ]
+    }
+
+    fn sample_delivery(machine_id: &str) -> Value {
         json!({
             "delivery_id": "del-catlink-adb-1",
-            "target_key": "[\"development\",\"codex\",\"desktop\",\"synthetic-codex-1\"]",
+            "target_key": format!("[\"{machine_id}\",\"codex\",\"desktop\",\"synthetic-codex-1\"]"),
             "target_snapshot": {
                 "adapter_id": "codex-local-control",
-                "machine_id": "development",
+                "machine_id": machine_id,
                 "host": "codex",
                 "surface": "desktop",
                 "conversation_id": "synthetic-codex-1",
@@ -1474,10 +1566,12 @@ mod catlink_agent_notify_tests {
 
     #[test]
     fn local_and_relay_catlink_agent_notifications_map_to_codex_origin_and_preserve_human() {
+        let principals = sample_principals();
         let client = sample_client();
-        let delivery = sample_delivery();
+        let dev_delivery = sample_delivery("development");
+        let train_delivery = sample_delivery("training");
 
-        // 1) Local `authorized-catlink-owner` sending low-privilege `agent_message` (e.g. ADB status callback)
+        // 1) Dev local `authorized-catlink-owner` sending low-privilege `agent_message`
         let local_agent_msg = json!({
             "message_id": "msg-catlink-adb-local",
             "principal_id": "authorized-catlink-owner",
@@ -1498,7 +1592,7 @@ mod catlink_agent_notify_tests {
                 "delivery_policy": "next_model_boundary"
             }
         });
-        let ctx = build_codex_delivery_context(&local_agent_msg, &delivery).unwrap();
+        let ctx = build_codex_delivery_context(&principals, &local_agent_msg, &dev_delivery).unwrap();
         assert!(!ctx.is_human);
         let post = ctx.build_post_payload(&client, false);
         assert_eq!(
@@ -1537,7 +1631,42 @@ mod catlink_agent_notify_tests {
             CodexReceiptOutcome::Accepted { .. }
         ));
 
-        // 2) Cross-machine `relay_inbound` CatLink `agent_message` maps identically onto target machine codex scope
+        // 2) Training local `catlink-bridge-training` (different principal ID, configured catlink/bridge)
+        let train_local_msg = json!({
+            "message_id": "msg-catlink-adb-train-local",
+            "principal_id": "catlink-bridge-training",
+            "source_identity_version": 2,
+            "envelope": {
+                "caller": {
+                    "machine_id": "training",
+                    "host": "catlink",
+                    "surface": "bridge",
+                    "conversation_id": "owner-catlink"
+                },
+                "origin": {
+                    "kind": "agent_message",
+                    "channel": "catlink",
+                    "source_ref": "catlink-adb"
+                },
+                "text": "Training ADB pairing approved",
+                "delivery_policy": "next_model_boundary"
+            }
+        });
+        let train_ctx =
+            build_codex_delivery_context(&principals, &train_local_msg, &train_delivery).unwrap();
+        assert!(!train_ctx.is_human);
+        assert_eq!(
+            train_ctx.agent_origin,
+            json!({
+                "kind": "agent",
+                "machine_id": "training",
+                "host": "codex",
+                "surface": "desktop",
+                "conversation_id": "catlink-notify:owner-catlink"
+            })
+        );
+
+        // 3) Cross-machine `relay_inbound` CatLink `agent_message` maps identically onto target machine codex scope
         let relay_agent_msg = json!({
             "message_id": "msg-catlink-adb-relay",
             "principal_id": "relay-peer:training:message",
@@ -1559,7 +1688,8 @@ mod catlink_agent_notify_tests {
                 "delivery_policy": "next_model_boundary"
             }
         });
-        let relay_ctx = build_codex_delivery_context(&relay_agent_msg, &delivery).unwrap();
+        let relay_ctx =
+            build_codex_delivery_context(&principals, &relay_agent_msg, &dev_delivery).unwrap();
         assert!(!relay_ctx.is_human);
         assert_eq!(
             relay_ctx.agent_origin,
@@ -1572,31 +1702,38 @@ mod catlink_agent_notify_tests {
             })
         );
 
-        // 3) Unauthorized ordinary principal MUST NOT spoof `catlink-notify:*` origin mapping
-        let spoof_msg = json!({
-            "message_id": "msg-catlink-spoof",
-            "principal_id": "authorized-antigravity-host",
-            "source_identity_version": 2,
-            "envelope": {
-                "caller": {
-                    "machine_id": "development",
-                    "host": "catlink",
-                    "surface": "bridge",
-                    "conversation_id": "owner-catlink"
-                },
-                "origin": {
-                    "kind": "agent_message",
-                    "channel": "catlink",
-                    "source_ref": "spoof"
-                },
-                "text": "Spoof attempt",
-                "delivery_policy": "next_model_boundary"
-            }
-        });
-        let spoof_ctx = build_codex_delivery_context(&spoof_msg, &delivery).unwrap();
-        assert_eq!(spoof_ctx.agent_origin["host"], json!("catlink"));
+        // 4) Ordinary or wide-scoped principals MUST NOT spoof `catlink-notify:*` origin mapping
+        for bad_pid in ["authorized-antigravity-host", "scoped-catlink-spoof", "unknown-principal"] {
+            let spoof_msg = json!({
+                "message_id": "msg-catlink-spoof",
+                "principal_id": bad_pid,
+                "source_identity_version": 2,
+                "envelope": {
+                    "caller": {
+                        "machine_id": "development",
+                        "host": "catlink",
+                        "surface": "bridge",
+                        "conversation_id": "owner-catlink"
+                    },
+                    "origin": {
+                        "kind": "agent_message",
+                        "channel": "catlink",
+                        "source_ref": "spoof"
+                    },
+                    "text": "Spoof attempt",
+                    "delivery_policy": "next_model_boundary"
+                }
+            });
+            let spoof_ctx =
+                build_codex_delivery_context(&principals, &spoof_msg, &dev_delivery).unwrap();
+            assert_eq!(
+                spoof_ctx.agent_origin["host"],
+                json!("catlink"),
+                "principal {bad_pid} must not gain catlink-notify origin mapping"
+            );
+        }
 
-        // 4) Owner `human_message` over CatLink stays strictly unchanged (is_human=true + catlink_source)
+        // 5) Owner `human_message` over CatLink stays strictly unchanged (is_human=true + catlink_source)
         let human_msg = json!({
             "message_id": "msg-catlink-human",
             "principal_id": "authorized-catlink-owner",
@@ -1617,7 +1754,8 @@ mod catlink_agent_notify_tests {
                 "delivery_policy": "next_model_boundary"
             }
         });
-        let human_ctx = build_codex_delivery_context(&human_msg, &delivery).unwrap();
+        let human_ctx =
+            build_codex_delivery_context(&principals, &human_msg, &dev_delivery).unwrap();
         assert!(human_ctx.is_human);
         let human_post = human_ctx.build_post_payload(&client, false);
         assert_eq!(human_post["origin"]["kind"], json!("human_message"));
