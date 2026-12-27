@@ -263,7 +263,7 @@ Codex 侧 MCP 通过 HTTP broker（`127.0.0.1:14588`）暴露。broker 后端进
 
 #### 后台与宿主期限
 
-Sandbox内部期限和Codex宿主/MCP broker期限是不同层。长任务优先 `background=true`，持同一任务ID以30～45秒短轮询，不用一个超长同步调用占住宿主；轮询不设超过60秒。未知执行状态先查原任务，不重复启动。
+Sandbox、宿主和 broker 各有期限。编译或长命令按 `communication-bridges.md`「事件订阅与外部通知」先订一次完工提醒，再用 `sandbox_launch` 的 `onTerminalEvent`；云端等作业本身结束。需轮询的工具优先 `background=true`，按原任务 ID 每次等 30～45 秒，最长 60 秒。状态不明查原单，不重复启动。
 
 依据当前配置和工具说明核对共享 broker 的期限算法，使一次轮询小于宿主期限，并为调度、通信和返回保留余量。
 
