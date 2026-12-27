@@ -2779,11 +2779,13 @@ async fn execute_single_delivery(
             text,
             None,
         );
-        let delivery_strategy = if delivery_policy == "when_idle" {
-            "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE"
-        } else {
-            "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION"
-        };
+        // Core itself enforces the `when_idle` gate in `deliver_to_antigravity_summary` by
+        // checking `status == RUNNING` before calling LS. Once Core admits delivery, always inject
+        // directly via `MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION`: passing
+        // `MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE` to Antigravity 2.0 LS deadlocks messages in the
+        // UI queue whenever `notFullyIdle=true` / `backgroundTaskCount > 0` (e.g. a recurring
+        // built-in `cron` timer), even though the conversation itself is already `IDLE`.
+        let delivery_strategy = "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION";
 
         let mut first_live_ep: Option<crate::serve::hosts::antigravity::ResolvedLsEndpoint> = None;
         let mut did_force_refresh = false;

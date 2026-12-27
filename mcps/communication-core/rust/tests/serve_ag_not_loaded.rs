@@ -927,3 +927,204 @@ async fn antigravity_fallback_when_summary_db_is_absent_handles_not_loaded_and_r
     server.close();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn when_idle_gates_in_core_and_injects_directly_without_ls_when_idle_queue() {
+    let root = temp_dir("when-idle-direct-inject");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let target_cid = "33333333-3333-4333-8333-333333333333";
+    let ls_state = Arc::new(Mutex::new(ColdMockLs::default()));
+    {
+        let mut g = ls_state.lock().unwrap();
+        // Start RUNNING with an active background cron task (`notFullyIdle=true, backgroundTaskCount=1`)
+        g.live_summaries.insert(
+            target_cid.to_string(),
+            json!({
+                "status": "CASCADE_RUN_STATUS_RUNNING",
+                "stepCount": 42,
+                "notFullyIdle": true,
+                "backgroundTaskCount": 1,
+                "summary": "Cron-guarded live thread"
+            }),
+        );
+    }
+    let (ls_port, ls_handle) = spawn_cold_mock_ls(Arc::clone(&ls_state)).await;
+
+    let cfg: ServiceConfig = serde_json::from_value(json!({
+        "local_machine_id": "development",
+        "host": "127.0.0.1",
+        "port": 0,
+        "delivery_timeout_ms": 5000,
+        "principals": [
+            {
+                "id": "authorized-antigravity-host",
+                "token": TEST_TOKEN,
+                "identity": {
+                    "machine_id": "development",
+                    "host": "antigravity",
+                    "surface": "desktop",
+                    "conversation_id": "*"
+                },
+                "caller_scope": {
+                    "machine_id": "development",
+                    "host": "antigravity",
+                    "surface": "desktop"
+                },
+                "allowed_targets": [],
+                "allowed_target_scopes": [
+                    { "machine_id": "development", "host": "antigravity", "surface": "desktop" }
+                ],
+                "allowed_host_lists": [
+                    { "machine_id": "development", "host": "antigravity", "surface": "desktop" }
+                ],
+                "origin_kinds": ["agent_message"]
+            }
+        ],
+        "targets": [],
+        "conversation_routes": [
+            {
+                "machine_id": "development",
+                "host": "antigravity",
+                "surface": "desktop",
+                "adapter_id": "antigravity-ls",
+                "capabilities": { "next_model_boundary": true, "when_idle": true }
+            }
+        ]
+    }))
+    .unwrap();
+
+    let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
+    let creds = cfg.build_credentials().unwrap();
+    let mut engine = CoreEngine::build(store, cfg, state_dir.clone(), None).unwrap();
+    let mock_ag = AntigravityLsClient::new(PathBuf::from("mock_ls.exe"), None, 5000)
+        .with_data_dir(None)
+        .with_static_endpoints(vec![ResolvedLsEndpoint {
+            pid: 9997,
+            csrf: "mock-csrf".to_string(),
+            ports: vec![ls_port],
+            known_http_port: Some(ls_port),
+            known_https_port: None,
+            host_pid: None,
+            host_ports: vec![],
+        }]);
+    Arc::get_mut(&mut engine).unwrap().ag_client = Some(Arc::new(mock_ag));
+    let _bg = engine.spawn_background_loops();
+    let server =
+        RunningMcpHttpServer::bind(0, creds, Arc::new(EngineToolAdapter(Arc::clone(&engine))))
+            .await
+            .unwrap();
+    let url = server.url.clone();
+
+    let caller = json!({
+        "machine_id": "development",
+        "host": "antigravity",
+        "surface": "desktop",
+        "conversation_id": "11111111-1111-4111-8111-111111111111"
+    });
+
+    // 1) While target is RUNNING, Core's own `when_idle` gate MUST hold the message in `prepared/busy`
+    //    without calling `SendUserCascadeMessage`.
+    let send_res = call_tool(
+        &url,
+        "communication_send_message",
+        json!({
+            "caller": caller,
+            "target": {
+                "machine_id": "development",
+                "host": "antigravity",
+                "surface": "desktop",
+                "conversation_id": target_cid
+            },
+            "delivery_policy": "when_idle",
+            "text": "hook completion notice"
+        }),
+    )
+    .await;
+    let mid = send_res["structuredContent"]["message"]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let did = send_res["structuredContent"]["delivery"]["delivery_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let target_key = send_res["structuredContent"]["delivery"]["target_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    {
+        let g = ls_state.lock().unwrap();
+        assert!(
+            g.sent_messages.is_empty(),
+            "when_idle MUST NOT send while target is RUNNING: {:?}",
+            g.sent_messages
+        );
+    }
+    let mid_busy = call_tool(
+        &url,
+        "communication_get_message",
+        json!({ "caller": caller, "message_id": mid }),
+    )
+    .await;
+    assert_eq!(mid_busy["structuredContent"]["delivery"]["status"], "prepared");
+    assert_eq!(
+        mid_busy["structuredContent"]["delivery"]["error"]["code"],
+        "busy"
+    );
+
+    // 2) Target finishes its model turn (`CASCADE_RUN_STATUS_IDLE`) while still keeping a recurring
+    //    background timer (`notFullyIdle: true, backgroundTaskCount: 1`). Core MUST deliver directly
+    //    using `MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION` so LS never traps it in the UI queue.
+    {
+        let mut g = ls_state.lock().unwrap();
+        g.live_summaries.insert(
+            target_cid.to_string(),
+            json!({
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "stepCount": 44,
+                "notFullyIdle": true,
+                "backgroundTaskCount": 1,
+                "summary": "Cron-guarded idle thread"
+            }),
+        );
+    }
+    engine.clear_target_when_idle_backoff(&target_key);
+    engine.clear_delivery_backoff(&did);
+    engine.wake_dispatcher();
+
+    let mut accepted = false;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let check = call_tool(
+            &url,
+            "communication_get_message",
+            json!({ "caller": caller, "message_id": mid }),
+        )
+        .await;
+        if check["structuredContent"]["delivery"]["status"] == "accepted" {
+            accepted = true;
+            break;
+        }
+    }
+    assert!(
+        accepted,
+        "when_idle message should be accepted promptly once target status becomes IDLE"
+    );
+
+    let sent = ls_state.lock().unwrap().sent_messages.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["deliveryStrategy"],
+        "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+        "must inject directly once Core's when_idle gate passes, never passing LS WHEN_IDLE"
+    );
+
+    ls_handle.abort();
+    engine.shutdown.cancel();
+    server.close();
+    let _ = fs::remove_dir_all(&root);
+}
