@@ -144,6 +144,66 @@ fn events_tool_seeds_filters_and_reopens_without_spurious_deliveries() {
 }
 
 #[test]
+fn test_match_explains_caller_identity_without_impersonating_the_emitter() {
+    let fixture = Fixture::new();
+    let engine = isolated_engine(&fixture);
+    let owner = local_owner();
+    let call = |args: Value| {
+        handle_events_tool(&engine, &engine.config.principals[0], &owner, &args).unwrap()
+    };
+    let topic = "sandbox.launch.build.fixture";
+    let emitter = "antigravity:sandbox-launch";
+    let source = json!({"topic_pattern":topic,"allowed_emitters":[emitter]});
+    let rule = json!({"conditions":[
+        {"field":"callerHost","op":"eq","value":owner.host},
+        {"field":"callerConversationId","op":"eq","value":owner.conversation_id}
+    ]});
+    let payload = json!({
+        "callerHost":owner.host,"callerConversationId":owner.conversation_id,"emitter":emitter
+    });
+    let mut sample = json!({
+        "action":"test_match","topic":topic,"source":source,"match":rule,"payload":payload
+    });
+    let denied = call(sample.clone());
+    assert_eq!(denied["dry_run"], true);
+    assert_eq!(denied["topic_matched"], true);
+    assert_eq!(denied["rule_matched"], true);
+    assert_eq!(denied["emitter_allowed"], false);
+    assert_eq!(denied["matched"], false);
+    let hint = denied["emitter_hint"].as_str().unwrap();
+    assert!(hint.contains("当前调用者") && hint.contains("实际发射者"));
+    assert!(hint.contains("保留 allowed_emitters"));
+
+    call(json!({
+        "action":"subscribe","alias":"launch","provider":"local_event",
+        "source":source,"match":rule,"max_triggers":1
+    }));
+    let saved = call(json!({
+        "action":"test_match","alias":"launch","topic":topic,"payload":payload
+    }));
+    assert_eq!(saved["emitter_hint"], hint);
+    assert_eq!(saved["matched"], false);
+    let listed = call(json!({"action":"list"}));
+    assert_eq!(listed["subscriptions"][0]["trigger_count"], 0);
+    assert_eq!(listed["subscriptions"][0]["pending_deliveries"], 0);
+
+    sample["source"]["topic_pattern"] = json!("sandbox.launch.*");
+    let both = call(sample.clone());
+    assert_eq!(both["emitter_hint"], hint);
+    assert!(both["near_miss_hint"].as_str().unwrap().contains("**"));
+
+    sample["source"]["topic_pattern"] = json!(topic);
+    sample["source"]["allowed_emitters"] = json!([format!("codex:{}", owner.conversation_id)]);
+    let allowed = call(sample.clone());
+    assert_eq!(allowed["matched"], true);
+    assert!(allowed.get("emitter_hint").is_none());
+    sample["payload"]["callerHost"] = json!("other");
+    let mismatch = call(sample);
+    assert_eq!(mismatch["matched"], false);
+    assert!(mismatch.get("emitter_hint").is_none());
+}
+
+#[test]
 fn events_tool_explains_single_star_and_honors_publisher_and_threshold_on_reset() {
     let fixture = Fixture::new();
     let engine = isolated_engine(&fixture);

@@ -1742,6 +1742,11 @@ pub fn handle_events_tool(
                 "normalized_match": normalized_rule,
                 "next_match_state": eval.next_state,
             });
+            if !emitter_allowed {
+                resp["emitter_hint"] = json!(
+                    "试匹配按当前调用者的身份校验来源，样例字段不会改变身份。请保留 allowed_emitters，核对实际发射者是否在允许列表中。"
+                );
+            }
             if let Some(hint) = near_miss_hint {
                 resp["near_miss_hint"] = json!(hint);
             }
