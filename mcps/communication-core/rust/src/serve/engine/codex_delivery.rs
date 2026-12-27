@@ -472,6 +472,12 @@ pub(crate) fn build_codex_delivery_context(
         && orig_channel == "reply_overdue_monitor"
         && caller.host == "reply-overdue"
         && caller.surface == "system";
+    let is_catlink_agent_notify = orig_kind_raw == "agent_message"
+        && caller.host == "catlink"
+        && caller.surface == "bridge"
+        && (principal_id == "authorized-catlink-owner"
+            || (message.get("relay_inbound").and_then(Value::as_bool) == Some(true)
+                && principal_id.starts_with("relay-peer:")));
 
     let raw_text = message
         .pointer("/envelope/text")
@@ -508,6 +514,13 @@ pub(crate) fn build_codex_delivery_context(
             "codex".to_string(),
             surface.clone(),
             "reply-overdue:monitor".to_string(),
+        )
+    } else if is_catlink_agent_notify {
+        (
+            machine_id.clone(),
+            "codex".to_string(),
+            surface.clone(),
+            format!("catlink-notify:{}", caller.conversation_id),
         )
     } else {
         (
@@ -1427,4 +1440,187 @@ pub async fn reconcile_unknown_codex_deliveries_once(engine: &Arc<CoreEngine>) -
 
     engine.set_codex_query_scan_cursor(if hit_pass_cap { after_id } else { None });
     resolved_count
+}
+
+#[cfg(test)]
+mod catlink_agent_notify_tests {
+    use super::*;
+
+    fn sample_delivery() -> Value {
+        json!({
+            "delivery_id": "del-catlink-adb-1",
+            "target_key": "[\"development\",\"codex\",\"desktop\",\"synthetic-codex-1\"]",
+            "target_snapshot": {
+                "adapter_id": "codex-local-control",
+                "machine_id": "development",
+                "host": "codex",
+                "surface": "desktop",
+                "conversation_id": "synthetic-codex-1",
+                "binding_generation": 1
+            }
+        })
+    }
+
+    fn sample_client() -> CodexProxyClient {
+        CodexProxyClient::new("http://127.0.0.1:18631", "tok-main", Some("tok-read"), 3000)
+            .unwrap()
+            .with_relay(Some(json!({
+                "machine_id": "development",
+                "host": "antigravity",
+                "surface": "desktop",
+                "conversation_id": "relay-anchor"
+            })))
+    }
+
+    #[test]
+    fn local_and_relay_catlink_agent_notifications_map_to_codex_origin_and_preserve_human() {
+        let client = sample_client();
+        let delivery = sample_delivery();
+
+        // 1) Local `authorized-catlink-owner` sending low-privilege `agent_message` (e.g. ADB status callback)
+        let local_agent_msg = json!({
+            "message_id": "msg-catlink-adb-local",
+            "principal_id": "authorized-catlink-owner",
+            "source_identity_version": 2,
+            "envelope": {
+                "caller": {
+                    "machine_id": "development",
+                    "host": "catlink",
+                    "surface": "bridge",
+                    "conversation_id": "owner-catlink"
+                },
+                "origin": {
+                    "kind": "agent_message",
+                    "channel": "catlink",
+                    "source_ref": "catlink-adb"
+                },
+                "text": "ADB pairing approved",
+                "delivery_policy": "next_model_boundary"
+            }
+        });
+        let ctx = build_codex_delivery_context(&local_agent_msg, &delivery).unwrap();
+        assert!(!ctx.is_human);
+        let post = ctx.build_post_payload(&client, false);
+        assert_eq!(
+            post["origin"],
+            json!({
+                "kind": "agent",
+                "machine_id": "development",
+                "host": "codex",
+                "surface": "desktop",
+                "conversation_id": "catlink-notify:owner-catlink"
+            })
+        );
+        assert!(post.get("catlink_source").is_none());
+        let qpath = ctx.build_query_path(&client).unwrap();
+        assert!(qpath.contains("source_host=codex"));
+        assert!(qpath.contains("source_conversation_id=catlink-notify%3Aowner-catlink"));
+
+        let ok_receipt = json!({
+            "ok": true,
+            "delivery": {
+                "delivery_id": "del-catlink-adb-1",
+                "message_id": "msg-catlink-adb-local",
+                "thread_id": "synthetic-codex-1",
+                "binding_generation": 1,
+                "target": post["target"],
+                "origin": post["origin"],
+                "message_visibility": "hidden",
+                "outcome": "accepted",
+                "request_sent": true,
+                "injection_method": "turn/start",
+                "turn_id": "turn-1"
+            }
+        });
+        assert!(matches!(
+            validate_codex_receipt(&ok_receipt, &ctx, &client, false),
+            CodexReceiptOutcome::Accepted { .. }
+        ));
+
+        // 2) Cross-machine `relay_inbound` CatLink `agent_message` maps identically onto target machine codex scope
+        let relay_agent_msg = json!({
+            "message_id": "msg-catlink-adb-relay",
+            "principal_id": "relay-peer:training:message",
+            "relay_inbound": true,
+            "source_identity_version": 2,
+            "envelope": {
+                "caller": {
+                    "machine_id": "training",
+                    "host": "catlink",
+                    "surface": "bridge",
+                    "conversation_id": "owner-catlink"
+                },
+                "origin": {
+                    "kind": "agent_message",
+                    "channel": "remote_relay",
+                    "source_ref": "crly_test123"
+                },
+                "text": "Remote ADB pairing approved",
+                "delivery_policy": "next_model_boundary"
+            }
+        });
+        let relay_ctx = build_codex_delivery_context(&relay_agent_msg, &delivery).unwrap();
+        assert!(!relay_ctx.is_human);
+        assert_eq!(
+            relay_ctx.agent_origin,
+            json!({
+                "kind": "agent",
+                "machine_id": "development",
+                "host": "codex",
+                "surface": "desktop",
+                "conversation_id": "catlink-notify:owner-catlink"
+            })
+        );
+
+        // 3) Unauthorized ordinary principal MUST NOT spoof `catlink-notify:*` origin mapping
+        let spoof_msg = json!({
+            "message_id": "msg-catlink-spoof",
+            "principal_id": "authorized-antigravity-host",
+            "source_identity_version": 2,
+            "envelope": {
+                "caller": {
+                    "machine_id": "development",
+                    "host": "catlink",
+                    "surface": "bridge",
+                    "conversation_id": "owner-catlink"
+                },
+                "origin": {
+                    "kind": "agent_message",
+                    "channel": "catlink",
+                    "source_ref": "spoof"
+                },
+                "text": "Spoof attempt",
+                "delivery_policy": "next_model_boundary"
+            }
+        });
+        let spoof_ctx = build_codex_delivery_context(&spoof_msg, &delivery).unwrap();
+        assert_eq!(spoof_ctx.agent_origin["host"], json!("catlink"));
+
+        // 4) Owner `human_message` over CatLink stays strictly unchanged (is_human=true + catlink_source)
+        let human_msg = json!({
+            "message_id": "msg-catlink-human",
+            "principal_id": "authorized-catlink-owner",
+            "source_identity_version": 2,
+            "envelope": {
+                "caller": {
+                    "machine_id": "development",
+                    "host": "catlink",
+                    "surface": "bridge",
+                    "conversation_id": "owner-catlink"
+                },
+                "origin": {
+                    "kind": "human_message",
+                    "channel": "catlink",
+                    "source_ref": "owner-msg-1"
+                },
+                "text": "Hello from owner",
+                "delivery_policy": "next_model_boundary"
+            }
+        });
+        let human_ctx = build_codex_delivery_context(&human_msg, &delivery).unwrap();
+        assert!(human_ctx.is_human);
+        let human_post = human_ctx.build_post_payload(&client, false);
+        assert_eq!(human_post["origin"]["kind"], json!("human_message"));
+        assert!(human_post.get("catlink_source").is_some());
+    }
 }
