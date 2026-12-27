@@ -86,9 +86,49 @@ function verifyPath(file: string, kind: "directory" | "file"): void {
     if (path.relative(path.resolve(file), realpathSync.native(file)) !== "") unsafe();
 }
 
+function directoryIdentity(directory: string, create: boolean) {
+    const existing = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+    if (!existing) {
+        if (!create) throw new DedicatedProfileError("PROFILE_NOT_READY");
+        try {
+            mkdirSync(directory, { mode: 0o700 });
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+    }
+    const entry = existing ?? lstatSync(directory, { bigint: true });
+    if (entry.isSymbolicLink() || !entry.isDirectory()) unsafe();
+    return entry;
+}
+
+function resolveProfilePaths(executable: string, create: boolean) {
+    try {
+        const application = realpathSync.native(executable);
+        if (!lstatSync(application).isFile()) unsafe();
+        const absolute = path.resolve(BROWSER_PROFILES_BASE_DIR);
+        const root = path.parse(absolute).root;
+        let parent = realpathSync.native(root);
+        for (const name of absolute.slice(root.length).split(path.sep).filter(Boolean)) {
+            const requested = path.join(parent, name);
+            const entry = directoryIdentity(requested, create);
+            const canonical = realpathSync.native(requested);
+            if (path.relative(parent, path.dirname(canonical)) !== "") unsafe();
+            if (path.relative(requested, canonical) !== "") {
+                if (process.platform !== "win32" || entry.ino === 0n) unsafe();
+                const resolved = directoryIdentity(canonical, false);
+                if (resolved.dev !== entry.dev || resolved.ino !== entry.ino) unsafe();
+            }
+            parent = canonical;
+        }
+        return { base: parent, application };
+    } catch (error) {
+        if (error instanceof DedicatedProfileError) throw error;
+        return unsafe();
+    }
+}
+
 function ensureDirectory(directory: string, create: boolean): void {
-    if (create) mkdirSync(directory, { recursive: true, mode: 0o700 });
-    else if (!existsSync(directory)) throw new DedicatedProfileError("PROFILE_NOT_READY");
+    directoryIdentity(directory, create);
     verifyPath(directory, "directory");
 }
 
@@ -153,7 +193,9 @@ export async function acquireDedicatedProfile(params: DedicatedOptions, executab
     const target = dedicatedTarget(params);
     if (!params.profileRef) throw new DedicatedProfileError("PROFILE_REFERENCE_REQUIRED");
     const owner = digest("google:" + params.ownerId!.trim());
-    const root = path.join(BROWSER_PROFILES_BASE_DIR, "dedicated-profiles");
+    const create = initialize && params.headless !== true;
+    const { base, application } = resolveProfilePaths(executable, create);
+    const root = path.join(base, "dedicated-profiles");
     const slot = path.join(root, digest(params.profileRef));
     const browserDir = path.join(slot, "browser");
     const marker = path.join(slot, "scope.json");
@@ -161,9 +203,8 @@ export async function acquireDedicatedProfile(params: DedicatedOptions, executab
     const opening = path.join(slot, "opening");
     const release = await reserveSlot(digest(process.platform === "win32" ? slot.toLowerCase() : slot));
     try {
-        const create = initialize && params.headless !== true;
-        const identity = JSON.stringify({ version: 1, owner, application: digest(realpathSync.native(executable)) });
-        ensureDirectory(BROWSER_PROFILES_BASE_DIR, create);
+        const identity = JSON.stringify({ version: 1, owner, application: digest(application) });
+        verifyPath(base, "directory");
         ensureDirectory(root, create);
         if (create) {
             if (existsSync(slot)) unsafe();

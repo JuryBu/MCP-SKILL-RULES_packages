@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 /**
- * MCP Web Fetcher Server v7.7.0
+ * MCP Web Fetcher Server v7.7.1
  *
  * 使用带 Cookie 的浏览器抓取网页内容，支持需要登录态的网站。
  * 通过 Playwright persistent context 复用专用 profile 中的 Cookie。
+ *
+ * v7.7.1: 专用资料目录路径校验兼容 Windows 8.3 短名并前置拦截链接目录
+ *   - Windows 使用 8.3 短名时不再将正常目录误判为链接；长短名和大小写不同的路径只要指向同一目录即共用一把锁；发现符号链接或目录联接时，在创建下级目录之前停止
  *
  * v7.7.0: 专用系统 Chrome 独立持久资料目录安全复用 + X 2026 结构化推文正文提取升级
  *   - web_login_browser / web_human_browser_open 新增可选 dedicatedProfile="google"（须配显式非 global 稳定 ownerId、与 restoreState=true 互斥、仅限严格白名单 HTTPS Google 入口），首次登录返回本机私有 profileRef 与 reopen 参数，重开与增补须持同一 profileRef；专用重开默认无头（显式 headless=false 才显示窗口，普通入口默认不变）；pages[].landing 仅报告域名类别不读正文，专用页禁止自动回落普通人机验证窗（需本人验证时关掉自有会话并用同一引用经专用登录处理）；专用页注册另返随机 pageOwnerId 并在 web_list_sessions 脱敏，与通用备份物理隔离，关窗保留目录、冲突拒绝、明确退出有效
@@ -60,7 +63,7 @@ import { initializeRuntimeLifecycle, shouldExitForIdle } from "./runtime-status.
 import { runIdleBrowserCheck, runRegisteredCleanups } from "./runtime-registry.js";
 import { registerAllLazyTools } from "./tool-schemas.js";
 
-const SERVER_VERSION = "7.7.0";
+const SERVER_VERSION = "7.7.1";
 const runtimeLifecycle = initializeRuntimeLifecycle();
 
 // 创建 MCP Server 实例

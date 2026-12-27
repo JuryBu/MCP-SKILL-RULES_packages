@@ -80,7 +80,7 @@ test("only one live application holds a slot, ownership is isolated, repeat rele
     const other = await setup({ ...options, ownerId: "../other:owner", profileRef: profileRef("b") });
     try {
         assert.notEqual(other.browserDir, first.browserDir);
-        assert.ok(path.relative(base, other.browserDir).startsWith("dedicated-profiles" + path.sep));
+        assert.ok(path.relative(fs.realpathSync.native(base), other.browserDir).startsWith("dedicated-profiles" + path.sep));
         assert.equal(other.browserDir.includes("other"), false);
         await assert.rejects(create(), hasCode("PROFILE_BUSY"));
         const contender = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
@@ -288,5 +288,65 @@ test("linked browser directory is rejected, never followed or cleaned", async ()
         assert.deepEqual(fs.readdirSync(original), ["test.txt"]);
     } finally {
         fs.unlinkSync(first.browserDir);
+    }
+});
+
+function acquireInChild(directory, params, initialize = false, executable = process.execPath) {
+    const script = [
+        'import { acquireDedicatedProfile } from "./src/dedicated-profile.ts";',
+        'try {',
+        '    const lease = await acquireDedicatedProfile(' + JSON.stringify(params) + ', ' + JSON.stringify(executable) + ', ' + initialize + ');',
+        '    console.log(JSON.stringify({ browserDir: lease.browserDir }));',
+        '    await lease.release();',
+        '} catch (error) { console.log(JSON.stringify({ error: error.code })); }',
+    ].join("\n");
+    const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+        env: { ...process.env, WEB_FETCHER_PROFILE_BASE_DIR: directory },
+        encoding: "utf8", timeout: 13000, windowsHide: true,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout.trim());
+}
+
+test("Windows short and mixed-case names use the same directory and process lock", { skip: process.platform !== "win32" }, async context => {
+    const longRoot = fs.realpathSync.native(root);
+    const shortRoot = childProcess.execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:WF_TEST_ROOT).ShortPath"
+    ], { env: { ...process.env, WF_TEST_ROOT: longRoot }, encoding: "utf8", timeout: 13000, windowsHide: true }).trim();
+    if (!shortRoot || !path.relative(shortRoot, longRoot)) return context.skip("the test volume has no distinct 8.3 name");
+    assert.equal(fs.realpathSync.native(shortRoot), longRoot);
+    const alias = path.join(shortRoot, "PrIvAtE");
+    const params = { ...options, profileRef: profileRef("2") };
+    const current = await setup(params);
+    try {
+        assert.equal(fs.realpathSync.native(alias), fs.realpathSync.native(base));
+        assert.deepEqual(acquireInChild(alias, params), { error: "PROFILE_BUSY" });
+        assert.deepEqual(acquireInChild(path.join(longRoot, "private"), params), { error: "PROFILE_BUSY" });
+    } finally {
+        await current.release();
+    }
+    assert.deepEqual(acquireInChild(alias, params), { browserDir: current.browserDir });
+});
+
+test("an unresolved browser executable cannot create even an empty profile base", () => {
+    const directory = path.join(root, "not-created", "private");
+    const result = acquireInChild(directory, { ...options, profileRef: profileRef("4") }, true, path.join(root, "missing.exe"));
+    assert.deepEqual(result, { error: "PROFILE_UNSAFE" });
+    assert.equal(fs.existsSync(path.dirname(directory)), false);
+});
+
+test("a linked ancestor is rejected before creating a missing base inside it", () => {
+    const original = path.join(root, "original");
+    const linked = path.join(root, "alias");
+    fs.mkdirSync(original);
+    fs.writeFileSync(path.join(original, "sentinel"), "kept");
+    fs.symlinkSync(original, linked, process.platform === "win32" ? "junction" : "dir");
+    try {
+        const params = { ...options, profileRef: profileRef("3") };
+        assert.deepEqual(acquireInChild(path.join(linked, "missing", "private"), params, true), { error: "PROFILE_UNSAFE" });
+        assert.deepEqual(fs.readdirSync(original), ["sentinel"]);
+        assert.equal(fs.readFileSync(path.join(original, "sentinel"), "utf8"), "kept");
+    } finally {
+        fs.unlinkSync(linked);
     }
 });

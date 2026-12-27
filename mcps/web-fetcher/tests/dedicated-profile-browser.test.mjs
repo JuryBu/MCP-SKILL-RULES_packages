@@ -221,7 +221,7 @@ test("dedicated Google mode: native login command, same system browser, private 
         assert.equal(args.at(-1), target);
         assert.ok(!args.some(arg => arg.startsWith("--remote-debugging")));
         const dir = args.find(arg => arg.startsWith("--user-data-dir=")).substring("--user-data-dir=".length);
-        assert.ok(dir.startsWith(path.join(base, "dedicated-profiles") + path.sep));
+        assert.ok(dir.startsWith(path.join(fs.realpathSync.native(base), "dedicated-profiles") + path.sep));
         directories.push(dir);
         const child = spawn(file, [...args.slice(0, -1), ...flags, "--headless=new", "--dump-dom", "--timeout=7000", origin + entry], { ...options, windowsHide: true });
         launched.add(child);

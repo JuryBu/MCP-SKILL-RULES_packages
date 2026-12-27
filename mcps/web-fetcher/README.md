@@ -46,6 +46,10 @@
 
 `npm run runtime:status` 只读查看保存的状态，不启动后端。连接后可通过 `web_list_sessions` 或资源 `web-fetcher://runtime` 获取诊断；确认为空闲退出后的首个成功工具结果会附带一次简短唤醒提示和后端启动耗时。缺失记录、启动失败和未知退出分别呈现，详见 [docs/7.3.2-runtime-status.md](docs/7.3.2-runtime-status.md)。
 
+### 7.7.1 专用资料路径短名兼容补丁
+
+- 修复 `dedicatedProfile: "google"` 路径校验：Windows 使用 8.3 短名时不再将正常目录误判为链接。长短名和大小写不同的路径只要指向同一目录，就共用一把锁；发现符号链接或目录联接时，在创建下级目录之前停止。
+
 ### 7.7.0 专用持久资料目录复用与 X 结构化正文提取
 
 - **专用系统 Chrome 独立持久资料目录与私有引用隔离（`dedicatedProfile: "google"`）**：`web_login_browser` 与 `web_human_browser_open` 新增可选 `dedicatedProfile: "google"`（须配合显式非 `global` 稳定 `ownerId`，且与 `restoreState: true` 互斥，仅允许严格白名单 HTTPS `mail.google.com` 与 `accounts.google.com` 入口），按需保留同一系统 Chrome 独立资料目录而不后台常驻、不读写通用共享 Cookie/localStorage 备份。首次经 `web_login_browser` 登录终态返回随机私有引用 `profileRef`（本机隔离凭据，非 Google 令牌，勿写入公共日志）与 `reopen` 参数；后续 `web_human_browser_open(..., profileRef)` 仅同引擎重开已初始化目录且默认无头（显式传 `headless: false` 方可见，普通入口默认可见不变），增补登录亦须传同一 `profileRef`，缺引用不弹窗不回退普通浏览器；`pages[].landing` 只报类别不读页面内容；专用页在强挑战时禁止自动回落普通人机验证窗，需本人验证时仅提示先关闭自有会话再用同一 `profileRef` 经专用登录处理；专用页经 `web_human_browser_register_page` 用原 `ownerId` 注册后另返 `pageOwnerId`（无通用桌面别名，且在 `web_list_sessions` 列举中脱敏仅计占用数），后续网页操作传 `sessionId` + `ownerId=pageOwnerId`，关窗 `web_human_browser_close` 仍用原 `ownerId` 并保留专用目录、同槽并发冲突拒绝、不反向恢复已退出账号。
