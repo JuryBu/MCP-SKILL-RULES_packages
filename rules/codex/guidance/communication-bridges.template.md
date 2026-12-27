@@ -81,6 +81,8 @@
 
 QQ或微信来源的本人询问，沿原引用关系或核心登记的回送绑定归还原渠道；调查前的说明与最终结果、消息长度和表达方式沿本专题「通知、显示与健康验收」及接收方私有偏好。交流核心向Codex发送新消息时默认hidden，需要保留全部提醒气泡时显式选择visible，具体显示语义与验收沿上述章节。
 
+**猫脸与手机调试。** 猫脸指猫猫连线（CatLink）。调试 Android 手机时先查本机 CatLink 的远程 ADB（安卓调试桥）入口，复用已获准的通道；需新建时说明用途，手机端同意且会话连通后才使用。只收尾自己建立的会话。
+
 **猫猫连线（CatLink）与 QQ 私聊。** 先核来信、授权和原窗口。用 `communication_resolve_target` 核别名和绑定，实际选路还看在用版本与本次引用。开启 `catlink_primary` 后，新私聊走猫猫连线；支持原路回复的版本（含 Rust `9ea2e76`）会把合法的原 QQ 引用送回原 QQ 适配器。解析显示 `host="qq"` 或 `catlink-owner` 都不能单独决定回复去向，发后核该笔投递快照。
 
 猫猫连线来信（`origin.channel="catlink"`）首拍调 `communication_ack_processing(processing)`。确认本次出站会走 `catlink-owner` 后用 `communication_send_message`，填 `target={contact: "<已登记的本人私聊别名>"}`，省略 `in_reply_to`，无需回信设 `reply_required=false`。不填 `host="catlink"`。客户端已显示对话名与机器，直接自然开口。小事直接回答；需要调查先简短应声，办妥后沿同一渠道发结论，确认送达再提交 `communication_ack_processing(done)`。
