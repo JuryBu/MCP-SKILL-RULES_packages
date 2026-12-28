@@ -13,7 +13,9 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -105,7 +107,7 @@ fn now_iso() -> String {
 }
 
 /// Normalize a local path string for case-insensitive / verbatim-prefix-agnostic equality checks.
-pub(crate) fn normalize_path_key(path: &Path) -> String {
+pub fn normalize_path_key(path: &Path) -> String {
     let s = path.to_string_lossy();
     #[cfg(windows)]
     {
@@ -121,26 +123,56 @@ pub(crate) fn normalize_path_key(path: &Path) -> String {
     }
 }
 
-fn hash_open_file(file: &mut File, max_bytes: u64) -> Result<(u64, String), EngineError> {
+pub(crate) fn hash_open_file_with_label(
+    file: &mut File,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(u64, String), EngineError> {
+    hash_open_file_with_budget(file, max_bytes, label, None, None)
+}
+
+pub(crate) fn hash_open_file_with_budget(
+    file: &mut File,
+    max_bytes: u64,
+    label: &str,
+    cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<(u64, String), EngineError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_READ_CHUNK_BYTES];
     let mut total: u64 = 0;
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(EngineError::new(
+                "attachment_validation_cancelled",
+                format!("{label}校验已随请求取消而中止，未入队"),
+            ));
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(EngineError::new(
+                "attachment_validation_timeout",
+                format!("{label}流式哈希校验超过单次请求时间预算，已中止且未入队；如改为保留原件发送，请保持文件原位，猫猫连线大件可能依赖原文件按需下载，确认收件方已完整下载并另存前不要移动或删除"),
+            ));
+        }
         let n = file
             .read(&mut buf)
-            .map_err(|_| EngineError::invalid_input("读取待清理附件内容失败"))?;
+            .map_err(|_| EngineError::invalid_input(format!("读取{label}内容失败")))?;
         if n == 0 {
             break;
         }
         total = total.saturating_add(n as u64);
         if total > max_bytes {
             return Err(EngineError::invalid_input(format!(
-                "附件体积在校验期间超过上限 {max_bytes} B"
+                "{label}体积在校验期间超过上限 {max_bytes} B"
             )));
         }
         hasher.update(&buf[..n]);
     }
     Ok((total, hex::encode(hasher.finalize())))
+}
+
+fn hash_open_file(file: &mut File, max_bytes: u64) -> Result<(u64, String), EngineError> {
+    hash_open_file_with_label(file, max_bytes, "待清理附件")
 }
 
 #[cfg(windows)]
@@ -223,19 +255,104 @@ pub fn capture_cleanup_spec(
     group_id: String,
     group_message_ids: Vec<String>,
 ) -> Result<AttachmentCleanupSpec, EngineError> {
+    capture_cleanup_spec_with_total_limit(
+        raw_refs,
+        allowed_roots,
+        state_dir,
+        max_bytes,
+        None,
+        group_id,
+        group_message_ids,
+    )
+}
+
+/// Validate and snapshot `attachment_refs` with an optional aggregate per-message byte budget
+/// enforced across every referenced item (including duplicate references).
+pub fn capture_cleanup_spec_with_total_limit(
+    raw_refs: &[String],
+    allowed_roots: &[PathBuf],
+    state_dir: &Path,
+    max_bytes: u64,
+    max_total_bytes: Option<u64>,
+    group_id: String,
+    group_message_ids: Vec<String>,
+) -> Result<AttachmentCleanupSpec, EngineError> {
+    capture_cleanup_spec_with_budget(
+        raw_refs,
+        allowed_roots,
+        state_dir,
+        max_bytes,
+        max_total_bytes,
+        None,
+        None,
+        group_id,
+        group_message_ids,
+    )
+}
+
+/// Validate and snapshot `attachment_refs` with aggregate byte cap plus cooperative cancellation
+/// and request-budget deadline checks so slow-disk hashing never outlives HTTP/facade timeouts
+/// and silently stages a message after the caller timed out.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_cleanup_spec_with_budget(
+    raw_refs: &[String],
+    allowed_roots: &[PathBuf],
+    state_dir: &Path,
+    max_bytes: u64,
+    max_total_bytes: Option<u64>,
+    cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+    group_id: String,
+    group_message_ids: Vec<String>,
+) -> Result<AttachmentCleanupSpec, EngineError> {
     let blocked_roots = core_private_blocked_roots(state_dir);
-    let mut files: Vec<CleanupFileSpec> = Vec::with_capacity(raw_refs.len());
+    // Pass 1 (microseconds, zero body read): validate every path, single-file cap, and aggregate
+    // cap on already-opened handles before spending any I/O hashing large payloads.
+    let mut staged_handles = Vec::with_capacity(raw_refs.len());
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut aggregate_bytes: u64 = 0;
 
     for raw in raw_refs {
-        let mut opened =
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(EngineError::new(
+                "attachment_validation_cancelled",
+                "待清理附件校验已随请求取消而中止，未入队",
+            ));
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(EngineError::new(
+                "attachment_validation_timeout",
+                "待清理附件指纹校验超过单次请求时间预算，已中止且未入队；如改为保留原件发送，请保持文件原位，猫猫连线大件可能依赖原文件按需下载，确认收件方已完整下载并另存前不要移动或删除",
+            ));
+        }
+        let opened =
             open_validated_regular_file(raw, allowed_roots, &blocked_roots, max_bytes, false)?;
+        aggregate_bytes = aggregate_bytes.saturating_add(opened.bytes);
+        if let Some(limit) = max_total_bytes {
+            if aggregate_bytes > limit {
+                return Err(EngineError::invalid_input(format!(
+                    "单条消息附件总大小超过上限 {limit} B（当前已累计 {aggregate_bytes} B）"
+                )));
+            }
+        }
         let path_key = normalize_path_key(&opened.canonical_path);
         if !seen_keys.insert(path_key) {
             continue;
         }
         let identity = extract_handle_identity(&opened.file)?;
-        let (hashed_bytes, sha256) = hash_open_file(&mut opened.file, max_bytes)?;
+        staged_handles.push((opened, identity));
+    }
+
+    // Pass 2: stream-hash the already-validated handles with cooperative cancel & deadline checks.
+    let mut files: Vec<CleanupFileSpec> = Vec::with_capacity(staged_handles.len());
+    for (mut opened, identity) in staged_handles {
+        let (hashed_bytes, sha256) = hash_open_file_with_budget(
+            &mut opened.file,
+            max_bytes,
+            "待清理附件",
+            cancel,
+            deadline,
+        )?;
         if hashed_bytes != opened.bytes {
             return Err(EngineError::invalid_input(
                 "附件在发送前校验期间发生并发修改，已取消自动清理登记",
@@ -347,15 +464,26 @@ fn set_handle_delete_disposition(file: &File) -> std::io::Result<()> {
 /// until `stage_single_message` finishes committing to SQLite. Coordinates with any concurrent
 /// per-path exclusive cleanup reservation so senders wait briefly for the cleaner to yield and
 /// never hit Windows `ERROR_SHARING_VIOLATION`.
-pub(crate) async fn pin_staging_attachments_async(
+pub(crate) async fn pin_staging_attachments_async_with_budget(
     engine: &Arc<CoreEngine>,
     raw_refs: &[String],
-) -> AttachmentStagingPinGuard {
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    deadline: Option<Instant>,
+) -> Result<AttachmentStagingPinGuard, EngineError> {
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Err(EngineError::new(
+            "attachment_validation_timeout",
+            "等待同路径附件释放超过单次请求时间预算，已中止且未入队",
+        ));
+    }
     if raw_refs.is_empty() {
-        return engine.pin_staging_attachment_keys(Vec::new());
+        return Ok(engine.pin_staging_attachment_keys(Vec::new()));
     }
     let refs_owned = raw_refs.to_vec();
-    let keys = tokio::task::spawn_blocking(move || {
+    let mut keys_handle = tokio::task::spawn_blocking(move || {
         let mut set: HashSet<String> = HashSet::new();
         for raw in refs_owned {
             let expanded = expand_local_path_shortcuts(&raw);
@@ -368,10 +496,51 @@ pub(crate) async fn pin_staging_attachments_async(
             }
         }
         set.into_iter().collect::<Vec<String>>()
-    })
-    .await
-    .unwrap_or_default();
-    engine.pin_staging_attachment_keys_and_wait(keys).await
+    });
+    let keys = match (cancel, deadline) {
+        (Some(tok), Some(dl)) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => {
+                    return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+                }
+                _ = tokio::time::sleep(rem) => {
+                    return Err(EngineError::new(
+                        "attachment_validation_timeout",
+                        "等待同路径附件释放超过单次请求时间预算，已中止且未入队",
+                    ));
+                }
+                res = &mut keys_handle => res.unwrap_or_default(),
+            }
+        }
+        (Some(tok), None) => {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => {
+                    return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+                }
+                res = &mut keys_handle => res.unwrap_or_default(),
+            }
+        }
+        (None, Some(dl)) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(rem) => {
+                    return Err(EngineError::new(
+                        "attachment_validation_timeout",
+                        "等待同路径附件释放超过单次请求时间预算，已中止且未入队",
+                    ));
+                }
+                res = &mut keys_handle => res.unwrap_or_default(),
+            }
+        }
+        (None, None) => keys_handle.await.unwrap_or_default(),
+    };
+    engine
+        .pin_staging_attachment_keys_and_wait_with_budget(keys, cancel, deadline)
+        .await
 }
 
 /// Fast metadata-only verification on an already opened no-follow handle (zero content scan).

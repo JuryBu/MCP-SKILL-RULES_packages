@@ -203,7 +203,7 @@ impl Drop for AttachmentStagingPinGuard {
 /// RAII per-path exclusive cleanup reservation. While active, new concurrent senders register
 /// their `staging_pins` and wait on `attachment_path_notify` before opening the file, and the
 /// cleaner aborts deletion whenever `staging_pins > 0` before releasing the reservation.
-pub(crate) struct AttachmentCleanupReservationGuard<'a> {
+pub struct AttachmentCleanupReservationGuard<'a> {
     engine: &'a CoreEngine,
     key: String,
 }
@@ -514,13 +514,27 @@ impl CoreEngine {
     /// an exclusive delete-verification handle on any of these paths. Because the cleaner checks
     /// `staging_pins > 0` before committing delete and immediately yields + notifies, this prevents
     /// Windows `ERROR_SHARING_VIOLATION` while guaranteeing the sender wins cleanly.
-    pub(crate) async fn pin_staging_attachment_keys_and_wait(
+    /// Pin attachment keys and wait for any in-flight cleaner on the same path, bounded by the
+    /// caller's unified request cancellation token and deadline so waiting on a cleaner can never
+    /// outlive HTTP/facade request timeouts or proceed after `notifications/cancelled`.
+    pub(crate) async fn pin_staging_attachment_keys_and_wait_with_budget(
         self: &Arc<Self>,
         keys: Vec<String>,
-    ) -> AttachmentStagingPinGuard {
+        cancel: Option<&CancellationToken>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<AttachmentStagingPinGuard, EngineError> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+        }
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err(EngineError::new(
+                "attachment_validation_timeout",
+                "等待同路径附件释放超过单次请求时间预算，已中止且未入队",
+            ));
+        }
         let guard = self.pin_staging_attachment_keys(keys);
         if guard.keys.is_empty() {
-            return guard;
+            return Ok(guard);
         }
         loop {
             let notified = self.attachment_path_notify.notified();
@@ -537,15 +551,75 @@ impl CoreEngine {
             if !cleaning_any {
                 break;
             }
-            notified.await;
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+            }
+            if let Some(dl) = deadline {
+                let now = std::time::Instant::now();
+                if now >= dl {
+                    return Err(EngineError::new(
+                        "attachment_validation_timeout",
+                        "等待同路径附件释放超过单次请求时间预算，已中止且未入队",
+                    ));
+                }
+                let remaining = dl.saturating_duration_since(now);
+                match cancel {
+                    Some(tok) => {
+                        tokio::select! {
+                            biased;
+                            _ = tok.cancelled() => {
+                                return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+                            }
+                            _ = tokio::time::sleep(remaining) => {
+                                return Err(EngineError::new(
+                                    "attachment_validation_timeout",
+                                    "等待同路径附件释放超过单次请求时间预算，已中止且未入队",
+                                ));
+                            }
+                            _ = notified => {}
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep(remaining) => {
+                                return Err(EngineError::new(
+                                    "attachment_validation_timeout",
+                                    "等待同路径附件释放超过单次请求时间预算，已中止且未入队",
+                                ));
+                            }
+                            _ = notified => {}
+                        }
+                    }
+                }
+            } else if let Some(tok) = cancel {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => {
+                        return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+                    }
+                    _ = notified => {}
+                }
+            } else {
+                notified.await;
+            }
         }
-        guard
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+        }
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err(EngineError::new(
+                "attachment_validation_timeout",
+                "等待同路径附件释放超过单次请求时间预算，已中止且未入队",
+            ));
+        }
+        Ok(guard)
     }
 
     /// Atomically reserve a path for exclusive single-handle verification + deletion.
     /// Returns `Err("skipped_referenced")` if any sender currently pins this path, or
     /// `Err("skipped_in_use")` if another cleaner already holds the reservation.
-    pub(crate) fn try_reserve_attachment_cleanup(
+    pub fn try_reserve_attachment_cleanup(
         &self,
         normalized_key: &str,
     ) -> Result<AttachmentCleanupReservationGuard<'_>, &'static str> {
@@ -1440,7 +1514,15 @@ async fn dispatch_tool(
 
     match tool_name {
         "communication_send_message" => {
-            let res = messaging::handle_send_message(engine, &principal, &caller, &arguments).await?;
+            let res = messaging::handle_send_message_with_cancel(
+                engine,
+                &principal,
+                &caller,
+                &arguments,
+                ctx.cancel,
+                None,
+            )
+            .await?;
             if arguments.get("targets").is_some() {
                 let count = res.get("recipient_count").and_then(Value::as_u64).unwrap_or(0);
                 return Ok(ok_output_with_text(

@@ -3,6 +3,7 @@
 //! delivery dispatcher with Plan 14/v17 async bare `plan_model_not_specified` recovery.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,8 @@ use crate::serve::channels::onebot::OneBotError;
 use crate::serve::config::PrincipalConfig;
 use crate::serve::engine::ag_recovery;
 use crate::serve::engine::attachment_cleanup::{
-    capture_cleanup_spec, cleanup_accepted_messages_blocking, pin_staging_attachments_async,
-    AttachmentCleanupSpec,
+    capture_cleanup_spec_with_budget, cleanup_accepted_messages_blocking,
+    hash_open_file_with_budget, pin_staging_attachments_async_with_budget, AttachmentCleanupSpec,
 };
 use crate::serve::engine::auth::{
     find_static_target_by_binding, find_static_target_by_identity, open_allowed_attachment_file,
@@ -42,7 +43,74 @@ const DISPATCH_PAGE_SIZE: usize = 64;
 const MAX_PREPARED_SCAN: usize = 2048;
 pub(crate) const MAX_CONCURRENT_BUCKETS: usize = 32;
 const LOCAL_DELIVERY_HARD_TIMEOUT: Duration = Duration::from_secs(75);
+// CatLink outbound attachment budget: 110s streaming-hash preprocess + 180s dynamic POST = 290s < 300s hard cap.
+const CATLINK_HASH_PREPROCESS_BUDGET: Duration = Duration::from_secs(110);
+const CATLINK_ATTACHMENT_DELIVERY_HARD_TIMEOUT: Duration = Duration::from_secs(300);
 const RELAY_TEXT_DELIVERY_HARD_TIMEOUT: Duration = Duration::from_secs(120);
+// Must stay well below facade (49s) and HTTP server (50s) request timeouts so cleanup hashing
+// fails closed before the caller times out and never silently stages a message afterward.
+const CLEANUP_CAPTURE_REQUEST_BUDGET: Duration = Duration::from_secs(35);
+const CATLINK_MAX_ATTACHMENTS: usize = 32;
+const CATLINK_MAX_SINGLE_ATTACHMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const CATLINK_MAX_TOTAL_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const QQ_MAX_ATTACHMENTS: usize = 4;
+const QQ_MAX_SINGLE_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+const RELAY_MAX_SINGLE_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+struct AtomicCancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for AtomicCancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn run_cancellable_blocking<T, F>(
+    cancel: &CancellationToken,
+    deadline: Option<Instant>,
+    timeout_msg: &'static str,
+    task_abort_msg: &'static str,
+    f: F,
+) -> Result<T, EngineError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>, Option<Instant>) -> Result<T, EngineError> + Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Err(EngineError::new("attachment_validation_timeout", timeout_msg));
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let _drop_guard = AtomicCancelOnDrop(Arc::clone(&flag));
+    let worker_flag = Arc::clone(&flag);
+    let mut handle = tokio::task::spawn_blocking(move || f(worker_flag, deadline));
+    if let Some(dl) = deadline {
+        let remaining = dl.saturating_duration_since(Instant::now());
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                flag.store(true, Ordering::Relaxed);
+                Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"))
+            }
+            _ = tokio::time::sleep(remaining) => {
+                flag.store(true, Ordering::Relaxed);
+                Err(EngineError::new("attachment_validation_timeout", timeout_msg))
+            }
+            res = &mut handle => res.map_err(|_| EngineError::new("internal_error", task_abort_msg))?,
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                flag.store(true, Ordering::Relaxed);
+                Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"))
+            }
+            res = &mut handle => res.map_err(|_| EngineError::new("internal_error", task_abort_msg))?,
+        }
+    }
+}
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -383,7 +451,18 @@ pub async fn handle_send_message(
     caller: &StoreIdentity,
     args: &Value,
 ) -> Result<Value, EngineError> {
-    handle_send_message_with_guard(engine, principal, caller, args, None).await
+    handle_send_message_with_options(engine, principal, caller, args, None, CancellationToken::new(), None).await
+}
+
+pub async fn handle_send_message_with_cancel(
+    engine: &Arc<CoreEngine>,
+    principal: &PrincipalConfig,
+    caller: &StoreIdentity,
+    args: &Value,
+    cancel: CancellationToken,
+    request_deadline: Option<Instant>,
+) -> Result<Value, EngineError> {
+    handle_send_message_with_options(engine, principal, caller, args, None, cancel, request_deadline).await
 }
 
 pub(crate) async fn handle_send_message_with_guard(
@@ -393,6 +472,28 @@ pub(crate) async fn handle_send_message_with_guard(
     args: &Value,
     subscription_guard: Option<(&EventSubscription, Option<Option<&str>>)>,
 ) -> Result<Value, EngineError> {
+    handle_send_message_with_options(
+        engine,
+        principal,
+        caller,
+        args,
+        subscription_guard,
+        CancellationToken::new(),
+        None,
+    )
+    .await
+}
+
+async fn handle_send_message_with_options(
+    engine: &Arc<CoreEngine>,
+    principal: &PrincipalConfig,
+    caller: &StoreIdentity,
+    args: &Value,
+    subscription_guard: Option<(&EventSubscription, Option<Option<&str>>)>,
+    cancel: CancellationToken,
+    explicit_deadline: Option<Instant>,
+) -> Result<Value, EngineError> {
+    let request_started_at = Instant::now();
     let text = args
         .get("text")
         .and_then(Value::as_str)
@@ -444,22 +545,45 @@ pub(crate) async fn handle_send_message_with_guard(
         .get("origin_receipt_binding")
         .cloned()
         .unwrap_or(Value::Null);
-    let attachment_refs: Vec<String> = args
-        .get("attachment_refs")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let attachment_refs: Vec<String> = match args.get("attachment_refs") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(EngineError::invalid_input(
+                        "attachment_refs 每一项都必须是非空字符串路径",
+                    ));
+                };
+                if s.trim().is_empty() {
+                    return Err(EngineError::invalid_input(
+                        "attachment_refs 每一项都必须是非空字符串路径",
+                    ));
+                }
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return Err(EngineError::invalid_input(
+                "attachment_refs 须为字符串数组",
+            ));
+        }
+    };
     if attachment_refs.len() > crate::serve::relay::MAX_RELAY_ATTACHMENTS {
         return Err(EngineError::invalid_input(format!(
             "attachment_refs 超过上限 {}",
             crate::serve::relay::MAX_RELAY_ATTACHMENTS
         )));
     }
+    // Unified request deadline measured from request entry: covers pin waiting, preflight,
+    // cleanup fingerprint hashing, and pre-commit store check so combined time stays well under
+    // facade (49s) and HTTP server (50s) timeouts.
+    let request_deadline = if !attachment_refs.is_empty() {
+        Some(explicit_deadline.unwrap_or_else(|| request_started_at + CLEANUP_CAPTURE_REQUEST_BUDGET))
+    } else {
+        explicit_deadline
+    };
     let expires_at: Value = match args.get("expires_at") {
         Some(Value::Null)
             if delivery_policy == "when_idle"
@@ -588,9 +712,9 @@ pub(crate) async fn handle_send_message_with_guard(
             batch_fp["normalized_refs"] = json!(normalized_refs);
         }
         let batch_hash = sha256_hex(batch_fp.to_string().as_bytes());
-        if enable_cleanup {
-            // Idempotent replay short-circuit BEFORE re-reading source files that may have
-            // already been cleaned up after the first accepted send.
+        if enable_cleanup || !attachment_refs.is_empty() {
+            // Idempotent replay short-circuit BEFORE touching source files that may have
+            // already been cleaned up or moved after the first send.
             let sk_chk = source_key.clone();
             let bd_chk = batch_dedupe.clone();
             if let Some(existing_batch) = engine
@@ -612,12 +736,9 @@ pub(crate) async fn handle_send_message_with_guard(
                 }));
             }
         }
-        // Pin candidate attachment paths until all batch messages finish committing into SQLite
-        // so a concurrent post-accepted cleanup cannot unlink a file mid-staging.
-        let _staging_pin = pin_staging_attachments_async(engine, &attachment_refs).await;
-        // Derive deterministic batch & per-recipient IDs from `(source_key, batch_dedupe, batch_hash)`
-        // so retrying a partially failed batch with the same dedupe_key keeps identical
-        // `group_id` and `group_message_ids` across previously staged and newly staged members.
+        // Derive deterministic batch & per-recipient IDs before pinning so we know whether any
+        // member was already persisted on an earlier partial attempt (never claim "not sent" if
+        // any member is already committed).
         let batch_id = format!(
             "batch-{}",
             deterministic_uuid_from_seed(&format!(
@@ -632,11 +753,49 @@ pub(crate) async fn handle_send_message_with_guard(
                 ))
             })
             .collect();
+        let check_prior_mids = planned_message_ids.clone();
+        let has_any_prior_member = engine
+            .with_store(move |store| {
+                for mid in &check_prior_mids {
+                    if store.get_message(mid)?.is_some() {
+                        return Ok::<bool, crate::serve::store::StoreError>(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+            .map_err(EngineError::from_store)?;
+
+        let batch_cancel_ref = if has_any_prior_member { None } else { Some(&cancel) };
+        let batch_deadline = if has_any_prior_member { None } else { request_deadline };
+        // Pin candidate attachment paths until all batch messages finish committing into SQLite
+        // so a concurrent post-accepted cleanup cannot unlink a file mid-staging.
+        let _staging_pin = pin_staging_attachments_async_with_budget(
+            engine,
+            &attachment_refs,
+            batch_cancel_ref,
+            batch_deadline,
+        )
+        .await?;
+        if !attachment_refs.is_empty() && !enable_cleanup {
+            let first_reply = normalized_refs
+                .first()
+                .and_then(|(rep, _)| rep.as_deref());
+            preflight_owner_channel_attachments_for_targets(
+                engine,
+                &resolved_list,
+                &attachment_refs,
+                first_reply,
+                batch_cancel_ref,
+                batch_deadline,
+            )
+            .await?;
+        }
         let cleanup_spec: Option<AttachmentCleanupSpec> = if enable_cleanup {
             let first_reply = normalized_refs
                 .first()
                 .and_then(|(rep, _)| rep.as_deref());
-            let (allowed_roots, max_bytes) = resolve_cleanup_policy_for_targets(
+            let (allowed_roots, max_bytes, max_total_bytes) = resolve_cleanup_policy_for_targets(
                 engine,
                 &resolved_list,
                 attachment_refs.len(),
@@ -647,18 +806,31 @@ pub(crate) async fn handle_send_message_with_guard(
             let state_dir_owned = engine.state_dir.clone();
             let gid = batch_id.clone();
             let gmids = planned_message_ids.clone();
-            let fresh_spec = tokio::task::spawn_blocking(move || {
-                capture_cleanup_spec(
-                    &att_owned,
-                    &allowed_roots,
-                    &state_dir_owned,
-                    max_bytes,
-                    gid,
-                    gmids,
-                )
-            })
-            .await
-            .map_err(|_| EngineError::new("internal_error", "附件清理指纹校验任务异常中止"))??;
+            let worker_cancel = if has_any_prior_member {
+                CancellationToken::new()
+            } else {
+                cancel.clone()
+            };
+            let fresh_spec = run_cancellable_blocking(
+                &worker_cancel,
+                batch_deadline,
+                "待清理附件指纹校验超过单次请求时间预算，已中止且未入队；如改为保留原件发送，请保持文件原位，猫猫连线大件可能依赖原文件按需下载，确认收件方已完整下载并另存前不要移动或删除",
+                "附件清理指纹校验任务异常中止",
+                move |cancel_for_worker, dl| {
+                    capture_cleanup_spec_with_budget(
+                        &att_owned,
+                        &allowed_roots,
+                        &state_dir_owned,
+                        max_bytes,
+                        max_total_bytes,
+                        Some(cancel_for_worker.as_ref()),
+                        dl,
+                        gid,
+                        gmids,
+                    )
+                },
+            )
+            .await?;
 
             // Partial-batch retry consistency guard: if any member of this deterministic batch
             // was already staged on an earlier attempt, require the exact same attachment
@@ -697,6 +869,7 @@ pub(crate) async fn handle_send_message_with_guard(
         };
 
         let mut per_recipient = Vec::with_capacity(resolved_list.len());
+        let mut batch_has_committed = has_any_prior_member;
         for (idx, resolved) in resolved_list.iter().enumerate() {
             let (ref rec_reply, ref rec_ref) = normalized_refs[idx];
             let sub_dedupe = format!(
@@ -704,6 +877,11 @@ pub(crate) async fn handle_send_message_with_guard(
                 safe_utf8_prefix(&batch_dedupe, 96),
                 idx + 1
             );
+            let uncommitted_guard = if !batch_has_committed {
+                Some((cancel.clone(), request_deadline))
+            } else {
+                None
+            };
             let staged = stage_single_message(
                 engine,
                 principal,
@@ -724,8 +902,14 @@ pub(crate) async fn handle_send_message_with_guard(
                 None,
                 Some(&planned_message_ids[idx]),
                 cleanup_spec.as_ref(),
+                uncommitted_guard,
             )
             .await?;
+            let is_this_batch_member = !staged.duplicate
+                || staged.message["message_id"].as_str() == Some(planned_message_ids[idx].as_str());
+            if is_this_batch_member {
+                batch_has_committed = true;
+            }
             per_recipient.push(json!({
                 "target": resolved.to_target_json(),
                 "message_id": staged.message["message_id"],
@@ -784,11 +968,13 @@ pub(crate) async fn handle_send_message_with_guard(
             )
         });
 
-    let _staging_pin = pin_staging_attachments_async(engine, &attachment_refs).await;
     let planned_mid = Uuid::new_v4().to_string();
-    let cleanup_spec: Option<AttachmentCleanupSpec> = if enable_cleanup {
+    let needs_owner_preflight =
+        !attachment_refs.is_empty() && !enable_cleanup && is_local_owner_channel(&resolved);
+    if enable_cleanup || needs_owner_preflight {
         // Compute expected payload_hash via the single shared helper so an idempotent retry AFTER
-        // cleanup completed returns `duplicate: true` cleanly instead of failing because the file is gone.
+        // cleanup completed (or after a temporary file moved) returns `duplicate: true` cleanly
+        // BEFORE pinning/blocking on any concurrent cleaner.
         let expected_hash = compute_message_payload_hash(
             &resolved.target_key,
             text,
@@ -796,7 +982,7 @@ pub(crate) async fn handle_send_message_with_guard(
             delivery_policy,
             eff_in_reply_to.as_deref(),
             eff_reference_id.as_deref(),
-            true,
+            enable_cleanup,
         );
         let sk_chk = source_key.clone();
         let dk_chk = dedupe_key.clone();
@@ -843,8 +1029,27 @@ pub(crate) async fn handle_send_message_with_guard(
                 }
             }));
         }
-
-        let (allowed_roots, max_bytes) = resolve_cleanup_policy_for_targets(
+    }
+    let _staging_pin = pin_staging_attachments_async_with_budget(
+        engine,
+        &attachment_refs,
+        Some(&cancel),
+        request_deadline,
+    )
+    .await?;
+    if needs_owner_preflight {
+        preflight_owner_channel_attachments_for_targets(
+            engine,
+            std::slice::from_ref(&resolved),
+            &attachment_refs,
+            eff_in_reply_to.as_deref(),
+            Some(&cancel),
+            request_deadline,
+        )
+        .await?;
+    }
+    let cleanup_spec: Option<AttachmentCleanupSpec> = if enable_cleanup {
+        let (allowed_roots, max_bytes, max_total_bytes) = resolve_cleanup_policy_for_targets(
             engine,
             std::slice::from_ref(&resolved),
             attachment_refs.len(),
@@ -856,18 +1061,26 @@ pub(crate) async fn handle_send_message_with_guard(
         let gid = planned_mid.clone();
         let gmids = vec![planned_mid.clone()];
         Some(
-            tokio::task::spawn_blocking(move || {
-                capture_cleanup_spec(
-                    &att_owned,
-                    &allowed_roots,
-                    &state_dir_owned,
-                    max_bytes,
-                    gid,
-                    gmids,
-                )
-            })
-            .await
-            .map_err(|_| EngineError::new("internal_error", "附件清理指纹校验任务异常中止"))??,
+            run_cancellable_blocking(
+                &cancel,
+                request_deadline,
+                "待清理附件指纹校验超过单次请求时间预算，已中止且未入队；如改为保留原件发送，请保持文件原位，猫猫连线大件可能依赖原文件按需下载，确认收件方已完整下载并另存前不要移动或删除",
+                "附件清理指纹校验任务异常中止",
+                move |cancel_for_worker, dl| {
+                    capture_cleanup_spec_with_budget(
+                        &att_owned,
+                        &allowed_roots,
+                        &state_dir_owned,
+                        max_bytes,
+                        max_total_bytes,
+                        Some(cancel_for_worker.as_ref()),
+                        dl,
+                        gid,
+                        gmids,
+                    )
+                },
+            )
+            .await?,
         )
     } else {
         None
@@ -893,6 +1106,7 @@ pub(crate) async fn handle_send_message_with_guard(
         subscription_guard,
         Some(&planned_mid),
         cleanup_spec.as_ref(),
+        Some((cancel.clone(), request_deadline)),
     )
     .await?;
 
@@ -921,101 +1135,241 @@ pub(crate) async fn handle_send_message_with_guard(
     }))
 }
 
+fn is_local_owner_channel(target: &ResolvedTarget) -> bool {
+    !target.is_remote
+        && (target.identity.host == "qq" || target.adapter_id.starts_with("catlink-owner:"))
+}
+
+struct OwnerChannelAttachmentPolicy {
+    is_catlink: bool,
+    allowed_roots: Vec<std::path::PathBuf>,
+    max_count: usize,
+    max_single_bytes: u64,
+    max_total_bytes: Option<u64>,
+}
+
+async fn resolve_effective_owner_adapter(
+    engine: &CoreEngine,
+    target: &ResolvedTarget,
+    effective_in_reply_to: Option<&str>,
+) -> String {
+    let mut effective_adapter = target.adapter_id.clone();
+    if let Some(reply_id) = effective_in_reply_to {
+        if effective_adapter.starts_with("catlink-owner:") {
+            let reply_id_owned = reply_id.to_string();
+            let orig_is_qq = engine
+                .with_store(move |store| {
+                    Ok::<_, crate::serve::store::StoreError>(
+                        store
+                            .get_message(&reply_id_owned)?
+                            .is_some_and(|orig| {
+                                orig.pointer("/envelope/origin/channel")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|c| c == "qq")
+                                    || orig
+                                        .get("source_key")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|sk| sk.contains(",\"qq\","))
+                            }),
+                    )
+                })
+                .await
+                .unwrap_or(false);
+            if orig_is_qq {
+                if let Some(static_t) =
+                    find_static_target_by_binding(&engine.config, &target.binding_id).or_else(
+                        || find_static_target_by_identity(&engine.config, &target.identity),
+                    )
+                {
+                    effective_adapter = static_t.adapter_id.clone();
+                }
+            }
+        }
+    }
+    effective_adapter
+}
+
+async fn resolve_owner_channel_attachment_policy(
+    engine: &CoreEngine,
+    target: &ResolvedTarget,
+    effective_in_reply_to: Option<&str>,
+    for_cleanup: bool,
+) -> Result<OwnerChannelAttachmentPolicy, EngineError> {
+    let effective_adapter =
+        resolve_effective_owner_adapter(engine, target, effective_in_reply_to).await;
+    if engine.catlink_clients.contains_key(&effective_adapter) {
+        let roots = engine
+            .catlink_attachment_roots
+            .get(&effective_adapter)
+            .map(|r| {
+                r.iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(OwnerChannelAttachmentPolicy {
+            is_catlink: true,
+            allowed_roots: roots,
+            max_count: CATLINK_MAX_ATTACHMENTS,
+            max_single_bytes: CATLINK_MAX_SINGLE_ATTACHMENT_BYTES,
+            max_total_bytes: Some(CATLINK_MAX_TOTAL_ATTACHMENT_BYTES),
+        });
+    }
+    if let Some(mcp) = engine.napcat_mcp_clients.get(&effective_adapter) {
+        let roots = mcp
+            .cfg
+            .allowed_attachment_roots
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        return Ok(OwnerChannelAttachmentPolicy {
+            is_catlink: false,
+            allowed_roots: roots,
+            max_count: QQ_MAX_ATTACHMENTS,
+            max_single_bytes: QQ_MAX_SINGLE_ATTACHMENT_BYTES,
+            max_total_bytes: None,
+        });
+    }
+    if for_cleanup {
+        Err(EngineError::invalid_input(
+            "当前 QQ 通道适配器不支持附件发送，不能启用 cleanup_after_accepted",
+        ))
+    } else {
+        Err(EngineError::invalid_input(
+            "当前 QQ/猫猫连线通道适配器不支持附件发送",
+        ))
+    }
+}
+
+async fn preflight_owner_channel_attachments_for_targets(
+    engine: &CoreEngine,
+    targets: &[ResolvedTarget],
+    attachment_refs: &[String],
+    effective_in_reply_to: Option<&str>,
+    cancel: Option<&CancellationToken>,
+    deadline: Option<Instant>,
+) -> Result<(), EngineError> {
+    if attachment_refs.is_empty() {
+        return Ok(());
+    }
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Err(EngineError::new(
+            "attachment_validation_timeout",
+            "附件预检超过单次请求时间预算，已中止且未入队",
+        ));
+    }
+    let Some(owner_target) = targets.iter().find(|t| is_local_owner_channel(t)) else {
+        return Ok(());
+    };
+    let policy =
+        resolve_owner_channel_attachment_policy(engine, owner_target, effective_in_reply_to, false)
+            .await?;
+    if attachment_refs.len() > policy.max_count {
+        let label = if policy.is_catlink { "猫猫连线" } else { "QQ" };
+        return Err(EngineError::invalid_input(format!(
+            "{label}每次最多发送 {} 个附件（当前 {} 个）",
+            policy.max_count,
+            attachment_refs.len()
+        )));
+    }
+    let att_owned = attachment_refs.to_vec();
+    let allowed_roots = policy.allowed_roots;
+    let blocked_roots = vec![
+        engine.state_dir.join("boards"),
+        engine.state_dir.join("boards-archive"),
+    ];
+    let max_single = policy.max_single_bytes;
+    let max_total = policy.max_total_bytes;
+    let is_catlink = policy.is_catlink;
+    let cancel_owned = cancel.cloned().unwrap_or_default();
+    run_cancellable_blocking(
+        &cancel_owned,
+        deadline,
+        "附件预检超过单次请求时间预算，已中止且未入队",
+        "附件预检任务异常中止",
+        move |cancel_flag, dl| {
+            let mut total_bytes: u64 = 0;
+            for raw_ref in &att_owned {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err(EngineError::new("request_cancelled", "发送请求已取消，未入队"));
+                }
+                if dl.is_some_and(|d| Instant::now() >= d) {
+                    return Err(EngineError::new(
+                        "attachment_validation_timeout",
+                        "附件预检超过单次请求时间预算，已中止且未入队",
+                    ));
+                }
+                let opened = open_validated_regular_file(
+                    raw_ref,
+                    &allowed_roots,
+                    &blocked_roots,
+                    max_single,
+                    false,
+                )?;
+                total_bytes = total_bytes.saturating_add(opened.bytes);
+                if let Some(total_cap) = max_total {
+                    if total_bytes > total_cap {
+                        let label = if is_catlink { "猫猫连线" } else { "QQ" };
+                        return Err(EngineError::invalid_input(format!(
+                            "{label}单条消息附件总大小超过上限 {total_cap} B（当前已累计 {total_bytes} B）"
+                        )));
+                    }
+                }
+            }
+            Ok::<(), EngineError>(())
+        },
+    )
+    .await
+}
+
 async fn resolve_cleanup_policy_for_targets(
     engine: &CoreEngine,
     targets: &[ResolvedTarget],
     attachment_count: usize,
     effective_in_reply_to: Option<&str>,
-) -> Result<(Vec<std::path::PathBuf>, u64), EngineError> {
-    let mut has_local_owner_channel = false;
+) -> Result<(Vec<std::path::PathBuf>, u64, Option<u64>), EngineError> {
+    let mut owner_target: Option<&ResolvedTarget> = None;
     for t in targets {
-        let is_local_owner = !t.is_remote
-            && (t.identity.host == "qq" || t.adapter_id.starts_with("catlink-owner:"));
+        let is_local_owner = is_local_owner_channel(t);
         if !t.is_remote && !is_local_owner {
             return Err(EngineError::invalid_input(
                 "cleanup_after_accepted 仅支持跨机消息或 QQ/猫猫连线外发附件（本机模型对话直接按原路径读取文件，不能送达即删）",
             ));
         }
-        if is_local_owner {
-            has_local_owner_channel = true;
+        if is_local_owner && owner_target.is_none() {
+            owner_target = Some(t);
         }
     }
-    if has_local_owner_channel {
-        if attachment_count > 4 {
-            return Err(EngineError::invalid_input(
-                "QQ/猫猫连线每次最多发送 4 个附件",
-            ));
+    if let Some(target) = owner_target {
+        let policy =
+            resolve_owner_channel_attachment_policy(engine, target, effective_in_reply_to, true)
+                .await?;
+        if attachment_count > policy.max_count {
+            let label = if policy.is_catlink { "猫猫连线" } else { "QQ" };
+            return Err(EngineError::invalid_input(format!(
+                "{label}每次最多发送 {} 个附件（当前 {} 个）",
+                policy.max_count, attachment_count
+            )));
         }
-        let mut effective_adapter = targets
-            .first()
-            .map(|t| t.adapter_id.clone())
-            .unwrap_or_default();
-        if let (Some(first), Some(reply_id)) = (targets.first(), effective_in_reply_to) {
-            if effective_adapter.starts_with("catlink-owner:") {
-                let reply_id_owned = reply_id.to_string();
-                let orig_is_qq = engine
-                    .with_store(move |store| {
-                        Ok::<_, crate::serve::store::StoreError>(
-                            store
-                                .get_message(&reply_id_owned)?
-                                .is_some_and(|orig| {
-                                    orig.pointer("/envelope/origin/channel")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|c| c == "qq")
-                                        || orig
-                                            .get("source_key")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|sk| sk.contains(",\"qq\","))
-                                }),
-                        )
-                    })
-                    .await
-                    .unwrap_or(false);
-                if orig_is_qq {
-                    if let Some(static_t) =
-                        find_static_target_by_binding(&engine.config, &first.binding_id).or_else(
-                            || find_static_target_by_identity(&engine.config, &first.identity),
-                        )
-                    {
-                        effective_adapter = static_t.adapter_id.clone();
-                    }
-                }
-            }
-        }
-        let roots: Vec<std::path::PathBuf> =
-            if engine.catlink_clients.contains_key(&effective_adapter) {
-                engine
-                    .catlink_attachment_roots
-                    .get(&effective_adapter)
-                    .map(|r| {
-                        r.iter()
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                            .map(std::path::PathBuf::from)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else if let Some(mcp) = engine.napcat_mcp_clients.get(&effective_adapter) {
-                mcp.cfg
-                    .allowed_attachment_roots
-                    .iter()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .collect()
-            } else {
-                return Err(EngineError::invalid_input(
-                    "当前 QQ 通道适配器不支持附件发送，不能启用 cleanup_after_accepted",
-                ));
-            };
-        return Ok((roots, 50 * 1024 * 1024));
+        return Ok((
+            policy.allowed_roots,
+            policy.max_single_bytes,
+            policy.max_total_bytes,
+        ));
     }
     let relay_roots = engine
         .boards_config
         .as_ref()
         .map(|b| b.allowed_upload_roots.clone())
         .unwrap_or_default();
-    Ok((relay_roots, 64 * 1024 * 1024))
+    Ok((relay_roots, RELAY_MAX_SINGLE_ATTACHMENT_BYTES, None))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1039,6 +1393,7 @@ async fn stage_single_message(
     subscription_guard: Option<(&EventSubscription, Option<Option<&str>>)>,
     pre_message_id: Option<&str>,
     attachment_cleanup: Option<&AttachmentCleanupSpec>,
+    pre_commit_guard: Option<(CancellationToken, Option<Instant>)>,
 ) -> Result<crate::serve::store::StoredDelivery, EngineError> {
     let message_id = pre_message_id
         .map(str::to_string)
@@ -1160,10 +1515,44 @@ async fn stage_single_message(
         "updated_at": created_at,
     });
 
+    enum PreCommitStageError {
+        Store(crate::serve::store::StoreError),
+        Cancelled,
+        Timeout,
+    }
+    let sk_guard = source_key.to_string();
+    let dk_guard = dedupe_key.to_string();
     let staged = engine
-        .with_store(move |store| store.stage_message(&message_rec, &delivery_rec))
+        .with_store(move |store| {
+            if let Some((ref cancel_tok, dl)) = pre_commit_guard {
+                let already_persisted = store
+                    .find_message_by_dedupe(&sk_guard, &dk_guard)
+                    .map_err(PreCommitStageError::Store)?
+                    .is_some();
+                if !already_persisted {
+                    if cancel_tok.is_cancelled() {
+                        return Err(PreCommitStageError::Cancelled);
+                    }
+                    if dl.is_some_and(|d| Instant::now() >= d) {
+                        return Err(PreCommitStageError::Timeout);
+                    }
+                }
+            }
+            store
+                .stage_message(&message_rec, &delivery_rec)
+                .map_err(PreCommitStageError::Store)
+        })
         .await
-        .map_err(EngineError::from_store)?;
+        .map_err(|e| match e {
+            PreCommitStageError::Store(se) => EngineError::from_store(se),
+            PreCommitStageError::Cancelled => {
+                EngineError::new("request_cancelled", "发送请求已取消，未入队")
+            }
+            PreCommitStageError::Timeout => EngineError::new(
+                "attachment_validation_timeout",
+                "发送前附件准备或校验超过单次请求时间预算，已中止且未入队；如改为保留原件发送，请保持文件原位，猫猫连线大件可能依赖原文件按需下载，确认收件方已完整下载并另存前不要移动或删除",
+            ),
+        })?;
     engine.notify_message_event(&message_id);
     if let Some(reply_to) = in_reply_to {
         engine.notify_message_event(reply_to);
@@ -1717,6 +2106,8 @@ pub fn delivery_hard_timeout(
         } else {
             Some(RELAY_TEXT_DELIVERY_HARD_TIMEOUT)
         }
+    } else if adapter_id.starts_with("catlink-owner:") && has_non_empty_attachments(message) {
+        Some(CATLINK_ATTACHMENT_DELIVERY_HARD_TIMEOUT)
     } else {
         Some(LOCAL_DELIVERY_HARD_TIMEOUT)
     }
@@ -2974,7 +3365,7 @@ async fn execute_single_delivery(
         return codex_delivery::execute_codex_delivery(engine, message, delivery).await;
     }
 
-    // 5) CatLink Primary Owner Outbound (:19800 — exact `src/adapters/catlink-owner.mjs` v1 contract!)
+    // 5) CatLink Primary Owner Outbound (:19800 — Plan 21: up to 32 attachments, 4 GiB/file, 8 GiB/message)
     if adapter_id.starts_with("catlink-owner:") {
         let Some(client) = engine.catlink_clients.get(adapter_id) else {
             return DeliveryExecOutcome::FailedBeforeSend(
@@ -2992,68 +3383,98 @@ async fn execute_single_delivery(
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
-        if raw_atts.len() > 4 {
+        if raw_atts.len() > CATLINK_MAX_ATTACHMENTS {
             return DeliveryExecOutcome::FailedBeforeSend(
                 "catlink_attachment_unavailable".to_string(),
-                "猫猫连线每次最多发送 4 个附件".to_string(),
+                format!("猫猫连线每次最多发送 {CATLINK_MAX_ATTACHMENTS} 个附件"),
             );
         }
-        let board_private_roots = [
+        let board_private_roots = vec![
             engine.state_dir.join("boards"),
             engine.state_dir.join("boards-archive"),
         ];
-        let mut attachments_json = Vec::with_capacity(raw_atts.len());
-        for (idx, raw_ref) in raw_atts.iter().enumerate() {
-            match open_allowed_attachment_file(
-                raw_ref,
-                &allowed_roots,
-                &board_private_roots,
-                50 * 1024 * 1024,
-            ) {
-                Ok(mut opened) => {
-                    use std::io::Read;
-                    let mut data = Vec::with_capacity((opened.bytes as usize).min(50 * 1024 * 1024 + 1));
-                    match (&mut opened.file)
-                        .take(50 * 1024 * 1024 + 1)
-                        .read_to_end(&mut data)
-                    {
-                        Ok(_) if data.len() as u64 <= 50 * 1024 * 1024 => {
-                            let sha = sha256_hex(&data);
-                            let clean_path = opened
-                                .canonical_path
-                                .to_string_lossy()
-                                .trim_start_matches(r"\\?\")
-                                .to_string();
-                            attachments_json.push(json!({
-                                "ref": format!("attachment-{}", idx + 1),
-                                "name": opened.file_name,
-                                "bytes": data.len() as u64,
-                                "sha256": sha,
-                                "staged_path": clean_path,
-                            }));
-                        }
-                        Ok(_) => {
-                            return DeliveryExecOutcome::FailedBeforeSend(
-                                "catlink_attachment_unavailable".to_string(),
-                                "猫猫连线单附件超过 50 MiB 上限".to_string(),
-                            );
-                        }
-                        Err(_) => {
-                            return DeliveryExecOutcome::FailedBeforeSend(
-                                "catlink_attachment_unavailable".to_string(),
-                                "读取猫猫连线附件失败".to_string(),
-                            );
-                        }
+        let attachments_json = if raw_atts.is_empty() {
+            Vec::new()
+        } else {
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let _cancel_guard = AtomicCancelOnDrop(Arc::clone(&cancel_flag));
+            let cancel_for_worker = Arc::clone(&cancel_flag);
+            let hash_deadline = Instant::now() + CATLINK_HASH_PREPROCESS_BUDGET;
+            let hash_res = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::with_capacity(raw_atts.len());
+                let mut total_bytes: u64 = 0;
+                for (idx, raw_ref) in raw_atts.iter().enumerate() {
+                    if cancel_for_worker.load(Ordering::Relaxed) {
+                        return Err(EngineError::new(
+                            "attachment_validation_cancelled",
+                            "猫猫连线附件哈希预处理已中止",
+                        ));
                     }
+                    if Instant::now() >= hash_deadline {
+                        return Err(EngineError::new(
+                            "attachment_validation_timeout",
+                            "猫猫连线附件流式哈希预处理超过 110 秒上限，未发起提交",
+                        ));
+                    }
+                    let mut opened = open_allowed_attachment_file(
+                        raw_ref,
+                        &allowed_roots,
+                        &board_private_roots,
+                        CATLINK_MAX_SINGLE_ATTACHMENT_BYTES,
+                    )?;
+                    let (hashed_bytes, sha) = hash_open_file_with_budget(
+                        &mut opened.file,
+                        CATLINK_MAX_SINGLE_ATTACHMENT_BYTES,
+                        "猫猫连线附件",
+                        Some(cancel_for_worker.as_ref()),
+                        Some(hash_deadline),
+                    )?;
+                    total_bytes = total_bytes.saturating_add(hashed_bytes);
+                    if total_bytes > CATLINK_MAX_TOTAL_ATTACHMENT_BYTES {
+                        return Err(EngineError::invalid_input(format!(
+                            "猫猫连线单条消息附件总大小超过 8 GiB 上限（当前已累计 {total_bytes} B）"
+                        )));
+                    }
+                    let clean_path = opened
+                        .canonical_path
+                        .to_string_lossy()
+                        .trim_start_matches(r"\\?\")
+                        .to_string();
+                    out.push(json!({
+                        "ref": format!("attachment-{}", idx + 1),
+                        "name": opened.file_name,
+                        "bytes": hashed_bytes,
+                        "sha256": sha,
+                        "staged_path": clean_path,
+                    }));
                 }
-                Err(err) => {
+                Ok::<Vec<Value>, EngineError>(out)
+            })
+            .await;
+            match hash_res {
+                Ok(Ok(list)) => list,
+                Ok(Err(err)) => {
                     return DeliveryExecOutcome::FailedBeforeSend(
                         "catlink_attachment_unavailable".to_string(),
                         err.message,
                     );
                 }
+                Err(_) => {
+                    return DeliveryExecOutcome::FailedBeforeSend(
+                        "catlink_attachment_unavailable".to_string(),
+                        "猫猫连线附件流式哈希任务异常中止".to_string(),
+                    );
+                }
             }
-        }
+        };
+        let cleanup_enabled = message
+            .pointer("/envelope/cleanup_after_accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || message
+                .pointer("/attachment_cleanup/enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let title = caller.host.clone();
         let formatted_summary: String = format!("{title}\n{text}").chars().take(4096).collect();
         let mut payload = json!({
@@ -3074,6 +3495,7 @@ async fn execute_single_delivery(
             "formatted_summary": formatted_summary,
             "created_at": message.get("created_at").and_then(Value::as_str).unwrap_or(""),
             "expires_at": message.pointer("/envelope/expires_at").and_then(Value::as_str).unwrap_or(""),
+            "cleanup_after_accepted": cleanup_enabled,
             "attachments": attachments_json,
         });
         if let Some(ref_mid) = message
@@ -3106,11 +3528,12 @@ async fn execute_single_delivery(
                     format!("猫猫连线网关暂不可达（建连未成，等待自动重投）: {detail}"),
                 )
             }
-            Err(crate::serve::channels::catlink::CatLinkError::BridgeRejected(status)) => {
-                DeliveryExecOutcome::FailedBeforeSend(
-                    "catlink_bridge_rejected".to_string(),
-                    format!("猫猫连线拒绝了本次提交（HTTP {status}）"),
-                )
+            Err(crate::serve::channels::catlink::CatLinkError::BridgeRejected(status, detail)) => {
+                let msg = match detail {
+                    Some(d) => format!("猫猫连线拒绝了本次提交（HTTP {status}）: {d}"),
+                    None => format!("猫猫连线拒绝了本次提交（HTTP {status}）"),
+                };
+                DeliveryExecOutcome::FailedBeforeSend("catlink_bridge_rejected".to_string(), msg)
             }
             Err(e) => DeliveryExecOutcome::Unknown("catlink_receipt_unconfirmed".to_string(), e.to_string()),
         };

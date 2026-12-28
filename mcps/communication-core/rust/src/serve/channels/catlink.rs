@@ -15,7 +15,12 @@ use tokio::time::{timeout, Instant};
 use url::Url;
 
 const RECEIPT_LIMIT: usize = 16_384;
+const ERROR_BODY_LIMIT: usize = 4_096;
 const CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(5);
+const LARGE_OUTBOUND_TIMEOUT: Duration = Duration::from_secs(180);
+const LARGE_OUTBOUND_COUNT_THRESHOLD: usize = 4;
+const LARGE_OUTBOUND_BYTES_THRESHOLD: u64 = 50 * 1024 * 1024;
+const DYNAMIC_TIMEOUT_MIN_BASE: Duration = Duration::from_secs(5);
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -32,9 +37,108 @@ pub enum CatLinkError {
     #[error("bridge_unavailable: {0}")]
     BridgeUnavailable(String),
     #[error("rejected (http={0})")]
-    BridgeRejected(u16),
+    BridgeRejected(u16, Option<String>),
     #[error("unconfirmed: {0}")]
     Unconfirmed(String),
+}
+
+fn sanitize_bridge_error_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn contains_unsafe_bridge_error_leak(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    // Reject credentials/tokens, filesystem paths, and stack-trace/source-file markers.
+    if lower.contains("bearer ")
+        || lower.contains("authorization")
+        || lower.contains("token=")
+        || lower.contains("password=")
+        || lower.contains("secret=")
+        || lower.contains("sk-")
+        || lower.contains("\\\\?\\")
+        || lower.contains("c:\\")
+        || lower.contains("d:\\")
+        || lower.contains("c:/")
+        || lower.contains("d:/")
+        || lower.contains("/users/")
+        || lower.contains("/home/")
+        || lower.contains("\\users\\")
+        || lower.contains("traceback")
+        || lower.contains("stack trace")
+        || lower.contains(".mjs:")
+        || lower.contains(".js:")
+        || lower.contains(".rs:")
+        || lower.contains(" at ")
+    {
+        return true;
+    }
+    // Reject generic Windows drive-letter paths like `E:\...` or `Z:/...`.
+    let bytes = text.as_bytes();
+    for win in bytes.windows(3) {
+        if win[0].is_ascii_alphabetic() && win[1] == b':' && (win[2] == b'\\' || win[2] == b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+fn sanitize_bridge_error_message(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else if (c as u32) < 0x20 || (c as u32) == 0x7F {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || contains_unsafe_bridge_error_leak(&collapsed) {
+        None
+    } else {
+        Some(collapsed.chars().take(max_chars).collect())
+    }
+}
+
+fn extract_bridge_error_detail(body: Option<&Value>) -> Option<String> {
+    let body = body?;
+    let obj = body.as_object()?;
+    let code = obj
+        .get("error_code")
+        .or_else(|| body.pointer("/error/code"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_bridge_error_code);
+    let message = obj
+        .get("error_message")
+        .or_else(|| body.pointer("/error/message"))
+        .or_else(|| obj.get("message"))
+        .or_else(|| obj.get("error"))
+        .and_then(Value::as_str)
+        .and_then(|s| sanitize_bridge_error_message(s, 180));
+    match (code, message) {
+        (Some(c), Some(m)) => Some(format!("[{c}] {m}")),
+        (None, Some(m)) => Some(m),
+        (Some(c), None) => Some(format!("[{c}]")),
+        (None, None) => None,
+    }
+}
+
+fn is_deterministic_bridge_rejection(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 413 | 422 | 507)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -219,25 +323,46 @@ impl CatLinkClient {
             .map_err(|_| CatLinkError::Unconfirmed("timeout".to_string()))?
             .map_err(|e| CatLinkError::Unconfirmed(e.to_string()))?;
         let status = resp.status().as_u16();
-        if status != 200 {
+        let deterministic_reject = is_deterministic_bridge_rejection(status);
+        if status != 200 && !deterministic_reject {
             return Ok((status, None));
         }
+        let body_limit = if status == 200 {
+            RECEIPT_LIMIT
+        } else {
+            ERROR_BODY_LIMIT
+        };
         let mut body = resp.into_body();
         let mut raw = Vec::new();
         loop {
             let body_budget = deadline.saturating_duration_since(Instant::now());
             if body_budget.is_zero() {
+                if deterministic_reject {
+                    return Ok((status, None));
+                }
                 return Err(CatLinkError::Unconfirmed("body timeout".to_string()));
             }
-            let Some(frame_res) = timeout(body_budget, body.frame())
-                .await
-                .map_err(|_| CatLinkError::Unconfirmed("body timeout".to_string()))?
-            else {
+            let frame_opt = match timeout(body_budget, body.frame()).await {
+                Ok(Some(Ok(frame))) => Some(frame),
+                Ok(None) => None,
+                Ok(Some(Err(e))) => {
+                    if deterministic_reject {
+                        return Ok((status, None));
+                    }
+                    return Err(CatLinkError::Unconfirmed(e.to_string()));
+                }
+                Err(_) => {
+                    if deterministic_reject {
+                        return Ok((status, None));
+                    }
+                    return Err(CatLinkError::Unconfirmed("body timeout".to_string()));
+                }
+            };
+            let Some(frame) = frame_opt else {
                 break;
             };
-            let frame = frame_res.map_err(|e| CatLinkError::Unconfirmed(e.to_string()))?;
             if let Some(chunk) = frame.data_ref() {
-                if raw.len().saturating_add(chunk.len()) > RECEIPT_LIMIT {
+                if raw.len().saturating_add(chunk.len()) > body_limit {
                     return Ok((status, None));
                 }
                 raw.extend_from_slice(chunk);
@@ -247,17 +372,41 @@ impl CatLinkClient {
         Ok((status, parsed))
     }
 
+    pub(crate) fn outbound_request_timeout(&self, payload: &Value) -> Duration {
+        if self.timeout < DYNAMIC_TIMEOUT_MIN_BASE {
+            return self.timeout;
+        }
+        let Some(atts) = payload.get("attachments").and_then(Value::as_array) else {
+            return self.timeout;
+        };
+        let total_bytes: u64 = atts
+            .iter()
+            .filter_map(|item| item.get("bytes").and_then(Value::as_u64))
+            .fold(0u64, u64::saturating_add);
+        if atts.len() > LARGE_OUTBOUND_COUNT_THRESHOLD
+            || total_bytes > LARGE_OUTBOUND_BYTES_THRESHOLD
+        {
+            self.timeout.max(LARGE_OUTBOUND_TIMEOUT)
+        } else {
+            self.timeout
+        }
+    }
+
     pub async fn deliver_outbound(
         &self,
         message_id: &str,
         delivery_id: &str,
         payload: &Value,
     ) -> Result<VerifiedCatLinkReceipt, CatLinkError> {
+        let req_timeout = self.outbound_request_timeout(payload);
         let (status, body) = self
-            .call_bridge(Method::POST, "/internal/owner-outbound", Some(payload), self.timeout)
+            .call_bridge(Method::POST, "/internal/owner-outbound", Some(payload), req_timeout)
             .await?;
-        if matches!(status, 400 | 401 | 422) {
-            return Err(CatLinkError::BridgeRejected(status));
+        if is_deterministic_bridge_rejection(status) {
+            return Err(CatLinkError::BridgeRejected(
+                status,
+                extract_bridge_error_detail(body.as_ref()),
+            ));
         }
         if status != 200 {
             return Err(CatLinkError::Unconfirmed(format!("http={status}")));
@@ -510,19 +659,19 @@ mod tests {
             .deliver_outbound("m-400", "d-400", &json!({ "text": "x" }))
             .await
             .unwrap_err();
-        assert!(matches!(err_400, CatLinkError::BridgeRejected(400)));
+        assert!(matches!(err_400, CatLinkError::BridgeRejected(400, _)));
 
         let err_401 = client
             .deliver_outbound("m-401", "d-401", &json!({ "text": "x" }))
             .await
             .unwrap_err();
-        assert!(matches!(err_401, CatLinkError::BridgeRejected(401)));
+        assert!(matches!(err_401, CatLinkError::BridgeRejected(401, _)));
 
         let err_422 = client
             .deliver_outbound("m-422", "d-422", &json!({ "text": "x" }))
             .await
             .unwrap_err();
-        assert!(matches!(err_422, CatLinkError::BridgeRejected(422)));
+        assert!(matches!(err_422, CatLinkError::BridgeRejected(422, _)));
 
         let err_503 = client
             .deliver_outbound("m-503", "d-503", &json!({ "text": "x" }))
@@ -538,6 +687,136 @@ mod tests {
 
         let queried = client.query_outbound("m-ok", "d-ok/1").await.unwrap();
         assert_eq!(queried.receipt_id, "rcpt_ok_1");
+
+        srv.await.expect("mock server task must not panic");
+    }
+
+    #[tokio::test]
+    async fn parses_bridge_error_json_for_403_413_507_and_scales_large_outbound_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "tok-catlink-large-outbound-errors-test-32c";
+
+        let srv = tokio::spawn(async move {
+            let responses = [
+                (
+                    "403 Forbidden",
+                    json!({"ok": false, "error_code": "ORIGIN_FORBIDDEN", "error_message": "origin blocked\nnormal\x07line"}).to_string(),
+                ),
+                (
+                    "413 Payload Too Large",
+                    json!({"ok": false, "error_code": "FILE_TOO_LARGE", "error_message": "单件超过 4 GiB 上限"}).to_string(),
+                ),
+                (
+                    "507 Insufficient Storage",
+                    json!({"ok": false, "error_code": "INSUFFICIENT_DISK_SPACE", "error_message": "磁盘余量不足 512 MiB"}).to_string(),
+                ),
+                (
+                    "507 Insufficient Storage",
+                    json!({
+                        "ok": false,
+                        "error_code": "DISK_FULL",
+                        "error_message": "ENOSPC writing C:\\Users\\Alice\\secret.bin with Bearer tok_secret_12345 at media-store.mjs:1231"
+                    })
+                    .to_string(),
+                ),
+            ];
+            for (status_line, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_full_http_request(&mut sock).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let prod_client = CatLinkClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            token,
+            "owner-private",
+            30_000,
+        )
+        .unwrap();
+
+        assert_eq!(
+            prod_client.outbound_request_timeout(&json!({"attachments": []})),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            prod_client.outbound_request_timeout(&json!({
+                "attachments": [{"bytes": 60 * 1024 * 1024u64}]
+            })),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            prod_client.outbound_request_timeout(&json!({
+                "attachments": [{"bytes": 10}, {"bytes": 10}, {"bytes": 10}, {"bytes": 10}, {"bytes": 10}]
+            })),
+            Duration::from_secs(180)
+        );
+
+        let short_client = CatLinkClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            token,
+            "owner-private",
+            3_000,
+        )
+        .unwrap();
+        assert_eq!(
+            short_client.outbound_request_timeout(&json!({
+                "attachments": [{"bytes": 100 * 1024 * 1024u64}]
+            })),
+            Duration::from_secs(3)
+        );
+
+        let err_403 = prod_client
+            .deliver_outbound("m-403", "d-403", &json!({"text": "x"}))
+            .await
+            .unwrap_err();
+        match err_403 {
+            CatLinkError::BridgeRejected(403, Some(detail)) => {
+                assert!(detail.contains("[ORIGIN_FORBIDDEN]"), "got {detail}");
+                assert!(detail.contains("origin blocked"), "got {detail}");
+                assert!(!detail.contains('\n') && !detail.contains('\x07'), "must sanitize controls: {detail}");
+            }
+            other => panic!("expected 403 BridgeRejected with detail, got {other:?}"),
+        }
+
+        let err_413 = prod_client
+            .deliver_outbound("m-413", "d-413", &json!({"text": "x"}))
+            .await
+            .unwrap_err();
+        match err_413 {
+            CatLinkError::BridgeRejected(413, Some(detail)) => {
+                assert!(detail.contains("FILE_TOO_LARGE") && detail.contains("4 GiB"), "got {detail}");
+            }
+            other => panic!("expected 413 BridgeRejected with detail, got {other:?}"),
+        }
+
+        let err_507 = prod_client
+            .deliver_outbound("m-507", "d-507", &json!({"text": "x"}))
+            .await
+            .unwrap_err();
+        match err_507 {
+            CatLinkError::BridgeRejected(507, Some(detail)) => {
+                assert!(detail.contains("INSUFFICIENT_DISK_SPACE") && detail.contains("512 MiB"), "got {detail}");
+            }
+            other => panic!("expected 507 BridgeRejected with detail, got {other:?}"),
+        }
+
+        let err_507_unsafe = prod_client
+            .deliver_outbound("m-507-unsafe", "d-507-unsafe", &json!({"text": "x"}))
+            .await
+            .unwrap_err();
+        match err_507_unsafe {
+            CatLinkError::BridgeRejected(507, Some(detail)) => {
+                assert_eq!(detail, "[DISK_FULL]", "unsafe path/token/stack must be stripped, keeping only safe code: {detail}");
+            }
+            other => panic!("expected 507 BridgeRejected with safe code only, got {other:?}"),
+        }
 
         srv.await.expect("mock server task must not panic");
     }
