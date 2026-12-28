@@ -2357,9 +2357,30 @@ export class CatLinkPeerSync {
             idleTimeoutMs: LAN_FILE_IDLE_TIMEOUT_MS,
             totalTimeoutMs: Math.min(600_000, Math.max(30_000, computeDynamicBundleTimeoutMs(Number(meta.bytes ?? 0)))),
           });
-          if (res.status === 404) {
+          if (res.status === 404 || res.status === 409 || res.status === 403) {
             await fs.unlink(tmpPath).catch(() => {});
-            return null;
+            let parsedErr = null;
+            if (res.bodyBuf && res.bodyBuf.length > 0) {
+              try {
+                parsedErr = JSON.parse(res.bodyBuf.toString("utf8"));
+              } catch {}
+            }
+            const errCode = typeof parsedErr?.error_code === "string" ? parsedErr.error_code : "";
+            if (
+              errCode === "ORIGIN_FILE_MODIFIED" ||
+              errCode === "ORIGIN_FILE_MISSING" ||
+              errCode === "ORIGIN_FILE_FORBIDDEN"
+            ) {
+              throw createRelayError(
+                errCode,
+                parsedErr?.error_message || `Origin rehydration failed on ${sourceMachine}: ${fileId}`,
+                {
+                  source_machine: sourceMachine,
+                  ...(parsedErr?.has_thumb === true ? { has_thumb: true } : {}),
+                }
+              );
+            }
+            if (res.status === 404) return null;
           }
           if (res.status === 410) {
             await fs.unlink(tmpPath).catch(() => {});
@@ -2404,7 +2425,14 @@ export class CatLinkPeerSync {
           await fs.unlink(tmpPath).catch(() => {});
         } catch (err) {
           await fs.unlink(tmpPath).catch(() => {});
-          if (err?.code === "ORIGINAL_EVICTED" || err?.code === "ATTACHMENT_VERIFY_FAILED" || err?.code === "INSUFFICIENT_STORAGE") {
+          if (
+            err?.code === "ORIGINAL_EVICTED" ||
+            err?.code === "ORIGIN_FILE_MODIFIED" ||
+            err?.code === "ORIGIN_FILE_MISSING" ||
+            err?.code === "ORIGIN_FILE_FORBIDDEN" ||
+            err?.code === "ATTACHMENT_VERIFY_FAILED" ||
+            err?.code === "INSUFFICIENT_STORAGE"
+          ) {
             throw err;
           }
           // Try next LAN IP or fall back to cloud RPC
@@ -2442,6 +2470,21 @@ export class CatLinkPeerSync {
       throw err;
     }
 
+    const rpcOriginCode = typeof rpcRes.body?.error_code === "string" ? rpcRes.body.error_code : "";
+    if (
+      rpcOriginCode === "ORIGIN_FILE_MODIFIED" ||
+      rpcOriginCode === "ORIGIN_FILE_MISSING" ||
+      rpcOriginCode === "ORIGIN_FILE_FORBIDDEN"
+    ) {
+      throw createRelayError(
+        rpcOriginCode,
+        rpcRes.body?.error_message || `Origin rehydration failed on ${sourceMachine}: ${fileId}`,
+        {
+          source_machine: sourceMachine,
+          ...(rpcRes.body?.has_thumb === true ? { has_thumb: true } : {}),
+        }
+      );
+    }
     if (rpcRes.status === 404) return null;
     if (rpcRes.status === 410) {
       throw createRelayError("ORIGINAL_EVICTED", `Original file evicted on ${sourceMachine}: ${fileId}`);
@@ -2686,6 +2729,22 @@ export class CatLinkPeerSync {
           },
           timeoutMs: Math.max(30_000, computeDynamicBundleTimeoutMs(reqLen)),
         });
+        const sliceOriginCode = typeof sliceRpc.body?.error_code === "string" ? sliceRpc.body.error_code : "";
+        if (
+          sliceOriginCode === "ORIGIN_FILE_MODIFIED" ||
+          sliceOriginCode === "ORIGIN_FILE_MISSING" ||
+          sliceOriginCode === "ORIGIN_FILE_FORBIDDEN"
+        ) {
+          await fs.unlink(tmpPlainPath).catch(() => {});
+          throw createRelayError(
+            sliceOriginCode,
+            sliceRpc.body?.error_message || `Origin rehydration failed on ${sourceMachine}: ${fileId}`,
+            {
+              source_machine: sourceMachine,
+              ...(sliceRpc.body?.has_thumb === true ? { has_thumb: true } : {}),
+            }
+          );
+        }
         if (sliceRpc.status === 404) {
           await fs.unlink(tmpPlainPath).catch(() => {});
           return null;

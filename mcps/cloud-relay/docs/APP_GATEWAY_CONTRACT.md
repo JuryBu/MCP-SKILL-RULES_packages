@@ -630,3 +630,22 @@
   - 入口严格限定仅限认证手机渠道（`lan_tls` / `remote_rpc`），`local_http` 直接返 `403 PHONE_CHANNEL_ONLY`（不拆旧隧道、不产生孤儿会话、不向云端暴露 `hostTicket`）；
   - 仅允许对已授权且未显式撤销（含 `closed` 态 `adb-revoke` 防复活）的 `connect` 会话在有效期内执行**单次**升级（并发加锁防双签、二次返 `409 ADB_ALREADY_UPGRADED`），按原会话剩余有效时长封顶（下限 60s）并原地继承 `purpose`/`requester_machine`/`notify_target`；先静默回收旧隧道再入表新会话防微任务竞态；
   - 响应 `auth_request` 完整附带与 `adb_auth_request` 100% 同构的 `sync_proof` / `sync_proof_v2` / `sync_proof_v3`（不重复推 WS 弹双窗）；同时加固 `catlink-rpc.mjs` 跨机接收 `CATLINK_OP_ADB_AUTH_REQUEST` 时若携带 `ticket`/`relay` 则强制要求 `sync_proof_v3` 校验通过，彻底封堵剥离降级。
+
+---
+
+## 23. v3.1.13 增量扩展规范（AI 原件安全回源复活与细粒度聊天缓存清理，零云端改动）
+
+- **版本号与能力位（`routes-social.mjs`）**：
+  - `GET /api/v1/bootstrap` 上报 `bridge_version: "3.1.13"`、29 项能力位新增 `capabilities.origin_rehydrate_v1: !lockscreenRescue` 与 `capabilities.selective_clear_uploads_v1: !lockscreenRescue`。
+- **AI 原件轻量持久化索引与按需安全回源复活（`ring-store.mjs` / `media-store.mjs` / `media-routes.mjs` / `peer-sync.mjs` / `catlink-rpc.mjs`）**：
+  - **独立索引表 `file_origin_refs`**：`copyVerifiedStagedAttachment` 校验落盘后，自动将非临时、非网桥受管目录的 AI 外发原件映射 `(file_id, origin_path, name, mime_type, bytes, sha256, created_at_ms, last_rehydrated_at_ms)` 持久化至 SQLite `file_origin_refs`（默认软上限 `10,000` 条按最旧裁剪，自动跳过 `%TEMP%`、`os.tmpdir()`、网桥自身目录、`communication-core` 临时暂存目录及 `ephemeral_source`/`cleanup_after_accepted` 项）；该表独立于 `uploads/` LRU 驱逐与 `clear-cache` 留存，仅在当次投递失败回滚时清理。
+  - **全链路透明按需回源**：`GET /api/v1/files/:id`、`POST /api/v1/files/:id/export-bundle`（含 ranged 分片）及跨机转发（含源机收到 `direct_only=1`）在 `uploads/` 未命中时（`variant=thumb` 绝不触发），按 `file_id` 单飞并限并发（最多 `4` 路）复验 Plan 16 敏感黑名单、`O_NOFOLLOW`、`lstat` 非符号链接普通文件、`dev/ino` 一致、`nlink === 1`、`allowedStagedRoots`、`bytes` 与整文件 `sha256` 严格一致及磁盘余量（保留 `>= 64 MiB`），命中即原子重新落回 `uploads/`（附 30 分钟 `pinUntilMs` 保活）并无缝流式返回（`GET` 附可选头 `X-CatLink-Rehydrated: 1`，`export-bundle` 附可选 `data.rehydrated: true`）。
+  - **区分性脱敏错误码与跨机透传**（所有 `error_message` 绝不泄露电脑本机绝对路径，存在活缩略图时同步附 `has_thumb: true, thumb_url`，跨机 LAN TLS 与 Cloud RPC 原样透传）：
+    - `409 ORIGIN_FILE_MODIFIED`：电脑原文件大小或 SHA-256 已变化，安全拒绝回源防内容漂移；
+    - `404 ORIGIN_FILE_MISSING`：电脑原文件已被删除或移动；
+    - `403 ORIGIN_FILE_FORBIDDEN`：电脑原文件变为符号链接/硬链接或命中敏感路径黑名单；
+    - 无原路径索引的普通缓存文件保持原有 `410 ORIGINAL_EVICTED` / `404 FILE_NOT_FOUND`。
+- **细粒度 `POST /api/v1/storage/clear-cache` 与存储预估统计（`media-store.mjs` / `app-gateway.mjs`）**：
+  - 支持可选 `clear_uploads_mode: "none" | "older_images" | "all_uploads"` 与 `min_age_ms`（仅 `older_images` 生效，默认 `86_400_000` 即 24h，允许 `0..31_536_000_000`；非法参数严格返 `400 INVALID_PARAMS`）；省略 `clear_uploads_mode` 时 100% 向后兼容旧 `clear_uploads: boolean`（`true` → `"all_uploads"`）。
+  - `older_images` 严格仅清 `scope !== "transfer"`、非活跃流、非保活期内（`pinUntilMs <= now`）、`mime_type` 为 `image/*` 且 `now - max(created_at_ms, lastUsedMs) >= min_age_ms` 的旧聊天原图，绝不动音频/视频/文档/近期原图、`transfer/`、`chat-thumbs/` 与 `file_origin_refs`。
+  - 响应体保持向下兼容并附 `{ cleared_bytes, cleared_uploads, clear_uploads_mode, cleared_upload_items, cleared_upload_bytes, kept_upload_items, min_age_ms? }`；`GET /api/v1/storage/stats` 增补 `uploads_cache.images_items/images_bytes/older_images_24h_items/older_images_24h_bytes` 与顶层 `origin_refs: { tracked_items, max_items }`。

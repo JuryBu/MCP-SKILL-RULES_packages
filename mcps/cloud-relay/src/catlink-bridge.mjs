@@ -735,6 +735,11 @@ export async function startCatLinkBridge(config) {
     pairingProvider,
     ownerSyncEntity: ownerEntity,
     allowedStagedRoots: Array.isArray(config.allowed_staged_roots) ? config.allowed_staged_roots : null,
+    ...(typeof config.skip_temp_origin_refs === "boolean" ? { skipTempOriginRefs: config.skip_temp_origin_refs } : {}),
+    ...(Array.isArray(config.temp_origin_roots) ? { tempOriginRoots: config.temp_origin_roots } : {}),
+    ...(Number.isFinite(Number(config.max_file_origin_refs)) && Number(config.max_file_origin_refs) >= 10
+      ? { maxFileOriginRefs: Math.floor(Number(config.max_file_origin_refs)) }
+      : {}),
     localDisplayName: displayName,
     remoteHostAdapter: config.remote_host_adapter ?? null,
     remoteConfig: {

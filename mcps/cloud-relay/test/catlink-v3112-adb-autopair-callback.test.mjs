@@ -660,7 +660,7 @@ test("v3.1.12 notify_target strict allowlist, in-probe approved_connecting + Abo
 });
 
 test("v3.1.12 upgrade-to-pair: sync_proof_v3 fail-closed, 403 PHONE_CHANNEL_ONLY, revoked-closed non-resurrection, clock-skew cross-machine proxy & 27 caps", async () => {
-  assert.equal(CATLINK_BRIDGE_VERSION, "3.1.12");
+  assert.equal(CATLINK_BRIDGE_VERSION, "3.1.13");
   assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/adb/upgrade-to-pair"), true);
   assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/adb/request"), false);
   assert.equal(mapGatewayErrorToStatus({ code: "PHONE_CHANNEL_ONLY" }), 403);
@@ -700,8 +700,8 @@ test("v3.1.12 upgrade-to-pair: sync_proof_v3 fail-closed, 403 PHONE_CHANNEL_ONLY
       context: { source: "local_http" },
     });
     assert.equal(boot.status, 200);
-    assert.equal(boot.body.data.bridge_version, "3.1.12");
-    assert.equal(Object.keys(boot.body.data.capabilities).length, 27);
+    assert.equal(boot.body.data.bridge_version, "3.1.13");
+    assert.equal(Object.keys(boot.body.data.capabilities).length, 29);
     assert.equal(boot.body.data.capabilities.adb_auto_pair_v1, true);
     assert.equal(boot.body.data.capabilities.adb_upgrade_to_pair_v1, true);
 

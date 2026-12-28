@@ -118,6 +118,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   }
   if (
     code === "FILE_NOT_FOUND" ||
+    code === "ORIGIN_FILE_MISSING" ||
     code === "TRANSFER_FILE_NOT_FOUND" ||
     code === "UPLOAD_NOT_FOUND" ||
     code === "BUNDLE_NOT_FOUND" ||
@@ -138,6 +139,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   }
   if (
     code === "FILE_IN_USE" ||
+    code === "ORIGIN_FILE_MODIFIED" ||
     code === "UPLOAD_CONFLICT" ||
     code === "PART_CONFLICT" ||
     code === "UPLOAD_COMPLETING" ||
@@ -163,6 +165,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   }
   if (
     code === "CONTEXT_REF_FORBIDDEN" ||
+    code === "ORIGIN_FILE_FORBIDDEN" ||
     code === "LOOPBACK_ONLY" ||
     code === "PHONE_CHANNEL_ONLY" ||
     code === "EXEC_DISABLED" ||
@@ -252,6 +255,9 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   }
   if (code === "REMOTE_PROXY_FAILED" || code === "ADB_TUNNEL_FAILED" || code === "ADB_TUNNEL_CLOSED") {
     return 502;
+  }
+  if (code === "ORIGIN_REHYDRATE_FAILED") {
+    return 500;
   }
   if (code === "PEER_RPC_TIMEOUT") {
     return 504;

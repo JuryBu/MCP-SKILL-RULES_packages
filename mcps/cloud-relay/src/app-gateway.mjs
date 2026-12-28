@@ -155,6 +155,9 @@ export class LocalAppGateway {
     pairingProvider = null,
     ownerSyncEntity = null,
     allowedStagedRoots = null,
+    skipTempOriginRefs = true,
+    tempOriginRoots = null,
+    maxFileOriginRefs = null,
     remoteControl = null,
     remoteConfig = null,
     remoteHostAdapter = null,
@@ -256,6 +259,7 @@ export class LocalAppGateway {
 
     const broadcastWs = (eventObj, targetEntity = null, opts = null) => this.#broadcastWs(eventObj, targetEntity, opts);
 
+    const resolvedDiagnosticsRoot = diagnosticsRoot ? path.resolve(diagnosticsRoot) : path.join(bundleWorkDir, "catlink-diagnostics");
     this.#mediaStore = new CatLinkMediaStore({
       pool,
       bundleWorkDir,
@@ -271,6 +275,10 @@ export class LocalAppGateway {
       chatThumbsBudgetBytes,
       bundleCacheBudgetBytes,
       allowedStagedRoots: resolvedAllowedStagedRoots,
+      extraManagedRoots: [resolvedDiagnosticsRoot],
+      skipTempOriginRefs,
+      tempOriginRoots,
+      maxFileOriginRefs,
     });
 
     this.#mediaRoutes = new CatLinkMediaRoutes({
@@ -283,7 +291,7 @@ export class LocalAppGateway {
 
     const rcCfg = remoteConfig && typeof remoteConfig === "object" ? remoteConfig : {};
     this.#diagnosticsStore = new CatLinkDiagnosticsStore({
-      diagnosticsRoot: diagnosticsRoot ? path.resolve(diagnosticsRoot) : path.join(bundleWorkDir, "catlink-diagnostics"),
+      diagnosticsRoot: resolvedDiagnosticsRoot,
       rateLimitDisabled: rcCfg.rate_limit_disabled === true,
     });
 
@@ -942,7 +950,29 @@ export class LocalAppGateway {
     if (upperMethod === "POST" && pathname === "/api/v1/storage/clear-cache") {
       const clearUploads =
         body?.clear_uploads === true || getParam("clear_uploads") === "1" || getParam("clear_uploads") === "true";
-      return { status: 200, body: { ok: true, data: await this.#mediaStore.clearCache({ clearUploads }) } };
+      const hasQueryKey = (k) =>
+        query instanceof URLSearchParams
+          ? query.has(k)
+          : Boolean(query && typeof query === "object" && Object.prototype.hasOwnProperty.call(query, k));
+      const hasBodyMode = body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "clear_uploads_mode");
+      const clearUploadsMode = hasBodyMode
+        ? body.clear_uploads_mode
+        : hasQueryKey("clear_uploads_mode")
+          ? (getParam("clear_uploads_mode") ?? "")
+          : null;
+      const hasBodyMinAge = body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "min_age_ms");
+      const minAgeMs = hasBodyMinAge
+        ? body.min_age_ms
+        : hasQueryKey("min_age_ms")
+          ? (getParam("min_age_ms") ?? "")
+          : null;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: await this.#mediaStore.clearCache({ clearUploads, clearUploadsMode, minAgeMs }),
+        },
+      };
     }
     if (upperMethod === "GET" && pathname === "/api/v1/transfer/items") {
       const limit = Number(getParam("limit") ?? 50);
@@ -1258,7 +1288,7 @@ export class LocalAppGateway {
       );
       res.setHeader(
         "Access-Control-Expose-Headers",
-        "X-CatLink-Handled-Machine, X-CatLink-Handled-Peer"
+        "X-CatLink-Handled-Machine, X-CatLink-Handled-Peer, X-CatLink-Rehydrated"
       );
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     }

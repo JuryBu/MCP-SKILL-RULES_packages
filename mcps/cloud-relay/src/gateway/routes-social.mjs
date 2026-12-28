@@ -15,11 +15,11 @@ import {
   CHUNKED_MIN_PART_BYTES,
 } from "./chunked-upload-manager.mjs";
 
-export const CATLINK_BRIDGE_VERSION = "3.1.12";
+export const CATLINK_BRIDGE_VERSION = "3.1.13";
 export const CATLINK_PROTOCOL_VERSION = "3.0";
 
 /**
- * Handles `GET /api/v1/bootstrap` (27-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
+ * Handles `GET /api/v1/bootstrap` (29-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
  */
 export async function handleBootstrapAndSocialRoutes({
   upperMethod,
@@ -101,6 +101,8 @@ export async function handleBootstrapAndSocialRoutes({
             prelogon_rescue_v1: true,
             adb_auto_pair_v1: !lockscreenRescue && Boolean(remoteAdb),
             adb_upgrade_to_pair_v1: !lockscreenRescue && Boolean(remoteAdb),
+            origin_rehydrate_v1: !lockscreenRescue,
+            selective_clear_uploads_v1: !lockscreenRescue,
           },
         },
       },

@@ -406,12 +406,12 @@ test("v3.1.11 Pre-logon rescue mode: zero user-dir pollution, strict route & rpc
   // 2. Contracts & honest capability advertisement
   const health = await (await fetch(`${baseUrl}/api/v1/health`)).json();
   assert.equal(health.lockscreen_rescue, true);
-  assert.equal(health.bridge_version, "3.1.12");
+  assert.equal(health.bridge_version, "3.1.13");
   assert.equal(health.instance_id, ctrl.instance_id);
 
   const boot = await (await fetch(`${baseUrl}/api/v1/bootstrap`, { headers })).json();
-  assert.equal(boot.data.bridge_version, "3.1.12");
-  assert.equal(Object.keys(boot.data.capabilities).length, 27);
+  assert.equal(boot.data.bridge_version, "3.1.13");
+  assert.equal(Object.keys(boot.data.capabilities).length, 29);
   assert.equal(boot.data.capabilities.prelogon_rescue_v1, true);
   assert.equal(boot.data.capabilities.remote_control, true);
   assert.equal(boot.data.capabilities.communication_core, false);

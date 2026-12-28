@@ -36,6 +36,17 @@ import {
 } from "./http-utils.mjs";
 
 const gzipAsync = promisify(zlib.gzip);
+const ORIGIN_REHYDRATE_ERROR_CODES = new Set([
+  "ORIGIN_FILE_MODIFIED",
+  "ORIGIN_FILE_MISSING",
+  "ORIGIN_FILE_FORBIDDEN",
+]);
+
+function mapOriginFailureStatus(code) {
+  if (code === "ORIGIN_FILE_MODIFIED") return 409;
+  if (code === "ORIGIN_FILE_FORBIDDEN") return 403;
+  return 404;
+}
 
 /**
  * HTTP binary streaming & JSON/5G RPC route handlers layered over `CatLinkMediaStore`:
@@ -108,6 +119,32 @@ export class CatLinkMediaRoutes {
 
   setPeerSync(peerSync) {
     this.#peerSync = peerSync ?? null;
+  }
+
+  async #buildOriginFailureResponse(fileId, failure, { includeThumbHint = true } = {}) {
+    const code = String(failure?.code || failure?.reason || "ORIGIN_FILE_MISSING");
+    const status = Number(failure?.status) || mapOriginFailureStatus(code);
+    const hasThumb = includeThumbHint
+      ? failure?.has_thumb === true || (await this.#mediaStore.hasLiveThumbOnDisk(fileId))
+      : false;
+    const sourceMachine = typeof failure?.source_machine === "string" && failure.source_machine ? failure.source_machine : "";
+    return {
+      status,
+      body: {
+        ok: false,
+        error_code: code,
+        error_message:
+          typeof failure?.message === "string" && failure.message
+            ? failure.message
+            : code === "ORIGIN_FILE_MODIFIED"
+              ? "Original file on host computer has been modified since it was sent"
+              : code === "ORIGIN_FILE_FORBIDDEN"
+                ? "Original file on host computer failed security verification"
+                : "Original file on host computer has been moved or deleted",
+        ...(sourceMachine ? { source_machine: sourceMachine } : {}),
+        ...(hasThumb ? { has_thumb: true, thumb_url: `/api/v1/files/${fileId}?variant=thumb` } : {}),
+      },
+    };
   }
 
   listTransferItems({ limit = 50, includeTombstones = false, directOnly = false } = {}) {
@@ -486,6 +523,73 @@ export class CatLinkMediaRoutes {
         ? payload.source_machine.trim()
         : String(getParam("source_machine") ?? "").trim();
 
+    const rawRangeOffset = payload.range_offset ?? getParam("range_offset");
+    const rawRangeLength = payload.range_length ?? getParam("range_length");
+    const isRanged =
+      (rawRangeOffset !== undefined && rawRangeOffset !== null && rawRangeOffset !== "") ||
+      (rawRangeLength !== undefined && rawRangeLength !== null && rawRangeLength !== "");
+    let rangeOffset = 0;
+    let rangeLength = null;
+    if (isRanged) {
+      if (variant === "thumb") {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "RANGE_INVALID", error_message: "Range export is not supported for variant=thumb" },
+        };
+      }
+      if (rawRangeOffset !== undefined && rawRangeOffset !== null && rawRangeOffset !== "") {
+        rangeOffset = Number(rawRangeOffset);
+        if (!Number.isSafeInteger(rangeOffset) || rangeOffset < 0) {
+          return {
+            status: 400,
+            body: { ok: false, error_code: "RANGE_INVALID", error_message: `Invalid range_offset: ${rawRangeOffset}` },
+          };
+        }
+      }
+      if (rawRangeLength !== undefined && rawRangeLength !== null && rawRangeLength !== "") {
+        rangeLength = Number(rawRangeLength);
+        if (!Number.isSafeInteger(rangeLength) || rangeLength <= 0 || rangeLength > CHUNKED_MAX_PART_BYTES) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error_code: "RANGE_INVALID",
+              error_message: `range_length must be an integer in [1, ${CHUNKED_MAX_PART_BYTES}]`,
+            },
+          };
+        }
+      } else {
+        rangeLength = CHUNKED_DEFAULT_PART_BYTES;
+      }
+    }
+
+    const explicitNs = typeof payload.namespace === "string" && payload.namespace.trim() ? payload.namespace.trim() : null;
+    if (explicitNs && explicitNs !== "tenant" && explicitNs !== "owner") {
+      return {
+        status: 403,
+        body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: `Disallowed bundle namespace: ${explicitNs}` },
+      };
+    }
+    if (explicitNs === "tenant" && !this.#pool.isTenantMode) {
+      return {
+        status: 403,
+        body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: "Owner host cannot export to tenant bundle namespace" },
+      };
+    }
+    if (explicitNs === "owner" && this.#pool.isTenantMode) {
+      return {
+        status: 403,
+        body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: "Tenant host cannot export to owner bundle namespace" },
+      };
+    }
+
+    const forceBundle = Boolean(payload.force_bundle);
+    const requestedInlineMax =
+      payload.inline_max_bytes !== undefined ? Number(payload.inline_max_bytes) : DEFAULT_EXPORT_INLINE_MAX_BYTES;
+    const inlineMaxBytes = Number.isFinite(requestedInlineMax)
+      ? Math.max(0, Math.min(DEFAULT_EXPORT_INLINE_MAX_BYTES, Math.floor(requestedInlineMax)))
+      : DEFAULT_EXPORT_INLINE_MAX_BYTES;
+
     if (this.#pool.isTransferFileTombstoned(fileId)) {
       return { status: 404, body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `Transfer file deleted: ${fileId}` } };
     }
@@ -546,110 +650,130 @@ export class CatLinkMediaRoutes {
           this.#mediaStore.unpinThumb(fileId);
         }
       }
-      // Never fall back to fetching remote full originals or uploading CBIN bundles for thumb requests.
+      // Never fall back to origin rehydration, remote full originals, or CBIN cloud bundle uploads for thumb requests.
       if (directOnly) {
         return { status: 404, body: { ok: false, error_code: "THUMB_NOT_FOUND", error_message: `Thumbnail not available: ${fileId}` } };
       }
       const localOrig = this.#mediaStore.getUploadedFile(fileId);
-      const localOrigStat = localOrig ? await fs.stat(localOrig.filePath).catch(() => null) : null;
-      if (!localOrigStat || !localOrigStat.isFile()) {
-        if (localOrig) this.#mediaStore.dropStaleUpload(fileId);
-        if (remoteThumbErr) throw remoteThumbErr;
-        return { status: 404, body: { ok: false, error_code: "THUMB_NOT_FOUND", error_message: `Thumbnail not available: ${fileId}` } };
-      }
-    }
-
-    let meta = this.#mediaStore.getUploadedFile(fileId);
-    if (meta) {
-      const existingStat = await fs.stat(meta.filePath).catch(() => null);
-      if (!existingStat || !existingStat.isFile()) {
-        this.#mediaStore.dropStaleUpload(fileId);
-        meta = null;
-      }
-    }
-    if (!meta && !directOnly && this.#peerSync) {
-      meta = await this.#peerSync.ensureRemoteTransferFile(fileId, {
-        variant: "original",
-        sourceMachineHint,
-      });
-    }
-    if (!meta) {
-      if (variant !== "thumb" && (await this.#mediaStore.hasLiveThumbOnDisk(fileId))) {
-        return {
-          status: 410,
-          body: {
-            ok: false,
-            error_code: "ORIGINAL_EVICTED",
-            has_thumb: true,
-            thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
-            error_message: `Original file evicted under storage budget; thumbnail still available: ${fileId}`,
-          },
-        };
-      }
-      return { status: 404, body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File not found or evicted: ${fileId}` } };
-    }
-    const rawRangeOffset = payload.range_offset ?? getParam("range_offset");
-    const rawRangeLength = payload.range_length ?? getParam("range_length");
-    const isRanged =
-      (rawRangeOffset !== undefined && rawRangeOffset !== null && rawRangeOffset !== "") ||
-      (rawRangeLength !== undefined && rawRangeLength !== null && rawRangeLength !== "");
-    let rangeOffset = 0;
-    let rangeLength = null;
-    if (isRanged) {
-      if (variant === "thumb") {
-        return {
-          status: 400,
-          body: { ok: false, error_code: "RANGE_INVALID", error_message: "Range export is not supported for variant=thumb" },
-        };
-      }
-      if (rawRangeOffset !== undefined && rawRangeOffset !== null && rawRangeOffset !== "") {
-        rangeOffset = Number(rawRangeOffset);
-        if (!Number.isSafeInteger(rangeOffset) || rangeOffset < 0) {
-          return {
-            status: 400,
-            body: { ok: false, error_code: "RANGE_INVALID", error_message: `Invalid range_offset: ${rawRangeOffset}` },
-          };
+      if (localOrig) {
+        this.#mediaStore.pinUpload(fileId);
+        try {
+          const localOrigStat = await fs.stat(localOrig.filePath).catch(() => null);
+          if (!localOrigStat || !localOrigStat.isFile()) {
+            this.#mediaStore.dropStaleUpload(fileId);
+          } else if (!forceBundle && localOrigStat.size <= inlineMaxBytes) {
+            this.#mediaStore.touchUploadedFile(fileId);
+            const rawBuf = await fs.readFile(localOrig.filePath);
+            const ext = path.extname(localOrig.name).toLowerCase();
+            let outBuf = rawBuf;
+            let encoding = "raw";
+            if (!ALREADY_COMPRESSED_EXTS.has(ext) && rawBuf.length >= 1024) {
+              const gz = await gzipAsync(rawBuf, { level: 6 });
+              if (gz.length < rawBuf.length) {
+                outBuf = gz;
+                encoding = "gzip";
+              }
+            }
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                data: {
+                  mode: "inline",
+                  variant: "original-fallback",
+                  encoding,
+                  data_b64: outBuf.toString("base64"),
+                  bytes: rawBuf.length,
+                  plain_bytes: rawBuf.length,
+                  plain_sha256: localOrig.sha256,
+                  mime_type: localOrig.mime_type,
+                  mime: localOrig.mime_type,
+                  name: localOrig.name,
+                  file_id: localOrig.file_id,
+                },
+              },
+            };
+          }
+        } finally {
+          this.#mediaStore.unpinUpload(fileId);
         }
       }
-      if (rawRangeLength !== undefined && rawRangeLength !== null && rawRangeLength !== "") {
-        rangeLength = Number(rawRangeLength);
-        if (!Number.isSafeInteger(rangeLength) || rangeLength <= 0 || rangeLength > CHUNKED_MAX_PART_BYTES) {
-          return {
-            status: 400,
-            body: {
-              ok: false,
-              error_code: "RANGE_INVALID",
-              error_message: `range_length must be an integer in [1, ${CHUNKED_MAX_PART_BYTES}]`,
-            },
-          };
-        }
-      } else {
-        rangeLength = CHUNKED_DEFAULT_PART_BYTES;
-      }
+      if (remoteThumbErr) throw remoteThumbErr;
+      return { status: 404, body: { ok: false, error_code: "THUMB_NOT_FOUND", error_message: `Thumbnail not available: ${fileId}` } };
     }
 
     if (!this.#mediaStore.tryAcquireExportSlot(MAX_CONCURRENT_EXPORTS)) {
       return { status: 429, body: { ok: false, error_code: "EXPORT_BUSY", error_message: "Too many concurrent file exports" } };
     }
 
-    const forceBundle = Boolean(payload.force_bundle);
-    const requestedInlineMax =
-      payload.inline_max_bytes !== undefined ? Number(payload.inline_max_bytes) : DEFAULT_EXPORT_INLINE_MAX_BYTES;
-    const inlineMaxBytes = Number.isFinite(requestedInlineMax)
-      ? Math.max(0, Math.min(DEFAULT_EXPORT_INLINE_MAX_BYTES, Math.floor(requestedInlineMax)))
-      : DEFAULT_EXPORT_INLINE_MAX_BYTES;
-
-    const refreshPinUntilMs =
-      meta.bytes > this.#mediaStore.regularCutoffBytes || (meta.pinUntilMs ?? 0) > Date.now()
-        ? Date.now() + 30 * 60 * 1000
-        : 0;
-    this.#mediaStore.touchUploadedFile(fileId, refreshPinUntilMs > 0 ? { pinUntilMs: refreshPinUntilMs } : undefined);
-    this.#mediaStore.pinUpload(fileId);
+    let pinnedForExport = false;
     try {
+      let meta = this.#mediaStore.getUploadedFile(fileId);
+      let wasRehydrated = false;
+      if (meta) {
+        this.#mediaStore.pinUpload(fileId);
+        pinnedForExport = true;
+        const existingStat = await fs.stat(meta.filePath).catch(() => null);
+        if (!existingStat || !existingStat.isFile()) {
+          this.#mediaStore.unpinUpload(fileId);
+          pinnedForExport = false;
+          this.#mediaStore.dropStaleUpload(fileId);
+          meta = null;
+        }
+      }
+      if (!meta && typeof this.#mediaStore.rehydrateFromOrigin === "function") {
+        const rehyd = await this.#mediaStore.rehydrateFromOrigin(fileId, { pinOnSuccess: true });
+        if (rehyd?.ok && rehyd.meta) {
+          meta = rehyd.meta;
+          pinnedForExport = true;
+          wasRehydrated = Boolean(rehyd.rehydrated);
+        } else if (rehyd && ORIGIN_REHYDRATE_ERROR_CODES.has(rehyd.code || rehyd.reason)) {
+          return await this.#buildOriginFailureResponse(fileId, rehyd, { includeThumbHint: true });
+        }
+      }
+      if (!meta && !directOnly && this.#peerSync) {
+        try {
+          meta = await this.#peerSync.ensureRemoteTransferFile(fileId, {
+            variant: "original",
+            sourceMachineHint,
+          });
+          if (meta) {
+            this.#mediaStore.pinUpload(fileId);
+            pinnedForExport = true;
+          }
+        } catch (err) {
+          if (ORIGIN_REHYDRATE_ERROR_CODES.has(err?.code)) {
+            return await this.#buildOriginFailureResponse(fileId, err, { includeThumbHint: true });
+          }
+          throw err;
+        }
+      }
+      if (!meta) {
+        if (await this.#mediaStore.hasLiveThumbOnDisk(fileId)) {
+          return {
+            status: 410,
+            body: {
+              ok: false,
+              error_code: "ORIGINAL_EVICTED",
+              has_thumb: true,
+              thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+              error_message: `Original file evicted under storage budget; thumbnail still available: ${fileId}`,
+            },
+          };
+        }
+        return { status: 404, body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File not found or evicted: ${fileId}` } };
+      }
+
+      const refreshPinUntilMs =
+        meta.bytes > this.#mediaStore.regularCutoffBytes || (meta.pinUntilMs ?? 0) > Date.now()
+          ? Date.now() + 30 * 60 * 1000
+          : 0;
+      this.#mediaStore.touchUploadedFile(fileId, refreshPinUntilMs > 0 ? { pinUntilMs: refreshPinUntilMs } : undefined);
+
       const st = await fs.stat(meta.filePath).catch(() => null);
       if (!st || !st.isFile()) {
         this.#mediaStore.dropStaleUpload(fileId);
-        if (variant !== "thumb" && (await this.#mediaStore.hasLiveThumbOnDisk(fileId))) {
+        if (await this.#mediaStore.hasLiveThumbOnDisk(fileId)) {
           return {
             status: 410,
             body: {
@@ -694,7 +818,6 @@ export class CatLinkMediaRoutes {
             ok: true,
             data: {
               mode: "inline",
-              ...(variant === "thumb" ? { variant: "original-fallback" } : {}),
               encoding,
               data_b64: outBuf.toString("base64"),
               bytes: rawBuf.length,
@@ -704,30 +827,12 @@ export class CatLinkMediaRoutes {
               mime: meta.mime_type,
               name: meta.name,
               file_id: meta.file_id,
+              ...(wasRehydrated ? { rehydrated: true } : {}),
             },
           },
         };
       }
 
-      const explicitNs = typeof payload.namespace === "string" && payload.namespace.trim() ? payload.namespace.trim() : null;
-      if (explicitNs && explicitNs !== "tenant" && explicitNs !== "owner") {
-        return {
-          status: 403,
-          body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: `Disallowed bundle namespace: ${explicitNs}` },
-        };
-      }
-      if (explicitNs === "tenant" && !this.#pool.isTenantMode) {
-        return {
-          status: 403,
-          body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: "Owner host cannot export to tenant bundle namespace" },
-        };
-      }
-      if (explicitNs === "owner" && this.#pool.isTenantMode) {
-        return {
-          status: 403,
-          body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: "Tenant host cannot export to owner bundle namespace" },
-        };
-      }
       const useCbinV2 = this.#pool.isTenantMode || Number(payload.cbin_version) === 2 || explicitNs === "tenant";
       const bundleNamespace = this.#pool.isTenantMode ? "tenant" : null;
       const singleBundleMaxPlain = useCbinV2
@@ -840,6 +945,7 @@ export class CatLinkMediaRoutes {
               file_id: meta.file_id,
               handled_machine: this.#pool.machineId,
               handled_peer: this.#pool.peerId,
+              ...(wasRehydrated ? { rehydrated: true } : {}),
               ...(isRanged
                 ? {
                     is_partial: true,
@@ -859,7 +965,7 @@ export class CatLinkMediaRoutes {
       }
     } finally {
       this.#mediaStore.releaseExportSlot();
-      this.#mediaStore.unpinUpload(fileId);
+      if (pinnedForExport) this.#mediaStore.unpinUpload(fileId);
     }
   }
 
@@ -1059,49 +1165,84 @@ export class CatLinkMediaRoutes {
     }
 
     let meta = this.#mediaStore.getUploadedFile(fileId);
-    let origStat = meta ? await fs.stat(meta.filePath).catch(() => null) : null;
-    if (meta && (!origStat || !origStat.isFile())) {
-      this.#mediaStore.dropStaleUpload(fileId);
-      meta = null;
-      origStat = null;
-    }
-    if (!meta && !directOnly && this.#peerSync) {
-      meta = await this.#peerSync.ensureRemoteTransferFile(fileId, {
-        variant: "original",
-        sourceMachineHint,
-      });
+    let wasRehydrated = false;
+    let pinnedForGet = false;
+    try {
+      let origStat = null;
       if (meta) {
+        this.#mediaStore.pinUpload(fileId);
+        pinnedForGet = true;
         origStat = await fs.stat(meta.filePath).catch(() => null);
+        if (!origStat || !origStat.isFile()) {
+          this.#mediaStore.unpinUpload(fileId);
+          pinnedForGet = false;
+          this.#mediaStore.dropStaleUpload(fileId);
+          meta = null;
+          origStat = null;
+        }
       }
-    }
-    if (!meta || !origStat || !origStat.isFile()) {
-      if (meta) this.#mediaStore.dropStaleUpload(fileId);
-      if (await this.#mediaStore.hasLiveThumbOnDisk(fileId)) {
-        writeJson(res, 410, {
-          ok: false,
-          error_code: "ORIGINAL_EVICTED",
-          has_thumb: true,
-          thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
-          error_message: "Original media was evicted under storage budget; thumbnail is still available",
-        });
+      if (!meta && typeof this.#mediaStore.rehydrateFromOrigin === "function") {
+        const rehyd = await this.#mediaStore.rehydrateFromOrigin(fileId, { pinOnSuccess: true });
+        if (rehyd?.ok && rehyd.meta) {
+          meta = rehyd.meta;
+          pinnedForGet = true;
+          wasRehydrated = Boolean(rehyd.rehydrated);
+          origStat = await fs.stat(meta.filePath).catch(() => null);
+        } else if (rehyd && ORIGIN_REHYDRATE_ERROR_CODES.has(rehyd.code || rehyd.reason)) {
+          const failRes = await this.#buildOriginFailureResponse(fileId, rehyd, { includeThumbHint: true });
+          writeJson(res, failRes.status, failRes.body);
+          return;
+        }
+      }
+      if (!meta && !directOnly && this.#peerSync) {
+        try {
+          meta = await this.#peerSync.ensureRemoteTransferFile(fileId, {
+            variant: "original",
+            sourceMachineHint,
+          });
+        } catch (err) {
+          if (ORIGIN_REHYDRATE_ERROR_CODES.has(err?.code)) {
+            const failRes = await this.#buildOriginFailureResponse(fileId, err, { includeThumbHint: true });
+            writeJson(res, failRes.status, failRes.body);
+            return;
+          }
+          throw err;
+        }
+        if (meta) {
+          this.#mediaStore.pinUpload(fileId);
+          pinnedForGet = true;
+          origStat = await fs.stat(meta.filePath).catch(() => null);
+        }
+      }
+      if (!meta || !origStat || !origStat.isFile()) {
+        if (meta) this.#mediaStore.dropStaleUpload(fileId);
+        if (await this.#mediaStore.hasLiveThumbOnDisk(fileId)) {
+          writeJson(res, 410, {
+            ok: false,
+            error_code: "ORIGINAL_EVICTED",
+            has_thumb: true,
+            thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+            error_message: "Original media was evicted under storage budget; thumbnail is still available",
+          });
+          return;
+        }
+        writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
         return;
       }
-      writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
-      return;
-    }
-    const refreshGetPinUntilMs =
-      meta.bytes > this.#mediaStore.regularCutoffBytes || (meta.pinUntilMs ?? 0) > Date.now()
-        ? Date.now() + 30 * 60 * 1000
-        : 0;
-    this.#mediaStore.touchUploadedFile(
-      fileId,
-      refreshGetPinUntilMs > 0 ? { pinUntilMs: refreshGetPinUntilMs } : undefined
-    );
-    this.#mediaStore.pinUpload(fileId);
-    try {
+      const refreshGetPinUntilMs =
+        meta.bytes > this.#mediaStore.regularCutoffBytes || (meta.pinUntilMs ?? 0) > Date.now()
+          ? Date.now() + 30 * 60 * 1000
+          : 0;
+      this.#mediaStore.touchUploadedFile(
+        fileId,
+        refreshGetPinUntilMs > 0 ? { pinUntilMs: refreshGetPinUntilMs } : undefined
+      );
+      if (wasRehydrated) {
+        res.setHeader("X-CatLink-Rehydrated", "1");
+      }
       await streamFileWithRange(req, res, meta.filePath, meta.name, meta.mime_type);
     } finally {
-      this.#mediaStore.unpinUpload(fileId);
+      if (pinnedForGet) this.#mediaStore.unpinUpload(fileId);
     }
   }
 

@@ -27,6 +27,7 @@ const MAX_OWNER_AVATAR_TOMBSTONES = 2048;
 const PROFILE_HISTORY_META_KEY = "catlink_owner_profile_history";
 const MAX_PROFILE_HISTORY_ENTRIES = 5;
 const MAX_PROFILE_HISTORY_TOTAL_BYTES = 6 * 1024 * 1024; // 6 MiB rolling cap (preserves 5 full 1 MiB snapshots)
+const DEFAULT_MAX_FILE_ORIGIN_REFS = 10_000;
 
 const STRUCTURED_PROFILE_SCHEMA_KEYS = [
   "owner_avatar_data_url",
@@ -346,6 +347,20 @@ export class RelayRingStore {
       CREATE INDEX IF NOT EXISTS idx_upload_cache_lru
         ON upload_cache_entries (last_used_ms ASC);
 
+      CREATE TABLE IF NOT EXISTS file_origin_refs (
+        file_id TEXT PRIMARY KEY,
+        origin_path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        last_rehydrated_at_ms INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_file_origin_refs_created
+        ON file_origin_refs (created_at_ms ASC);
+
       CREATE TABLE IF NOT EXISTS bundle_cache_entries (
         cache_key TEXT PRIMARY KEY,
         dir_path TEXT NOT NULL,
@@ -650,6 +665,30 @@ export class RelayRingStore {
       ),
       clearUploadEntries: this.#db.prepare("DELETE FROM upload_cache_entries"),
       clearUploadEntriesByScope: this.#db.prepare("DELETE FROM upload_cache_entries WHERE scope = ?"),
+      upsertFileOriginRef: this.#db.prepare(`
+        INSERT INTO file_origin_refs (
+          file_id, origin_path, name, mime_type, bytes, sha256, created_at_ms, last_rehydrated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(file_id) DO UPDATE SET
+          origin_path = excluded.origin_path,
+          name = excluded.name,
+          mime_type = excluded.mime_type,
+          bytes = excluded.bytes,
+          sha256 = excluded.sha256,
+          created_at_ms = excluded.created_at_ms,
+          last_rehydrated_at_ms = MAX(file_origin_refs.last_rehydrated_at_ms, excluded.last_rehydrated_at_ms)
+      `),
+      getFileOriginRef: this.#db.prepare("SELECT * FROM file_origin_refs WHERE file_id = ?"),
+      touchFileOriginRefRehydrated: this.#db.prepare(
+        "UPDATE file_origin_refs SET last_rehydrated_at_ms = MAX(last_rehydrated_at_ms, ?) WHERE file_id = ?"
+      ),
+      deleteFileOriginRef: this.#db.prepare("DELETE FROM file_origin_refs WHERE file_id = ?"),
+      countFileOriginRefs: this.#db.prepare("SELECT COUNT(*) AS c FROM file_origin_refs"),
+      pruneOldestFileOriginRefs: this.#db.prepare(`
+        DELETE FROM file_origin_refs WHERE file_id IN (
+          SELECT file_id FROM file_origin_refs ORDER BY created_at_ms ASC, file_id ASC LIMIT ?
+        )
+      `),
       upsertBundleEntry: this.#db.prepare(`
         INSERT INTO bundle_cache_entries (cache_key, dir_path, bytes, last_used_ms)
         VALUES (?, ?, ?, ?)
@@ -2276,6 +2315,63 @@ export class RelayRingStore {
     this.#assertOpen();
     const normScope = scope === "transfer" ? "transfer" : "upload";
     this.#stmts.clearUploadEntriesByScope.run(normScope);
+  }
+
+  upsertFileOriginRef(entry, { maxEntries = DEFAULT_MAX_FILE_ORIGIN_REFS } = {}) {
+    this.#assertOpen();
+    if (!entry || typeof entry !== "object" || !entry.file_id || !entry.origin_path) {
+      throw createRelayError("FILE_ORIGIN_REF_INVALID", "file_id and origin_path are required");
+    }
+    const safeMax = Math.max(10, Math.min(100_000, Math.floor(Number(maxEntries) || DEFAULT_MAX_FILE_ORIGIN_REFS)));
+    return this.#withTransaction(() => {
+      this.#stmts.upsertFileOriginRef.run(
+        String(entry.file_id),
+        String(entry.origin_path),
+        String(entry.name ?? "attachment.bin"),
+        String(entry.mime_type ?? "application/octet-stream"),
+        Number(entry.bytes),
+        String(entry.sha256 ?? "").toLowerCase(),
+        Number(entry.created_at_ms ?? Date.now()),
+        Number(entry.last_rehydrated_at_ms ?? 0)
+      );
+      const total = Number(this.#stmts.countFileOriginRefs.get()?.c ?? 0);
+      if (total > safeMax) {
+        const targetAfterPrune = Math.max(1, Math.floor(safeMax * 0.9));
+        this.#stmts.pruneOldestFileOriginRefs.run(Math.max(1, total - targetAfterPrune));
+      }
+      return this.getFileOriginRef(entry.file_id);
+    });
+  }
+
+  getFileOriginRef(fileId) {
+    this.#assertOpen();
+    const row = this.#stmts.getFileOriginRef.get(String(fileId ?? ""));
+    if (!row) return null;
+    return {
+      file_id: row.file_id,
+      origin_path: row.origin_path,
+      name: row.name,
+      mime_type: row.mime_type,
+      bytes: Number(row.bytes),
+      sha256: String(row.sha256 ?? "").toLowerCase(),
+      created_at_ms: Number(row.created_at_ms),
+      last_rehydrated_at_ms: Number(row.last_rehydrated_at_ms ?? 0),
+    };
+  }
+
+  touchFileOriginRefRehydrated(fileId, tsMs = Date.now()) {
+    this.#assertOpen();
+    this.#stmts.touchFileOriginRefRehydrated.run(Number(tsMs) || Date.now(), String(fileId ?? ""));
+  }
+
+  deleteFileOriginRef(fileId) {
+    this.#assertOpen();
+    this.#stmts.deleteFileOriginRef.run(String(fileId ?? ""));
+  }
+
+  countFileOriginRefs() {
+    this.#assertOpen();
+    return Number(this.#stmts.countFileOriginRefs.get()?.c ?? 0);
   }
 
   upsertBundleCacheEntry(cacheKey, dirPath, bytes, lastUsedMs = Date.now()) {

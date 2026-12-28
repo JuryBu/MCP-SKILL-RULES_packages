@@ -274,9 +274,14 @@ export class CatLinkOwnerOutboundBridge {
 
     try {
       if (Array.isArray(body.attachments)) {
+        const topCleanupAfterAccepted = body.cleanup_after_accepted === true;
         for (const att of body.attachments) {
           if (!att || typeof att !== "object") continue;
-          const stored = await this.#mediaStore.copyVerifiedStagedAttachment(att, {
+          const effectiveAtt =
+            topCleanupAfterAccepted && att.cleanup_after_accepted !== true
+              ? { ...att, cleanup_after_accepted: true }
+              : att;
+          const stored = await this.#mediaStore.copyVerifiedStagedAttachment(effectiveAtt, {
             pinUntilMs: receivedAtMs + OWNER_OUTBOUND_ATTACHMENT_PIN_MS,
           });
           storedFileIdsForRollback.push(stored.file_id);
