@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { createRelayError } from "../protocol.mjs";
+import { CHUNKED_MAX_TOTAL_BYTES, CHUNKED_MIN_FREE_DISK_BYTES } from "./chunked-upload-manager.mjs";
 
 const execFileAsync = promisify(execFile);
 const AUTO_THUMB_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/bmp"]);
@@ -17,9 +18,19 @@ const MAX_CLEAR_UPLOADS_MIN_AGE_MS = 365 * 24 * 60 * 60 * 1000; // 365 days
 const ALLOWED_CLEAR_UPLOADS_MODES = new Set(["none", "older_images", "all_uploads"]);
 const MAX_CONCURRENT_REHYDRATES = 4;
 const REHYDRATE_PIN_MS = 30 * 60 * 1000; // 30 minutes protection after on-demand rehydration
-const REHYDRATE_MIN_FREE_DISK_BYTES = 64 * 1024 * 1024; // 64 MiB free-space floor on uploadRoot
+export const REHYDRATE_PREWARM_PIN_MS = 5 * 60 * 1000; // 5 minutes initial protection for Fast Path background prewarm
+export const OWNER_OUTBOUND_UNIQUE_COPY_PIN_MS = 24 * 60 * 60 * 1000; // 24 hours protection for non-rehydratable unique outbound copies
+const REHYDRATE_MIN_FREE_DISK_BYTES = 64 * 1024 * 1024; // 64 MiB free-space floor on uploadRoot for regular files
 const DEFAULT_MAX_FILE_ORIGIN_REFS = 10_000;
+const ORIGIN_HEAD_DIGEST_BYTES = 64 * 1024; // 64 KiB prefix SHA-256 for zero-copy 1-byte probe verification
+const VERIFY_HASH_BUF_BYTES = 256 * 1024;
 const FILE_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const TRANSIENT_SOURCE_KINDS = new Set(["temp", "ephemeral", "transient"]);
+
+export const OWNER_OUTBOUND_MAX_ATTACHMENTS = 32;
+export const OWNER_OUTBOUND_MAX_FILE_BYTES = CHUNKED_MAX_TOTAL_BYTES; // 4 GiB
+export const OWNER_OUTBOUND_MAX_TOTAL_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB
+export const OWNER_OUTBOUND_DIRECT_ORIGIN_THRESHOLD_BYTES = 64 * 1024 * 1024; // 64 MiB
 
 function resolveThumbFfmpeg(bundleWorkDir = "") {
   const candidates = [];
@@ -276,8 +287,13 @@ function waitStreamClosed(stream, timeoutMs = 500) {
   });
 }
 
-async function copyFileHandleToTmpWithSha256({ handle, tmpPath, expectedBytes, overflowErrorFactory }) {
+async function copyFileHandleToTmpWithSha256({ handle, tmpPath, expectedBytes, overflowErrorFactory, signal = null }) {
+  if (signal?.aborted) {
+    throw createRelayError("MEDIA_STORE_CLOSED", "Media store is closing");
+  }
   const hash = crypto.createHash("sha256");
+  const headHash = crypto.createHash("sha256");
+  let headRemaining = Math.min(ORIGIN_HEAD_DIGEST_BYTES, expectedBytes);
   let copiedBytes = 0;
   let errorSource = null;
   let grewDuringRead = false;
@@ -286,9 +302,14 @@ async function copyFileHandleToTmpWithSha256({ handle, tmpPath, expectedBytes, o
 
   await new Promise((resolve, reject) => {
     let settled = false;
+    const onAbort = () => fail(createRelayError("MEDIA_STORE_CLOSED", "Media store is closing"), "aborted");
+    const detachAbort = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
     const fail = (err, source) => {
       if (settled) return;
       settled = true;
+      detachAbort();
       errorSource = source;
       if (err && typeof err === "object") {
         err._copyPhase = source;
@@ -297,6 +318,13 @@ async function copyFileHandleToTmpWithSha256({ handle, tmpPath, expectedBytes, o
       writeStream.destroy();
       Promise.all([waitStreamClosed(readStream), waitStreamClosed(writeStream)]).then(() => reject(err));
     };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     readStream.on("error", (err) => fail(err, "read"));
     writeStream.on("error", (err) => fail(err, "write"));
     readStream.on("data", (chunk) => {
@@ -308,6 +336,11 @@ async function copyFileHandleToTmpWithSha256({ handle, tmpPath, expectedBytes, o
         return;
       }
       hash.update(chunk);
+      if (headRemaining > 0) {
+        const take = Math.min(headRemaining, chunk.length);
+        headHash.update(take === chunk.length ? chunk : chunk.subarray(0, take));
+        headRemaining -= take;
+      }
       if (!writeStream.write(chunk)) {
         readStream.pause();
         writeStream.once("drain", () => {
@@ -322,6 +355,7 @@ async function copyFileHandleToTmpWithSha256({ handle, tmpPath, expectedBytes, o
         Promise.all([waitStreamClosed(writeStream), waitStreamClosed(readStream)]).then(() => {
           if (settled) return;
           settled = true;
+          detachAbort();
           resolve();
         });
       });
@@ -331,8 +365,42 @@ async function copyFileHandleToTmpWithSha256({ handle, tmpPath, expectedBytes, o
   return {
     copiedBytes,
     sha256: hash.digest("hex"),
+    headSha256: headHash.digest("hex"),
     grewDuringRead,
     errorSource,
+  };
+}
+
+async function verifyFileHandleSha256({ handle, expectedBytes, overflowErrorFactory }) {
+  const hash = crypto.createHash("sha256");
+  const headHash = crypto.createHash("sha256");
+  let headRemaining = Math.min(ORIGIN_HEAD_DIGEST_BYTES, expectedBytes);
+  const buf = Buffer.allocUnsafe(Math.min(VERIFY_HASH_BUF_BYTES, Math.max(4096, expectedBytes)));
+  let readBytes = 0;
+  while (readBytes < expectedBytes) {
+    const toRead = Math.min(buf.length, expectedBytes - readBytes);
+    const { bytesRead } = await handle.read(buf, 0, toRead, readBytes);
+    if (bytesRead <= 0) break;
+    const slice = bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
+    hash.update(slice);
+    if (headRemaining > 0) {
+      const take = Math.min(headRemaining, bytesRead);
+      headHash.update(take === bytesRead ? slice : slice.subarray(0, take));
+      headRemaining -= take;
+    }
+    readBytes += bytesRead;
+  }
+  if (readBytes === expectedBytes) {
+    const extraBuf = Buffer.allocUnsafe(1);
+    const { bytesRead: extraRead } = await handle.read(extraBuf, 0, 1, readBytes);
+    if (extraRead > 0) {
+      throw overflowErrorFactory();
+    }
+  }
+  return {
+    readBytes,
+    sha256: hash.digest("hex"),
+    headSha256: headHash.digest("hex"),
   };
 }
 
@@ -410,6 +478,8 @@ export class CatLinkMediaStore {
   #skipTempOriginRefs;
   #tempOriginRoots;
   #maxFileOriginRefs;
+  #maxStagedAttachmentBytes;
+  #directOriginThresholdBytes;
 
   #uploadedFiles = new Map();
   #chatThumbs = new Map();
@@ -426,6 +496,9 @@ export class CatLinkMediaStore {
   #activeExports = 0;
   #activeThumbWrites = 0;
   #activeRehydrates = 0;
+  #inflightDiskWriteBytes = 0;
+  #closed = false;
+  #closeAbortController = new AbortController();
   #lruTouchSeq = 0;
 
   constructor({
@@ -447,6 +520,8 @@ export class CatLinkMediaStore {
     skipTempOriginRefs = true,
     tempOriginRoots = null,
     maxFileOriginRefs = null,
+    maxStagedAttachmentBytes = null,
+    directOriginThresholdBytes = null,
   }) {
     this.#pool = pool;
     this.#bundleWorkDir = bundleWorkDir;
@@ -491,6 +566,14 @@ export class CatLinkMediaStore {
       Number.isFinite(Number(maxFileOriginRefs)) && Number(maxFileOriginRefs) >= 10
         ? Math.min(100_000, Math.floor(Number(maxFileOriginRefs)))
         : DEFAULT_MAX_FILE_ORIGIN_REFS;
+    this.#maxStagedAttachmentBytes =
+      Number.isFinite(Number(maxStagedAttachmentBytes)) && Number(maxStagedAttachmentBytes) >= 1024
+        ? Math.floor(Number(maxStagedAttachmentBytes))
+        : Math.max(this.#maxUploadBytes, OWNER_OUTBOUND_MAX_FILE_BYTES);
+    this.#directOriginThresholdBytes =
+      Number.isFinite(Number(directOriginThresholdBytes)) && Number(directOriginThresholdBytes) >= 1024
+        ? Math.floor(Number(directOriginThresholdBytes))
+        : Math.min(this.#maxUploadBytes, OWNER_OUTBOUND_DIRECT_ORIGIN_THRESHOLD_BYTES);
   }
 
   get uploadRoot() { return this.#uploadRoot; }
@@ -499,6 +582,8 @@ export class CatLinkMediaStore {
   get bundleCacheRoot() { return this.#bundleCacheRoot; }
   get bundleWorkDir() { return this.#bundleWorkDir; }
   get maxUploadBytes() { return this.#maxUploadBytes; }
+  get maxStagedAttachmentBytes() { return this.#maxStagedAttachmentBytes; }
+  get directOriginThresholdBytes() { return this.#directOriginThresholdBytes; }
   get regularCutoffBytes() { return Math.min(this.#maxUploadBytes, 64 * 1024 * 1024); }
   get uploadCacheBudgetBytes() { return this.#uploadCacheBudgetBytes; }
   get oversizedUploadBudgetBytes() { return this.#oversizedUploadBudgetBytes; }
@@ -678,6 +763,26 @@ export class CatLinkMediaStore {
     this.#activeTempPaths.clear();
   }
 
+  async close({ timeoutMs = 5_000 } = {}) {
+    this.#closed = true;
+    if (!this.#closeAbortController.signal.aborted) {
+      this.#closeAbortController.abort();
+    }
+    const inflight = [...this.#inflightRehydrates.values()].map((e) => e.promise).filter(Boolean);
+    if (inflight.length > 0) {
+      let timer = null;
+      await Promise.race([
+        Promise.allSettled(inflight),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, Math.max(100, Number(timeoutMs) || 5_000));
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    this.clearTransientState();
+  }
+
   async rollbackUploadedFiles(fileIds) {
     for (const fid of fileIds) {
       await this.deleteUploadedFile(fid, { dropOriginRef: true });
@@ -685,6 +790,10 @@ export class CatLinkMediaStore {
   }
 
   async reconcileOnStartup() {
+    this.#closed = false;
+    if (this.#closeAbortController.signal.aborted) {
+      this.#closeAbortController = new AbortController();
+    }
     await fs.mkdir(this.#uploadRoot, { recursive: true });
     await fs.mkdir(this.#transferRoot, { recursive: true });
     await fs.mkdir(this.#chatThumbsRoot, { recursive: true });
@@ -786,7 +895,7 @@ export class CatLinkMediaStore {
 
     const diskWorkEntries = await fs.readdir(this.#bundleWorkDir, { withFileTypes: true }).catch(() => []);
     for (const ent of diskWorkEntries) {
-      if (ent.isFile() && /^(?:imp|exp)_.*\.tmp\..*\.cbin(?:\..*\.part)?$/i.test(ent.name)) {
+      if (ent.isFile() && /^(?:(?:imp|exp)_.*\.tmp\..*\.cbin(?:\..*\.part)?|probe1b_.*\.tmp\..*\.bin)$/i.test(ent.name)) {
         await fs.unlink(path.join(this.#bundleWorkDir, ent.name)).catch(() => {});
       }
     }
@@ -1219,21 +1328,28 @@ export class CatLinkMediaStore {
     }
   }
 
-  async copyVerifiedStagedAttachment(att, { pinUntilMs = 0 } = {}) {
+  async copyVerifiedStagedAttachment(
+    att,
+    { pinUntilMs = 0, uniqueCopyPinMs = 0, allowDirectOrigin = true } = {}
+  ) {
     const stagedPath = typeof att.staged_path === "string" ? att.staged_path.trim() : "";
     if (!stagedPath || stagedPath !== att.staged_path || hasControlChars(stagedPath) || !isCleanLocalAbsolutePath(stagedPath)) {
       throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Attachment staged_path must be a clean local absolute path");
     }
+    const earlySafeName = sanitizeSafeFileName(att.name ?? path.basename(stagedPath), "attachment.bin");
     const expectedBytes = Number(att.bytes);
-    if (!Number.isInteger(expectedBytes) || expectedBytes <= 0) {
-      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment bytes must be a positive integer for ${att.name ?? "file"}`);
+    if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment bytes must be a positive integer for ${earlySafeName}`);
     }
-    if (expectedBytes > this.#maxUploadBytes) {
-      throw createRelayError("FILE_TOO_LARGE", `Staged attachment exceeds max upload limit (${this.#maxUploadBytes} bytes)`);
+    if (expectedBytes > this.#maxStagedAttachmentBytes) {
+      throw createRelayError(
+        "FILE_TOO_LARGE",
+        `Staged attachment exceeds max staged limit (${this.#maxStagedAttachmentBytes} bytes)`
+      );
     }
     const expectedSha = typeof att.sha256 === "string" ? att.sha256.trim().toLowerCase() : "";
     if (!SHA256_HEX_RE.test(expectedSha)) {
-      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Valid 64-hex sha256 is required for ${att.name ?? "file"}`);
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Valid 64-hex sha256 is required for ${earlySafeName}`);
     }
 
     let rawLinkStat;
@@ -1241,16 +1357,16 @@ export class CatLinkMediaStore {
     try {
       rawLinkStat = await fs.lstat(stagedPath);
       if (rawLinkStat.isSymbolicLink() || !rawLinkStat.isFile()) {
-        throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment must be a regular non-symlink file: ${att.name ?? "file"}`);
+        throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment must be a regular non-symlink file: ${earlySafeName}`);
       }
       realStaged = await fs.realpath(stagedPath);
     } catch (err) {
       if (err?.code === "ATTACHMENT_VERIFY_FAILED") throw err;
-      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment not accessible: ${att.name ?? "file"}`);
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment not accessible: ${earlySafeName}`);
     }
 
-    if (isSensitiveAttachmentPath(stagedPath) || isSensitiveAttachmentPath(realStaged)) {
-      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment blocked by sensitive path policy: ${att.name ?? "file"}`);
+    if (!isCleanLocalAbsolutePath(realStaged) || isSensitiveAttachmentPath(stagedPath) || isSensitiveAttachmentPath(realStaged)) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment blocked by sensitive path policy: ${earlySafeName}`);
     }
 
     // Plan 16 alignment:
@@ -1271,14 +1387,25 @@ export class CatLinkMediaStore {
     }
 
     const safeName = sanitizeSafeFileName(att.name ?? path.basename(realStaged), "attachment.bin");
+    const explicitMime = typeof att.mime_type === "string" ? att.mime_type : null;
     const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
-    await fs.mkdir(this.#uploadRoot, { recursive: true });
-    const tmpPath = path.join(this.#uploadRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
-    const normTmp = normFsPath(tmpPath);
-    this.#activeTempPaths.add(normTmp);
+    const sourceKind = typeof att.source_kind === "string" ? att.source_kind.trim().toLowerCase() : "";
+    const isTransientOrManaged =
+      att.ephemeral_source === true ||
+      att.cleanup_after_accepted === true ||
+      TRANSIENT_SOURCE_KINDS.has(sourceKind) ||
+      (await this.#isTransientOrManagedOriginPath(realStaged));
+    const useDirectOrigin =
+      allowDirectOrigin === true &&
+      expectedBytes > this.#directOriginThresholdBytes &&
+      !isTransientOrManaged &&
+      !this.#pool.ringStore?.isClosed;
 
     const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
     let handle = null;
+    let tmpPath = null;
+    let normTmp = null;
+    let reservedWriteBytes = 0;
     try {
       handle = await fs.open(realStaged, openFlags);
       const [openedStat, linkStat] = await Promise.all([
@@ -1297,7 +1424,73 @@ export class CatLinkMediaStore {
         throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment size/identity/hardlink mismatch for ${safeName}`);
       }
 
-      const { copiedBytes, sha256: actualSha } = await copyFileHandleToTmpWithSha256({
+      if (useDirectOrigin) {
+        // Zero-copy origin-only path for oversized (>64 MiB) persistent host files:
+        // stream-verify full SHA-256 + 64 KiB head digest with zero disk duplication on C:,
+        // and persist into file_origin_refs for single-flight on-demand rehydration & 1-byte fast probes.
+        const { readBytes, sha256: actualSha, headSha256 } = await verifyFileHandleSha256({
+          handle,
+          expectedBytes,
+          overflowErrorFactory: () =>
+            createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment grew during read: ${safeName}`),
+        });
+        if (readBytes !== expectedBytes || actualSha !== expectedSha) {
+          throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment SHA-256 mismatch for ${safeName}`);
+        }
+        const now = Date.now();
+        const { mime } = detectMimeAndDisposition(safeName, explicitMime);
+        this.#pool.ringStore.upsertFileOriginRef(
+          {
+            file_id: fileId,
+            origin_path: realStaged,
+            name: safeName,
+            mime_type: mime,
+            bytes: readBytes,
+            sha256: actualSha,
+            head_sha256: headSha256,
+            created_at_ms: now,
+          },
+          { maxEntries: this.#maxFileOriginRefs }
+        );
+        return {
+          file_id: fileId,
+          name: safeName,
+          mime_type: mime,
+          bytes: readBytes,
+          sha256: actualSha,
+          scope: "upload",
+          created_at_ms: now,
+          preview_url: `/api/v1/files/${fileId}`,
+          storage_mode: "origin_only",
+          origin_indexed: true,
+        };
+      }
+
+      await fs.mkdir(this.#uploadRoot, { recursive: true });
+      const minFreeFloor =
+        expectedBytes > this.regularCutoffBytes ? CHUNKED_MIN_FREE_DISK_BYTES : REHYDRATE_MIN_FREE_DISK_BYTES;
+      if (typeof fs.statfs === "function") {
+        try {
+          const stfs = await fs.statfs(this.#uploadRoot);
+          const availBytes = Number(stfs.bavail) * Number(stfs.bsize);
+          if (Number.isFinite(availBytes) && availBytes - this.#inflightDiskWriteBytes < expectedBytes + minFreeFloor) {
+            throw createRelayError(
+              "INSUFFICIENT_STORAGE",
+              "Insufficient free disk space on host computer to cache outbound attachment"
+            );
+          }
+        } catch (statErr) {
+          if (statErr?.code === "INSUFFICIENT_STORAGE") throw statErr;
+        }
+      }
+      reservedWriteBytes = expectedBytes;
+      this.#inflightDiskWriteBytes += reservedWriteBytes;
+
+      tmpPath = path.join(this.#uploadRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+      normTmp = normFsPath(tmpPath);
+      this.#activeTempPaths.add(normTmp);
+
+      const { copiedBytes, sha256: actualSha, headSha256 } = await copyFileHandleToTmpWithSha256({
         handle,
         tmpPath,
         expectedBytes,
@@ -1309,8 +1502,19 @@ export class CatLinkMediaStore {
         throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment SHA-256 mismatch for ${safeName}`);
       }
 
-      const effectivePinUntilMs =
-        Number.isFinite(Number(pinUntilMs)) && Number(pinUntilMs) > 0 ? Math.floor(Number(pinUntilMs)) : 0;
+      const nowMs = Date.now();
+      let effectivePinUntilMs =
+        Number.isFinite(Number(pinUntilMs)) && Number(pinUntilMs) > 0
+          ? Math.floor(Number(pinUntilMs))
+          : expectedBytes > this.regularCutoffBytes
+            ? nowMs + REHYDRATE_PIN_MS
+            : 0;
+      if (isTransientOrManaged && Number.isFinite(Number(uniqueCopyPinMs)) && Number(uniqueCopyPinMs) > 0) {
+        // Non-rehydratable unique copies (cleanup_after_accepted / %TEMP% / source_kind="temp")
+        // receive extended SQLite-persisted LRU protection (default 24h) so mobile/desktop clients
+        // can reliably fetch them even after the source temp file is deleted by communication-core.
+        effectivePinUntilMs = Math.max(effectivePinUntilMs, nowMs + Math.floor(Number(uniqueCopyPinMs)));
+      }
       const stored = await this.commitStoredFile({
         fileId,
         safeName,
@@ -1318,14 +1522,12 @@ export class CatLinkMediaStore {
         bytes: copiedBytes,
         sha256: actualSha,
         pinUntilMs: effectivePinUntilMs,
-        explicitMime: typeof att.mime_type === "string" ? att.mime_type : null,
+        explicitMime,
       });
+      tmpPath = null;
 
-      if (
-        att.ephemeral_source !== true &&
-        att.cleanup_after_accepted !== true &&
-        !(await this.#isTransientOrManagedOriginPath(realStaged))
-      ) {
+      let originIndexed = false;
+      if (!isTransientOrManaged) {
         try {
           if (!this.#pool.ringStore?.isClosed) {
             this.#pool.ringStore.upsertFileOriginRef(
@@ -1336,21 +1538,37 @@ export class CatLinkMediaStore {
                 mime_type: stored.mime_type,
                 bytes: stored.bytes,
                 sha256: stored.sha256,
-                created_at_ms: stored.created_at_ms ?? Date.now(),
+                head_sha256: headSha256,
+                created_at_ms: stored.created_at_ms ?? nowMs,
               },
               { maxEntries: this.#maxFileOriginRefs }
             );
+            originIndexed = true;
           }
         } catch {
           // Non-fatal: cached copy in uploads/ is already durably stored
         }
       }
-      return stored;
+      return {
+        ...stored,
+        storage_mode: "cached",
+        origin_indexed: originIndexed,
+        pin_until_ms: effectivePinUntilMs,
+      };
     } catch (err) {
-      await fs.unlink(tmpPath).catch(() => {});
+      if (tmpPath) await fs.unlink(tmpPath).catch(() => {});
+      if (err?.code === "ENOSPC" || err?.code === "EDQUOT") {
+        throw createRelayError(
+          "INSUFFICIENT_STORAGE",
+          "Insufficient free disk space on host computer to cache outbound attachment"
+        );
+      }
       throw err;
     } finally {
-      this.#activeTempPaths.delete(normTmp);
+      if (reservedWriteBytes > 0) {
+        this.#inflightDiskWriteBytes = Math.max(0, this.#inflightDiskWriteBytes - reservedWriteBytes);
+      }
+      if (normTmp) this.#activeTempPaths.delete(normTmp);
       if (handle) await handle.close().catch(() => {});
     }
   }
@@ -1418,10 +1636,10 @@ export class CatLinkMediaStore {
    * Single-flight per `file_id`, strict Plan 16 blacklist + BigInt dev/ino/nlink===1 + ancestor-symlink
    * + SHA-256 check, zero-gap pin handoff (`pinOnSuccess`), and never leaks host absolute paths.
    */
-  async rehydrateFromOrigin(fileId, { pinOnSuccess = false } = {}) {
+  async rehydrateFromOrigin(fileId, { pinOnSuccess = false, pinMs = REHYDRATE_PIN_MS } = {}) {
     const fid = String(fileId ?? "").trim();
     if (!FILE_ID_RE.test(fid)) return { ok: false, reason: "NO_ORIGIN_REF" };
-    if (this.#pool.ringStore?.isClosed || this.#pool.isTransferFileTombstoned(fid)) {
+    if (this.#closed || this.#pool.ringStore?.isClosed || this.#pool.isTransferFileTombstoned(fid)) {
       return { ok: false, reason: "NO_ORIGIN_REF" };
     }
 
@@ -1438,10 +1656,13 @@ export class CatLinkMediaStore {
     const ref = this.#pool.ringStore.getFileOriginRef(fid);
     if (!ref) return { ok: false, reason: "NO_ORIGIN_REF" };
 
+    const effectivePinMs =
+      Number.isFinite(Number(pinMs)) && Number(pinMs) > 0 ? Math.floor(Number(pinMs)) : REHYDRATE_PIN_MS;
     let entry = this.#inflightRehydrates.get(fid);
     if (!entry) {
       entry = { promise: null, waiters: 0, shieldPinned: false };
       entry.promise = this.#rehydrateFromOriginInternal(fid, ref, {
+        pinMs: effectivePinMs,
         onCommitShieldPin: () => {
           this.pinUpload(fid);
           entry.shieldPinned = true;
@@ -1477,7 +1698,299 @@ export class CatLinkMediaStore {
     }
   }
 
-  async #rehydrateFromOriginInternal(fileId, ref, { onCommitShieldPin = null, onCommitShieldRollback = null } = {}) {
+  async #openAndVerifyOriginHandle(originPath, expectedBytes) {
+    let rawLinkStat;
+    let realOrigin;
+    try {
+      rawLinkStat = await fs.lstat(originPath);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        return {
+          ok: false,
+          reason: "ORIGIN_FILE_MISSING",
+          code: "ORIGIN_FILE_MISSING",
+          status: 404,
+          message: "Original file on host computer has been moved or deleted",
+        };
+      }
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file on host computer is not accessible",
+      };
+    }
+
+    if (rawLinkStat.isSymbolicLink() || !rawLinkStat.isFile()) {
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file on host computer failed regular-file security verification",
+      };
+    }
+
+    try {
+      realOrigin = await fs.realpath(originPath);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        return {
+          ok: false,
+          reason: "ORIGIN_FILE_MISSING",
+          code: "ORIGIN_FILE_MISSING",
+          status: 404,
+          message: "Original file on host computer has been moved or deleted",
+        };
+      }
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file on host computer failed security verification",
+      };
+    }
+
+    // Block post-hoc ancestor directory symlink/junction redirection
+    if (normFsPath(realOrigin) !== normFsPath(originPath)) {
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file directory path changed via symbolic link or junction",
+      };
+    }
+
+    if (
+      !isCleanLocalAbsolutePath(realOrigin) ||
+      isSensitiveAttachmentPath(realOrigin) ||
+      (await this.#isManagedRootPath(realOrigin))
+    ) {
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file on host computer blocked by sensitive path policy",
+      };
+    }
+
+    if (Array.isArray(this.#allowedStagedRoots) && this.#allowedStagedRoots.length > 0) {
+      let rootAllowed = false;
+      for (const root of this.#allowedStagedRoots) {
+        const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
+        if (isPathInsideRoot(realRoot, realOrigin)) {
+          rootAllowed = true;
+          break;
+        }
+      }
+      if (!rootAllowed) {
+        return {
+          ok: false,
+          reason: "ORIGIN_FILE_FORBIDDEN",
+          code: "ORIGIN_FILE_FORBIDDEN",
+          status: 403,
+          message: "Original file on host computer is outside allowed directories",
+        };
+      }
+    }
+
+    const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+    let handle = null;
+    try {
+      handle = await fs.open(realOrigin, openFlags);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        return {
+          ok: false,
+          reason: "ORIGIN_FILE_MISSING",
+          code: "ORIGIN_FILE_MISSING",
+          status: 404,
+          message: "Original file on host computer has been moved or deleted",
+        };
+      }
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file on host computer failed security verification",
+      };
+    }
+
+    let openedStat;
+    let linkStat;
+    try {
+      [openedStat, linkStat] = await Promise.all([
+        handle.stat({ bigint: true }),
+        fs.lstat(realOrigin, { bigint: true }),
+      ]);
+    } catch (err) {
+      await handle.close().catch(() => {});
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        return {
+          ok: false,
+          reason: "ORIGIN_FILE_MISSING",
+          code: "ORIGIN_FILE_MISSING",
+          status: 404,
+          message: "Original file on host computer has been moved or deleted",
+        };
+      }
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file on host computer failed identity verification",
+      };
+    }
+
+    if (
+      !openedStat.isFile() ||
+      !linkStat.isFile() ||
+      linkStat.isSymbolicLink() ||
+      openedStat.dev !== linkStat.dev ||
+      openedStat.ino !== linkStat.ino ||
+      (typeof openedStat.nlink === "bigint" && openedStat.nlink !== 1n)
+    ) {
+      await handle.close().catch(() => {});
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file on host computer failed identity/hardlink verification",
+      };
+    }
+
+    if (openedStat.size > BigInt(this.#maxStagedAttachmentBytes) || openedStat.size !== BigInt(expectedBytes)) {
+      await handle.close().catch(() => {});
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_MODIFIED",
+        code: "ORIGIN_FILE_MODIFIED",
+        status: 409,
+        message: "Original file on host computer has been modified since it was sent",
+      };
+    }
+
+    return { ok: true, handle, realOrigin, openedStat };
+  }
+
+  /**
+   * Security-verified sub-50ms metadata/first-byte probe for uncached oversized `file_origin_refs` entries.
+   * Used exclusively by `POST /api/v1/files/:id/export-bundle` for:
+   * - Un-ranged `413 FILE_TOO_LARGE_USE_RANGE` discovery without blocking on multi-GiB staging, and
+   * - Mobile 5G `range_offset=0, range_length=1` player probes (verifies full Phase 1 guards + 64 KiB `head_sha256`
+   *   before exposing byte 0, while triggering background single-flight full-SHA-256 rehydration).
+   */
+  async probeOriginFastMetadata(fileId, { needFirstByte = false } = {}) {
+    const fid = String(fileId ?? "").trim();
+    if (!FILE_ID_RE.test(fid)) return { ok: false, reason: "NO_ORIGIN_REF" };
+    if (this.#pool.ringStore?.isClosed || this.#pool.isTransferFileTombstoned(fid)) {
+      return { ok: false, reason: "NO_ORIGIN_REF" };
+    }
+    const ref = this.#pool.ringStore.getFileOriginRef(fid);
+    if (!ref) return { ok: false, reason: "NO_ORIGIN_REF" };
+
+    const originPath = typeof ref.origin_path === "string" ? ref.origin_path.trim() : "";
+    const expectedBytes = Number(ref.bytes);
+    const expectedSha = typeof ref.sha256 === "string" ? ref.sha256.trim().toLowerCase() : "";
+    const expectedHeadSha = typeof ref.head_sha256 === "string" ? ref.head_sha256.trim().toLowerCase() : "";
+
+    if (
+      !originPath ||
+      originPath !== ref.origin_path ||
+      !isCleanLocalAbsolutePath(originPath) ||
+      isSensitiveAttachmentPath(originPath) ||
+      !Number.isSafeInteger(expectedBytes) ||
+      expectedBytes <= 0 ||
+      !SHA256_HEX_RE.test(expectedSha)
+    ) {
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file on host computer failed security verification",
+      };
+    }
+    if (expectedBytes > this.#maxStagedAttachmentBytes) {
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_MODIFIED",
+        code: "ORIGIN_FILE_MODIFIED",
+        status: 409,
+        message: "Original file exceeds host staged attachment size limit",
+      };
+    }
+    if (needFirstByte && !SHA256_HEX_RE.test(expectedHeadSha)) {
+      return { ok: false, reason: "NO_HEAD_SHA256" };
+    }
+
+    const verified = await this.#openAndVerifyOriginHandle(originPath, expectedBytes);
+    if (!verified.ok) return verified;
+
+    const { handle } = verified;
+    try {
+      let firstByte = null;
+      if (needFirstByte || SHA256_HEX_RE.test(expectedHeadSha)) {
+        const headLen = Math.min(ORIGIN_HEAD_DIGEST_BYTES, expectedBytes);
+        const headBuf = Buffer.allocUnsafe(headLen);
+        let readPos = 0;
+        while (readPos < headLen) {
+          const { bytesRead } = await handle.read(headBuf, readPos, headLen - readPos, readPos);
+          if (bytesRead <= 0) break;
+          readPos += bytesRead;
+        }
+        if (readPos !== headLen) {
+          return {
+            ok: false,
+            reason: "ORIGIN_FILE_MODIFIED",
+            code: "ORIGIN_FILE_MODIFIED",
+            status: 409,
+            message: "Original file on host computer has been modified since it was sent",
+          };
+        }
+        if (SHA256_HEX_RE.test(expectedHeadSha)) {
+          const actualHeadSha = crypto.createHash("sha256").update(headBuf).digest("hex");
+          if (actualHeadSha !== expectedHeadSha) {
+            return {
+              ok: false,
+              reason: "ORIGIN_FILE_MODIFIED",
+              code: "ORIGIN_FILE_MODIFIED",
+              status: 409,
+              message: "Original file on host computer has been modified since it was sent",
+            };
+          }
+        }
+        if (needFirstByte) {
+          firstByte = Buffer.from(headBuf.subarray(0, 1));
+        }
+      }
+      return { ok: true, ref, firstByte };
+    } catch {
+      return {
+        ok: false,
+        reason: "ORIGIN_FILE_FORBIDDEN",
+        code: "ORIGIN_FILE_FORBIDDEN",
+        status: 403,
+        message: "Original file on host computer could not be read",
+      };
+    } finally {
+      await handle.close().catch(() => {});
+    }
+  }
+
+  async #rehydrateFromOriginInternal(
+    fileId,
+    ref,
+    { pinMs = REHYDRATE_PIN_MS, onCommitShieldPin = null, onCommitShieldRollback = null } = {}
+  ) {
+    if (this.#closed) return { ok: false, reason: "NO_ORIGIN_REF" };
     const originPath = typeof ref.origin_path === "string" ? ref.origin_path.trim() : "";
     const expectedBytes = Number(ref.bytes);
     const expectedSha = typeof ref.sha256 === "string" ? ref.sha256.trim().toLowerCase() : "";
@@ -1487,7 +2000,7 @@ export class CatLinkMediaStore {
       originPath !== ref.origin_path ||
       !isCleanLocalAbsolutePath(originPath) ||
       isSensitiveAttachmentPath(originPath) ||
-      !Number.isInteger(expectedBytes) ||
+      !Number.isSafeInteger(expectedBytes) ||
       expectedBytes <= 0 ||
       !SHA256_HEX_RE.test(expectedSha)
     ) {
@@ -1500,13 +2013,13 @@ export class CatLinkMediaStore {
       };
     }
 
-    if (expectedBytes > this.#maxUploadBytes) {
+    if (expectedBytes > this.#maxStagedAttachmentBytes) {
       return {
         ok: false,
         reason: "ORIGIN_FILE_MODIFIED",
         code: "ORIGIN_FILE_MODIFIED",
         status: 409,
-        message: "Original file exceeds host upload size limit",
+        message: "Original file exceeds host staged attachment size limit",
       };
     }
 
@@ -1518,181 +2031,15 @@ export class CatLinkMediaStore {
     let handle = null;
     let tmpPath = null;
     let normTmp = null;
+    let reservedWriteBytes = 0;
     try {
       // Phase 1: Origin file inspection & strict security verification
-      let rawLinkStat;
-      let realOrigin;
-      try {
-        rawLinkStat = await fs.lstat(originPath);
-      } catch (err) {
-        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-          return {
-            ok: false,
-            reason: "ORIGIN_FILE_MISSING",
-            code: "ORIGIN_FILE_MISSING",
-            status: 404,
-            message: "Original file on host computer has been moved or deleted",
-          };
-        }
-        return {
-          ok: false,
-          reason: "ORIGIN_FILE_FORBIDDEN",
-          code: "ORIGIN_FILE_FORBIDDEN",
-          status: 403,
-          message: "Original file on host computer is not accessible",
-        };
+      const verified = await this.#openAndVerifyOriginHandle(originPath, expectedBytes);
+      if (!verified.ok) {
+        return verified;
       }
-
-      if (rawLinkStat.isSymbolicLink() || !rawLinkStat.isFile()) {
-        return {
-          ok: false,
-          reason: "ORIGIN_FILE_FORBIDDEN",
-          code: "ORIGIN_FILE_FORBIDDEN",
-          status: 403,
-          message: "Original file on host computer failed regular-file security verification",
-        };
-      }
-
-      try {
-        realOrigin = await fs.realpath(originPath);
-      } catch (err) {
-        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-          return {
-            ok: false,
-            reason: "ORIGIN_FILE_MISSING",
-            code: "ORIGIN_FILE_MISSING",
-            status: 404,
-            message: "Original file on host computer has been moved or deleted",
-          };
-        }
-        return {
-          ok: false,
-          reason: "ORIGIN_FILE_FORBIDDEN",
-          code: "ORIGIN_FILE_FORBIDDEN",
-          status: 403,
-          message: "Original file on host computer failed security verification",
-        };
-      }
-
-      // Block post-hoc ancestor directory symlink/junction redirection
-      if (normFsPath(realOrigin) !== normFsPath(originPath)) {
-        return {
-          ok: false,
-          reason: "ORIGIN_FILE_FORBIDDEN",
-          code: "ORIGIN_FILE_FORBIDDEN",
-          status: 403,
-          message: "Original file directory path changed via symbolic link or junction",
-        };
-      }
-
-      if (
-        !isCleanLocalAbsolutePath(realOrigin) ||
-        isSensitiveAttachmentPath(realOrigin) ||
-        (await this.#isManagedRootPath(realOrigin))
-      ) {
-        return {
-          ok: false,
-          reason: "ORIGIN_FILE_FORBIDDEN",
-          code: "ORIGIN_FILE_FORBIDDEN",
-          status: 403,
-          message: "Original file on host computer blocked by sensitive path policy",
-        };
-      }
-
-      if (Array.isArray(this.#allowedStagedRoots) && this.#allowedStagedRoots.length > 0) {
-        let rootAllowed = false;
-        for (const root of this.#allowedStagedRoots) {
-          const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
-          if (isPathInsideRoot(realRoot, realOrigin)) {
-            rootAllowed = true;
-            break;
-          }
-        }
-        if (!rootAllowed) {
-          return {
-            ok: false,
-            reason: "ORIGIN_FILE_FORBIDDEN",
-            code: "ORIGIN_FILE_FORBIDDEN",
-            status: 403,
-            message: "Original file on host computer is outside allowed directories",
-          };
-        }
-      }
-
-      const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
-      try {
-        handle = await fs.open(realOrigin, openFlags);
-      } catch (err) {
-        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-          return {
-            ok: false,
-            reason: "ORIGIN_FILE_MISSING",
-            code: "ORIGIN_FILE_MISSING",
-            status: 404,
-            message: "Original file on host computer has been moved or deleted",
-          };
-        }
-        return {
-          ok: false,
-          reason: "ORIGIN_FILE_FORBIDDEN",
-          code: "ORIGIN_FILE_FORBIDDEN",
-          status: 403,
-          message: "Original file on host computer failed security verification",
-        };
-      }
-
-      let openedStat;
-      let linkStat;
-      try {
-        [openedStat, linkStat] = await Promise.all([
-          handle.stat({ bigint: true }),
-          fs.lstat(realOrigin, { bigint: true }),
-        ]);
-      } catch (err) {
-        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-          return {
-            ok: false,
-            reason: "ORIGIN_FILE_MISSING",
-            code: "ORIGIN_FILE_MISSING",
-            status: 404,
-            message: "Original file on host computer has been moved or deleted",
-          };
-        }
-        return {
-          ok: false,
-          reason: "ORIGIN_FILE_FORBIDDEN",
-          code: "ORIGIN_FILE_FORBIDDEN",
-          status: 403,
-          message: "Original file on host computer failed identity verification",
-        };
-      }
-
-      if (
-        !openedStat.isFile() ||
-        !linkStat.isFile() ||
-        linkStat.isSymbolicLink() ||
-        openedStat.dev !== linkStat.dev ||
-        openedStat.ino !== linkStat.ino ||
-        (typeof openedStat.nlink === "bigint" && openedStat.nlink !== 1n)
-      ) {
-        return {
-          ok: false,
-          reason: "ORIGIN_FILE_FORBIDDEN",
-          code: "ORIGIN_FILE_FORBIDDEN",
-          status: 403,
-          message: "Original file on host computer failed identity/hardlink verification",
-        };
-      }
-
-      if (openedStat.size > BigInt(this.#maxUploadBytes) || openedStat.size !== BigInt(expectedBytes)) {
-        return {
-          ok: false,
-          reason: "ORIGIN_FILE_MODIFIED",
-          code: "ORIGIN_FILE_MODIFIED",
-          status: 409,
-          message: "Original file on host computer has been modified since it was sent",
-        };
-      }
+      handle = verified.handle;
+      const realOrigin = verified.realOrigin;
 
       // Phase 2: Local cache staging & atomic commit (strictly sanitized error boundary; never leak host paths)
       try {
@@ -1707,11 +2054,13 @@ export class CatLinkMediaStore {
         throw createRelayError("ORIGIN_REHYDRATE_FAILED", "Failed to prepare host cache directory for file rehydration");
       }
 
+      const minFreeFloor =
+        expectedBytes > this.regularCutoffBytes ? CHUNKED_MIN_FREE_DISK_BYTES : REHYDRATE_MIN_FREE_DISK_BYTES;
       if (typeof fs.statfs === "function") {
         try {
           const stfs = await fs.statfs(this.#uploadRoot);
           const availBytes = Number(stfs.bavail) * Number(stfs.bsize);
-          if (Number.isFinite(availBytes) && availBytes < expectedBytes + REHYDRATE_MIN_FREE_DISK_BYTES) {
+          if (Number.isFinite(availBytes) && availBytes - this.#inflightDiskWriteBytes < expectedBytes + minFreeFloor) {
             throw createRelayError(
               "INSUFFICIENT_STORAGE",
               "Insufficient free disk space on host computer to rehydrate original file"
@@ -1721,6 +2070,8 @@ export class CatLinkMediaStore {
           if (statErr?.code === "INSUFFICIENT_STORAGE") throw statErr;
         }
       }
+      reservedWriteBytes = expectedBytes;
+      this.#inflightDiskWriteBytes += reservedWriteBytes;
 
       tmpPath = path.join(
         this.#uploadRoot,
@@ -1735,12 +2086,16 @@ export class CatLinkMediaStore {
           handle,
           tmpPath,
           expectedBytes,
+          signal: this.#closeAbortController.signal,
           overflowErrorFactory: () =>
             createRelayError("ORIGIN_FILE_MODIFIED", "Original file grew during rehydration"),
         });
       } catch (copyErr) {
         await fs.unlink(tmpPath).catch(() => {});
         tmpPath = null;
+        if (copyErr?.code === "MEDIA_STORE_CLOSED" || copyErr?._copyPhase === "aborted" || this.#closed) {
+          return { ok: false, reason: "NO_ORIGIN_REF" };
+        }
         if (copyErr?.code === "ORIGIN_FILE_MODIFIED" || copyErr?._copyPhase === "overflow") {
           return {
             ok: false,
@@ -1790,13 +2145,15 @@ export class CatLinkMediaStore {
         };
       }
 
-      if (this.#pool.ringStore?.isClosed || this.#pool.isTransferFileTombstoned(fileId)) {
+      if (this.#closed || this.#pool.ringStore?.isClosed || this.#pool.isTransferFileTombstoned(fileId)) {
         await fs.unlink(tmpPath).catch(() => {});
         tmpPath = null;
         return { ok: false, reason: "NO_ORIGIN_REF" };
       }
 
       const safeName = sanitizeSafeFileName(ref.name || path.basename(realOrigin), "attachment.bin");
+      const effectivePinMs =
+        Number.isFinite(Number(pinMs)) && Number(pinMs) > 0 ? Math.floor(Number(pinMs)) : REHYDRATE_PIN_MS;
       onCommitShieldPin?.();
       try {
         await this.commitStoredFile({
@@ -1805,7 +2162,7 @@ export class CatLinkMediaStore {
           tmpPath,
           bytes: copiedBytes,
           sha256: actualSha,
-          pinUntilMs: Date.now() + REHYDRATE_PIN_MS,
+          pinUntilMs: Date.now() + effectivePinMs,
           explicitMime: typeof ref.mime_type === "string" && ref.mime_type ? ref.mime_type : null,
           scope: "upload",
           createdAtMs: ref.created_at_ms,
@@ -1850,6 +2207,9 @@ export class CatLinkMediaStore {
       }
       throw createRelayError("ORIGIN_REHYDRATE_FAILED", "Failed to rehydrate original file on host computer");
     } finally {
+      if (reservedWriteBytes > 0) {
+        this.#inflightDiskWriteBytes = Math.max(0, this.#inflightDiskWriteBytes - reservedWriteBytes);
+      }
       if (normTmp) this.#activeTempPaths.delete(normTmp);
       if (handle) await handle.close().catch(() => {});
       this.#activeRehydrates = Math.max(0, this.#activeRehydrates - 1);
@@ -2246,7 +2606,7 @@ export class CatLinkMediaStore {
 
     const diskWork = await fs.readdir(this.#bundleWorkDir, { withFileTypes: true }).catch(() => []);
     for (const ent of diskWork) {
-      if (!ent.isFile() || !/^(?:imp|exp)_.*\.tmp\..*\.cbin(?:\..*\.part)?$/i.test(ent.name)) continue;
+      if (!ent.isFile() || !/^(?:(?:imp|exp)_.*\.tmp\..*\.cbin(?:\..*\.part)?|probe1b_.*\.tmp\..*\.bin)$/i.test(ent.name)) continue;
       const full = path.join(this.#bundleWorkDir, ent.name);
       if (this.#activeTempPaths.has(normFsPath(full))) continue;
       const st = await fs.stat(full).catch(() => null);

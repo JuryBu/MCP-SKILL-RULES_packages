@@ -158,6 +158,8 @@ export class LocalAppGateway {
     skipTempOriginRefs = true,
     tempOriginRoots = null,
     maxFileOriginRefs = null,
+    maxStagedAttachmentBytes = null,
+    directOriginThresholdBytes = null,
     remoteControl = null,
     remoteConfig = null,
     remoteHostAdapter = null,
@@ -279,6 +281,8 @@ export class LocalAppGateway {
       skipTempOriginRefs,
       tempOriginRoots,
       maxFileOriginRefs,
+      maxStagedAttachmentBytes,
+      directOriginThresholdBytes,
     });
 
     this.#mediaRoutes = new CatLinkMediaRoutes({
@@ -918,6 +922,7 @@ export class LocalAppGateway {
       remoteControl: this.#remoteControl,
       remoteTerminal: this.#remoteTerminal,
       remoteAdb: this.#remoteAdb,
+      mediaStore: this.#mediaStore,
       lockscreenRescue: this.#lockscreenRescue,
       prelogonRescueInstalled: Boolean(this.#prelogonRescueInstalledProvider?.()),
     });
@@ -1545,7 +1550,7 @@ export class LocalAppGateway {
 
       await Promise.allSettled(closeSockets);
       await this.#mediaRoutes.close().catch(() => {});
-      this.#mediaStore.clearTransientState();
+      await this.#mediaStore.close().catch(() => {});
 
       if (this.#server) {
         const srv = this.#server;

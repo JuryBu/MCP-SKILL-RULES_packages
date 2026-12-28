@@ -111,9 +111,9 @@ test("v3.1.13 bootstrap capabilities, storage stats estimates, and selective cle
 
   const boot = await httpJson(`${gw.baseUrl}/api/v1/bootstrap`, { token: authToken });
   assert.equal(boot.status, 200);
-  assert.equal(boot.json.data.bridge_version, "3.1.13");
-  assert.equal(CATLINK_BRIDGE_VERSION, "3.1.13");
-  assert.equal(Object.keys(boot.json.data.capabilities).length, 29);
+  assert.equal(boot.json.data.bridge_version, "3.1.14");
+  assert.equal(CATLINK_BRIDGE_VERSION, "3.1.14");
+  assert.equal(Object.keys(boot.json.data.capabilities).length, 30);
   assert.equal(boot.json.data.capabilities.origin_rehydrate_v1, true);
   assert.equal(boot.json.data.capabilities.selective_clear_uploads_v1, true);
 
@@ -874,7 +874,7 @@ test("v3.1.13 lockscreen rescue mode honestly disables origin_rehydrate_v1 and s
 
   const boot = await httpJson(`${gw.baseUrl}/api/v1/bootstrap`, { token: authToken });
   assert.equal(boot.status, 200);
-  assert.equal(boot.json.data.bridge_version, "3.1.13");
+  assert.equal(boot.json.data.bridge_version, "3.1.14");
   assert.equal(boot.json.data.capabilities.origin_rehydrate_v1, false);
   assert.equal(boot.json.data.capabilities.selective_clear_uploads_v1, false);
 });

@@ -414,6 +414,14 @@ export async function handleMessageAndBoardRoutes({
       if (Array.isArray(payload.file_ids)) {
         for (const fid of payload.file_ids) {
           let f = mediaStore.getUploadedFile(String(fid));
+          let pinnedByRehydrate = false;
+          if (!f && typeof mediaStore.rehydrateFromOrigin === "function") {
+            const rehyd = await mediaStore.rehydrateFromOrigin(String(fid), { pinOnSuccess: true }).catch(() => null);
+            if (rehyd?.ok && rehyd.meta) {
+              f = rehyd.meta;
+              pinnedByRehydrate = true;
+            }
+          }
           if (!f && peerSync?.ensureRemoteTransferFile) {
             f = await peerSync.ensureRemoteTransferFile(String(fid), { variant: "original" }).catch(() => null);
           }
@@ -425,7 +433,7 @@ export async function handleMessageAndBoardRoutes({
             };
           }
           mediaStore.touchUploadedFile(f.file_id, { pinUntilMs: Date.now() + LOCAL_DELIVERY_PIN_MS });
-          mediaStore.pinUpload(f.file_id);
+          if (!pinnedByRehydrate) mediaStore.pinUpload(f.file_id);
           pinnedIds.push(f.file_id);
           files.push({ path: f.filePath, name: f.name, bytes: f.bytes });
         }
@@ -1075,7 +1083,15 @@ export async function handleMessageAndBoardRoutes({
         if (Array.isArray(payload.file_ids)) {
           const voiceMeta = payload.meta?.voice && typeof payload.meta.voice === "object" ? payload.meta.voice : null;
           for (const fid of payload.file_ids) {
-            const meta = mediaStore.getUploadedFile(String(fid));
+            let meta = mediaStore.getUploadedFile(String(fid));
+            let pinnedByRehydrate = false;
+            if (!meta && typeof mediaStore.rehydrateFromOrigin === "function") {
+              const rehyd = await mediaStore.rehydrateFromOrigin(String(fid), { pinOnSuccess: true }).catch(() => null);
+              if (rehyd?.ok && rehyd.meta) {
+                meta = rehyd.meta;
+                pinnedByRehydrate = true;
+              }
+            }
             if (!meta) {
               return {
                 status: 400,
@@ -1083,7 +1099,7 @@ export async function handleMessageAndBoardRoutes({
               };
             }
             mediaStore.touchUploadedFile(meta.file_id, { pinUntilMs: Date.now() + LOCAL_DELIVERY_PIN_MS });
-            mediaStore.pinUpload(meta.file_id);
+            if (!pinnedByRehydrate) mediaStore.pinUpload(meta.file_id);
             socialPinnedIds.push(meta.file_id);
             const isMatchingVoice =
               Boolean(voiceMeta) &&
@@ -1188,6 +1204,14 @@ export async function handleMessageAndBoardRoutes({
     if (Array.isArray(payload.file_ids)) {
       for (const fid of payload.file_ids) {
         let meta = mediaStore.getUploadedFile(String(fid));
+        let pinnedByRehydrate = false;
+        if (!meta && typeof mediaStore.rehydrateFromOrigin === "function") {
+          const rehyd = await mediaStore.rehydrateFromOrigin(String(fid), { pinOnSuccess: true }).catch(() => null);
+          if (rehyd?.ok && rehyd.meta) {
+            meta = rehyd.meta;
+            pinnedByRehydrate = true;
+          }
+        }
         if (!meta && peerSync) {
           meta = await peerSync.ensureRemoteTransferFile(String(fid), { variant: "original" });
         }
@@ -1199,7 +1223,7 @@ export async function handleMessageAndBoardRoutes({
           };
         }
         mediaStore.touchUploadedFile(meta.file_id, { pinUntilMs: Date.now() + LOCAL_DELIVERY_PIN_MS });
-        mediaStore.pinUpload(meta.file_id);
+        if (!pinnedByRehydrate) mediaStore.pinUpload(meta.file_id);
         pinnedIds.push(meta.file_id);
         resolvedFiles.push({
           name: meta.name,

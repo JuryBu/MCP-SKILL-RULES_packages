@@ -1,8 +1,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
-import { ORIGIN_KINDS } from "../protocol.mjs";
+import { ORIGIN_KINDS, createRelayError } from "../protocol.mjs";
 import { CATLINK_OWNER_ENTITY } from "../catlink-rpc.mjs";
 import { normalizeMetadataHost } from "../catlink-metadata-bridge.mjs";
+import {
+  OWNER_OUTBOUND_MAX_ATTACHMENTS,
+  OWNER_OUTBOUND_MAX_FILE_BYTES,
+  OWNER_OUTBOUND_MAX_TOTAL_BYTES,
+  OWNER_OUTBOUND_UNIQUE_COPY_PIN_MS,
+} from "./media-store.mjs";
 import {
   CHATABLE_HOSTS,
   extractBearerToken,
@@ -22,6 +28,38 @@ const OWNER_OUTBOUND_RECONCILE_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000];
 const OWNER_OUTBOUND_MAX_PENDING_RECONCILES = 256;
 const OWNER_OUTBOUND_FALLBACK_RSYNC_COOLDOWN_MS = 30_000;
 const OWNER_OUTBOUND_MAX_SYNC_THUMB_BYTES = 128 * 1024;
+const OWNER_OUTBOUND_SKIP_CLOUD_BUNDLE_BYTES = 56 * 1024 * 1024; // 56 MiB aligned with routes-messages & 64 MiB cloud cap
+const OWNER_OUTBOUND_SKIP_CLOUD_BUNDLE_MAX_FILES = 4; // >4 attachments skip monolithic cloud pre-upload; clients fetch per file_id
+const OWNER_OUTBOUND_ATTACHMENT_CONCURRENCY = 4;
+
+async function runBoundedAttachmentWorkers(items, concurrency, workerFn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  let firstError = null;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  const workers = [];
+  for (let w = 0; w < workerCount; w += 1) {
+    workers.push(
+      (async () => {
+        while (true) {
+          if (firstError) return;
+          const idx = nextIdx;
+          nextIdx += 1;
+          if (idx >= items.length) return;
+          try {
+            results[idx] = await workerFn(items[idx], idx);
+          } catch (err) {
+            if (!firstError) firstError = err;
+            return;
+          }
+        }
+      })()
+    );
+  }
+  await Promise.allSettled(workers);
+  if (firstError) throw firstError;
+  return results;
+}
 const TRANSIENT_ATTEMPT_CODES = new Set([
   "NO_ACTIVE_CLOUD_NODES",
   "REQUEST_TIMEOUT",
@@ -270,30 +308,109 @@ export class CatLinkOwnerOutboundBridge {
     const stagedFilesForBundle = [];
     const safeAttachmentsMeta = [];
     const storedFileIdsForRollback = [];
+    const pinnedFileIds = [];
+    const generatedThumbIdsForRollback = [];
     const thumbFileIdsToBroadcast = [];
+    let totalAttachmentBytes = 0;
+    let hasOriginOnlyAttachment = false;
 
     try {
-      if (Array.isArray(body.attachments)) {
+      if (body.attachments !== undefined && body.attachments !== null && !Array.isArray(body.attachments)) {
+        throw createRelayError("OWNER_OUTBOUND_INVALID", "attachments must be an array");
+      }
+      if (Array.isArray(body.attachments) && body.attachments.length > 0) {
+        if (body.attachments.length > OWNER_OUTBOUND_MAX_ATTACHMENTS) {
+          throw createRelayError(
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            `Too many attachments (${body.attachments.length} > max ${OWNER_OUTBOUND_MAX_ATTACHMENTS})`
+          );
+        }
         const topCleanupAfterAccepted = body.cleanup_after_accepted === true;
+        const maxSingleBytes = this.#mediaStore.maxStagedAttachmentBytes ?? OWNER_OUTBOUND_MAX_FILE_BYTES;
+        const effectiveAttachments = [];
+        let declaredTotalBytes = 0;
         for (const att of body.attachments) {
-          if (!att || typeof att !== "object") continue;
-          const effectiveAtt =
+          if (!att || typeof att !== "object" || Array.isArray(att)) {
+            throw createRelayError("OWNER_OUTBOUND_INVALID", "Each attachment entry must be a JSON object");
+          }
+          const b = Number(att.bytes);
+          if (!Number.isSafeInteger(b) || b <= 0) {
+            throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Attachment bytes must be a positive integer");
+          }
+          if (b > maxSingleBytes) {
+            throw createRelayError(
+              "FILE_TOO_LARGE",
+              `Staged attachment exceeds max staged limit (${maxSingleBytes} bytes)`
+            );
+          }
+          declaredTotalBytes += b;
+          if (declaredTotalBytes > OWNER_OUTBOUND_MAX_TOTAL_BYTES) {
+            throw createRelayError(
+              "ATTACHMENT_TOTAL_TOO_LARGE",
+              `Total outbound attachments size (${declaredTotalBytes} bytes) exceeds limit (${OWNER_OUTBOUND_MAX_TOTAL_BYTES} bytes)`
+            );
+          }
+          effectiveAttachments.push(
             topCleanupAfterAccepted && att.cleanup_after_accepted !== true
               ? { ...att, cleanup_after_accepted: true }
-              : att;
-          const stored = await this.#mediaStore.copyVerifiedStagedAttachment(effectiveAtt, {
-            pinUntilMs: receivedAtMs + OWNER_OUTBOUND_ATTACHMENT_PIN_MS,
-          });
-          storedFileIdsForRollback.push(stored.file_id);
-          this.#mediaStore.pinUpload(stored.file_id);
-          const storedRecord = this.#mediaStore.getUploadedFile(stored.file_id);
-          stagedFilesForBundle.push({ name: stored.name, filePath: storedRecord.filePath });
-          let hasThumb = Boolean(this.#mediaStore.getChatThumb(stored.file_id));
-          if (!hasThumb && typeof this.#mediaStore.generateChatThumbFromFile === "function") {
-            const generated = await this.#mediaStore
-              .generateChatThumbFromFile(stored.file_id, storedRecord.filePath, stored.mime_type)
-              .catch(() => null);
-            if (generated) hasThumb = true;
+              : att
+          );
+        }
+
+        const processed = await runBoundedAttachmentWorkers(
+          effectiveAttachments,
+          OWNER_OUTBOUND_ATTACHMENT_CONCURRENCY,
+          async (effectiveAtt) => {
+            const stored = await this.#mediaStore.copyVerifiedStagedAttachment(effectiveAtt, {
+              pinUntilMs: receivedAtMs + OWNER_OUTBOUND_ATTACHMENT_PIN_MS,
+              uniqueCopyPinMs: OWNER_OUTBOUND_UNIQUE_COPY_PIN_MS,
+              allowDirectOrigin: true,
+            });
+            storedFileIdsForRollback.push(stored.file_id);
+            const isOriginOnly = stored.storage_mode === "origin_only";
+            let stagedEntry = null;
+            let hasThumb = false;
+            if (!isOriginOnly) {
+              this.#mediaStore.pinUpload(stored.file_id);
+              pinnedFileIds.push(stored.file_id);
+              const storedRecord = this.#mediaStore.getUploadedFile(stored.file_id);
+              if (storedRecord?.filePath) {
+                stagedEntry = { name: stored.name, filePath: storedRecord.filePath };
+                hasThumb = Boolean(this.#mediaStore.getChatThumb(stored.file_id));
+                if (!hasThumb && typeof this.#mediaStore.generateChatThumbFromFile === "function") {
+                  const generated = await this.#mediaStore
+                    .generateChatThumbFromFile(stored.file_id, storedRecord.filePath, stored.mime_type)
+                    .catch(() => null);
+                  if (generated) {
+                    hasThumb = true;
+                    generatedThumbIdsForRollback.push(stored.file_id);
+                  }
+                }
+              }
+            }
+            return {
+              stored,
+              isOriginOnly,
+              stagedEntry,
+              hasThumb,
+            };
+          }
+        );
+
+        for (const item of processed) {
+          if (!item) continue;
+          const { stored, isOriginOnly, stagedEntry, hasThumb } = item;
+          totalAttachmentBytes += Number(stored.bytes ?? 0) || 0;
+          if (totalAttachmentBytes > OWNER_OUTBOUND_MAX_TOTAL_BYTES) {
+            throw createRelayError(
+              "ATTACHMENT_TOTAL_TOO_LARGE",
+              `Total outbound attachments size (${totalAttachmentBytes} bytes) exceeds limit (${OWNER_OUTBOUND_MAX_TOTAL_BYTES} bytes)`
+            );
+          }
+          if (isOriginOnly) {
+            hasOriginOnlyAttachment = true;
+          } else if (stagedEntry) {
+            stagedFilesForBundle.push(stagedEntry);
           }
           if (hasThumb) {
             thumbFileIdsToBroadcast.push(stored.file_id);
@@ -314,7 +431,14 @@ export class CatLinkOwnerOutboundBridge {
       }
 
       let bundleRef = null;
-      if (stagedFilesForBundle.length > 0 && !this.#pool.isTenantMode && this.#pool.getAuthenticatedNodeIds().length > 0) {
+      const shouldPreUploadBundle =
+        !hasOriginOnlyAttachment &&
+        stagedFilesForBundle.length > 0 &&
+        stagedFilesForBundle.length <= OWNER_OUTBOUND_SKIP_CLOUD_BUNDLE_MAX_FILES &&
+        totalAttachmentBytes <= OWNER_OUTBOUND_SKIP_CLOUD_BUNDLE_BYTES &&
+        !this.#pool.isTenantMode &&
+        this.#pool.getAuthenticatedNodeIds().length > 0;
+      if (shouldPreUploadBundle) {
         try {
           const uploaded = await this.#pool.uploadBundle({
             files: stagedFilesForBundle,
@@ -466,9 +590,16 @@ export class CatLinkOwnerOutboundBridge {
       return receiptObj;
     } catch (err) {
       await this.#mediaStore.rollbackUploadedFiles(storedFileIdsForRollback);
+      for (const tid of generatedThumbIdsForRollback) {
+        const thumb = this.#mediaStore.getChatThumb?.(tid);
+        if (thumb) {
+          this.#mediaStore.dropStaleThumb?.(tid);
+          await fs.unlink(thumb.filePath).catch(() => {});
+        }
+      }
       throw err;
     } finally {
-      for (const fid of storedFileIdsForRollback) {
+      for (const fid of pinnedFileIds) {
         this.#mediaStore.unpinUpload(fid);
       }
     }

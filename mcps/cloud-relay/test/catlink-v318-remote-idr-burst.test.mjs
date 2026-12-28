@@ -175,7 +175,7 @@ async function startRateLimitedTcpProxy(targetPort, bytesPerSec) {
 }
 
 test("v3.1.8 version & applyUdpSocketBuffers enlarges bound UDP socket with tier fallback", async () => {
-  assert.equal(CATLINK_BRIDGE_VERSION, "3.1.13");
+  assert.equal(CATLINK_BRIDGE_VERSION, "3.1.14");
 
   const sock = dgram.createSocket("udp4");
   try {

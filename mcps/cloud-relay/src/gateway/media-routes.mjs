@@ -11,6 +11,7 @@ import {
   CHUNKED_MAX_PART_BYTES,
   ChunkedUploadManager,
 } from "./chunked-upload-manager.mjs";
+import { REHYDRATE_PREWARM_PIN_MS } from "./media-store.mjs";
 import {
   ALREADY_COMPRESSED_EXTS,
   DEFAULT_EXPORT_INLINE_MAX_BYTES,
@@ -506,7 +507,7 @@ export class CatLinkMediaRoutes {
       getParam("content_type") ??
       "image/webp";
     const stored = await this.#mediaStore.storeChatThumb(fileId, rawBuf, rawMime);
-    const linked = this.#mediaStore.getUploadedFile(fileId);
+    const linked = this.#mediaStore.getUploadedFile(fileId) || this.#mediaStore.getFileOriginRef?.(fileId);
     if (this.#peerSync && linked) {
       void this.#peerSync.broadcastTransferThumb(fileId, rawBuf, stored.mime_type).catch(() => {});
     }
@@ -721,6 +722,176 @@ export class CatLinkMediaRoutes {
           meta = null;
         }
       }
+      const useCbinV2 = this.#pool.isTenantMode || Number(payload.cbin_version) === 2 || explicitNs === "tenant";
+      const bundleNamespace = this.#pool.isTenantMode ? "tenant" : null;
+      const singleBundleMaxPlain = useCbinV2
+        ? Math.min(this.#mediaStore.maxUploadBytes, 32 * 1024 * 1024)
+        : this.#mediaStore.maxUploadBytes;
+
+      if (!meta && typeof this.#mediaStore.probeOriginFastMetadata === "function") {
+        const originRef = typeof this.#mediaStore.getFileOriginRef === "function" ? this.#mediaStore.getFileOriginRef(fileId) : null;
+        // Fast path A: Un-ranged discovery on uncached oversized origin-indexed files (>64 MiB).
+        // Security-verify Phase 1 + 64 KiB head digest, return 413 FILE_TOO_LARGE_USE_RANGE immediately,
+        // and kick off background single-flight full-SHA-256 rehydration so subsequent 8 MiB slices hit cache.
+        if (!isRanged && originRef && originRef.bytes > singleBundleMaxPlain) {
+          const probe = await this.#mediaStore.probeOriginFastMetadata(fileId, { needFirstByte: false });
+          if (probe?.ok && probe.ref) {
+            if (typeof this.#mediaStore.rehydrateFromOrigin === "function") {
+              void this.#mediaStore.rehydrateFromOrigin(fileId, { pinMs: REHYDRATE_PREWARM_PIN_MS }).catch(() => {});
+            }
+            const effectiveMaxRange = Math.min(CHUNKED_MAX_PART_BYTES, singleBundleMaxPlain);
+            const effectiveDefaultRange = Math.min(CHUNKED_DEFAULT_PART_BYTES, effectiveMaxRange);
+            return {
+              status: 413,
+              body: {
+                ok: false,
+                error_code: "FILE_TOO_LARGE_USE_RANGE",
+                error_message: `File (${probe.ref.bytes} bytes) exceeds single-bundle limit (${singleBundleMaxPlain} bytes); retry with range_offset and range_length (<= ${effectiveMaxRange})`,
+                file_total_bytes: probe.ref.bytes,
+                max_single_bundle_bytes: singleBundleMaxPlain,
+                max_range_bytes: effectiveMaxRange,
+                default_range_bytes: effectiveDefaultRange,
+              },
+            };
+          }
+          if (probe && ORIGIN_REHYDRATE_ERROR_CODES.has(probe.code || probe.reason)) {
+            return await this.#buildOriginFailureResponse(fileId, probe, { includeThumbHint: true });
+          }
+        }
+        // Fast path B: Android 5G player 1-byte probe (range_offset=0, range_length=1, 22s timeout) on uncached origin-indexed files.
+        // Verifies full Phase 1 guards + 64 KiB head_sha256 before returning the 1-byte CBIN bundle in <50ms,
+        // and triggers background single-flight full-SHA-256 rehydration for all real multi-byte slices.
+        if (isRanged && rangeOffset === 0 && rangeLength === 1 && originRef && originRef.head_sha256) {
+          if (this.#pool.getAuthenticatedNodeIds().length === 0) {
+            return {
+              status: 503,
+              body: { ok: false, error_code: "NO_ACTIVE_CLOUD_NODES", error_message: "No authenticated cloud relay node available for bundle export" },
+            };
+          }
+          const probe = await this.#mediaStore.probeOriginFastMetadata(fileId, { needFirstByte: true });
+          if (probe?.ok && probe.ref && Buffer.isBuffer(probe.firstByte) && probe.firstByte.length === 1) {
+            const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+            const verifiedCallerPeer =
+              source === "remote_rpc" && typeof context?.callerPeerId === "string" && context.callerPeerId.trim()
+                ? context.callerPeerId.trim()
+                : "";
+            const receiverPeer =
+              verifiedCallerPeer ||
+              (typeof payload.receiver_peer === "string" && payload.receiver_peer.trim()) ||
+              "P_owner_android";
+            const preferredNodeId =
+              typeof payload.preferred_node_id === "string" && payload.preferred_node_id.trim()
+                ? payload.preferred_node_id.trim()
+                : typeof payload.node_id === "string" && payload.node_id.trim()
+                  ? payload.node_id.trim()
+                  : null;
+            const bundleId = `cbin_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
+            const tmpOneBytePath = path.join(
+              this.#mediaStore.bundleWorkDir,
+              `probe1b_${bundleId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.bin`
+            );
+            const tmpCbinPath = path.join(
+              this.#mediaStore.bundleWorkDir,
+              `exp_${bundleId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.cbin`
+            );
+            const normTmpOneByte = normFsPath(tmpOneBytePath);
+            const normTmpCbin = normFsPath(tmpCbinPath);
+            this.#mediaStore.addActiveTempPath(normTmpOneByte);
+            this.#mediaStore.addActiveTempPath(normTmpCbin);
+            try {
+              await fs.mkdir(this.#mediaStore.bundleWorkDir, { recursive: true });
+              await fs.writeFile(tmpOneBytePath, probe.firstByte);
+              const effectiveMaxPlain = Math.min(CHUNKED_MAX_PART_BYTES, singleBundleMaxPlain);
+              let enc;
+              if (useCbinV2) {
+                enc = await encryptFileToCbinV2({
+                  inputPath: tmpOneBytePath,
+                  outputPath: tmpCbinPath,
+                  bundleId,
+                  maxPlainBytes: effectiveMaxPlain,
+                  rangeOffset: 0,
+                  rangeLength: 1,
+                });
+              } else {
+                const key32 = this.#pool.deriveEntityKey(ownerEntity);
+                enc = await encryptFileToCbinV1({
+                  inputPath: tmpOneBytePath,
+                  outputPath: tmpCbinPath,
+                  key32,
+                  bundleId,
+                  maxPlainBytes: effectiveMaxPlain,
+                  rangeOffset: 0,
+                  rangeLength: 1,
+                });
+              }
+              const uploaded = await this.#pool.uploadBundle({
+                bundlePath: tmpCbinPath,
+                bundleSha256: enc.bundleSha256,
+                totalBytes: enc.totalBytes,
+                bundleId,
+                targetEntity: ownerEntity,
+                expectedReceivers: [receiverPeer],
+                preferredNodeId,
+                namespace: bundleNamespace,
+                ttlSec: this.#catlinkBundleTtlSec,
+                idleTimeoutMs: 15_000,
+              });
+              if (typeof this.#mediaStore.rehydrateFromOrigin === "function") {
+                void this.#mediaStore.rehydrateFromOrigin(fileId, { pinMs: REHYDRATE_PREWARM_PIN_MS }).catch(() => {});
+              }
+              return {
+                status: 200,
+                body: {
+                  ok: true,
+                  data: {
+                    mode: "bundle",
+                    format: useCbinV2 ? "cbin-v2" : "cbin-v1",
+                    ...(useCbinV2
+                      ? {
+                          cbin_version: 2,
+                          file_key_hex: enc.fileKeyHex,
+                          ...(bundleNamespace ? { namespace: bundleNamespace } : {}),
+                        }
+                      : {}),
+                    bundle_id: uploaded.bundle_id,
+                    node_id: uploaded.node_id,
+                    total_bytes: uploaded.total_bytes,
+                    plain_bytes: enc.plainBytes,
+                    bundle_sha256: uploaded.bundle_sha256,
+                    sha256: uploaded.bundle_sha256,
+                    plain_sha256: enc.plainSha256,
+                    chunk_plain_size: enc.chunkPlainSize,
+                    expected_receiver: receiverPeer,
+                    mime_type: probe.ref.mime_type,
+                    mime: probe.ref.mime_type,
+                    name: probe.ref.name,
+                    file_id: probe.ref.file_id,
+                    handled_machine: this.#pool.machineId,
+                    handled_peer: this.#pool.peerId,
+                    rehydrated: true,
+                    probe_fast_path: true,
+                    is_partial: true,
+                    range_offset: 0,
+                    range_length: enc.plainBytes,
+                    file_total_bytes: probe.ref.bytes,
+                    file_sha256: probe.ref.sha256,
+                    has_more: probe.ref.bytes > enc.plainBytes,
+                  },
+                },
+              };
+            } finally {
+              this.#mediaStore.deleteActiveTempPath(normTmpOneByte);
+              this.#mediaStore.deleteActiveTempPath(normTmpCbin);
+              await fs.unlink(tmpOneBytePath).catch(() => {});
+              await fs.unlink(tmpCbinPath).catch(() => {});
+            }
+          }
+          if (probe && ORIGIN_REHYDRATE_ERROR_CODES.has(probe.code || probe.reason)) {
+            return await this.#buildOriginFailureResponse(fileId, probe, { includeThumbHint: true });
+          }
+        }
+      }
+
       if (!meta && typeof this.#mediaStore.rehydrateFromOrigin === "function") {
         const rehyd = await this.#mediaStore.rehydrateFromOrigin(fileId, { pinOnSuccess: true });
         if (rehyd?.ok && rehyd.meta) {
@@ -833,11 +1004,6 @@ export class CatLinkMediaRoutes {
         };
       }
 
-      const useCbinV2 = this.#pool.isTenantMode || Number(payload.cbin_version) === 2 || explicitNs === "tenant";
-      const bundleNamespace = this.#pool.isTenantMode ? "tenant" : null;
-      const singleBundleMaxPlain = useCbinV2
-        ? Math.min(this.#mediaStore.maxUploadBytes, 32 * 1024 * 1024)
-        : this.#mediaStore.maxUploadBytes;
       if (!isRanged && st.size > singleBundleMaxPlain) {
         const effectiveMaxRange = Math.min(CHUNKED_MAX_PART_BYTES, singleBundleMaxPlain);
         const effectiveDefaultRange = Math.min(CHUNKED_DEFAULT_PART_BYTES, effectiveMaxRange);
@@ -1080,7 +1246,7 @@ export class CatLinkMediaRoutes {
     });
     if (hardRejected || rawBuf === null) return;
     const stored = await this.#mediaStore.storeChatThumb(fileId, rawBuf, explicitHeaderMime || contentType);
-    const linked = this.#mediaStore.getUploadedFile(fileId);
+    const linked = this.#mediaStore.getUploadedFile(fileId) || this.#mediaStore.getFileOriginRef?.(fileId);
     if (this.#peerSync && linked) {
       void this.#peerSync.broadcastTransferThumb(fileId, rawBuf, stored.mime_type).catch(() => {});
     }

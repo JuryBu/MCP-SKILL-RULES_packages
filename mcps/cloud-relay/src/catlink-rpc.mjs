@@ -67,7 +67,7 @@ const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"])
 
 export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) {
   const code = err?.code;
-  if (internalOutbound && ["FILE_EMPTY", "FILE_TOO_LARGE", "ATTACHMENT_VERIFY_FAILED"].includes(code)) {
+  if (internalOutbound && ["FILE_EMPTY", "ATTACHMENT_VERIFY_FAILED"].includes(code)) {
     return 422;
   }
   if (
@@ -83,14 +83,16 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "SIGNAL_TOO_LARGE" ||
     code === "TERMINAL_INPUT_TOO_LARGE" ||
     code === "AVATAR_TOO_LARGE" ||
-    code === "RPC_REQUEST_TOO_LARGE"
+    code === "RPC_REQUEST_TOO_LARGE" ||
+    code === "ATTACHMENT_LIMIT_EXCEEDED" ||
+    code === "ATTACHMENT_TOTAL_TOO_LARGE"
   ) {
     return 413;
   }
   if (code === "RANGE_NOT_SATISFIABLE") {
     return 416;
   }
-  if (code === "INSUFFICIENT_STORAGE") {
+  if (code === "INSUFFICIENT_STORAGE" || code === "ENOSPC" || code === "EDQUOT") {
     return 507;
   }
   if (
@@ -264,6 +266,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   }
   if (
     code === "HTTP_JSON_INVALID" ||
+    code === "OWNER_OUTBOUND_INVALID" ||
     code === "URL_INVALID" ||
     code === "FILE_EMPTY" ||
     code === "THUMB_INVALID" ||

@@ -354,6 +354,7 @@ export class RelayRingStore {
         mime_type TEXT NOT NULL,
         bytes INTEGER NOT NULL,
         sha256 TEXT NOT NULL,
+        head_sha256 TEXT NOT NULL DEFAULT '',
         created_at_ms INTEGER NOT NULL,
         last_rehydrated_at_ms INTEGER NOT NULL DEFAULT 0
       );
@@ -464,6 +465,12 @@ export class RelayRingStore {
     }
     if (!prefCols.some((c) => c.name === "read_msg_id")) {
       this.#db.exec("ALTER TABLE conversation_prefs ADD COLUMN read_msg_id TEXT NOT NULL DEFAULT ''");
+    }
+
+    // Safe migration for v3.1.13 SQLite databases lacking head_sha256 fast-probe digest column.
+    const originCols = this.#db.prepare("PRAGMA table_info(file_origin_refs)").all();
+    if (!originCols.some((c) => c.name === "head_sha256")) {
+      this.#db.exec("ALTER TABLE file_origin_refs ADD COLUMN head_sha256 TEXT NOT NULL DEFAULT ''");
     }
   }
 
@@ -667,14 +674,19 @@ export class RelayRingStore {
       clearUploadEntriesByScope: this.#db.prepare("DELETE FROM upload_cache_entries WHERE scope = ?"),
       upsertFileOriginRef: this.#db.prepare(`
         INSERT INTO file_origin_refs (
-          file_id, origin_path, name, mime_type, bytes, sha256, created_at_ms, last_rehydrated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          file_id, origin_path, name, mime_type, bytes, sha256, head_sha256, created_at_ms, last_rehydrated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_id) DO UPDATE SET
           origin_path = excluded.origin_path,
           name = excluded.name,
           mime_type = excluded.mime_type,
           bytes = excluded.bytes,
           sha256 = excluded.sha256,
+          head_sha256 = CASE
+            WHEN excluded.head_sha256 != '' THEN excluded.head_sha256
+            WHEN excluded.sha256 = file_origin_refs.sha256 THEN file_origin_refs.head_sha256
+            ELSE ''
+          END,
           created_at_ms = excluded.created_at_ms,
           last_rehydrated_at_ms = MAX(file_origin_refs.last_rehydrated_at_ms, excluded.last_rehydrated_at_ms)
       `),
@@ -686,7 +698,15 @@ export class RelayRingStore {
       countFileOriginRefs: this.#db.prepare("SELECT COUNT(*) AS c FROM file_origin_refs"),
       pruneOldestFileOriginRefs: this.#db.prepare(`
         DELETE FROM file_origin_refs WHERE file_id IN (
-          SELECT file_id FROM file_origin_refs ORDER BY created_at_ms ASC, file_id ASC LIMIT ?
+          SELECT file_id FROM file_origin_refs
+          ORDER BY
+            CASE
+              WHEN EXISTS (SELECT 1 FROM upload_cache_entries u WHERE u.file_id = file_origin_refs.file_id) THEN 0
+              ELSE 1
+            END ASC,
+            created_at_ms ASC,
+            file_id ASC
+          LIMIT ?
         )
       `),
       upsertBundleEntry: this.#db.prepare(`
@@ -2331,6 +2351,7 @@ export class RelayRingStore {
         String(entry.mime_type ?? "application/octet-stream"),
         Number(entry.bytes),
         String(entry.sha256 ?? "").toLowerCase(),
+        String(entry.head_sha256 ?? "").toLowerCase(),
         Number(entry.created_at_ms ?? Date.now()),
         Number(entry.last_rehydrated_at_ms ?? 0)
       );
@@ -2354,6 +2375,7 @@ export class RelayRingStore {
       mime_type: row.mime_type,
       bytes: Number(row.bytes),
       sha256: String(row.sha256 ?? "").toLowerCase(),
+      head_sha256: String(row.head_sha256 ?? "").toLowerCase(),
       created_at_ms: Number(row.created_at_ms),
       last_rehydrated_at_ms: Number(row.last_rehydrated_at_ms ?? 0),
     };

@@ -649,3 +649,21 @@
   - 支持可选 `clear_uploads_mode: "none" | "older_images" | "all_uploads"` 与 `min_age_ms`（仅 `older_images` 生效，默认 `86_400_000` 即 24h，允许 `0..31_536_000_000`；非法参数严格返 `400 INVALID_PARAMS`）；省略 `clear_uploads_mode` 时 100% 向后兼容旧 `clear_uploads: boolean`（`true` → `"all_uploads"`）。
   - `older_images` 严格仅清 `scope !== "transfer"`、非活跃流、非保活期内（`pinUntilMs <= now`）、`mime_type` 为 `image/*` 且 `now - max(created_at_ms, lastUsedMs) >= min_age_ms` 的旧聊天原图，绝不动音频/视频/文档/近期原图、`transfer/`、`chat-thumbs/` 与 `file_origin_refs`。
   - 响应体保持向下兼容并附 `{ cleared_bytes, cleared_uploads, clear_uploads_mode, cleared_upload_items, cleared_upload_bytes, kept_upload_items, min_age_ms? }`；`GET /api/v1/storage/stats` 增补 `uploads_cache.images_items/images_bytes/older_images_24h_items/older_images_24h_bytes` 与顶层 `origin_refs: { tracked_items, max_items }`。
+
+---
+
+## 24. v3.1.14 增量扩展规范（AI 大文件 4 GiB 零拷盘直索引、单条 32 附件并发入库与 5G 首跳毫秒快探，零云端改动）
+
+- **版本号、能力位与上限元数据（`routes-social.mjs` / `catlink-bridge.mjs`）**：
+  - `GET /api/v1/bootstrap` 上报 `bridge_version: "3.1.14"`、30 项能力位新增 `capabilities.large_outbound_attachments_v1: !lockscreenRescue`，并附顶层只读元数据 `owner_outbound_limits: { max_attachments: 32, max_file_bytes: <实配默认 4294967296>, max_total_bytes: 8589934592, direct_origin_threshold_bytes: <实配默认 67108864> }`（`catlink-bridge.mjs` 透传可选配置 `max_staged_attachment_bytes` / `direct_origin_threshold_bytes`）。
+- **单件 4 GiB / 单条 32 附件 / 总计 8 GiB、零写盘直索引与不可重建唯一副本 24h 保护（`media-store.mjs` / `ring-store.mjs` / `owner-outbound.mjs` / `catlink-rpc.mjs`）**：
+  - `copyVerifiedStagedAttachment` 与 `#rehydrateFromOriginInternal` 同步解绑旧 64 MiB 单包限制，拆出独立 `maxStagedAttachmentBytes = 4 GiB`；共享在途写盘预留计数 `#inflightDiskWriteBytes` 执行 `>= size + 512 MiB`（常规件 `64 MiB`）盘余守卫，写盘期间捕获 `ENOSPC`/`EDQUOT` 统一脱敏返 `507 INSUFFICIENT_STORAGE`（不暴露本机路径）。
+  - **分层入库与保留策略**：
+    - `<= 64 MiB` 常规持久件继续流式拷入 `uploads/` 常规桶（`30m pinUntilMs`）并写入 `file_origin_refs`；
+    - `> 64 MiB` 且非 `%TEMP%`/非受管目录、`cleanup_after_accepted !== true`、`ephemeral_source !== true` 且 `source_kind` 非 `"temp"|"ephemeral"|"transient"` 的持久原件走**零写盘直索引（`storage_mode: "origin_only"`）**——严过 Plan 16 安全守卫、BigInt `dev/ino/nlink===1` 与 256 KiB 流式整文件 SHA-256 + 64 KiB `head_sha256` 校验后直接落 `file_origin_refs`（不复制大文件至 `uploads/`，投递失败回滚同步删索引；`pruneOldestFileOriginRefs` 裁剪优先淘汰已有 `upload_cache_entries` 缓存副本的常规件）；
+    - 无回源兜底的不可重建唯一副本（`cleanup_after_accepted: true`、`%TEMP%`、`ephemeral_source: true` 或 `source_kind: "temp"|"ephemeral"|"transient"`）流式拷入 `uploads/` 并自动获 **24 小时 SQLite 持久化 `pinUntilMs` 保护**（免受 LRU 提前驱逐，即便两份合计超出 4 GiB 超大桶预算，24h 内亦不互相挤删，过期后再按 LRU 自然释放）。
+  - **`owner-outbound.mjs` 入口硬限、并发保序与跳云传**：入口同步校验附件数组及每项必须为非数组对象（非法返 `400 OWNER_OUTBOUND_INVALID`）、正整数 `bytes`（非法早拒 `422 ATTACHMENT_VERIFY_FAILED`）、`<= 32` 件（超限返 `413 ATTACHMENT_LIMIT_EXCEEDED`）、单件 `<= 4 GiB`（统一返 `413 FILE_TOO_LARGE`）与单条总计 `<= 8 GiB`（超限返 `413 ATTACHMENT_TOTAL_TOO_LARGE`，入库后复核真实总字节）；多附件校验/拷盘及缩略图生成改为 `4` 路有界并发（严格保持 `meta.attachments[]` 原序，异常先等已启动并发槽落停再全量回滚已写文件、索引与新缩略图）；单条满足任意件/总计 `> 56 MiB`、存在直索引件或附件数 `> 4` 时直接跳过整包 `pool.uploadBundle`，仅推轻量消息 + `meta.attachments[]` + 缩略图。
+- **5G 大文件首跳毫秒快探、后台单飞预热与跨模块/跨机联动（`media-store.mjs` / `media-routes.mjs` / `routes-messages.mjs` / `context-refs.mjs` / `peer-sync.mjs` / `ring-store.mjs`）**：
+  - `file_origin_refs` 安全增量迁列 `head_sha256`（前 `min(64 KiB, bytes)` 字节 SHA-256；同 `file_id` 更新不同 `sha256` 时重置旧 `head_sha256`）。
+  - `POST /api/v1/files/:id/export-bundle` 对未入 `uploads/` 的直索引大件提供两条零安全降级快路径：① 未带 `range` 且 `bytes > singleBundleMaxPlain` 时经完整 Phase 1 + `head_sha256` 核验后毫秒返回 `413 FILE_TOO_LARGE_USE_RANGE` 并异步触发后台单飞 `rehydrateFromOrigin`（初始 `5m` 短保护，收到实际多字节分片或 `GET` 后续至 `30m`）；② 移动 5G 播放器 `range_offset=0, range_length=1` 首字节探针在验过完整 Phase 1 + 64 KiB `head_sha256` 后以已验第 1 字节打包 1 字节 CBIN 秒回 `200`（附 `probe_fast_path: true`），并同步启动后台单飞整文件 SHA-256 回源，后续任意真实多字节分片共享同一单飞并 100% 严验整文件 SHA-256；关服 `LocalAppGateway.close()` 通过 `mediaStore.close()` 中止并等待在途回源落停，`reconcileOnStartup` 与 `clearCache` 同步清扫 `probe1b_*.tmp.*.bin`。
+  - `origin_only` 直索引大件支持 `PUT /api/v1/files/:id/thumb` 缩略图跨机广播、本机消息/交流板转发及 `context_refs` 自动单飞回源；`peer-sync.mjs` 对跨机 LAN TLS 拉取与 Cloud RPC 首片按大件体积动态放宽回源首字节超时（最高 180s / 240s），避免大件全量回源被 15s 误掐。

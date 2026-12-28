@@ -63,15 +63,29 @@ export async function resolveContextRefs({
     const fid = String(fileId ?? "").trim();
     if (!fid || pool.isTransferFileTombstoned(fid)) return null;
     let f = mediaStore.getUploadedFile(fid);
+    let pinnedByRehydrate = false;
+    if (!f && typeof mediaStore.rehydrateFromOrigin === "function") {
+      const rehyd = await mediaStore.rehydrateFromOrigin(fid, { pinOnSuccess: true }).catch(() => null);
+      if (rehyd?.ok && rehyd.meta) {
+        f = rehyd.meta;
+        pinnedByRehydrate = true;
+      }
+    }
     if (!f && peerSync) {
       f = await peerSync.ensureRemoteTransferFile(fid, { variant: "original" }).catch(() => null);
     }
-    if (!f || pool.isTransferFileTombstoned(f.file_id)) return null;
-    if (requireTransferScope && normalizeUploadScope(f.scope) !== "transfer") return null;
+    if (!f || pool.isTransferFileTombstoned(f.file_id)) {
+      if (pinnedByRehydrate && f?.file_id) mediaStore.unpinUpload(f.file_id);
+      return null;
+    }
+    if (requireTransferScope && normalizeUploadScope(f.scope) !== "transfer") {
+      if (pinnedByRehydrate) mediaStore.unpinUpload(f.file_id);
+      return null;
+    }
     mediaStore.touchUploadedFile(f.file_id, { pinUntilMs: Date.now() + LOCAL_DELIVERY_PIN_MS });
     if (!attachedFileIdSet.has(f.file_id)) {
       attachedFileIdSet.add(f.file_id);
-      mediaStore.pinUpload(f.file_id);
+      if (!pinnedByRehydrate) mediaStore.pinUpload(f.file_id);
       pinnedFileIds.push(f.file_id);
       attachmentsToAttach.push({
         file_id: f.file_id,
@@ -81,6 +95,8 @@ export async function resolveContextRefs({
         sha256: f.sha256,
         filePath: f.filePath,
       });
+    } else if (pinnedByRehydrate) {
+      mediaStore.unpinUpload(f.file_id);
     }
     return f;
   };

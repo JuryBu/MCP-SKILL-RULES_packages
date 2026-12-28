@@ -740,6 +740,12 @@ export async function startCatLinkBridge(config) {
     ...(Number.isFinite(Number(config.max_file_origin_refs)) && Number(config.max_file_origin_refs) >= 10
       ? { maxFileOriginRefs: Math.floor(Number(config.max_file_origin_refs)) }
       : {}),
+    ...(Number.isFinite(Number(config.max_staged_attachment_bytes)) && Number(config.max_staged_attachment_bytes) >= 1024
+      ? { maxStagedAttachmentBytes: Math.floor(Number(config.max_staged_attachment_bytes)) }
+      : {}),
+    ...(Number.isFinite(Number(config.direct_origin_threshold_bytes)) && Number(config.direct_origin_threshold_bytes) >= 1024
+      ? { directOriginThresholdBytes: Math.floor(Number(config.direct_origin_threshold_bytes)) }
+      : {}),
     localDisplayName: displayName,
     remoteHostAdapter: config.remote_host_adapter ?? null,
     remoteConfig: {

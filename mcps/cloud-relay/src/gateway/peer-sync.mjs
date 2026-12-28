@@ -2346,6 +2346,12 @@ export class CatLinkPeerSync {
         const normTmp = normFsPath(tmpPath);
         this.#mediaStore.addActiveTempPath(normTmp);
         try {
+          const declaredBytes = Number(meta.bytes ?? 0) || 0;
+          const regularCutoff = this.#mediaStore.regularCutoffBytes ?? 64 * 1024 * 1024;
+          const effectiveLanIdleMs =
+            declaredBytes > regularCutoff
+              ? Math.min(180_000, Math.max(30_000, LAN_FILE_IDLE_TIMEOUT_MS + Math.ceil(declaredBytes / (20 * 1024 * 1024)) * 1000))
+              : LAN_FILE_IDLE_TIMEOUT_MS;
           const res = await this.#pinnedLanHttpsGet({
             ip,
             port: peer.lan_tls_port,
@@ -2354,8 +2360,8 @@ export class CatLinkPeerSync {
             reqPath: `/api/v1/files/${encodeURIComponent(fileId)}?direct_only=1`,
             maxBytes: CHUNKED_MAX_TOTAL_BYTES,
             writeToPath: tmpPath,
-            idleTimeoutMs: LAN_FILE_IDLE_TIMEOUT_MS,
-            totalTimeoutMs: Math.min(600_000, Math.max(30_000, computeDynamicBundleTimeoutMs(Number(meta.bytes ?? 0)))),
+            idleTimeoutMs: effectiveLanIdleMs,
+            totalTimeoutMs: Math.min(600_000, Math.max(effectiveLanIdleMs + 30_000, computeDynamicBundleTimeoutMs(declaredBytes))),
           });
           if (res.status === 404 || res.status === 409 || res.status === 403) {
             await fs.unlink(tmpPath).catch(() => {});
@@ -2718,6 +2724,11 @@ export class CatLinkPeerSync {
           return null;
         }
         const reqLen = Math.min(safeStepBytes, fileTotalBytes - offset);
+        const regularCutoff = this.#mediaStore.regularCutoffBytes ?? 64 * 1024 * 1024;
+        const firstSliceRehydrateBoostMs =
+          offset === 0 && fileTotalBytes > regularCutoff
+            ? Math.min(180_000, Math.ceil(fileTotalBytes / (25 * 1024 * 1024)) * 1000)
+            : 0;
         const sliceRpc = await this.callPeerRpc(sourceMachine, {
           method: "POST",
           path: `/api/v1/files/${encodeURIComponent(fileId)}/export-bundle`,
@@ -2727,7 +2738,7 @@ export class CatLinkPeerSync {
             range_offset: offset,
             range_length: reqLen,
           },
-          timeoutMs: Math.max(30_000, computeDynamicBundleTimeoutMs(reqLen)),
+          timeoutMs: Math.min(240_000, Math.max(30_000, computeDynamicBundleTimeoutMs(reqLen) + firstSliceRehydrateBoostMs)),
         });
         const sliceOriginCode = typeof sliceRpc.body?.error_code === "string" ? sliceRpc.body.error_code : "";
         if (

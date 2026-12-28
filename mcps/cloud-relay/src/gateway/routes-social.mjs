@@ -14,12 +14,18 @@ import {
   CHUNKED_MAX_TOTAL_BYTES,
   CHUNKED_MIN_PART_BYTES,
 } from "./chunked-upload-manager.mjs";
+import {
+  OWNER_OUTBOUND_DIRECT_ORIGIN_THRESHOLD_BYTES,
+  OWNER_OUTBOUND_MAX_ATTACHMENTS,
+  OWNER_OUTBOUND_MAX_FILE_BYTES,
+  OWNER_OUTBOUND_MAX_TOTAL_BYTES,
+} from "./media-store.mjs";
 
-export const CATLINK_BRIDGE_VERSION = "3.1.13";
+export const CATLINK_BRIDGE_VERSION = "3.1.14";
 export const CATLINK_PROTOCOL_VERSION = "3.0";
 
 /**
- * Handles `GET /api/v1/bootstrap` (29-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
+ * Handles `GET /api/v1/bootstrap` (30-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
  */
 export async function handleBootstrapAndSocialRoutes({
   upperMethod,
@@ -34,6 +40,7 @@ export async function handleBootstrapAndSocialRoutes({
   remoteControl = null,
   remoteTerminal = null,
   remoteAdb = null,
+  mediaStore = null,
   lockscreenRescue = false,
   prelogonRescueInstalled = false,
 }) {
@@ -73,6 +80,13 @@ export async function handleBootstrapAndSocialRoutes({
             max_part_bytes: CHUNKED_MAX_PART_BYTES,
             max_concurrent_parts: CHUNKED_MAX_CONCURRENT_PARTS_PER_SESSION,
           },
+          owner_outbound_limits: {
+            max_attachments: OWNER_OUTBOUND_MAX_ATTACHMENTS,
+            max_file_bytes: mediaStore?.maxStagedAttachmentBytes ?? OWNER_OUTBOUND_MAX_FILE_BYTES,
+            max_total_bytes: OWNER_OUTBOUND_MAX_TOTAL_BYTES,
+            direct_origin_threshold_bytes:
+              mediaStore?.directOriginThresholdBytes ?? OWNER_OUTBOUND_DIRECT_ORIGIN_THRESHOLD_BYTES,
+          },
           capabilities: {
             streaming_delta: false,
             structured_blocks: false,
@@ -103,6 +117,7 @@ export async function handleBootstrapAndSocialRoutes({
             adb_upgrade_to_pair_v1: !lockscreenRescue && Boolean(remoteAdb),
             origin_rehydrate_v1: !lockscreenRescue,
             selective_clear_uploads_v1: !lockscreenRescue,
+            large_outbound_attachments_v1: !lockscreenRescue,
           },
         },
       },
