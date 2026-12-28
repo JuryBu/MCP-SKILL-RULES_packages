@@ -1,6 +1,7 @@
 import http from "http";
 import fs from "fs";
 import path from "path";
+import { sendLocalFile } from "./local-file-response.js";
 import { CLEANUP_PRIORITIES, registerCleanupHook } from "./runtime-registry.js";
 
 /**
@@ -28,7 +29,15 @@ const MIME_TYPES: Record<string, string> = {
     ".ttf": "font/ttf",
     ".mp4": "video/mp4",
     ".webm": "video/webm",
+    ".m4v": "video/mp4",
+    ".ogv": "video/ogg",
     ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".flac": "audio/flac",
     ".wav": "audio/wav",
     ".txt": "text/plain; charset=utf-8",
     ".xml": "text/xml; charset=utf-8",
@@ -78,46 +87,43 @@ export async function serveDirectory(rootDir: string): Promise<{ url: string; po
             instance.autoCloseTimer = setTimeout(() => stopServer(normalizedDir), AUTO_CLOSE_MS);
         }
 
-        let reqPath = decodeURIComponent(req.url || "/");
-        // 去掉 query string
-        reqPath = reqPath.split("?")[0];
-
-        // 默认 index.html
+        let reqPath: string;
+        try {
+            reqPath = decodeURIComponent((req.url || "/").split("?", 1)[0]);
+        } catch {
+            res.writeHead(400).end("Bad Request");
+            return;
+        }
+        if (reqPath.includes("\0")) {
+            res.writeHead(400).end("Bad Request");
+            return;
+        }
         if (reqPath === "/") reqPath = "/index.html";
 
         const filePath = path.join(normalizedDir, reqPath);
-
-        // 安全检查：防止路径遍历（使用 path.sep 防止同前缀目录绕过）
         const normalizedFilePath = path.resolve(filePath);
         if (!normalizedFilePath.startsWith(normalizedDir + path.sep) && normalizedFilePath !== normalizedDir) {
-            res.writeHead(403);
-            res.end("Forbidden");
-            return;
-        }
-
-        if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-            res.writeHead(404);
-            res.end("Not Found");
+            res.writeHead(403).end("Forbidden");
             return;
         }
 
         const ext = path.extname(filePath).toLowerCase();
         const contentType = MIME_TYPES[ext] || "application/octet-stream";
-
-        try {
-            const data = fs.readFileSync(filePath);
-            res.writeHead(200, {
-                "Content-Type": contentType,
-                "Content-Length": data.length,
-                "Access-Control-Allow-Origin": "*",
-            });
-            res.end(data);
-        } catch (err) {
-            res.writeHead(500);
-            res.end("Internal Server Error");
-        }
+        void sendLocalFile(req, res, filePath, contentType).catch((error: NodeJS.ErrnoException) => {
+            if (res.destroyed || res.writableEnded) return;
+            if (res.headersSent) {
+                res.destroy();
+                return;
+            }
+            if (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "EISDIR") {
+                res.writeHead(404).end("Not Found");
+                return;
+            }
+            res.writeHead(500).end("Internal Server Error");
+        });
     });
 
+    server.setTimeout(AUTO_CLOSE_MS);
     return new Promise((resolve, reject) => {
         server.listen(port, "127.0.0.1", () => {
             const autoCloseTimer = setTimeout(() => stopServer(normalizedDir), AUTO_CLOSE_MS);

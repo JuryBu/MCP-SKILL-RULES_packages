@@ -46,6 +46,10 @@
 
 `npm run runtime:status` 只读查看保存的状态，不启动后端。连接后可通过 `web_list_sessions` 或资源 `web-fetcher://runtime` 获取诊断；确认为空闲退出后的首个成功工具结果会附带一次简短唤醒提示和后端启动耗时。缺失记录、启动失败和未知退出分别呈现，详见 [docs/7.3.2-runtime-status.md](docs/7.3.2-runtime-status.md)。
 
+### 7.7.2 本地预览服务器 HTTP Range 媒体跳转支持
+
+- 修复多文件本地 `file://` HTML 页面经内置临时 `localhost` 预览服务加载本地音视频（如相对路径 MP3/MP4/WebM/WAV 等）时，因缺少 `Accept-Ranges: bytes` 与 `Range` 响应导致媒体不可定位（`seekable` 退化为 `[0, 0]`、设置 `currentTime` 回零）的问题；现支持 `Accept-Ranges`、单段 `Range`（`206 Partial Content`）、越界 `416`、`HEAD` 与流式响应，并保持普通预览行为不变、目录越界拦截与空闲自动关闭。
+
 ### 7.7.1 专用资料路径短名兼容补丁
 
 - 修复 `dedicatedProfile: "google"` 路径校验：Windows 使用 8.3 短名时不再将正常目录误判为链接。长短名和大小写不同的路径只要指向同一目录，就共用一把锁；发现符号链接或目录联接时，在创建下级目录之前停止。

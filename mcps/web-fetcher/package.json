@@ -1,6 +1,6 @@
 {
   "name": "web-fetcher-mcp-server",
-  "version": "7.7.1",
+  "version": "7.7.2",
   "description": "MCP Server - 使用已登录浏览器 Cookie 抓取网页内容",
   "type": "module",
   "main": "dist/index.js",
@@ -29,7 +29,8 @@
     "test:navigation:browser": "node --import tsx --test --test-concurrency=1 tests/navigation-read-browser.test.mjs tests/navigation-read-document-gap.test.mjs tests/redirect-interception-browser.test.mjs tests/native-navigation-browser.test.mjs",
     "test:models": "node --import tsx --test --test-concurrency=1 tests/antigravity-*.test.mjs tests/codex-model-selection.test.mjs",
     "test:antigravity-rework": "node --import tsx --test --test-concurrency=1 tests/inspect-rework.test.mjs tests/cli-lifecycle-rework.test.mjs tests/viewport-stealth-rework.test.mjs",
-    "test": "npm run build && npm run test:images && npm run test:login && npm run test:resources && npm run test:verification && npm run test:navigation && npm run test:runtime-status && npm run test:models && npm run test:antigravity-rework && npm run test:cdp && node --test tests/inspection-runtime-assets.test.mjs && node --import tsx --test --test-concurrency=1 tests/cold-start-audit.test.mjs tests/localstorage-index.test.mjs tests/scroll-and-spa-readiness.test.mjs tests/shadow-dom-and-extract.test.mjs tests/x-extractor.test.mjs tests/media-download.test.mjs tests/browser-perf-and-cleanup.test.mjs",
+    "test": "npm run build && npm run test:images && npm run test:login && npm run test:resources && npm run test:verification && npm run test:navigation && npm run test:runtime-status && npm run test:models && npm run test:antigravity-rework && npm run test:cdp && node --test tests/inspection-runtime-assets.test.mjs && node --import tsx --test --test-concurrency=1 tests/cold-start-audit.test.mjs tests/localstorage-index.test.mjs tests/scroll-and-spa-readiness.test.mjs tests/shadow-dom-and-extract.test.mjs tests/x-extractor.test.mjs tests/media-download.test.mjs tests/browser-perf-and-cleanup.test.mjs tests/local-media-range.test.mjs",
+    "test:local-media:browser": "node --import tsx --test --test-concurrency=1 tests/local-media-range-browser.test.mjs",
     "test:cdp": "node --import tsx --test --test-concurrency=1 tests/cdp-endpoint.test.mjs tests/cdp-bridge.test.mjs tests/cdp-session.test.mjs"
   },
   "engines": {

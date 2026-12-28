@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 /**
- * MCP Web Fetcher Server v7.7.1
+ * MCP Web Fetcher Server v7.7.2
  *
  * 使用带 Cookie 的浏览器抓取网页内容，支持需要登录态的网站。
  * 通过 Playwright persistent context 复用专用 profile 中的 Cookie。
+ *
+ * v7.7.2: 本地预览服务器支持 HTTP Range / 206 / 416 / HEAD 与流式媒体响应
+ *   - 修复本地多文件 HTML 项目经临时 localhost 预览服务加载相对音视频时缺少 Accept-Ranges / Range 处理导致 media.seekable 退化为 [0, 0]、跳转回零的问题；支持标准单段 Range 206 Partial Content、越界 416、HEAD 与流式传输，并保持普通预览行为不变、目录越界防护与空闲自动关闭
  *
  * v7.7.1: 专用资料目录路径校验兼容 Windows 8.3 短名并前置拦截链接目录
  *   - Windows 使用 8.3 短名时不再将正常目录误判为链接；长短名和大小写不同的路径只要指向同一目录即共用一把锁；发现符号链接或目录联接时，在创建下级目录之前停止
@@ -63,7 +66,7 @@ import { initializeRuntimeLifecycle, shouldExitForIdle } from "./runtime-status.
 import { runIdleBrowserCheck, runRegisteredCleanups } from "./runtime-registry.js";
 import { registerAllLazyTools } from "./tool-schemas.js";
 
-const SERVER_VERSION = "7.7.1";
+const SERVER_VERSION = "7.7.2";
 const runtimeLifecycle = initializeRuntimeLifecycle();
 
 // 创建 MCP Server 实例
