@@ -185,13 +185,15 @@ Exa MCP 通过 broker 暴露为 `http://127.0.0.1:14588/exa/mcp`，常用工具�
 
 ### Sandbox 优先执行
 
-开始本机搜索、文件处理或命令执行前，先在可用工具中查找 `mcp__sandbox__*`；工具未直接展示时，先在 `functions.exec` 中通过 `ALL_TOOLS` 发现。未完成这一步，或没有一次明确的 Sandbox 不可用、持续异常或能力不适用证据前，不得直接调用 `shell_command`。
+本机搜索、读写、运行命令先查 `mcp__sandbox__*`，未列出时用 `functions.exec` 查 `ALL_TOOLS`。简单只读也优先用 Sandbox，统一管理并发、内存、超时和输出。
 
-本机执行代码搜索、文件与文本处理、Python/Node、测试、批量命令和长任务时，只要 Sandbox 能完成，默认使用 Sandbox。Sandbox 提供统一的并发接纳、内存限制、排队、超时和输出管理，多个对话同时工作时尤其应避免绕过它大量启动原生命令；代码搜索默认使用 Sandbox 的 `smart_search`，隔离执行和批量任务默认使用 `sandbox_exec` / `sandbox_batch`。任务简单、只读、命令更短或 `shell_command` 直接可用，都不构成跳过 Sandbox 的理由。
+- 已知本机普通路径，优先用 `sandbox_read`，`path` 填绝对路径，链接、网络路径及 `.git`、`.codex`、`.gemini`、`.env` 等受保护项除外。`action` 默认 `text`，读 ≤2 MiB 的 UTF-8 文件，`startLine` 从 1 起。`stat` 查大小和修改时间，不分页；`list` 列一层，偏移按项。
+- `hasMore=true` 时保留路径和动作，去掉 `startLine`，传 `offset=nextOffset`、`ifVersion=version`。`text` 原样拼 `structuredContent.content`，不补换行；`list` 累加 `items`。遇 `READ_CHANGED` 丢弃旧页，重发首个请求。
+- 找内容用 `smart_search`，跑命令、测试用 `sandbox_exec`，批量用 `sandbox_batch`。旧菜单缺项先用现有 Sandbox 工具，或用官方 SDK 新连查 `tools/list`，无需重启。
 
-当前环境禁止使用 `sandbox_codex`，也不得从其它工具、脚本或CLI间接调用它。此禁令不禁止普通 `sandbox_exec`、`sandbox_batch`、`smart_search` 等Sandbox执行能力，也不自动等同于禁用其它已授权模型工具。
+当前环境禁止直接或间接调用 `sandbox_codex`。其它获准工具照常用。
 
-若 Sandbox 的 transport/backend 明确不可达或任务确实依赖交互式终端、当前 Shell 环境变量、危险操作审批等 Sandbox 不适合的能力，可以降级使用原生命令；降级前先确认原因，并控制并发与资源占用，不能机械重复失败调用。
+确认 Sandbox 不可用、持续异常或不适用（如需交互终端、当前 Shell 环境或审批）才用 `shell_command` 等原生命令。控制并发和资源，别盲目重试。
 
 ### 外部 API 模型
 
@@ -259,7 +261,9 @@ Codex 侧 MCP 通过 HTTP broker（`127.0.0.1:14588`）暴露。broker 后端进
 
 输出超预算时保留完整artifact及其路径、SHA256、大小和有效期；头尾预览只覆盖返回的片段，结论需要全部证据时继续读取完整 artifact。`maxOutput`、`maxLines`和batch共享预算按实时说明设置，避免重复放大返回内容。
 
-大目录先用有界exact搜索缩小范围；fuzzy/smart长搜索优先后台。取消须使用原 `taskId`，不另开任务覆盖旧状态。`runMs`仅表示实际运行时间，排队时间单独计算。等待进度可能不在宿主展示，最终结构化状态才是判断依据。
+大目录先用有界 `exact` 搜索，长 `fuzzy` / `smart` 搜索放后台。按原 `taskId` 查询或取消，以结构化状态为准。`runMs` 只计运行。
+
+命令慢，查 `sandbox_exec` 的 `structuredContent.timing`：`totalMs` 总耗时，`admissionWaitMs` 排队，`processRunMs` 运行，`stopWaitMs` 等待停止。`runnerDetail` 是明细，别另加；`null` 表示未测得。反馈带 `traceId`、时间和慢在哪一段。
 
 持久任务显式带稳定 `ownerId`，只管理自己的任务和资源。后端由多任务共享，数据、模型链路与对话ID均按主规则显式传入，勿依赖默认「当前对话」。
 
