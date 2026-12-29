@@ -178,6 +178,8 @@ async fn run_mcp_server() {
                 continue;
             }
         };
+        let request_received_at = std::time::Instant::now();
+        let request_received_at_ms = win_job::now_epoch_ms();
 
         // 处理客户端通知（含 notifications/cancelled）
         let Some(req_id) = req.id.clone() else {
@@ -221,6 +223,7 @@ async fn run_mcp_server() {
                 "ping" => ok_response(req_id, json!({})),
                 "tools/list" => ok_response(req_id, handle_tools_list()),
                 "resources/list" => ok_response(req_id, handle_resources_list()),
+                "resources/templates/list" => ok_response(req_id, json!({ "resourceTemplates": [] })),
                 "resources/read" => match handle_resources_read(&req.params) {
                     Ok(v) => ok_response(req_id, v),
                     Err(e) => err_response(req_id, e.code, e.message),
@@ -283,6 +286,8 @@ async fn run_mcp_server() {
                         meta,
                         cancel_flag,
                         progress_tx,
+                        request_received_at,
+                        request_received_at_ms,
                     )
                     .await;
                     // 等进度队列彻底刷出后再发最终 RPC 响应，杜绝尾条通知乱序

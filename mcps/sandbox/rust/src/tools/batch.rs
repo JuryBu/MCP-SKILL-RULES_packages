@@ -248,6 +248,24 @@ pub async fn handle(
         .saturating_add(DEFAULT_METADATA_RESERVE_BYTES)
         .min(ctx.config.hard_response_bytes);
 
+    let make_early_batch_timing = || exec::ExecTiming {
+        trace_id: exec::ExecTiming::new_trace_id(),
+        received_at_ms: crate::win_job::now_epoch_ms(),
+        runner_spawned_at_ms: None,
+        ready_at_ms: crate::win_job::now_epoch_ms(),
+        dispatch_ms: Some(0),
+        preflight_ms: Some(0),
+        admission_wait_ms: None,
+        prepare_ms: None,
+        runner_spawn_ms: None,
+        process_run_ms: None,
+        stop_wait_ms: None,
+        output_collect_ms: None,
+        total_ms: 0,
+        runner_detail: None,
+        interpreter_startup_separable: false,
+    };
+
     let mut prepared: Vec<PreparedTask> = Vec::with_capacity(task_count);
     for (idx, item) in tasks_raw.iter().enumerate() {
         let Some(obj) = item.as_object() else {
@@ -257,7 +275,8 @@ pub async fn handle(
                     "invalid_arguments",
                     format!("任务 #{idx} 必须是 JSON 对象"),
                     0,
-                ),
+                )
+                .with_timing(make_early_batch_timing()),
             });
             continue;
         };
@@ -292,7 +311,8 @@ pub async fn handle(
                         "invalid_arguments",
                         format!("任务 #{idx} 参数错误: {msg}"),
                         0,
-                    ),
+                    )
+                    .with_timing(make_early_batch_timing()),
                 });
                 continue;
             }
@@ -356,34 +376,63 @@ pub async fn handle(
                 let ctx_c = Arc::clone(ctx);
                 let sem_c = Arc::clone(&semaphore);
                 let budget_c = Arc::clone(&local_budget);
-                let child_call_ctx = ToolCallContext {
+                let mut child_call_ctx = ToolCallContext {
                     owner_id: call_ctx.owner_id.clone(),
                     meta: call_ctx.meta.clone(),
                     cancelled: Arc::clone(&call_ctx.cancelled),
                     progress: call_ctx.progress.clone(),
+                    received_at: call_ctx.received_at,
+                    received_at_ms: call_ctx.received_at_ms,
                 };
                 handles.push(tokio::spawn(async move {
+                    let early_timing = || {
+                        let now_ms = crate::win_job::now_epoch_ms();
+                        exec::ExecTiming {
+                            trace_id: exec::ExecTiming::new_trace_id(),
+                            received_at_ms: now_ms,
+                            runner_spawned_at_ms: None,
+                            ready_at_ms: now_ms,
+                            dispatch_ms: Some(0),
+                            preflight_ms: Some(0),
+                            admission_wait_ms: None,
+                            prepare_ms: None,
+                            runner_spawn_ms: None,
+                            process_run_ms: None,
+                            stop_wait_ms: None,
+                            output_collect_ms: None,
+                            total_ms: 0,
+                            runner_detail: None,
+                            interpreter_startup_separable: false,
+                        }
+                    };
                     if child_call_ctx.cancelled.load(Ordering::Acquire) {
-                        return (index, ExecOutcome::cancelled_before_start(0));
+                        return (index, ExecOutcome::cancelled_before_start(0).with_timing(early_timing()));
                     }
                     // 获取并发槽位（可取消）
                     let permit = tokio::select! {
                         biased;
                         _ = wait_for_atomic_true(&child_call_ctx.cancelled) => {
-                            return (index, ExecOutcome::cancelled_before_start(0));
+                            return (index, ExecOutcome::cancelled_before_start(0).with_timing(early_timing()));
                         }
                         res = sem_c.acquire_owned() => match res {
                             Ok(p) => p,
-                            Err(_) => return (index, ExecOutcome::pre_start_error("batch_aborted", "批量并发调度器已关闭", 0)),
+                            Err(_) => return (
+                                index,
+                                ExecOutcome::pre_start_error("batch_aborted", "批量并发调度器已关闭", 0)
+                                    .with_timing(early_timing()),
+                            ),
                         }
                     };
 
                     // 获取本次 batch 局部内存预算（可取消）
                     let Some(mem_guard) = budget_c.acquire(reservation_mb, &child_call_ctx.cancelled).await else {
                         drop(permit);
-                        return (index, ExecOutcome::cancelled_before_start(0));
+                        return (index, ExecOutcome::cancelled_before_start(0).with_timing(early_timing()));
                     };
 
+                    // 刷新子任务自身计时起点，避免将 batch 局部排队误记入框架 dispatchMs
+                    child_call_ctx.received_at = Instant::now();
+                    child_call_ctx.received_at_ms = crate::win_job::now_epoch_ms();
                     let outcome = exec::execute_single(&ctx_c, params, &child_call_ctx).await;
                     drop(mem_guard);
                     drop(permit);
@@ -404,7 +453,8 @@ pub async fn handle(
                         "batch_task_panicked",
                         format!("子任务协程异常退出: {join_err}"),
                         0,
-                    ),
+                    )
+                    .with_timing(make_early_batch_timing()),
                 ));
             }
         }

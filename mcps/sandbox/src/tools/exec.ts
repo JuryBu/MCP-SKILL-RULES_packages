@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { touchActivity, appendTiming, ensureModelVisibleToolResult, buildBusinessToolError } from "../lifecycle.js";
-import { execute } from "../executor.js";
+import { touchActivity, appendTiming, ensureModelVisibleToolResult, buildBusinessToolError, formatElapsed } from "../lifecycle.js";
+import { createExecTraceId, elapsedMsSince, execute, EXEC_TIMING_ERROR_CONTEXT_SYMBOL, type ExecTiming, type ExecTimingErrorContext } from "../executor.js";
 import { serializeResourceAdmissionError } from "../resource-admission-runtime.js";
 import { PROCESS_TREE_MAX_MEMORY_MB } from "../memory-limits.js";
 
@@ -65,7 +65,9 @@ admission_timeout表示尚未启动，先看错误正文和admissionDecision.blo
 小输出完整返回，大输出保留完整artifact及预览。`,
         ExecParamsShape,
         async (params, extra) => {
+            const receivedAtNs = process.hrtime.bigint();
             const startTime = Date.now();
+            const traceId = createExecTraceId();
             touchActivity();
 
             // 参数校验（含 code/command 非空互斥检查，空串视为未提供）
@@ -75,9 +77,35 @@ admission_timeout表示尚未启动，先看错误正文和admissionDecision.blo
             const hasCommand = typeof commandRaw === "string" && commandRaw.trim().length > 0;
 
             if (hasCode === hasCommand) {  // XOR: 都没提供 或 都提供了 → 报错
-                return {
-                    content: [{ type: "text" as const, text: `❌ 参数错误: 必须且只能提供 code 或 command 之一（空串视为未提供）` }],
+                const preflightMs = elapsedMsSince(receivedAtNs);
+                const timing: ExecTiming = {
+                    traceId,
+                    receivedAtMs: startTime,
+                    runnerSpawnedAtMs: null,
+                    readyAtMs: Date.now(),
+                    dispatchMs: 0,
+                    preflightMs,
+                    admissionWaitMs: null,
+                    prepareMs: null,
+                    runnerSpawnMs: null,
+                    processRunMs: null,
+                    stopWaitMs: null,
+                    outputCollectMs: null,
+                    totalMs: preflightMs,
+                    runnerDetail: null,
+                    interpreterStartupSeparable: false,
                 };
+                return ensureModelVisibleToolResult(buildBusinessToolError({
+                    code: "invalid_arguments",
+                    message: "必须且只能提供 code 或 command 之一（空串视为未提供）",
+                    text: "❌ 参数错误: 必须且只能提供 code 或 command 之一（空串视为未提供）",
+                    extra: {
+                        commandStarted: false,
+                        mayHaveStarted: false,
+                        errorType: "invalid_arguments",
+                        timing,
+                    },
+                }));
             }
 
             // 归一：空串归并为 undefined 往下传，统一 handler/executor 两层口径
@@ -142,6 +170,9 @@ admission_timeout表示尚未启动，先看错误正文和admissionDecision.blo
                     admissionBudgetMs,
                     retryAttempt,
                     onQueueProgress,
+                    receivedAtMs: startTime,
+                    receivedAtNs,
+                    traceId,
                 });
 
                 // 构建返回信息
@@ -158,7 +189,10 @@ admission_timeout表示尚未启动，先看错误正文和admissionDecision.blo
                     ? `被杀 (${result.killReason})`
                     : result.exitCode === 0 ? "成功" : `失败 (exit ${result.exitCode})`;
                 const peakMemory = result.peakMemoryMB === null ? "未取得可信样本" : `${result.peakMemoryMB}MB`;
-                parts.push(`${statusIcon} ${statusDesc} | 执行 ${result.elapsed} | 排队 ${result.queueWaitMs}ms | 内存峰值 ${peakMemory}`);
+                const stopWaitSuffix = result.killReason === "timeout" && result.timing.stopWaitMs !== null && result.timing.stopWaitMs > 0
+                    ? `（含停止等待 ${formatElapsed(result.timing.stopWaitMs)}）`
+                    : "";
+                parts.push(`${statusIcon} ${statusDesc} | 执行 ${result.elapsed}${stopWaitSuffix} | 排队 ${result.queueWaitMs}ms | 内存峰值 ${peakMemory}`);
 
                 // stdout
                 if (result.stdout) {
@@ -186,28 +220,69 @@ admission_timeout表示尚未启动，先看错误正文和admissionDecision.blo
                     if (result.outputReadHint) parts.push(`  readHint: ${result.outputReadHint}`);
                 }
 
+                const isCleanInline = result.exitCode === 0 && !result.killed && !result.artifact && !errorType;
                 const output = {
                     content: [{ type: "text" as const, text: parts.join("\n") }],
-                    ...((result.exitCode !== 0 || result.killed || result.artifact) ? { structuredContent: {
-                        errorType,
-                        commandStarted: result.commandStarted,
-                        mayHaveStarted: result.mayHaveStarted,
-                        queueWaitMs: result.queueWaitMs,
-                        runMs: result.runMs,
-                        totalMs: Date.now() - startTime,
-                        exitCode: result.exitCode,
-                        killed: result.killed,
-                        killReason: result.killReason,
-                        artifact: result.artifact,
-                    } } : {}),
+                    structuredContent: isCleanInline
+                        ? {
+                            ok: true,
+                            exitCode: 0,
+                            commandStarted: result.commandStarted,
+                            durationMs: result.runMs,
+                            ...(result.peakMemoryMB !== null ? { peakMemoryMB: result.peakMemoryMB } : {}),
+                            ...(result.queueWaitMs > 0 ? { queueWaitMs: result.queueWaitMs } : {}),
+                            timing: result.timing,
+                        }
+                        : {
+                            ok: result.exitCode === 0 && !result.killed && !errorType,
+                            errorType,
+                            commandStarted: result.commandStarted,
+                            mayHaveStarted: result.mayHaveStarted,
+                            queueWaitMs: result.queueWaitMs,
+                            runMs: result.runMs,
+                            totalMs: Date.now() - startTime,
+                            exitCode: result.exitCode,
+                            killed: result.killed,
+                            killReason: result.killReason,
+                            artifact: result.artifact,
+                            timing: result.timing,
+                        },
                 };
 
                 return appendTiming(output, startTime);
             } catch (err) {
+                const rawCtx = err && typeof err === "object"
+                    ? (err as Record<symbol, unknown>)[EXEC_TIMING_ERROR_CONTEXT_SYMBOL]
+                    : undefined;
+                const timingCtx = rawCtx && typeof rawCtx === "object"
+                    ? (rawCtx as Partial<ExecTimingErrorContext>)
+                    : undefined;
+                const dispatchMs = typeof timingCtx?.dispatchMs === "number" ? timingCtx.dispatchMs : null;
+                const preflightMs = typeof timingCtx?.preflightMs === "number" ? timingCtx.preflightMs : null;
+                const admissionWaitMs = typeof timingCtx?.admissionWaitMs === "number" ? timingCtx.admissionWaitMs : null;
+                const prepareMs = typeof timingCtx?.prepareMs === "number" ? timingCtx.prepareMs : null;
                 const admissionError = serializeResourceAdmissionError(err);
                 if (admissionError) {
+                    const totalMs = elapsedMsSince(receivedAtNs);
+                    const timing: ExecTiming = {
+                        traceId,
+                        receivedAtMs: startTime,
+                        runnerSpawnedAtMs: null,
+                        readyAtMs: Date.now(),
+                        dispatchMs,
+                        preflightMs,
+                        admissionWaitMs,
+                        prepareMs: null,
+                        runnerSpawnMs: null,
+                        processRunMs: null,
+                        stopWaitMs: null,
+                        outputCollectMs: null,
+                        totalMs,
+                        runnerDetail: null,
+                        interpreterStartupSeparable: false,
+                    };
                     return ensureModelVisibleToolResult({
-                        structuredContent: { ok: false, error: admissionError },
+                        structuredContent: { ok: false, error: admissionError, timing },
                         content: [{
                             type: "text" as const,
                             text: `❌ ${admissionError.type}: 命令尚未启动；资源调度等待 ${admissionError.queueWaitMs}ms 后失败，建议 ${admissionError.retryAfterMs}ms 后随机重试`,
@@ -215,10 +290,29 @@ admission_timeout表示尚未启动，先看错误正文和admissionDecision.blo
                     });
                 }
                 const message = err instanceof Error ? err.message : String(err);
+                const totalMs = elapsedMsSince(receivedAtNs);
+                const timing: ExecTiming = {
+                    traceId,
+                    receivedAtMs: startTime,
+                    runnerSpawnedAtMs: null,
+                    readyAtMs: Date.now(),
+                    dispatchMs,
+                    preflightMs,
+                    admissionWaitMs,
+                    prepareMs,
+                    runnerSpawnMs: null,
+                    processRunMs: null,
+                    stopWaitMs: null,
+                    outputCollectMs: null,
+                    totalMs,
+                    runnerDetail: null,
+                    interpreterStartupSeparable: false,
+                };
                 return ensureModelVisibleToolResult(buildBusinessToolError({
                     code: "exec_failed",
                     message,
                     text: `❌ 执行异常: ${message}`,
+                    extra: { timing },
                 }));
             }
         }

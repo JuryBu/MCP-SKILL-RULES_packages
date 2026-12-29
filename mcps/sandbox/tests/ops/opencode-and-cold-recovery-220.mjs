@@ -8,11 +8,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const sandboxRoot = path.resolve(__dirname, "..", "..");
 
-test("Rust 2.2.0 schema-snapshot.json 完整收录 11 工具并与 OpenCode 13 字段契约及指南逐字对齐", () => {
+test("Rust 2.2.2 schema-snapshot.json 完整收录 12 工具并与 OpenCode 13 字段契约及指南逐字对齐", () => {
     const snapshotPath = path.join(sandboxRoot, "rust", "assets", "schema-snapshot.json");
     const snapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
     const names = snapshot.tools.map((t) => t.name);
-    assert.equal(names.length, 11, `expected 11 tools in schema-snapshot.json, got ${names.length}: ${names.join(", ")}`);
+    assert.equal(names.length, 12, `expected 12 tools in schema-snapshot.json, got ${names.length}: ${names.join(", ")}`);
     assert.ok(names.includes("sandbox_opencode"), "sandbox_opencode missing from schema-snapshot.json");
 
     // 保留既有 Rust 定制契约（防误覆写退化）
@@ -68,7 +68,7 @@ test("Rust 2.2.0 schema-snapshot.json 完整收录 11 工具并与 OpenCode 13 �
     const srcSection = extractSection(indexTs, "src/index.ts");
     const snapSection = extractSection(guideText, "schema-snapshot.json");
     assert.equal(snapSection, srcSection, "schema-snapshot.json sandbox_opencode guide section drifted from src/index.ts");
-    assert.match(guideText, /对外 11 工具协议/, "schema-snapshot guide banner should reflect 11 tools");
+    assert.match(guideText, /对外 12 工具协议/, "schema-snapshot guide banner should reflect 12 tools");
 });
 
 test("Rust >=2.2.0 路由、冷桥 ownerId 边界、动态工具数与 Node OpenCode 出口规范", () => {

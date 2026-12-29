@@ -88,7 +88,7 @@ async function withRustMcpClient(binPath, envExtra, fn) {
 test("schema-snapshot.json 包含 sandbox_launch.onTerminalEvent、maxProperties=16 与完整可复制指南", () => {
     const snapPath = path.join(sandboxRoot, "rust", "assets", "schema-snapshot.json");
     const snap = JSON.parse(fs.readFileSync(snapPath, "utf8"));
-    assert.equal(snap.tools.length, 11);
+    assert.equal(snap.tools.length, 12);
     const launch = snap.tools.find((t) => t.name === "sandbox_launch");
     assert.ok(launch, "sandbox_launch must exist");
 

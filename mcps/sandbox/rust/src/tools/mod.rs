@@ -4,6 +4,7 @@ pub mod batch;
 pub mod codex;
 pub mod exec;
 pub mod launch;
+pub mod read;
 pub mod session;
 pub mod smart_search;
 pub mod status;
@@ -11,6 +12,7 @@ pub mod status;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::app::AppContext;
@@ -23,6 +25,8 @@ pub struct ToolCallContext {
     pub meta: Option<Value>,
     pub cancelled: Arc<AtomicBool>,
     pub progress: Option<mpsc::Sender<Value>>,
+    pub received_at: Instant,
+    pub received_at_ms: u64,
 }
 
 impl ToolCallContext {
@@ -38,7 +42,7 @@ impl ToolCallContext {
 
 /// 仅针对 `sandbox_opencode` 的轻量前置 `ownerId` 校验（对齐 `src/opencode/contract.ts:6,41`）。
 /// 缺参、空串、非字符串、`global`、含控制字符或超 256 UTF-16 码元时直接返回中文 `INVALID_PARAMS` 业务错，
-/// 避免白白拉起 Node 冷进程或落入 MCP SDK 英文 `-32602` 堆栈；合法值不作修改原样转发，不影响其他 10 个工具。
+/// 避免白白拉起 Node 冷进程或落入 MCP SDK 英文 `-32602` 堆栈；合法值不作修改原样转发，不影响其他 11 个工具。
 pub(crate) fn validate_opencode_owner_id(arguments: &Value) -> Option<ToolCallOutput> {
     const HINT: &str = "ownerId 仅用于本机协作防串单（不是身份认证），创建、查询（status）、续聊和取消须沿用当前对话的同一稳定值；本次未启动 OpenCode，也未提交给模型。";
     let raw = match arguments.as_object().and_then(|obj| obj.get("ownerId")) {
@@ -175,6 +179,8 @@ pub async fn dispatch_tool_call(
     meta: Option<Value>,
     cancelled: Arc<AtomicBool>,
     progress: Option<mpsc::Sender<Value>>,
+    received_at: Instant,
+    received_at_ms: u64,
 ) -> ToolCallOutput {
     let explicit_owner = arguments.get("ownerId").and_then(|v| v.as_str());
     let session_id = meta
@@ -187,10 +193,13 @@ pub async fn dispatch_tool_call(
         meta,
         cancelled,
         progress,
+        received_at,
+        received_at_ms,
     };
 
     match name {
         "sandbox_exec" => exec::handle(ctx, arguments, &call_ctx).await,
+        "sandbox_read" => read::handle(ctx, arguments, &call_ctx).await,
         "sandbox_batch" => batch::handle(ctx, arguments, &call_ctx).await,
         "sandbox_session" => ctx.session_manager.handle(arguments, &call_ctx).await,
         "sandbox_status" => status::handle(ctx, arguments, &call_ctx).await,

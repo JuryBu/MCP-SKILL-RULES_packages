@@ -1,4 +1,5 @@
 import { spawn, execSync, ChildProcess } from "child_process";
+import { randomBytes } from "crypto";
 import pidusage from "pidusage";
 import { saveTempScript, removeTempFile } from "./temp-store.js";
 import { resolveInterpreter, getCachedEnvInfo } from "./env-detector.js";
@@ -41,6 +42,64 @@ import {
 export type KillReason = "timeout" | "memory" | "vram" | "manual" | "cancelled" | "crash";
 export type OutputMode = "full" | "tail" | "head" | "silent";
 
+export interface ExecRunnerTiming {
+    childPid: number | null;
+    enteredAtMs: number | null;
+    childResumedAtMs: number | null;
+    toChildResumeMs: number | null;
+    childRunMs: number | null;
+    cleanupMs: number | null;
+}
+
+export interface ExecTiming {
+    traceId: string;
+    receivedAtMs: number;
+    runnerSpawnedAtMs: number | null;
+    readyAtMs: number;
+    dispatchMs: number | null;
+    preflightMs: number | null;
+    admissionWaitMs: number | null;
+    prepareMs: number | null;
+    runnerSpawnMs: number | null;
+    processRunMs: number | null;
+    stopWaitMs: number | null;
+    outputCollectMs: number | null;
+    totalMs: number;
+    runnerDetail: ExecRunnerTiming | null;
+    interpreterStartupSeparable: false;
+}
+
+export interface ExecTimingErrorContext {
+    dispatchMs: number | null;
+    preflightMs: number | null;
+    admissionWaitMs: number | null;
+    prepareMs: number | null;
+}
+
+export const EXEC_TIMING_ERROR_CONTEXT_SYMBOL = Symbol.for("sandbox.exec.timingErrorContext");
+
+function attachTimingErrorContext(err: unknown, context: ExecTimingErrorContext): void {
+    if (!err || typeof err !== "object") return;
+    try {
+        Object.defineProperty(err, EXEC_TIMING_ERROR_CONTEXT_SYMBOL, {
+            value: context,
+            enumerable: false,
+            configurable: true,
+        });
+    } catch {
+        // Ignore frozen/non-extensible error objects instead of masking the original error.
+    }
+}
+
+export function createExecTraceId(): string {
+    return `exec-${randomBytes(6).toString("hex")}`;
+}
+
+export function elapsedMsSince(startNs: bigint, endNs: bigint = process.hrtime.bigint()): number {
+    const diff = endNs - startNs;
+    return diff > 0n ? Number(diff / 1_000_000n) : 0;
+}
+
 export interface ExecOptions {
     code?: string;
     command?: string;
@@ -65,6 +124,9 @@ export interface ExecOptions {
     onQueueProgress?: (progress: ResourceWaitProgress) => void;
     deliveryMode?: OutputDeliveryMode;
     artifactTtlMs?: number;
+    receivedAtMs?: number;
+    receivedAtNs?: bigint;
+    traceId?: string;
 }
 
 export interface ExecResult {
@@ -91,6 +153,7 @@ export interface ExecResult {
     mayHaveStarted: boolean;
     errorType: string | null;
     runMs: number;
+    timing: ExecTiming;
 }
 
 export interface NormalizedExecutionInput {
@@ -115,7 +178,8 @@ export function normalizeExecutionInput(code?: string, command?: string): Normal
     return { code: normalizedCode, command: normalizedCommand };
 }
 
-export function makeParamErrorResult(stderr: string): ExecResult {
+export function makeParamErrorResult(stderr: string, timing?: ExecTiming): ExecResult {
+    const nowMs = Date.now();
     return {
         stdout: "",
         stderr,
@@ -140,12 +204,29 @@ export function makeParamErrorResult(stderr: string): ExecResult {
         mayHaveStarted: false,
         errorType: "parameter_validation",
         runMs: 0,
+        timing: timing ?? {
+            traceId: createExecTraceId(),
+            receivedAtMs: nowMs,
+            runnerSpawnedAtMs: null,
+            readyAtMs: nowMs,
+            dispatchMs: 0,
+            preflightMs: 0,
+            admissionWaitMs: null,
+            prepareMs: null,
+            runnerSpawnMs: null,
+            processRunMs: null,
+            stopWaitMs: null,
+            outputCollectMs: null,
+            totalMs: 0,
+            runnerDetail: null,
+            interpreterStartupSeparable: false,
+        },
     };
 }
 
-function makeCancelledBeforeSpawnResult(queueWaitMs: number): ExecResult {
+function makeCancelledBeforeSpawnResult(queueWaitMs: number, timing?: ExecTiming): ExecResult {
     return {
-        ...makeParamErrorResult("执行已取消，进程未启动"),
+        ...makeParamErrorResult("执行已取消，进程未启动", timing),
         killed: true,
         killReason: "cancelled",
         errorType: "cancelled_before_start",
@@ -561,6 +642,39 @@ export function processOutput(
  * 核心执行函数
  */
 export async function execute(options: ExecOptions): Promise<ExecResult> {
+    const execEnterNs = process.hrtime.bigint();
+    const receivedAtNs = options.receivedAtNs ?? execEnterNs;
+    const receivedAtMs = options.receivedAtMs ?? Date.now();
+    const traceId = options.traceId ?? createExecTraceId();
+    const dispatchMs = elapsedMsSince(receivedAtNs, execEnterNs);
+
+    const buildTiming = (parts: {
+        preflightMs: number | null;
+        admissionWaitMs: number | null;
+        prepareMs: number | null;
+        runnerSpawnMs: number | null;
+        runnerSpawnedAtMs: number | null;
+        processRunMs: number | null;
+        stopWaitMs: number | null;
+        outputCollectMs: number | null;
+    }): ExecTiming => ({
+        traceId,
+        receivedAtMs,
+        runnerSpawnedAtMs: parts.runnerSpawnedAtMs,
+        readyAtMs: Date.now(),
+        dispatchMs,
+        preflightMs: parts.preflightMs,
+        admissionWaitMs: parts.admissionWaitMs,
+        prepareMs: parts.prepareMs,
+        runnerSpawnMs: parts.runnerSpawnMs,
+        processRunMs: parts.processRunMs,
+        stopWaitMs: parts.stopWaitMs,
+        outputCollectMs: parts.outputCollectMs,
+        totalMs: elapsedMsSince(receivedAtNs),
+        runnerDetail: null,
+        interpreterStartupSeparable: false,
+    });
+
     const {
         code,
         command,
@@ -588,14 +702,40 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
 
     const normalizedInput = normalizeExecutionInput(code, command);
     if (normalizedInput.error) {
-        return makeParamErrorResult(normalizedInput.error);
+        return makeParamErrorResult(
+            normalizedInput.error,
+            buildTiming({
+                preflightMs: elapsedMsSince(execEnterNs),
+                admissionWaitMs: null,
+                prepareMs: null,
+                runnerSpawnMs: null,
+                runnerSpawnedAtMs: null,
+                processRunMs: null,
+                stopWaitMs: null,
+                outputCollectMs: null,
+            })
+        );
     }
     const normalizedCode = normalizedInput.code;
     const normalizedCommand = normalizedInput.command;
 
     const effectiveTimeout = timeout === 0 ? 0 : Math.min(timeout, DEFAULTS.maxTimeout);
     const memoryValidationError = validateProcessTreeMemory(maxMemoryMB, memoryRequestMB);
-    if (memoryValidationError) return makeParamErrorResult(`错误：${memoryValidationError}`);
+    if (memoryValidationError) {
+        return makeParamErrorResult(
+            `错误：${memoryValidationError}`,
+            buildTiming({
+                preflightMs: elapsedMsSince(execEnterNs),
+                admissionWaitMs: null,
+                prepareMs: null,
+                runnerSpawnMs: null,
+                runnerSpawnedAtMs: null,
+                processRunMs: null,
+                stopWaitMs: null,
+                outputCollectMs: null,
+            })
+        );
+    }
     const effectiveMemory = maxMemoryMB;
     const inferredMemoryRequestMB = inferMemoryRequestMB(effectiveMemory);
 
@@ -667,30 +807,80 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
             execArgs = interp.args;
         } else {
             // 长代码写临时文件
-            scriptPath = saveTempScript(language, normalizedCode);
+            try {
+                scriptPath = saveTempScript(language, normalizedCode);
+            } catch (err) {
+                attachTimingErrorContext(err, {
+                    dispatchMs,
+                    preflightMs: elapsedMsSince(execEnterNs),
+                    admissionWaitMs: null,
+                    prepareMs: null,
+                });
+                throw err;
+            }
             const interp = getInterpreterArgs(language, scriptPath, null, envParam);
             execCmd = interp.cmd;
             execArgs = interp.args;
         }
     } else {
-        return makeParamErrorResult("错误：必须提供 code 或 command 之一");
+        return makeParamErrorResult(
+            "错误：必须提供 code 或 command 之一",
+            buildTiming({
+                preflightMs: elapsedMsSince(execEnterNs),
+                admissionWaitMs: null,
+                prepareMs: null,
+                runnerSpawnMs: null,
+                runnerSpawnedAtMs: null,
+                processRunMs: null,
+                stopWaitMs: null,
+                outputCollectMs: null,
+            })
+        );
     }
 
-    const lease = await acquireResourceLease({
-        ownerId,
-        reservationMB: memoryRequestMB ?? reservationMB ?? inferredMemoryRequestMB,
-        admissionBudgetMs,
-        retryAttempt,
-        signal,
-        onWaitProgress: onQueueProgress,
-    });
-    const cancelBeforeSpawn = (): ExecResult => {
+    const admissionStartNs = process.hrtime.bigint();
+    const preflightMs = elapsedMsSince(execEnterNs, admissionStartNs);
+    let lease;
+    try {
+        lease = await acquireResourceLease({
+            ownerId,
+            reservationMB: memoryRequestMB ?? reservationMB ?? inferredMemoryRequestMB,
+            admissionBudgetMs,
+            retryAttempt,
+            signal,
+            onWaitProgress: onQueueProgress,
+        });
+    } catch (err) {
+        if (scriptPath) removeTempFile(scriptPath);
+        const admissionEndNs = process.hrtime.bigint();
+        attachTimingErrorContext(err, {
+            dispatchMs,
+            preflightMs,
+            admissionWaitMs: elapsedMsSince(admissionStartNs, admissionEndNs),
+            prepareMs: null,
+        });
+        throw err;
+    }
+    const prepareStartNs = process.hrtime.bigint();
+    const admissionWaitMs = elapsedMsSince(admissionStartNs, prepareStartNs);
+    const cancelBeforeSpawn = (prepMs: number | null = null): ExecResult => {
         lease.release();
         if (scriptPath) removeTempFile(scriptPath);
-        return makeCancelledBeforeSpawnResult(lease.queueWaitMs);
+        return makeCancelledBeforeSpawnResult(
+            lease.queueWaitMs,
+            buildTiming({
+                preflightMs,
+                admissionWaitMs,
+                prepareMs: prepMs,
+                runnerSpawnMs: null,
+                runnerSpawnedAtMs: null,
+                processRunMs: null,
+                stopWaitMs: null,
+                outputCollectMs: null,
+            })
+        );
     };
-    if (signal?.aborted) return cancelBeforeSpawn();
-    const startTime = Date.now();
+    if (signal?.aborted) return cancelBeforeSpawn(null);
     let collector;
     try {
         collector = await createOutputDeliveryCollector({
@@ -705,6 +895,13 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
         });
     } catch (error) {
         lease.release();
+        if (scriptPath) removeTempFile(scriptPath);
+        attachTimingErrorContext(error, {
+            dispatchMs,
+            preflightMs,
+            admissionWaitMs,
+            prepareMs: elapsedMsSince(prepareStartNs),
+        });
         throw error;
     }
     if (signal?.aborted) {
@@ -716,7 +913,7 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
             });
         } catch {
         }
-        return cancelBeforeSpawn();
+        return cancelBeforeSpawn(elapsedMsSince(prepareStartNs));
     }
 
     return new Promise<ExecResult>((resolve) => {
@@ -734,18 +931,33 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
         try {
             windowsJobLaunch = createWindowsJobLaunch(execCmd, execArgs, targetCwd, effectiveMemory);
         } catch (error) {
+            const prepareMs = elapsedMsSince(prepareStartNs);
             const errorType = error instanceof WindowsJobLaunchError ? error.errorType : "spawn_failed";
             const errorMessage = error instanceof Error ? error.message : String(error);
             void collector.finalize({ status: "error", error: `${errorType}: ${errorMessage}` }).catch(() => undefined).then(() => {
                 lease.release();
                 resolve({
-                    ...makeParamErrorResult(`进程启动失败: ${errorMessage}`),
+                    ...makeParamErrorResult(
+                        `进程启动失败: ${errorMessage}`,
+                        buildTiming({
+                            preflightMs,
+                            admissionWaitMs,
+                            prepareMs,
+                            runnerSpawnMs: null,
+                            runnerSpawnedAtMs: null,
+                            processRunMs: null,
+                            stopWaitMs: null,
+                            outputCollectMs: null,
+                        })
+                    ),
                     errorType,
                     queueWaitMs: lease.queueWaitMs,
                 });
             });
             return;
         }
+        const spawnStartNs = process.hrtime.bigint();
+        const prepareMs = elapsedMsSince(prepareStartNs, spawnStartNs);
         let proc: ChildProcess;
         try {
             proc = spawn(
@@ -758,6 +970,7 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
                 windowsHide: true,
             });
         } catch (error) {
+            const runnerSpawnMs = elapsedMsSince(spawnStartNs);
             removeWindowsJobMetadata(windowsJobLaunch?.metadataPath ?? null);
             const errorMessage = error instanceof Error ? error.message : String(error);
             const errorType = process.platform === "win32"
@@ -766,21 +979,47 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
             void collector.finalize({ status: "error", error: `spawn_failed: ${errorMessage}` }).catch(() => undefined).then(() => {
                 lease.release();
                 resolve({
-                    ...makeParamErrorResult(`进程启动失败: ${errorMessage}`),
+                    ...makeParamErrorResult(
+                        `进程启动失败: ${errorMessage}`,
+                        buildTiming({
+                            preflightMs,
+                            admissionWaitMs,
+                            prepareMs,
+                            runnerSpawnMs,
+                            runnerSpawnedAtMs: null,
+                            processRunMs: null,
+                            stopWaitMs: null,
+                            outputCollectMs: null,
+                        })
+                    ),
                     errorType,
                     queueWaitMs: lease.queueWaitMs,
                 });
             });
             return;
         }
+        const runStartNs = process.hrtime.bigint();
+        const runnerSpawnMs = elapsedMsSince(spawnStartNs, runStartNs);
+        const runnerSpawnedAtMs = Date.now();
 
         let resolved = false;
         let finalizing = false;
         let memoryMonitor: NodeJS.Timeout | null = null;
+        let timeoutTimer: NodeJS.Timeout | null = null;
         let commandStarted = false;
         let mayHaveStarted = false;
         let startErrorType: string | null = null;
         let terminationPromise: Promise<void> | null = null;
+        let processRunMs: number | null = null;
+        let stopSignalNs: bigint | null = null;
+
+        const markStopSignal = () => {
+            if (stopSignalNs === null) {
+                const nowNs = process.hrtime.bigint();
+                processRunMs = elapsedMsSince(runStartNs, nowNs);
+                stopSignalNs = nowNs;
+            }
+        };
 
         const applyWindowsJobMetadata = (): boolean => {
             if (!windowsJobLaunch) return false;
@@ -799,23 +1038,46 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
             return true;
         };
 
-        const finalize = async () => {
+        const finalize = async (forcedStopNs?: bigint, errorStderrLine?: string) => {
             if (resolved || finalizing) return;
             finalizing = true;
+            if (timeoutTimer) {
+                clearTimeout(timeoutTimer);
+                timeoutTimer = null;
+            }
+            if (memoryMonitor) {
+                clearInterval(memoryMonitor);
+                memoryMonitor = null;
+            }
+            signal?.removeEventListener("abort", onAbort);
+
+            const hadStopSignal = stopSignalNs !== null;
+            const nonSignalStopNs = !hadStopSignal ? (forcedStopNs ?? process.hrtime.bigint()) : null;
+            if (!hadStopSignal && nonSignalStopNs !== null) {
+                processRunMs = elapsedMsSince(runStartNs, nonSignalStopNs);
+            }
 
             if (terminationPromise) await terminationPromise;
+            const processStoppedNs = hadStopSignal
+                ? process.hrtime.bigint()
+                : (nonSignalStopNs ?? process.hrtime.bigint());
+            const stopWaitMs = hadStopSignal && stopSignalNs !== null
+                ? elapsedMsSince(stopSignalNs, processStoppedNs)
+                : 0;
+            const runElapsedMs = elapsedMsSince(runStartNs, processStoppedNs);
 
-            if (timeoutTimer) clearTimeout(timeoutTimer);
-            if (memoryMonitor) clearInterval(memoryMonitor);
             applyWindowsJobMetadata();
-            signal?.removeEventListener("abort", onAbort);
 
             // 清理临时脚本文件
             if (scriptPath) {
                 removeTempFile(scriptPath);
             }
 
-            const elapsed = formatElapsed(Date.now() - startTime);
+            const elapsed = formatElapsed(runElapsedMs);
+
+            if (errorStderrLine) {
+                await collector.write("stderr", errorStderrLine).catch(() => undefined);
+            }
 
             let delivery: OutputDeliveryResult;
             try {
@@ -825,10 +1087,23 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
                 error: startErrorType || (killed ? killReason || undefined : proc.exitCode === 0 ? undefined : `exitCode=${proc.exitCode}`),
                 });
             } catch (error) {
+                const outputCollectMs = elapsedMsSince(processStoppedNs);
                 lease.release();
                 resolved = true;
                 resolve({
-                    ...makeParamErrorResult(`输出产物写入失败: ${error instanceof Error ? error.message : String(error)}`),
+                    ...makeParamErrorResult(
+                        `输出产物写入失败: ${error instanceof Error ? error.message : String(error)}`,
+                        buildTiming({
+                            preflightMs,
+                            admissionWaitMs,
+                            prepareMs,
+                            runnerSpawnMs,
+                            runnerSpawnedAtMs,
+                            processRunMs,
+                            stopWaitMs,
+                            outputCollectMs,
+                        })
+                    ),
                     elapsed,
                     killed: true,
                     killReason: "crash",
@@ -858,6 +1133,17 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
                 displayTruncated = processedStdout.truncated || processedStderr.truncated;
             }
 
+            const outputCollectMs = elapsedMsSince(processStoppedNs);
+            const timing = buildTiming({
+                preflightMs,
+                admissionWaitMs,
+                prepareMs,
+                runnerSpawnMs,
+                runnerSpawnedAtMs,
+                processRunMs,
+                stopWaitMs,
+                outputCollectMs,
+            });
             lease.release();
             resolved = true;
 
@@ -884,7 +1170,8 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
                 commandStarted,
                 mayHaveStarted,
                 errorType: startErrorType || (killed ? (killReason === "timeout" ? "execution_timeout" : killReason) : null),
-                runMs: commandStarted ? Math.max(0, Date.now() - startTime) : 0,
+                runMs: commandStarted || (killed && !startErrorType) ? runElapsedMs : 0,
+                timing,
             };
 
             removeWindowsJobMetadata(windowsJobLaunch?.metadataPath ?? null);
@@ -904,6 +1191,8 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
         proc.on("close", () => void finalize());
 
         proc.on("error", (err: Error) => {
+            if (resolved || finalizing) return;
+            const errStopNs = process.hrtime.bigint();
             startErrorType = process.platform === "win32"
                 ? classifyWindowsRunnerSpawnFailure(targetCwd)
                 : "spawn_failed";
@@ -911,24 +1200,24 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
                 killed = true;
                 killReason = "crash";
             }
-            void collector.write("stderr", `\n进程错误: ${err.message}`).finally(() => void finalize());
+            void finalize(errStopNs, `\n进程错误: ${err.message}`);
         });
 
         const onAbort = () => {
-            if (resolved || !proc.pid) return;
+            if (resolved || finalizing || !proc.pid) return;
+            markStopSignal();
             killed = true;
             killReason = "cancelled";
             terminationPromise ??= killProcessTree(proc.pid);
             void finalize();
         };
         signal?.addEventListener("abort", onAbort, { once: true });
-        if (signal?.aborted) onAbort();
 
         // 硬超时（timeout=0 时不设超时，进程运行到自然结束）
-        let timeoutTimer: NodeJS.Timeout | null = null;
-        if (effectiveTimeout > 0) {
+        if (effectiveTimeout > 0 && !resolved && !finalizing) {
             timeoutTimer = setTimeout(() => {
-                if (!resolved && proc.pid) {
+                if (!resolved && !finalizing && proc.pid) {
+                    markStopSignal();
                     killed = true;
                     killReason = "timeout";
                     terminationPromise ??= killProcessTree(proc.pid);
@@ -940,7 +1229,7 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
         // Windows Job Object 从进程恢复前即执行硬限制；轮询只负责实时状态。
         // 非 Windows 或辅助程序缺失时保留快速采样降级，未知峰值返回 null 而不是伪造 0MB。
         const sampleMemory = async () => {
-            if (resolved || !proc.pid) return;
+            if (resolved || finalizing || !proc.pid) return;
 
             try {
                 if (windowsJobLaunch) {
@@ -948,6 +1237,7 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
                     return;
                 }
                 const memMB = await getProcessTreeMemoryMB(proc.pid);
+                if (resolved || finalizing) return;
                 if (peakMemoryMB === null || memMB > peakMemoryMB) {
                     peakMemoryMB = memMB;
                 }
@@ -955,6 +1245,7 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
 
                 // 超内存限制
                 if (memMB > effectiveMemory) {
+                    markStopSignal();
                     killed = true;
                     killReason = "memory";
                     terminationPromise ??= killProcessTree(proc.pid);
@@ -964,7 +1255,10 @@ export async function execute(options: ExecOptions): Promise<ExecResult> {
                 // pidusage 可能在进程退出后失败，忽略
             }
         };
-        void sampleMemory();
-        memoryMonitor = setInterval(() => void sampleMemory(), DEFAULTS.memoryCheckInterval);
+        if (!resolved && !finalizing) {
+            void sampleMemory();
+            memoryMonitor = setInterval(() => void sampleMemory(), DEFAULTS.memoryCheckInterval);
+        }
+        if (signal?.aborted) onAbort();
     });
 }

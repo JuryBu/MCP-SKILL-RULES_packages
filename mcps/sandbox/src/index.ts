@@ -5,7 +5,8 @@
  * 代码执行沙箱，解决 Antigravity IDE 中 run_command 的痛点。
  *
  * MCP 工具：
- *   - sandbox_exec: 执行代码片段或系统命令（硬超时、内存限制、输出截断）
+ *   - sandbox_exec: 执行代码片段或系统命令（硬超时、内存限制、输出截断、分段计时）
+ *   - sandbox_read: 轻量只读本机小文件、大小/修改时间与单层目录（免起命令行）
  *   - sandbox_session: 持久 REPL 会话（变量状态跨调用保持）
  *   - sandbox_batch: 一次调用并行执行多任务
  *   - sandbox_status: 查看系统状态（环境、GPU、资源、会话）
@@ -30,6 +31,7 @@ import { cleanOldBgTasks, restoreBackgroundTasksOnStartup } from "./background-t
 
 // 工具注册
 import { registerExec } from "./tools/exec.js";
+import { registerRead } from "./tools/read.js";
 import { registerSession } from "./tools/session.js";
 import { registerBatch } from "./tools/batch.js";
 import { registerStatus } from "./tools/status.js";
@@ -59,6 +61,7 @@ const server = new McpServer({
 
 if (!coldWorkerMode) {
     registerExec(server);
+    registerRead(server);
     registerSession(server);
     registerBatch(server);
 }
@@ -170,6 +173,13 @@ sandbox_batch(tasks=[
 
 ## 工具详细参数
 
+### sandbox_read — 轻量只读本机文件/大小/目录（v2.2.2+）
+直接读本机小文件、查大小/修改时间和单层列目录，无需启动 PowerShell/CMD，也不走命令排队。仅接受普通本机绝对路径（拒绝父目录跳转、链接、设备、网络路径和受保护名称；请选已下载本地文件，Windows 独立 Node 兼容入口仅支持系统盘）：
+- action="text"（默认）：支持 2 MiB 以内 UTF-8 文本，自动去掉开头 UTF-8 BOM 并保留原换行；每页最多 8192 字节，支持 startLine（从 1 起）或 offset（原文件 UTF-8 字节位置，从 0 起）二选一，limit 默认 100、最大 300。
+- action="stat"：查类型（file/directory）、sizeBytes 和 modifiedAtMs（不分页，不可传 offset/limit/ifVersion）。
+- action="list"：单层列举目录，按 UTF-8 文件名排序，最多扫描 8192 项，支持 offset（项位置）与 limit（默认 100、最大 300，每页同样受 8192 字节约束）。
+- 续读与一致性：hasMore=true 时带回 offset=nextOffset 续读；续页可加 ifVersion=上页返回的 version，text 取 content 原样拼接；若文件内容或目录清单发生变化会报 READ_CHANGED 提醒从首页重读（不传仍可按 offset 续读）。
+
 ### sandbox_exec — 执行代码/命令
 | 参数 | 默认 | 说明 |
 |------|------|------|
@@ -218,6 +228,7 @@ sandbox_batch(tasks=[
 | peakMemoryMB | 内存峰值（短进程<200ms可能为0） |
 | truncated | 输出是否被截断 |
 | tempFile | 保留 artifact 时的 manifest 路径；普通 inline 为 null |
+| timing | （v2.2.2+）structuredContent.timing 含脱敏随机 traceId、不重叠串联耗时（dispatchMs/preflightMs/admissionWaitMs/prepareMs/runnerSpawnMs/processRunMs/stopWaitMs/outputCollectMs/totalMs，覆盖到收完输出）及 runnerDetail（已包含于运行/停机内，勿与顶层相加）；interpreterStartupSeparable=false 表示解释器启动与脚本首行不可拆分，未观测阶段留 null；超时首行简短附停止等待耗时 |
 
 ## 使用技巧
 1. **sandbox 可替代 run_command**：sandbox_exec(command=...) 可执行所有非交互式命令，自动继承 PowerShell 环境，且有超时保护、内存限制、输出截断。解决了 Antigravity 中 run_command 的输出检测不到问题

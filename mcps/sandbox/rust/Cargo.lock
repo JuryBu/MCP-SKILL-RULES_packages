@@ -390,11 +390,12 @@ dependencies = [
 
 [[package]]
 name = "sandbox-mcp"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "anyhow",
  "base64",
  "chrono",
+ "libc",
  "once_cell",
  "parking_lot",
  "regex",

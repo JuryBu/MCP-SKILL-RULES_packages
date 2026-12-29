@@ -707,6 +707,7 @@ impl AdmissionController {
         req: LeaseRequest,
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Result<AdmissionLease, AdmissionError> {
+        let wait_start = Instant::now();
         if *cancel_rx.borrow() {
             let st = self.inner.lock();
             let decision = self.evaluate(&st, req.reservation_mb, req.control, now_epoch_ms());
@@ -732,12 +733,13 @@ impl AdmissionController {
             } => {
                 // 注意：若 waiter 已入队，drop acquire future 时 WaiterCleanupGuard 已计 wait_cancelled += 1；
                 // 此处不再重复递增，避免双倍计数。
+                let queue_wait_ms = wait_start.elapsed().as_millis() as u64;
                 let st = self.inner.lock();
                 let decision = self.evaluate(&st, req.reservation_mb, req.control, now_epoch_ms());
                 Err(AdmissionError {
                     code: "admission_aborted".to_string(),
                     message: "资源接纳等待已取消".to_string(),
-                    queue_wait_ms: 0,
+                    queue_wait_ms,
                     retry_after_ms: 0,
                     admission_decision: decision,
                 })

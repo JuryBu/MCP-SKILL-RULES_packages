@@ -81,6 +81,7 @@ interface BatchTaskResult {
     deliveryMode?: ExecResult["deliveryMode"];
     artifact?: ExecResult["artifact"];
     outputStats?: ExecResult["outputStats"];
+    timing?: ExecResult["timing"];
 }
 
 export function registerBatch(server: McpServer): void {
@@ -196,6 +197,7 @@ export function registerBatch(server: McpServer): void {
                             retryAfterMs: result.retryAfterMs,
                             admissionDecision: result.admissionDecision,
                             artifact: result.artifact,
+                            ...(result.timing ? { timing: result.timing } : {}),
                         })),
                     } } : {}),
                 };
@@ -376,5 +378,6 @@ async function executeTask(
         deliveryMode: result.deliveryMode,
         artifact: result.artifact,
         outputStats: result.outputStats,
+        timing: result.timing,
     };
 }

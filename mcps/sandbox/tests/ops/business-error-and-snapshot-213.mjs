@@ -11,6 +11,7 @@ const sandboxRoot = path.resolve(__dirname, "..", "..");
 test("Node 常规工具入口不再对外打协议层 isError: true", () => {
     const toolFiles = [
         "src/tools/exec.ts",
+        "src/tools/read.ts",
         "src/tools/codex.ts",
         "src/tools/council.ts",
         "src/tools/launch.ts",

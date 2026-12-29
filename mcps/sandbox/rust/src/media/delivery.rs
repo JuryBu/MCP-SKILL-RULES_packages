@@ -310,7 +310,17 @@ pub fn extend_catalog(tools: &mut [Value], guide: &mut Value) {
     }
     if let Some(text) = guide["contents"][0]["text"].as_str() {
         let version = format!("v{}", crate::config::SERVER_VERSION);
-        let updated = text.replacen("v2.0.0", &version, 1);
+        let updated = if text.contains("v2.0.0") {
+            text.replacen("v2.0.0", &version, 1)
+        } else if let Some(rest) = text.strip_prefix("# MCP Sandbox v") {
+            if let Some(idx) = rest.find(' ') {
+                format!("# MCP Sandbox {version}{}", &rest[idx..])
+            } else {
+                text.to_string()
+            }
+        } else {
+            text.to_string()
+        };
         let (title, section) = updated.split_once('\n').unwrap_or((&updated, ""));
         guide["contents"][0]["text"] = json!(format!("{title}\n{}\n{section}", include_str!("guide.md")));
     }

@@ -8,6 +8,7 @@
 
 use once_cell::sync::Lazy;
 use regex::Regex;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -76,6 +77,54 @@ pub struct ExecParams {
     pub response_byte_budget: Option<usize>,
 }
 
+/// Runner 子进程内部观测的子阶段耗时（全部已包含在顶层 `processRunMs + stopWaitMs` 内，切勿与顶层串联字段重复相加）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecRunnerTiming {
+    pub child_pid: Option<u32>,
+    pub entered_at_ms: Option<u64>,
+    pub child_resumed_at_ms: Option<u64>,
+    pub to_child_resume_ms: Option<u64>,
+    pub child_run_ms: Option<u64>,
+    pub cleanup_ms: Option<u64>,
+}
+
+/// 单次受控执行的脱敏分段计时（全单调时钟，未到达或未独立观测的阶段诚实置 `None`）。
+///
+/// 边界声明：
+/// - 顶层 8 个串联阶段（`dispatchMs` → `preflightMs` → `admissionWaitMs` → `prepareMs` → `runnerSpawnMs`
+///   → `processRunMs` → `stopWaitMs` → `outputCollectMs`）严格按时间顺序首尾相接、互不重叠，均包含于 `totalMs` 内；
+/// - `totalMs` 覆盖从收到完整请求帧到管道排空/输出交付组装就绪的全程；
+/// - `stopWaitMs` 仅记录父进程主动发停机信号（超时/取消）到 runner 真正停止的等待；Windows Job Object 内部自触发 OOM 清理归入 `processRunMs` 并可由 `runnerDetail.cleanupMs` 观察；
+/// - `runnerDetail` 为 runner 内部子观测（已包含于 `processRunMs + stopWaitMs` 内），不与顶层相加；
+/// - `interpreterStartupSeparable` 恒为 `false`：无侵入前提下解释器启动与脚本首行执行不可拆分。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecTiming {
+    pub trace_id: String,
+    pub received_at_ms: u64,
+    pub runner_spawned_at_ms: Option<u64>,
+    pub ready_at_ms: u64,
+    pub dispatch_ms: Option<u64>,
+    pub preflight_ms: Option<u64>,
+    pub admission_wait_ms: Option<u64>,
+    pub prepare_ms: Option<u64>,
+    pub runner_spawn_ms: Option<u64>,
+    pub process_run_ms: Option<u64>,
+    pub stop_wait_ms: Option<u64>,
+    pub output_collect_ms: Option<u64>,
+    pub total_ms: u64,
+    pub runner_detail: Option<ExecRunnerTiming>,
+    pub interpreter_startup_separable: bool,
+}
+
+impl ExecTiming {
+    pub fn new_trace_id() -> String {
+        let simple = uuid::Uuid::new_v4().simple().to_string();
+        format!("exec-{}", &simple[..12])
+    }
+}
+
 /// 单次受控执行结果（同时承载正常输出、非零退出、超时/OOM/取消、接纳拒绝与启动前错误）。
 #[derive(Debug, Clone)]
 pub struct ExecOutcome {
@@ -99,6 +148,7 @@ pub struct ExecOutcome {
     pub admission_diagnostic: Option<String>,
     pub admission_structured: Option<Value>,
     pub delivery: Option<DeliveredOutput>,
+    pub timing: Option<ExecTiming>,
 }
 
 impl ExecOutcome {
@@ -138,7 +188,13 @@ impl ExecOutcome {
             admission_diagnostic: None,
             admission_structured: None,
             delivery: None,
+            timing: None,
         }
+    }
+
+    pub fn with_timing(mut self, timing: ExecTiming) -> Self {
+        self.timing = Some(timing);
+        self
     }
 
     pub fn cancelled_before_start(queue_wait_ms: u64) -> Self {
@@ -163,6 +219,7 @@ impl ExecOutcome {
             admission_diagnostic: None,
             admission_structured: None,
             delivery: None,
+            timing: None,
         }
     }
 
@@ -189,6 +246,7 @@ impl ExecOutcome {
             admission_diagnostic: Some(diag),
             admission_structured: Some(structured),
             delivery: None,
+            timing: None,
         }
     }
 
@@ -220,7 +278,11 @@ impl ExecOutcome {
 
     pub fn to_structured_json(&self) -> Value {
         if let Some(ref sc) = self.admission_structured {
-            return sc.clone();
+            let mut cloned = sc.clone();
+            if let (Some(ref t), Some(map)) = (&self.timing, cloned.as_object_mut()) {
+                map.insert("timing".to_string(), json!(t));
+            }
+            return cloned;
         }
         if self.is_clean_inline_success() {
             let mut obj = serde_json::Map::new();
@@ -233,6 +295,9 @@ impl ExecOutcome {
             }
             if self.queue_wait_ms > 0 {
                 obj.insert("queueWaitMs".to_string(), json!(self.queue_wait_ms));
+            }
+            if let Some(ref t) = self.timing {
+                obj.insert("timing".to_string(), json!(t));
             }
             return Value::Object(obj);
         }
@@ -279,6 +344,9 @@ impl ExecOutcome {
         if let Some(retry) = self.retry_after_ms {
             obj["retryAfterMs"] = json!(retry);
         }
+        if let Some(ref t) = self.timing {
+            obj["timing"] = json!(t);
+        }
         if !self.ok {
             let code = self
                 .error_type
@@ -302,9 +370,12 @@ impl ExecOutcome {
     }
 
     pub fn into_tool_output(self) -> ToolCallOutput {
-        // 接纳拒绝/排队超时/接纳取消：直接返回结构化诊断（绝不打 isError: true）
-        if let (Some(diag), Some(sc)) = (self.admission_diagnostic.clone(), self.admission_structured.clone()) {
-            return ToolCallOutput::ok(diag, Some(sc));
+        // 接纳拒绝/排队超时/接纳取消：直接返回结构化诊断（绝不打 isError: true，并附分段 timing）
+        if let Some(diag) = self.admission_diagnostic.clone() {
+            if self.admission_structured.is_some() {
+                let sc = self.to_structured_json();
+                return ToolCallOutput::ok(diag, Some(sc));
+            }
         }
 
         // 启动前参数或目录校验失败
@@ -330,13 +401,23 @@ impl ExecOutcome {
 
         let mut parts: Vec<String> = Vec::new();
         let elapsed = format_elapsed_ms(self.duration_ms);
+        let stop_wait_suffix = if self.timed_out {
+            self.timing
+                .as_ref()
+                .and_then(|t| t.stop_wait_ms)
+                .filter(|&ms| ms > 0)
+                .map(|ms| format!("（含停止等待 {}）", format_elapsed_ms(ms)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let peak_str = match self.peak_memory_rounded() {
             Some(mb) => format!("{mb}MB"),
             None => "未取得可信样本".to_string(),
         };
         let headline = format_status_headline(&self);
         parts.push(format!(
-            "{headline} | 执行 {elapsed} | 排队 {}ms | 内存峰值 {peak_str}",
+            "{headline} | 执行 {elapsed}{stop_wait_suffix} | 排队 {}ms | 内存峰值 {peak_str}",
             self.queue_wait_ms
         ));
 
@@ -500,11 +581,38 @@ pub async fn handle(
     args: Value,
     call_ctx: &ToolCallContext,
 ) -> ToolCallOutput {
+    let enter_at = Instant::now();
+    let dispatch_ms = enter_at
+        .saturating_duration_since(call_ctx.received_at)
+        .as_millis() as u64;
     let params = match parse_exec_params(&args, &ctx.config, None) {
         Ok(p) => p,
-        Err(err_output) => return err_output,
+        Err(mut err_output) => {
+            let preflight_ms = enter_at.elapsed().as_millis() as u64;
+            let timing = ExecTiming {
+                trace_id: ExecTiming::new_trace_id(),
+                received_at_ms: call_ctx.received_at_ms,
+                runner_spawned_at_ms: None,
+                ready_at_ms: win_job::now_epoch_ms(),
+                dispatch_ms: Some(dispatch_ms),
+                preflight_ms: Some(preflight_ms),
+                admission_wait_ms: None,
+                prepare_ms: None,
+                runner_spawn_ms: None,
+                process_run_ms: None,
+                stop_wait_ms: None,
+                output_collect_ms: None,
+                total_ms: call_ctx.received_at.elapsed().as_millis() as u64,
+                runner_detail: None,
+                interpreter_startup_separable: false,
+            };
+            if let Some(Value::Object(ref mut map)) = err_output.structured {
+                map.insert("timing".to_string(), json!(timing));
+            }
+            return err_output;
+        }
     };
-    let outcome = execute_single(ctx, params, call_ctx).await;
+    let outcome = execute_single_from(ctx, params, call_ctx, enter_at).await;
     outcome.into_tool_output()
 }
 
@@ -821,6 +929,41 @@ pub async fn execute_single(
     params: ExecParams,
     call_ctx: &ToolCallContext,
 ) -> ExecOutcome {
+    execute_single_from(ctx, params, call_ctx, Instant::now()).await
+}
+
+async fn execute_single_from(
+    ctx: &Arc<AppContext>,
+    params: ExecParams,
+    call_ctx: &ToolCallContext,
+    exec_enter: Instant,
+) -> ExecOutcome {
+    let trace_id = ExecTiming::new_trace_id();
+    let dispatch_ms = exec_enter
+        .saturating_duration_since(call_ctx.received_at)
+        .as_millis() as u64;
+
+    let build_early_timing = |preflight_ms: u64,
+                              admission_wait_ms: Option<u64>,
+                              prepare_ms: Option<u64>,
+                              runner_spawn_ms: Option<u64>| ExecTiming {
+        trace_id: trace_id.clone(),
+        received_at_ms: call_ctx.received_at_ms,
+        runner_spawned_at_ms: None,
+        ready_at_ms: win_job::now_epoch_ms(),
+        dispatch_ms: Some(dispatch_ms),
+        preflight_ms: Some(preflight_ms),
+        admission_wait_ms,
+        prepare_ms,
+        runner_spawn_ms,
+        process_run_ms: None,
+        stop_wait_ms: None,
+        output_collect_ms: None,
+        total_ms: call_ctx.received_at.elapsed().as_millis() as u64,
+        runner_detail: None,
+        interpreter_startup_separable: false,
+    };
+
     // 防御性再次检查互斥性
     let has_code = params
         .code
@@ -835,7 +978,8 @@ pub async fn execute_single(
             "invalid_arguments",
             "必须且只能提供 code 或 command 之一（空串视为未提供）",
             0,
-        );
+        )
+        .with_timing(build_early_timing(exec_enter.elapsed().as_millis() as u64, None, None, None));
     }
 
     // 校验内存范围
@@ -849,7 +993,8 @@ pub async fn execute_single(
                 MIN_PROCESS_TREE_MEMORY_MB, ctx.config.process_tree_max_memory_mb
             ),
             0,
-        );
+        )
+        .with_timing(build_early_timing(exec_enter.elapsed().as_millis() as u64, None, None, None));
     }
     if let Some(req) = params.memory_request_mb {
         if req < MIN_PROCESS_TREE_MEMORY_MB || req > params.max_memory_mb {
@@ -860,7 +1005,8 @@ pub async fn execute_single(
                     MIN_PROCESS_TREE_MEMORY_MB, params.max_memory_mb
                 ),
                 0,
-            );
+            )
+            .with_timing(build_early_timing(exec_enter.elapsed().as_millis() as u64, None, None, None));
         }
     }
 
@@ -894,15 +1040,22 @@ pub async fn execute_single(
                 "working_directory_missing",
                 format!("工作目录不存在或不是有效目录: {dir}"),
                 0,
-            );
+            )
+            .with_timing(build_early_timing(exec_enter.elapsed().as_millis() as u64, None, None, None));
         }
         std::path::absolute(&p).unwrap_or(p)
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     };
 
+    let preflight_end = Instant::now();
+    let preflight_ms = preflight_end
+        .saturating_duration_since(exec_enter)
+        .as_millis() as u64;
+
     if call_ctx.cancelled.load(Ordering::Acquire) {
-        return ExecOutcome::cancelled_before_start(0);
+        return ExecOutcome::cancelled_before_start(0)
+            .with_timing(build_early_timing(preflight_ms, None, None, None));
     }
 
     // 推导启动预计内存并向全局 AdmissionController 申请租约
@@ -910,7 +1063,7 @@ pub async fn execute_single(
         .admission
         .derive_memory_request_mb(params.max_memory_mb, params.memory_request_mb);
     let cancel_bridge = CancelBridge::new(&call_ctx.cancelled);
-    let wait_start = Instant::now();
+    let wait_start = preflight_end;
     let lease = match ctx
         .admission
         .acquire_cancellable(
@@ -928,15 +1081,21 @@ pub async fn execute_single(
         Ok(l) => l,
         Err(e) => {
             drop(cancel_bridge);
-            return ExecOutcome::from_admission_error(&ctx.admission, &e);
+            let wait_ms = wait_start.elapsed().as_millis() as u64;
+            return ExecOutcome::from_admission_error(&ctx.admission, &e)
+                .with_timing(build_early_timing(preflight_ms, Some(wait_ms), None, None));
         }
     };
     drop(cancel_bridge);
-    let queue_wait_ms = wait_start.elapsed().as_millis() as u64;
+    let prepare_start = Instant::now();
+    let queue_wait_ms = prepare_start
+        .saturating_duration_since(wait_start)
+        .as_millis() as u64;
 
     if call_ctx.cancelled.load(Ordering::Acquire) {
         lease.release();
-        return ExecOutcome::cancelled_before_start(queue_wait_ms);
+        return ExecOutcome::cancelled_before_start(queue_wait_ms)
+            .with_timing(build_early_timing(preflight_ms, Some(queue_wait_ms), None, None));
     }
 
     // 准备环境变量与执行载荷（临时脚本受 RAII Guard 保护，结束即清理）
@@ -962,7 +1121,9 @@ pub async fn execute_single(
         Ok(pair) => pair,
         Err(msg) => {
             lease.release();
-            return ExecOutcome::pre_start_error("script_prepare_failed", msg, queue_wait_ms);
+            let prep_ms = prepare_start.elapsed().as_millis() as u64;
+            return ExecOutcome::pre_start_error("script_prepare_failed", msg, queue_wait_ms)
+                .with_timing(build_early_timing(preflight_ms, Some(queue_wait_ms), Some(prep_ms), None));
         }
     };
 
@@ -971,11 +1132,13 @@ pub async fn execute_single(
         Ok(p) => p,
         Err(e) => {
             lease.release();
+            let prep_ms = prepare_start.elapsed().as_millis() as u64;
             return ExecOutcome::pre_start_error(
                 "spawn_failed",
                 format!("无法解析当前 sandbox-mcp 可执行路径: {e}"),
                 queue_wait_ms,
-            );
+            )
+            .with_timing(build_early_timing(preflight_ms, Some(queue_wait_ms), Some(prep_ms), None));
         }
     };
 
@@ -986,9 +1149,11 @@ pub async fn execute_single(
             Ok(capture) => capture,
             Err(err) => {
                 lease.release();
+                let prep_ms = prepare_start.elapsed().as_millis() as u64;
                 return ExecOutcome::pre_start_error(
                     "media_setup_failed", format!("无法准备媒体输出：{err}"), queue_wait_ms,
-                );
+                )
+                .with_timing(build_early_timing(preflight_ms, Some(queue_wait_ms), Some(prep_ms), None));
             }
         };
         if params.language.as_deref() == Some("node") && params.code.is_some() {
@@ -1024,7 +1189,6 @@ pub async fn execute_single(
             Some((exe.as_str(), cmd_args.as_slice())),
         ),
     };
-
     let mut cmd = Command::new(&self_exe);
     cmd.args(&job_args)
         .current_dir(&cwd_path)
@@ -1037,24 +1201,39 @@ pub async fn execute_single(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
+    let spawn_start = Instant::now();
+    let prepare_ms = spawn_start
+        .saturating_duration_since(prepare_start)
+        .as_millis() as u64;
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             lease.release();
+            let sp_ms = spawn_start.elapsed().as_millis() as u64;
             return ExecOutcome::pre_start_error(
                 "spawn_failed",
                 format!("启动 --job-runner 子进程失败: {e}"),
                 queue_wait_ms,
-            );
+            )
+            .with_timing(build_early_timing(
+                preflight_ms,
+                Some(queue_wait_ms),
+                Some(prepare_ms),
+                Some(sp_ms),
+            ));
         }
     };
     if let Some(pid) = child.id() {
         win_job::assign_pid_to_parent_job(pid);
     }
+    let run_start = Instant::now();
+    let runner_spawn_ms = run_start
+        .saturating_duration_since(spawn_start)
+        .as_millis() as u64;
+    let runner_spawned_at_ms = win_job::now_epoch_ms();
 
     // 启动后立即标记 lease 已进入运行观测期
     lease.mark_started();
-    let run_start = Instant::now();
 
     // 异步并行读 stdout / stderr，杜绝 Windows 匿名管道缓冲区满死锁
     let stdout_pipe = child.stdout.take();
@@ -1078,13 +1257,21 @@ pub async fn execute_single(
     let mut poll_ticker = tokio::time::interval(Duration::from_millis(100));
     poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let runner_status = loop {
+    let (runner_status, process_run_ms, stop_wait_ms, output_collect_start) = loop {
         tokio::select! {
             biased;
             res = child.wait() => {
-                break res.ok();
+                let done_at = Instant::now();
+                let run_ms = done_at
+                    .saturating_duration_since(run_start)
+                    .as_millis() as u64;
+                break (res.ok(), run_ms, 0u64, done_at);
             }
             _ = wait_for_atomic_true(&call_ctx.cancelled) => {
+                let stop_signal_at = Instant::now();
+                let run_ms = stop_signal_at
+                    .saturating_duration_since(run_start)
+                    .as_millis() as u64;
                 cancelled = true;
                 killed = true;
                 kill_reason = Some("cancelled".to_string());
@@ -1096,9 +1283,17 @@ pub async fn execute_single(
                         child.wait().await.ok()
                     }
                 };
-                break st;
+                let stopped_at = Instant::now();
+                let wait_ms = stopped_at
+                    .saturating_duration_since(stop_signal_at)
+                    .as_millis() as u64;
+                break (st, run_ms, wait_ms, stopped_at);
             }
             _ = sleep_until_opt(deadline) => {
+                let stop_signal_at = Instant::now();
+                let run_ms = stop_signal_at
+                    .saturating_duration_since(run_start)
+                    .as_millis() as u64;
                 timed_out = true;
                 killed = true;
                 kill_reason = Some("timeout".to_string());
@@ -1110,7 +1305,11 @@ pub async fn execute_single(
                         child.wait().await.ok()
                     }
                 };
-                break st;
+                let stopped_at = Instant::now();
+                let wait_ms = stopped_at
+                    .saturating_duration_since(stop_signal_at)
+                    .as_millis() as u64;
+                break (st, run_ms, wait_ms, stopped_at);
             }
             _ = poll_ticker.tick() => {
                 if let Ok(meta) = win_job::read_job_metadata(&meta_path) {
@@ -1132,7 +1331,9 @@ pub async fn execute_single(
         }
     };
 
-    let duration_ms = run_start.elapsed().as_millis() as u64;
+    let duration_ms = output_collect_start
+        .saturating_duration_since(run_start)
+        .as_millis() as u64;
 
     // 收集 stdout / stderr（加超时保护防孤儿句柄阻塞）
     let stdout_bytes = match tokio::time::timeout(Duration::from_millis(PIPE_DRAIN_TIMEOUT_MS), stdout_task).await {
@@ -1233,6 +1434,47 @@ pub async fn execute_single(
         None
     };
 
+    let output_collect_ms = output_collect_start.elapsed().as_millis() as u64;
+    let ready_at_ms = win_job::now_epoch_ms();
+    let total_ms = call_ctx.received_at.elapsed().as_millis() as u64;
+    let runner_detail = final_record.as_ref().and_then(|m| {
+        if m.child_pid.is_none()
+            && m.runner_entered_at_ms.is_none()
+            && m.child_resumed_at_ms.is_none()
+            && m.runner_to_child_resume_ms.is_none()
+            && m.child_run_ms.is_none()
+            && m.runner_cleanup_ms.is_none()
+        {
+            None
+        } else {
+            Some(ExecRunnerTiming {
+                child_pid: m.child_pid,
+                entered_at_ms: m.runner_entered_at_ms,
+                child_resumed_at_ms: m.child_resumed_at_ms,
+                to_child_resume_ms: m.runner_to_child_resume_ms,
+                child_run_ms: m.child_run_ms,
+                cleanup_ms: m.runner_cleanup_ms,
+            })
+        }
+    });
+    let timing = ExecTiming {
+        trace_id,
+        received_at_ms: call_ctx.received_at_ms,
+        runner_spawned_at_ms: Some(runner_spawned_at_ms),
+        ready_at_ms,
+        dispatch_ms: Some(dispatch_ms),
+        preflight_ms: Some(preflight_ms),
+        admission_wait_ms: Some(queue_wait_ms),
+        prepare_ms: Some(prepare_ms),
+        runner_spawn_ms: Some(runner_spawn_ms),
+        process_run_ms: Some(process_run_ms),
+        stop_wait_ms: Some(stop_wait_ms),
+        output_collect_ms: Some(output_collect_ms),
+        total_ms,
+        runner_detail,
+        interpreter_startup_separable: false,
+    };
+
     ExecOutcome {
         media,
         ok,
@@ -1254,6 +1496,7 @@ pub async fn execute_single(
         admission_diagnostic: None,
         admission_structured: None,
         delivery: Some(delivered),
+        timing: Some(timing),
     }
 }
 
@@ -1951,6 +2194,7 @@ mod tests {
             admission_diagnostic: None,
             admission_structured: None,
             delivery: Some(base_delivery(DeliveryMode::Inline, true)),
+            timing: None,
         };
         let sc = outcome.to_structured_json();
         assert_eq!(sc["ok"], json!(true));
@@ -1963,6 +2207,127 @@ mod tests {
         assert!(sc.get("timedOut").is_none());
         assert!(sc.get("errorType").is_none());
         assert!(sc.get("queueWaitMs").is_none());
+    }
+
+    #[test]
+    fn clean_inline_success_with_timing_keeps_short_text_and_exposes_structured_timing() {
+        let timing = ExecTiming {
+            trace_id: "exec-aabbccddeeff".to_string(),
+            received_at_ms: 1_700_000_000_000,
+            runner_spawned_at_ms: Some(1_700_000_000_012),
+            ready_at_ms: 1_700_000_000_160,
+            dispatch_ms: Some(2),
+            preflight_ms: Some(3),
+            admission_wait_ms: Some(0),
+            prepare_ms: Some(4),
+            runner_spawn_ms: Some(3),
+            process_run_ms: Some(130),
+            stop_wait_ms: Some(0),
+            output_collect_ms: Some(18),
+            total_ms: 160,
+            runner_detail: Some(ExecRunnerTiming {
+                child_pid: Some(24680),
+                entered_at_ms: Some(1_700_000_000_013),
+                child_resumed_at_ms: Some(1_700_000_000_020),
+                to_child_resume_ms: Some(7),
+                child_run_ms: Some(120),
+                cleanup_ms: Some(2),
+            }),
+            interpreter_startup_separable: false,
+        };
+        let outcome = ExecOutcome {
+            media: Default::default(),
+            ok: true,
+            exit_code: Some(0),
+            timed_out: false,
+            memory_limit_hit: false,
+            cancelled: false,
+            killed: false,
+            kill_reason: None,
+            peak_memory_mb: Some(27.4),
+            command_started: true,
+            may_have_started: true,
+            duration_ms: 130,
+            queue_wait_ms: 0,
+            error_type: None,
+            error_message: None,
+            retry_after_ms: None,
+            admission_decision: None,
+            admission_diagnostic: None,
+            admission_structured: None,
+            delivery: Some(base_delivery(DeliveryMode::Inline, true)),
+            timing: Some(timing),
+        };
+        let out = outcome.into_tool_output().into_mcp_result();
+        let text = out["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.starts_with("✅ 成功 | 执行 130ms | 排队 0ms | 内存峰值 27MB"));
+        assert!(!text.contains("含停止等待"));
+        assert!(!text.contains("exec-aabbccddeeff"));
+        assert_eq!(out["structuredContent"]["timing"]["traceId"], json!("exec-aabbccddeeff"));
+        assert_eq!(out["structuredContent"]["timing"]["processRunMs"], json!(130));
+        assert_eq!(out["structuredContent"]["timing"]["stopWaitMs"], json!(0));
+        assert_eq!(out["structuredContent"]["timing"]["outputCollectMs"], json!(18));
+        assert_eq!(out["structuredContent"]["timing"]["runnerDetail"]["childPid"], json!(24680));
+        assert_eq!(out["structuredContent"]["timing"]["runnerDetail"]["toChildResumeMs"], json!(7));
+        assert_eq!(out["structuredContent"]["timing"]["interpreterStartupSeparable"], json!(false));
+    }
+
+    #[test]
+    fn timeout_headline_notes_stop_wait_briefly_and_preserves_non_overlapping_segments() {
+        let timing = ExecTiming {
+            trace_id: "exec-112233445566".to_string(),
+            received_at_ms: 1_700_000_000_000,
+            runner_spawned_at_ms: Some(1_700_000_000_010),
+            ready_at_ms: 1_700_000_016_250,
+            dispatch_ms: Some(1),
+            preflight_ms: Some(2),
+            admission_wait_ms: Some(0),
+            prepare_ms: Some(5),
+            runner_spawn_ms: Some(2),
+            process_run_ms: Some(16_000),
+            stop_wait_ms: Some(210),
+            output_collect_ms: Some(30),
+            total_ms: 16_250,
+            runner_detail: Some(ExecRunnerTiming {
+                child_pid: Some(35791),
+                entered_at_ms: Some(1_700_000_000_011),
+                child_resumed_at_ms: Some(1_700_000_000_016),
+                to_child_resume_ms: Some(5),
+                child_run_ms: Some(16_150),
+                cleanup_ms: Some(35),
+            }),
+            interpreter_startup_separable: false,
+        };
+        let outcome = ExecOutcome {
+            media: Default::default(),
+            ok: false,
+            exit_code: None,
+            timed_out: true,
+            memory_limit_hit: false,
+            cancelled: false,
+            killed: true,
+            kill_reason: Some("timeout".to_string()),
+            peak_memory_mb: Some(45.0),
+            command_started: true,
+            may_have_started: true,
+            duration_ms: 16_210,
+            queue_wait_ms: 0,
+            error_type: Some("execution_timeout".to_string()),
+            error_message: Some("命令执行超过 16000ms 超时上限并已终止".to_string()),
+            retry_after_ms: None,
+            admission_decision: None,
+            admission_diagnostic: None,
+            admission_structured: None,
+            delivery: Some(base_delivery(DeliveryMode::Inline, false)),
+            timing: Some(timing),
+        };
+        let out = outcome.into_tool_output().into_mcp_result();
+        let text = out["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("执行 16.2s（含停止等待 210ms）"), "unexpected timeout text: {text}");
+        assert_eq!(out["structuredContent"]["timing"]["processRunMs"], json!(16_000));
+        assert_eq!(out["structuredContent"]["timing"]["stopWaitMs"], json!(210));
+        assert_eq!(out["structuredContent"]["timing"]["outputCollectMs"], json!(30));
+        assert_eq!(out["structuredContent"]["timing"]["runnerDetail"]["cleanupMs"], json!(35));
     }
 
     #[test]
@@ -1988,6 +2353,7 @@ mod tests {
             admission_diagnostic: None,
             admission_structured: None,
             delivery: Some(base_delivery(DeliveryMode::Inline, true)),
+            timing: None,
         };
         let sc_fail = failed.to_structured_json();
         assert_eq!(sc_fail["ok"], json!(false));

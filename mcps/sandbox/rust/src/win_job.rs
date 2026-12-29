@@ -41,6 +41,18 @@ pub struct JobRunnerMetadata {
     pub cleanup_state: String,
     pub cancel_requested: bool,
     pub cleanup_error_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_entered_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_resumed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_to_child_resume_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_cleanup_ms: Option<u64>,
 }
 
 impl JobRunnerMetadata {
@@ -464,6 +476,12 @@ mod imp {
             cleanup_state: "unconfirmed".into(),
             cancel_requested: false,
             cleanup_error_code: None,
+            child_pid: None,
+            runner_entered_at_ms: None,
+            child_resumed_at_ms: None,
+            runner_to_child_resume_ms: None,
+            child_run_ms: None,
+            runner_cleanup_ms: None,
         };
         write_metadata_atomic(&path, &record);
         let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
@@ -482,6 +500,51 @@ mod imp {
         assert_eq!(read_job_metadata(&path).unwrap().child_exit_code, Some(7));
         cleanup_temp_job(&path, &control);
         std::fs::remove_dir(&config.temp_dir).unwrap();
+    }
+
+    #[test]
+    fn job_runner_metadata_deserializes_legacy_and_serializes_timing_fields() {
+        let legacy_json = r#"{
+            "peakMemoryBytes": 4096,
+            "memoryLimitHit": false,
+            "childExitCode": 0,
+            "commandStarted": true,
+            "startErrorType": null,
+            "startErrorCode": null,
+            "terminalConfirmed": true,
+            "activeProcessesAtRelease": 0,
+            "cleanupState": "released",
+            "cancelRequested": false,
+            "cleanupErrorCode": null
+        }"#;
+        let parsed: JobRunnerMetadata =
+            serde_json::from_str(legacy_json).expect("legacy metadata without timing fields must parse");
+        assert!(parsed.command_started);
+        assert_eq!(parsed.child_exit_code, Some(0));
+        assert_eq!(parsed.child_pid, None);
+        assert_eq!(parsed.runner_entered_at_ms, None);
+        assert_eq!(parsed.child_resumed_at_ms, None);
+        assert_eq!(parsed.runner_to_child_resume_ms, None);
+        assert_eq!(parsed.child_run_ms, None);
+        assert_eq!(parsed.runner_cleanup_ms, None);
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("runnerEnteredAtMs"));
+        assert!(!reserialized.contains("childPid"));
+
+        let mut with_timing = parsed;
+        with_timing.child_pid = Some(43210);
+        with_timing.runner_entered_at_ms = Some(1_700_000_000_001);
+        with_timing.child_resumed_at_ms = Some(1_700_000_000_009);
+        with_timing.runner_to_child_resume_ms = Some(8);
+        with_timing.child_run_ms = Some(42);
+        with_timing.runner_cleanup_ms = Some(3);
+        let json_val = serde_json::to_value(&with_timing).unwrap();
+        assert_eq!(json_val["childPid"], 43210u32);
+        assert_eq!(json_val["runnerEnteredAtMs"], 1_700_000_000_001u64);
+        assert_eq!(json_val["childResumedAtMs"], 1_700_000_000_009u64);
+        assert_eq!(json_val["runnerToChildResumeMs"], 8u64);
+        assert_eq!(json_val["childRunMs"], 42u64);
+        assert_eq!(json_val["runnerCleanupMs"], 3u64);
     }
 
     fn is_cancel_requested(control_file: Option<&Path>) -> bool {
@@ -545,6 +608,8 @@ mod imp {
     }
 
     pub fn run_job_runner_cli(args: &[String]) -> i32 {
+        let runner_enter = Instant::now();
+        let runner_entered_at_ms = now_epoch_ms();
         let mut memory_mb: u64 = 0;
         let mut metadata_path: Option<PathBuf> = None;
         let mut control_file_path: Option<PathBuf> = None;
@@ -637,6 +702,12 @@ mod imp {
                 cleanup_state: "unconfirmed".to_string(),
                 cancel_requested: false,
                 cleanup_error_code: None,
+                child_pid: None,
+                runner_entered_at_ms: Some(runner_entered_at_ms),
+                child_resumed_at_ms: None,
+                runner_to_child_resume_ms: None,
+                child_run_ms: None,
+                runner_cleanup_ms: None,
             };
 
             let job = CreateJobObjectW(null(), null());
@@ -754,7 +825,17 @@ mod imp {
                     meta.start_error_code = Some(code);
                     eprintln!("WINDOWS_JOB_RUNNER_ERROR: ResumeThread failed ({code})");
                 } else {
+                    let child_resume = Instant::now();
                     meta.command_started = true;
+                    if proc_info.dwProcessId > 0 {
+                        meta.child_pid = Some(proc_info.dwProcessId);
+                    }
+                    meta.child_resumed_at_ms = Some(now_epoch_ms());
+                    meta.runner_to_child_resume_ms = Some(
+                        child_resume
+                            .saturating_duration_since(runner_enter)
+                            .as_millis() as u64,
+                    );
                     CloseHandle(proc_info.hThread);
                     proc_info.hThread = null_mut();
                     write_metadata_atomic(&meta_path, &meta);
@@ -789,6 +870,7 @@ mod imp {
                         }
                     }
 
+                    meta.child_run_ms = Some(child_resume.elapsed().as_millis() as u64);
                     drain_completion_port(iocp, &mut meta.memory_limit_hit);
                     meta.peak_memory_bytes = meta.peak_memory_bytes.max(query_peak_job_memory(job));
                     let mut exit_code: u32 = 0;
@@ -807,6 +889,7 @@ mod imp {
             }
 
             // 确定性清理与 ActiveProcesses==0 校验
+            let cleanup_start = Instant::now();
             let mut handles_closed = true;
             if !proc_info.hProcess.is_null() && !process_assigned {
                 if TerminateProcess(proc_info.hProcess, 250) == 0 {
@@ -868,6 +951,7 @@ mod imp {
                 handles_closed = false;
             }
 
+            meta.runner_cleanup_ms = Some(cleanup_start.elapsed().as_millis() as u64);
             let terminal_confirmed = (run_completed || !resume_attempted)
                 && handles_closed
                 && job_released

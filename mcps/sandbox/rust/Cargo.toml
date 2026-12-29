@@ -1,6 +1,6 @@
 [package]
 name = "sandbox-mcp"
-version = "2.2.1"
+version = "2.2.2"
 edition = "2021"
 description = "Lightweight native Rust MCP Sandbox server with Win32 Job Object control and on-demand cold AI bridge"
 
@@ -37,6 +37,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_Globalization",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = "s"
