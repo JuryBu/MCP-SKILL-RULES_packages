@@ -2063,9 +2063,10 @@ pub async fn handle_read_recent_snapshot(
 
     if resolved.is_remote {
         if let Some(bridge) = engine.await_relay_bridge(Duration::from_secs(9)).await {
-            return bridge
+            let reply = bridge
                 .query_remote_snapshot(&resolved.identity.machine_id, caller, &resolved.identity, last_rounds)
-                .await;
+                .await?;
+            return Ok(with_preview_hint(reply, &resolved.identity.host));
         }
         return Err(relay_unavailable_error(engine));
     }
@@ -2156,7 +2157,7 @@ pub async fn handle_read_recent_snapshot(
                 .request_json(Method::POST, "/v1/threads/snapshot", Some(&body), true)
                 .await
             {
-                return Ok(resp);
+                return Ok(with_preview_hint(resp, "codex"));
             }
         }
         if let Some(fresh) =
@@ -2166,7 +2167,7 @@ pub async fn handle_read_recent_snapshot(
                 .request_json(Method::POST, "/v1/threads/snapshot", Some(&body), true)
                 .await
             {
-                return Ok(resp);
+                return Ok(with_preview_hint(resp, "codex"));
             }
         }
         return Err(EngineError::new(
@@ -2180,12 +2181,99 @@ pub async fn handle_read_recent_snapshot(
         messages.drain(0..drop_n);
     }
 
-    Ok(json!({
+    Ok(with_preview_hint(json!({
         "target": resolved.to_snapshot_json(),
         "observed_at": now_iso(),
         "last_rounds": last_rounds,
         "messages": messages,
-    }))
+    }), &resolved.identity.host))
+}
+
+const SNAPSHOT_PREVIEW_CHARS: usize = 1200;
+
+fn snapshot_item(role: &str, text: &str) -> Value {
+    let original_chars = text.chars().count();
+    json!({
+        "role": role,
+        "text": text.chars().take(SNAPSHOT_PREVIEW_CHARS).collect::<String>(),
+        "truncated": original_chars > SNAPSHOT_PREVIEW_CHARS,
+        "original_chars": original_chars,
+    })
+}
+
+fn with_preview_hint(mut reply: Value, host: &str) -> Value {
+    if !reply.is_object() || reply.get("preview_hint").is_some() {
+        return reply;
+    }
+    let messages = reply
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .or_else(|| reply.get("rounds").and_then(Value::as_array))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let is_clipped = |item: &Value| item.get("truncated").and_then(Value::as_bool) == Some(true);
+    let clipped = messages.iter().any(is_clipped)
+        || ["turns", "rounds"]
+            .into_iter()
+            .filter_map(|key| reply.get(key)?.as_array())
+            .flatten()
+            .filter_map(|turn| turn.get("messages")?.as_array())
+            .flatten()
+            .any(is_clipped)
+        || reply
+            .pointer("/coverage/reasons")
+            .and_then(Value::as_array)
+            .is_some_and(|reasons| reasons.iter().any(|reason| reason == "text_limited"));
+    let reason = if clipped {
+        "有消息只展示了部分正文，不能据此判断原信缺字。"
+    } else if host == "antigravity"
+        && messages.iter().any(|item| {
+            item.get("truncated").and_then(Value::as_bool).is_none()
+                && item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| {
+                        text.chars().take(SNAPSHOT_PREVIEW_CHARS).count() == SNAPSHOT_PREVIEW_CHARS
+                    })
+        })
+    {
+        "来源未标明长消息是否截断，预览可能不完整。"
+    } else {
+        return reply;
+    };
+    reply["preview_hint"] = json!(format!(
+        "{reason}已知原消息 ID 时用 communication_get_message 核对原信；完整对话用 memory-store 的 conversation_read_original。"
+    ));
+    reply
+}
+
+#[test]
+fn snapshot_hint_does_not_guess_lengths_for_previous_peers_or_codex() {
+    let old = json!({"rounds":[{"role":"user","text":"甲".repeat(1200)}]});
+    let legacy = with_preview_hint(old.clone(), "antigravity");
+    assert!(legacy["preview_hint"].as_str().unwrap().contains("未标明"));
+    assert_eq!(legacy["rounds"], old["rounds"]);
+    let empty = json!({"messages":null, "rounds":old["rounds"]});
+    let fallback = with_preview_hint(empty, "antigravity");
+    assert_eq!(fallback["preview_hint"], legacy["preview_hint"]);
+    let complete = json!({"messages":[{"role":"user","text":"🐈".repeat(1200),
+        "truncated":false, "original_chars":1200}]});
+    assert_eq!(with_preview_hint(complete.clone(), "antigravity"), complete);
+    let proxy = json!({"turns":[{"messages":[{"role":"assistant","text":"甲"}]}],
+        "coverage":{"partial":true,"reasons":["text_limited"]}});
+    let result = with_preview_hint(proxy.clone(), "codex");
+    assert!(result["preview_hint"].is_string());
+    assert_eq!(result["turns"], proxy["turns"]);
+    assert_eq!(result["coverage"], proxy["coverage"]);
+    for key in ["turns", "rounds"] {
+        let nested = json!({(key):[{"messages":[{"text":"片段","truncated":true}]}]});
+        let annotated = with_preview_hint(nested.clone(), "codex");
+        assert!(annotated["preview_hint"].is_string());
+        assert_eq!(annotated[key], nested[key]);
+    }
+    let partial = json!({"coverage":{"partial":true,"reasons":["turn_in_progress"]}});
+    assert_eq!(with_preview_hint(partial.clone(), "codex"), partial);
 }
 
 fn extract_snapshot_messages_from_steps(resp: &Value, messages: &mut Vec<Value>) {
@@ -2212,20 +2300,14 @@ fn extract_snapshot_messages_from_steps(resp: &Value, messages: &mut Vec<Value>)
                         })
                 });
             if let Some(txt) = user_txt.filter(|t| !t.trim().is_empty()) {
-                messages.push(json!({
-                    "role": "user",
-                    "text": txt.chars().take(1200).collect::<String>()
-                }));
+                messages.push(snapshot_item("user", &txt));
             } else if let Some(txt) = step
                 .pointer("/plannerResponse/modifiedResponse")
                 .or_else(|| step.pointer("/plannerResponse/response"))
                 .and_then(Value::as_str)
             {
                 if !txt.trim().is_empty() {
-                    messages.push(json!({
-                        "role": "assistant",
-                        "text": txt.chars().take(1200).collect::<String>()
-                    }));
+                    messages.push(snapshot_item("assistant", txt));
                 }
             }
         }

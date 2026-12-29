@@ -746,9 +746,150 @@ async fn antigravity_cold_not_loaded_status_listing_pagination_warm_delivery_and
         );
     }
 
+    let target = json!({
+        "machine_id": caller["machine_id"], "host": "antigravity", "surface": "desktop",
+        "conversation_id": snap["structuredContent"]["target"]["conversation_id"],
+    });
+    let prefix = format!("{}🐈", "甲".repeat(1199));
+    let long_text = format!("{}{}", prefix, "尾".repeat(1645));
+    mock_state.lock().unwrap().persisted_steps.insert(
+        target["conversation_id"].as_str().unwrap().to_string(),
+        vec![
+            json!({"userInput": {"userResponse": long_text}}),
+            json!({"plannerResponse": {"modifiedResponse": format!("{prefix}末")}}),
+            json!({"userInput": {"items": [{"text": "乙".repeat(1198)}, {"text": "🐈"}]}}),
+            json!({"plannerResponse": {"response": "丙".repeat(1199)}}),
+        ],
+    );
+    let current = call_tool(
+        &url,
+        "communication_read_recent_snapshot",
+        json!({"caller":caller, "target":target, "last_rounds":3}),
+    )
+    .await;
+    let local = &current["structuredContent"];
+    let preview = local["messages"].as_array().unwrap();
+    assert_eq!(preview.len(), 4);
+    assert_eq!(preview[0]["role"], "user");
+    assert_eq!(preview[1]["role"], "assistant");
+    assert_eq!(preview[0]["text"], prefix);
+    assert_eq!(preview[1]["text"], prefix);
+    assert_eq!(preview[2]["text"], format!("{}\n🐈", "乙".repeat(1198)));
+    assert_eq!(preview[3]["text"], "丙".repeat(1199));
+    for (item, original) in preview.iter().zip([2845, 1201, 1200, 1199]) {
+        assert_eq!(item["truncated"], original > 1200);
+        assert_eq!(item["original_chars"], original);
+    }
+    let hint = local["preview_hint"].as_str().unwrap();
+    assert!(hint.contains("communication_get_message"));
+    assert!(hint.contains("conversation_read_original"));
+    assert!(snap["structuredContent"].get("preview_hint").is_none());
+    assert!(!current.to_string().contains("尾尾"));
+    verify_snapshot_rounds(&engine, &target, local).await;
+
     engine.shutdown.cancel();
     server.close();
     let _ = fs::remove_dir_all(&root);
+}
+
+async fn verify_snapshot_rounds(engine: &Arc<CoreEngine>, target: &Value, local: &Value) {
+    use comm_core::serve::engine::errors::EngineError;
+    use comm_core::serve::engine::inbound_relay::ingest_relay_inbound_event;
+    use comm_core::serve::engine::relay_bridge::parse_peer_inbound_policy;
+    use comm_core::serve::engine::RelayBridge;
+    use comm_core::serve::relay::{RelayInboundEvent, RelaySendRequest, RelaySendResult};
+    use comm_core::serve::store::StoreIdentity;
+    use futures_util::future::BoxFuture;
+
+    #[derive(Default)]
+    struct CaptureSnapshot(Mutex<Option<RelaySendRequest>>);
+
+    impl RelayBridge for CaptureSnapshot {
+        fn send_frame(
+            &self,
+            request: RelaySendRequest,
+        ) -> BoxFuture<'static, Result<RelaySendResult, EngineError>> {
+            *self.0.lock().unwrap() = Some(request);
+            Box::pin(async {
+                Ok(RelaySendResult {
+                    relay_id: "snapshot-response".into(),
+                    transport_mode: "cloud".into(),
+                    node_id: None,
+                    bundle_id: None,
+                })
+            })
+        }
+
+        fn query_remote_status(
+            &self,
+            _: &str,
+            _: &StoreIdentity,
+        ) -> BoxFuture<'static, Result<Value, EngineError>> {
+            unreachable!()
+        }
+
+        fn query_remote_list(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: usize,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> BoxFuture<'static, Result<Value, EngineError>> {
+            unreachable!()
+        }
+
+        fn query_remote_snapshot(
+            &self,
+            _: &str,
+            _: &StoreIdentity,
+            _: &StoreIdentity,
+            _: usize,
+        ) -> BoxFuture<'static, Result<Value, EngineError>> {
+            unreachable!()
+        }
+    }
+
+    let bridge = Arc::new(CaptureSnapshot::default());
+    engine.attach_relay_bridge(bridge.clone());
+    let peer = "fixture-reader";
+    let policy = parse_peer_inbound_policy(
+        &json!({"inbound_scopes": [{
+            "machine_id":engine.local_machine_id, "host":"antigravity", "surface":"desktop"
+        }]}),
+        &engine.local_machine_id,
+        peer,
+    );
+    engine.set_relay_peer_policies([(peer.to_owned(), policy)].into());
+    let caller_id = uuid::Uuid::new_v4().to_string();
+    let event = RelayInboundEvent {
+        relay_id: "snapshot-request".into(),
+        from_machine: peer.into(),
+        op: "snapshot_query".into(),
+        seq: 1,
+        frame: json!({
+            "source":format!("codex/desktop/{caller_id}"),
+            "meta":{
+                "request_id":"preview-shortening",
+                "caller":{"machine_id":peer,"host":"codex","surface":"desktop","conversation_id":caller_id},
+                "target":target, "last_rounds":5
+            }
+        }),
+        attachments: vec![],
+        received_at: chrono::Utc::now().to_rfc3339(),
+        transport_mode: "cloud".into(),
+    };
+    assert!(ingest_relay_inbound_event(engine, event).await);
+    let frame = bridge.0.lock().unwrap().take().unwrap();
+    assert_eq!(frame.op, "snapshot_reply");
+    assert_eq!(frame.meta["ok"], true);
+    assert_eq!(frame.meta["structured_body"], true);
+    let reply: Value = serde_json::from_str(&frame.body).unwrap();
+    assert_eq!(reply["messages"], local["messages"]);
+    assert_eq!(reply["rounds"], local["messages"]);
+    assert_eq!(reply["preview_hint"], local["preview_hint"]);
+    assert!(!frame.body.contains("尾尾"));
 }
 
 #[tokio::test]

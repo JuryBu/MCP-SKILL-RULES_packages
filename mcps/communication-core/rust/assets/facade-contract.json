@@ -1185,7 +1185,7 @@
       "feature": null,
       "definition": {
         "name": "communication_read_recent_snapshot",
-        "description": "只读扫一眼获准的 Codex、反重力或 WSF 对话（支持本机及已授权跨机宿主）；按发言者、时间和实际来源整理近期 Markdown。完整历史与搜索使用 memory-store。",
+        "description": "只读预览获准的本机或跨机 Codex、反重力或 WSF 对话，内容以宿主提供的为准。反重力每条最多 1200 个字符，看 truncated（是否截短）和 original_chars（截短前字数）。缺少标记不保证完整；同时看 preview_hint 和 coverage。核对原信用 communication_get_message；完整历史和搜索用 memory-store。",
         "inputSchema": {
           "type": "object",
           "properties": {
