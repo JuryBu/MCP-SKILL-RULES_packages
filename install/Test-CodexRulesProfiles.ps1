@@ -251,8 +251,8 @@ function Assert-Guidance {
     $audienceWord = if ($Profile -eq "neutral") { [regex]::Unescape('\u7528\u6237') } else { $ownerWord }
     $designText = Get-Content -LiteralPath (Join-Path $Root "guidance\design-writing.md") -Raw -Encoding UTF8
     $observerText = Get-Content -LiteralPath (Join-Path $Root "guidance\model-observer.md") -Raw -Encoding UTF8
-    Assert-Contains $agentsText "2026-12-27.2" "$Profile core content revision"
-    Assert-Contains $promptText "2026-12-27.2" "$Profile prompt content revision"
+    Assert-Contains $agentsText "2026-12-29.1" "$Profile core content revision"
+    Assert-Contains $promptText "2026-12-29.1" "$Profile prompt content revision"
     Assert-Contains $promptText ([regex]::Unescape('\u957f\u671f\u6709\u6548\u7684\u539f\u5219\u4e0e\u5631\u6258')) "$Profile keep still-applicable long-term commitments"
     Assert-Contains $promptText ([regex]::Unescape('\u79fb\u51fa\u8fd1\u671f\u8bb0\u5f55\u524d')) "$Profile distill commitments before rolling recent topics"
     Assert-Contains $promptText ([regex]::Unescape('\u7eed\u539f\u504f\u79fb\u6216\u6e38\u6807')) "$Profile follow truncation continuation"
@@ -507,7 +507,7 @@ try {
         }
     }
     $bundledPrompt = Get-Content -LiteralPath (Join-Path $buildRoot "neutral\prompts\system-prompt.md") -Raw -Encoding UTF8
-    $sameBaselineOldRevision = $bundledPrompt.Replace('2026-12-27.2','2026-12-27.1')
+    $sameBaselineOldRevision = $bundledPrompt.Replace('2026-12-29.1','2026-12-27.2')
     foreach ($case in @(
         @{ Name = 'old-version'; Config = ('model_instructions_file = "~/.codex/prompts/system-prompt.md"' + "`n" + $existingConfig); Prompt = $sameBaselineOldRevision },
         @{ Name = 'custom-pointer'; Config = ('model_instructions_file = "D:/private/custom-prompt.md"' + "`n" + $existingConfig); Prompt = $bundledPrompt },
