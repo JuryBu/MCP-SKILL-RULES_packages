@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
-import { allowsLocalToolHandoff, clientContinuationItem, deliveredClientContinuationProof, isContinuationClock, toolResultVerifier, validEnvelope,
-  matchesClientContinuationItem, sourceInputProof } from "./source-input-proof.mjs";
+import { allowsLocalToolHandoff, clientContinuationItem, continuationPrefixes, deliveredClientContinuationProof, digestList,
+  isContinuationClock, matchesClientContinuationItem, sourceInputProof, toolResultVerifier, validEnvelope } from "./source-input-proof.mjs";
 import { evaluateStopOrReconciliationBoundary, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 
 export const PRESENTED_SAFETY_REPLAY = Symbol("presented-safety-replay");
@@ -136,8 +136,68 @@ function validContinuation(value) {
         && ["function_call_output", "custom_tool_call_output"].includes(receipt.outputType)));
 }
 
+const retryReasoning = new WeakMap();
+
+function clientReasoningHash(item) {
+  const projected = { ...item, encrypted_content: item.encrypted_content ?? null };
+  delete projected.status;
+  return itemHash(projected);
+}
+
+export function completedRetryHistory(input, earlier, output) {
+  const inherited = retryReasoning.get(input);
+  if (!earlier?.length) return inherited;
+  if (!Array.isArray(input) || (inherited?.length ?? 0) + earlier.length > maxClientContinuationItems) return null;
+  const retained = new Map();
+  for (const item of earlier) {
+    if (item?.type !== "reasoning" || !item.id || retained.has(item.id)
+      || !clientContinuationItem(item, { delivered: true })) return null;
+    retained.set(item.id, { position: input.length, hash: clientReasoningHash(item) });
+  }
+  for (const [index, item] of output.entries()) {
+    const previous = retained.get(item?.id);
+    if (!previous) continue;
+    if (previous.repeatedAt !== undefined || item.type !== "reasoning" || !clientContinuationItem(item, { delivered: true })
+      || previous.hash !== clientReasoningHash(item)) return null;
+    previous.repeatedAt = input.length + index;
+  }
+  return [...(inherited ?? []), ...retained.values()];
+}
+
+export function bindRetryHistory(input, history) {
+  if (history?.length && Array.isArray(input)) retryReasoning.set(input, history);
+}
+
+function publishedPrefix(input, hashes, originalLength) {
+  let projected = false;
+  for (let index = 0; index < originalLength; index++) {
+    const item = input[index];
+    if (item?.type !== "reasoning" || item.encrypted_content !== undefined || !clientContinuationItem(item, { delivered: true })) continue;
+    hashes[index] = clientReasoningHash(item);
+    projected = true;
+  }
+  const earlier = retryReasoning.get(input);
+  if (!earlier) return projected ? { inputLength: hashes.length, inputHash: itemListHash(hashes) } : null;
+  const repeated = new Set(earlier.map(item => item.repeatedAt).filter(Number.isSafeInteger));
+  const digest = digestList();
+  let offset = 0;
+  for (let index = 0; index < hashes.length; index++) {
+    while (earlier[offset]?.position === index) digest.add(earlier[offset++].hash);
+    if (!repeated.has(index)) digest.add(hashes[index]);
+  }
+  if (offset !== earlier.length) return null;
+  return { inputLength: hashes.length + earlier.length - repeated.size, inputHash: digest.close() };
+}
+
+function validPublishedPrefix(published, comparison) {
+  return Number.isSafeInteger(published?.inputLength) && Object.keys(published).length === 2
+    && published.inputLength >= comparison?.inputLength && published.inputLength <= comparison.inputLength + maxClientContinuationItems
+    && validHash(published.inputHash);
+}
+
 function validClientContinuation(value) {
   return value?.version === 1 && validContinuation(value.inputProof) && value.inputProof.inputComparison !== undefined
+    && (value.published === undefined || value.toolCount && validPublishedPrefix(value.published, value.rebuiltInput))
     && typeof value.inputProof.inputIsIncremental === "boolean" && value.inputProof.tools.length === 0
     && (value.inputProof.inputIsIncremental === true
       ? Number.isSafeInteger(value.rebuiltInput?.inputLength) && value.rebuiltInput.inputLength >= value.inputProof.inputLength
@@ -167,7 +227,7 @@ function createClientContinuation(inputProof, deliveredItems, fullInput, respons
     return { tool: true, hash: itemHash(item), idHash: null };
   });
   if (items.some(item => !item) || recorded !== tools.length) return null;
-  let rebuiltInput;
+  let rebuiltInput, published;
   if (inputProof.inputIsIncremental) {
     if (!Array.isArray(fullInput) || fullInput.length < comparison.inputLength) return null;
     const hashes = fullInput.map(item => itemHash(item));
@@ -184,9 +244,13 @@ function createClientContinuation(inputProof, deliveredItems, fullInput, respons
       projected = true;
     }
     if (projected) rebuiltInput.clientHash = itemListHash(hashes);
+    if (tools.length) published = publishedPrefix(fullInput, hashes, originalLength);
   }
   const witness = { version: 1, inputProof, items, ...(rebuiltInput ? { rebuiltInput } : {}) };
   if (tools.length) {
+    if (published && published.inputHash !== rebuiltInput.inputHash && published.inputHash !== rebuiltInput.clientHash) {
+      witness.published = published;
+    }
     witness.toolCount = tools.length;
     witness.responseHash = operationHash("response:" + responseId);
     witness.inputProof = { ...inputProof, completedTools: [...inputProof.completedTools, ...tools], tools: [] };
@@ -225,15 +289,15 @@ function matchesContinuation(entry, payload) {
     || typeof payload?.model !== "string" || operationHash(payload.model) !== proof.modelHash || !Array.isArray(payload.input)) return false;
   if (entry.clientContinuation) {
     const witness = entry.clientContinuation;
-    const comparison = witness.rebuiltInput ?? proof.inputComparison;
-    const end = comparison.inputLength + witness.items.length;
-    if (payload.previous_response_id != null || (witness.toolCount
-      ? !toolOutputsMatch(witness, payload.input, end) : payload.input.length !== end)) return false;
-    const prefixHash = itemListHash(payload.input.slice(0, comparison.inputLength).map(item => itemHash(item)));
-    return (prefixHash === comparison.inputHash || prefixHash === comparison.clientHash)
-      && witness.items.every((item, offset) => item.tool ? item.hash === itemHash(payload.input[comparison.inputLength + offset])
-        : matchesClientContinuationItem(item,
-        clientContinuationItem(payload.input[comparison.inputLength + offset])));
+    if (payload.previous_response_id != null) return false;
+    return continuationPrefixes(witness).some(comparison => {
+      const end = comparison.inputLength + witness.items.length;
+      if (witness.toolCount ? !toolOutputsMatch(witness, payload.input, end) : payload.input.length !== end) return false;
+      const prefixHash = itemListHash(payload.input.slice(0, comparison.inputLength).map(item => itemHash(item)));
+      return (prefixHash === comparison.inputHash || prefixHash === comparison.clientHash)
+        && witness.items.every((item, offset) => item.tool ? item.hash === itemHash(payload.input[comparison.inputLength + offset])
+          : matchesClientContinuationItem(item, clientContinuationItem(payload.input[comparison.inputLength + offset])));
+    });
   }
   const comparison = proof.inputComparison ?? proof;
   const hashes = payload.input.map(item => itemHash(item, proof.inputComparison ? 2 : 1));
@@ -545,6 +609,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
           presentedSafetyNotices.set(generation, { reason, scope: replayNoticeScope });
         }
       };
+      if (reservations.has(generation)) presentation.noteGenerationStarted = () => { generation.priorGenerationStarted = true; };
       presentation.toolNotice = ({ items, fullInput, responseId, requestEffects, noticeItem }) => {
         const entry = entries.get(hash);
         if (entry?.[requestGeneration] !== generation || !entry.requiresReconciliation || !entry.reconciliationProof) return;
@@ -638,6 +703,10 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         && !hasRecordedTools && !hasClientContinuation && !outcome.requiresReconciliation && !currentEntry.requiresReconciliation
         && !outcome.userRequested && !outcome.cancelled && !outcome.localRejection
         && (outcome.policy?.category === undefined || outcome.policy.category === "temporary")) {
+        if (currentEntry[requestGeneration].priorGenerationStarted) {
+          return this.markUnresolvedReconciliation(key, { acceptance: "unknown", reason: "prior_generation_unresolved",
+            boundary: evaluateStopOrReconciliationBoundary({ unresolvedSubmission: true }) });
+        }
         entries.set(hash, reserved);
         try { save(); } catch (error) { entries.set(hash, currentEntry); throw error; }
         return;

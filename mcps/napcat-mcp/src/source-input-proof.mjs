@@ -83,6 +83,11 @@ export function isContinuationClock(item) {
     && /^<current_time_reminder>(?:\r?\n)?It is \d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d UTC\.(?:\r?\n)?<\/current_time_reminder>$/u.test(part.text);
 }
 
+export function continuationPrefixes(witness) {
+  const comparison = witness.rebuiltInput ?? witness.inputProof.inputComparison;
+  return witness.published ? [comparison, witness.published] : [comparison];
+}
+
 export function toolResultVerifier(witness) {
   const receipts = witness.inputProof.completedTools.slice(-witness.toolCount);
   const expected = new Map(receipts.map(tool => [tool.callIdHash, tool.outputType]));
@@ -104,7 +109,7 @@ function abortIfNeeded(signal) {
   if (signal?.aborted) throw signal.reason ?? Object.assign(new Error("Request aborted"), { code: "ABORT_ERR" });
 }
 
-function digestList() {
+export function digestList() {
   const hash = crypto.createHash("sha256").update("[");
   let count = 0;
   return {
@@ -207,9 +212,8 @@ export async function createSourceInputProof({ model, previousResponseId, inputI
     return hasText;
   }
 
-  async function checkClientContinuation(witness) {
-    const { inputProof, items } = witness;
-    const comparison = witness.rebuiltInput ?? inputProof.inputComparison;
+  async function checkClientContinuation(witness, comparison) {
+    const { items } = witness;
     const baseLength = comparison.inputLength + items.length + (witness.toolCount ?? 0);
     if (inputIsIncremental || previousResponseId != null
       || length !== baseLength && !(witness.toolCount && length === baseLength + 1)) return false;
@@ -233,7 +237,12 @@ export async function createSourceInputProof({ model, previousResponseId, inputI
     const proof = witness?.inputProof ?? entry?.continuation;
     if (!valid || entry.phase !== "unresolved" || entry.requiresReconciliation === true
       || modelHash !== proof?.modelHash || !continuation) return false;
-    if (witness) return checkClientContinuation(witness);
+    if (witness) {
+      for (const comparison of continuationPrefixes(witness)) {
+        if (await checkClientContinuation(witness, comparison)) return true;
+      }
+      return false;
+    }
     const comparison = proof.inputComparison ?? proof;
     const window = [];
     for await (const record of records()) {

@@ -59,10 +59,19 @@ function publishItem(send, item, outputIndex, beforeDone) {
   send({ type: "response.output_item.done", output_index: outputIndex, item });
 }
 
-async function startFixture(context, initialItems, { partial = false, relay = false, hidden = false, operationState } = {}) {
+async function startFixture(context, initialItems, {
+  partial = false, relay = false, hidden = false, operationState, replies, sourcePort, createWebSocket, onSending,
+} = {}) {
   const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   const incoming = [], interrupts = [], peers = [], activity = [];
-  const transport = createIncrementalResponsesTransport({ responseTimeoutMs: 3000 });
+  const transport = createIncrementalResponsesTransport({ responseTimeoutMs: 3000, createWebSocket });
+  if (onSending) {
+    const create = transport.createRequestClient;
+    transport.createRequestClient = options => create({ ...options, onPacketSending(packet) {
+      onSending(packet);
+      return options.onPacketSending(packet);
+    } });
+  }
   let proxy, saved, outer, bridge;
   context.after(async () => {
     for (const peer of peers) peer.terminate();
@@ -85,9 +94,20 @@ async function startFixture(context, initialItems, { partial = false, relay = fa
       }
       const id = "resp_fixture_" + (incoming.length + 1);
       incoming.push({ packet, socket });
+      if (replies?.[incoming.length - 1]?.dropBeforeResponse) {
+        socket.terminate();
+        return;
+      }
       let sequence = 0;
       const send = frame => socket.send(JSON.stringify({ response_id: id, ...frame, sequence_number: sequence++ }));
       send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+      if (replies) {
+        const step = replies[incoming.length - 1];
+        assert.ok(step, "unexpected upstream request");
+        step.output.forEach((item, index) => publishItem(send, item, index));
+        if (!step.cut) send({ type: "response.completed", response: { id, status: "completed", output: step.output } });
+        return;
+      }
       const items = incoming.length === 1 ? initialItems : incoming.length === 2 ? [nextCall] : [answer];
       const publishPartial = () => {
         const item = { ...customCall, input: "", status: "in_progress" };
@@ -106,9 +126,11 @@ async function startFixture(context, initialItems, { partial = false, relay = fa
   await once(upstream, "listening");
   const origin = "127.0.0.1:" + upstream.address().port;
   proxy = createCodexModelStreamProxy({
-    host: "127.0.0.1", port: 0, upstreamOrigin: "http://" + origin,
+    host: "127.0.0.1", port: 0, upstreamOrigin: sourcePort ? "http://127.0.0.1:" + sourcePort : "http://" + origin,
+    ...(sourcePort ? { maxBufferedRequestBytes: 1024 * 1024 } : {}),
     incrementalTransport: transport, incrementalUpstreamUrl: "ws://" + origin + "/v1/responses",
     nativeWebSocketEnabled: true, managedRecovery: true, managedRetryBaseMs: 10, operationState,
+    ...(onSending ? { maxNetworkRetries: 1 } : {}),
     onEvent: event => activity.push(event),
     onOperationStateChange: state => { saved = structuredClone(state); },
   });
@@ -242,6 +264,276 @@ for (const { closeCode, calls, withReminder, relay = false, hidden = false } of 
   if (withReminder) await assertBlocked(fixture, { ...original, input: [...prefix, ...calls.map(toolResult)] },
     "consumed continuation with reordered results and no clock item");
 });
+
+for (const changeAt of ["handoff", "resume"]) test("WS retry history with source body at " + changeAt,
+  { timeout: 14000 }, async context => {
+    const httpPackets = [];
+    const local = http.createServer(async (request, response) => {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      httpPackets.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      let sequence = 0;
+      const id = "resp_http_" + httpPackets.length;
+      const send = frame => response.write("event: " + frame.type + "\ndata: "
+        + JSON.stringify({ ...frame, response_id: id, sequence_number: sequence++ }) + "\n\n");
+      send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+      if (changeAt === "handoff" && httpPackets.length === 1) {
+        send({ type: "response.output_item.done", item: customCall, output_index: 0 });
+      } else {
+        send({ type: "response.output_item.done", item: answer, output_index: 0 });
+        send({ type: "response.completed", response: { id, status: "completed", output: [answer] } });
+      }
+      response.end();
+    });
+    local.listen(0, "127.0.0.1");
+    await once(local, "listening");
+    context.after(async () => {
+      local.closeAllConnections();
+      await new Promise(resolve => local.close(resolve));
+    });
+    const early = { ...reasoning, id: "rs_earlier_source", encrypted_content: "opaque-source" };
+    const replies = [{ output: [early], cut: true }, { output: [functionCall] }, { output: [customCall], cut: true }];
+    const fixture = await startFixture(context, [], { replies, sourcePort: local.address().port });
+    const peer = await fixture.connect();
+    const seed = { ...original, input: [{ type: "message", role: "user", content: "s".repeat(22000) }] };
+    peer.send(seed);
+    const cutAfter = async item => {
+      await peer.wait(() => peer.frames.find(frame => frame.type === "response.output_item.done" && frame.item?.id === item.id), "ready");
+      fixture.incoming.at(-1).socket.terminate();
+    };
+    await cutAfter(early);
+    const prior = await peer.terminal();
+    const offset = peer.frames.length;
+    const output = { ...toolResult(functionCall), output: "r".repeat(changeAt === "handoff" ? 1150000 : 1035000) };
+    peer.send({ ...original, previous_response_id: prior.response.id, input: [output] });
+    if (changeAt === "handoff") {
+      const end = await peer.terminal(offset);
+      assert.equal(httpPackets.length, 1);
+      assert.deepEqual(end.response.output.map(item => item.type), ["message"]);
+      assert.ok(fixture.activity.some(event => event.code === "STREAM_ENDED_WITHOUT_COMPLETION"));
+      assert.deepEqual(httpPackets[0].input, [...seed.input, functionCall, output]);
+      assert.equal(peer.frames.slice(offset).filter(frame => frame.type === "response.output_item.done" && frame.item?.id === customCall.id).length, 0);
+      return;
+    }
+    await cutAfter(customCall);
+    await peer.terminal(offset);
+    await peer.wait(() => peer.closeCode, "handoff");
+    const { status, ...retained } = early;
+    const client = { ...original, input: [...seed.input, { ...retained, content: null }, functionCall, output, customCall, toolResult(customCall)] };
+    const fresh = await fixture.connect();
+    fresh.send(client);
+    const end = await fresh.terminal();
+    assert.deepEqual(end.response.output, [answer]);
+    assert.equal(httpPackets.length, 1);
+    assert.deepEqual(httpPackets[0].input, client.input);
+    await assertBlocked(fixture, client, "no duplicate large-body delivery");
+    assert.equal(httpPackets.length, 1);
+  });
+
+for (const code of [null, 1000, 1006]) test("idle upstream reset before a tool result: " + (code ?? "kept open"),
+  { timeout: 10000 }, async context => {
+    const replies = [{ output: [functionCall] }, { output: [nextCall] }, { output: [answer] }];
+    const fixture = await startFixture(context, [], { replies });
+    const peer = await fixture.connect();
+    const initial = { ...original, input: [{ role: "user", content: "fixture".repeat(8192) }] };
+    peer.send(initial);
+    const first = await peer.terminal();
+    const upstream = fixture.incoming[0].socket;
+    const generation = fixture.activity.find(event => event.type === "native_ws_packet_sending").generation;
+    if (code) {
+      const closed = once(upstream, "close");
+      if (code === 1006) upstream.terminate();
+      else upstream.close(code, "private-close-message");
+      await closed;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    const delta = [toolResult(functionCall)];
+    const offset = peer.frames.length;
+    peer.send({ ...original, previous_response_id: first.response.id, input: delta });
+    const second = await peer.terminal(offset);
+    assert.deepEqual(second.response.output, [nextCall]);
+    const rebuilds = fixture.activity.filter(event => event.phase === "native_idle_context_rebuild");
+    assert.equal(rebuilds.length, code ? 1 : 0);
+    const request = fixture.incoming[1];
+    assert.equal(request.socket === upstream, !code);
+    assert.deepEqual(request.packet.input, code ? [...initial.input, functionCall, ...delta] : delta);
+    assert.equal(request.packet.previous_response_id, code ? undefined : first.response.id);
+    if (code) {
+      const [event] = rebuilds;
+      assert.equal(event.reason, "verified_completed_history");
+      assert.equal(event.previousGeneration, generation);
+      assert.equal(event.resetObserved, true);
+      assert.equal(event.lastResetReason, "WS_CONNECTION_CLOSED");
+      assert.equal(event.lastResetWasIdle, true);
+      assert.equal(event.lastResetCloseCode, code);
+      assert.equal(event.lastResetCloseCategory, code === 1000 ? "normal" : "abnormal");
+      assert.ok(Number.isFinite(Date.parse(event.lastResetAt)));
+      assert.ok(!JSON.stringify(event).includes("private-close-message"));
+    }
+    const offset2 = peer.frames.length;
+    peer.send({ ...original, previous_response_id: second.response.id, input: [toolResult(nextCall)] });
+    assert.deepEqual((await peer.terminal(offset2)).response.output, [answer]);
+    assert.equal(fixture.incoming.length, 3);
+    assert.equal(fixture.incoming[2].socket, request.socket);
+    assert.deepEqual(fixture.incoming[2].packet.input, [toolResult(nextCall)]);
+  });
+
+test("a late close callback cannot misattribute an earlier generation's reset", { timeout: 10000 }, async context => {
+  const sockets = [];
+  const delayed = new EventEmitter();
+  let release;
+  class ControlledSocket extends WebSocket {
+    emit(name, ...args) {
+      if (name !== "close" || sockets[1] !== this) return super.emit(name, ...args);
+      release = () => super.emit(name, ...args);
+      delayed.emit("closed");
+      return true;
+    }
+  }
+  const fixture = await startFixture(context, [], {
+    replies: [{ output: [functionCall] }, { output: [nextCall] }, { output: [answer] }],
+    createWebSocket(url, options) {
+      const socket = new ControlledSocket(url, options);
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  const peer = await fixture.connect();
+  peer.send(original);
+  const first = await peer.terminal();
+  const closed = once(sockets[0], "close");
+  fixture.incoming[0].socket.close(1000);
+  await closed;
+  const offset = peer.frames.length;
+  peer.send({ ...original, previous_response_id: first.response.id, input: [toolResult(functionCall)] });
+  const second = await peer.terminal(offset);
+  const pending = once(delayed, "closed");
+  fixture.incoming[1].socket.terminate();
+  await pending;
+  try {
+    const after = peer.frames.length;
+    peer.send({ ...original, previous_response_id: second.response.id, input: [toolResult(nextCall)] });
+    assert.deepEqual((await peer.terminal(after)).response.output, [answer]);
+    const rebuilds = fixture.activity.filter(event => event.phase === "native_idle_context_rebuild");
+    assert.equal(rebuilds.length, 2);
+    assert.equal(rebuilds[0].lastResetCloseCode, 1000);
+    assert.notEqual(rebuilds[1].previousGeneration, rebuilds[0].previousGeneration);
+    assert.equal(rebuilds[1].resetObserved, false);
+    assert.ok(!Object.keys(rebuilds[1]).some(name => name.startsWith("lastReset")));
+  } finally {
+    release();
+  }
+});
+
+for (const priorSend of [false, "accepted", "unacknowledged"]) test("a tool handoff claim survives local admission failure after a prior send=" + priorSend,
+  { timeout: 13000 }, async context => {
+    let sends = 0;
+    let rejected = 0;
+    const fixture = await startFixture(context, [], {
+      replies: [{ output: [functionCall], cut: true },
+        { output: [], cut: true, dropBeforeResponse: priorSend === "unacknowledged" }, { output: [answer] }],
+      onSending(packet) {
+        if (packet.warm || ++sends <= (priorSend ? 2 : 1)) return;
+        rejected += 1;
+        throw Object.assign(new Error("offline admission failure"), {
+          code: "MODEL_OPERATION_RECOVERY_STATE_PERSISTENCE_FAILED", recoveryStatePendingAdmission: true,
+          localRequestFailure: true, httpStatus: 503, requestTransmissionState: "not_sent",
+        });
+      },
+    });
+    const peer = await fixture.connect();
+    peer.send(original);
+    await peer.wait(() => peer.frames.find(frame => frame.type === "response.output_item.done"), "tool received");
+    fixture.incoming[0].socket.terminate();
+    await peer.wait(() => peer.closeCode, "tool handoff");
+    const pending = fixture.snapshot().entries[0][1].clientContinuation;
+    assert.equal(pending.toolCount, 1);
+    const follow = { ...original, input: [...original.input, functionCall, toolResult(functionCall)] };
+    const client = await fixture.connect();
+    client.send(follow);
+    if (priorSend === "accepted") {
+      await client.wait(() => client.frames.find(frame => frame.type === "response.created"), "generation accepted");
+      fixture.incoming[1].socket.terminate();
+    }
+    await client.wait(() => client.frames.find(frame => terminalTypes.has(frame.type)) ?? client.closeCode, "admission failed");
+    assert.ok(rejected > 0);
+    const saved = fixture.snapshot().entries[0][1];
+    assert.equal(fixture.incoming.length, priorSend ? 2 : 1);
+    if (priorSend) {
+      assert.equal(saved.clientContinuation, undefined);
+      assert.equal(saved.requiresReconciliation, true);
+      assert.equal(saved.acceptance, "unknown");
+      assert.ok(saved.spentInputs.length);
+      await assertBlocked(fixture, follow, "no second claim after interrupted send");
+    } else assert.deepEqual(saved.clientContinuation, pending);
+  });
+
+for (const priorRetry of [false, true]) test("client history survives a later tool handoff; earlier reasoning retry=" + priorRetry,
+  { timeout: 16000 }, async context => {
+    const early = { ...reasoning, id: "rs_early", summary: [], encrypted_content: "opaque-earlier" };
+    const replacement = { ...early, id: "rs_later", encrypted_content: "opaque-later" };
+    const done = { ...early, id: "rs_last", encrypted_content: "opaque-last" };
+    const lastTool = { ...functionCall, id: "fc_last", call_id: "call_last" };
+    const replies = [
+      { output: [functionCall] },
+      ...(priorRetry ? [{ output: [early], cut: true }] : []),
+      { output: [replacement, customCall] },
+      { output: [done, lastTool], cut: true },
+      { output: [nextCall] },
+      { output: [answer] },
+    ];
+    const fixture = await startFixture(context, [], { replies });
+    const peer = await fixture.connect();
+    const cutAfter = async item => {
+      await peer.wait(() => peer.frames.find(frame => frame.type === "response.output_item.done" && frame.item?.id === item.id),
+        "completed item before cut");
+      fixture.incoming.at(-1).socket.terminate();
+    };
+    peer.send(original);
+    const initial = await peer.terminal();
+    const offset = peer.frames.length;
+    peer.send({ ...original, previous_response_id: initial.response.id, input: [toolResult(functionCall)] });
+    if (priorRetry) await cutAfter(early);
+    const recovered = await peer.terminal(offset);
+    assert.equal(recovered.type, "response.completed");
+    assert.deepEqual(recovered.response.output, [replacement, customCall]);
+    const firstResults = [...original.input, functionCall, toolResult(functionCall)];
+    if (priorRetry) assert.deepEqual(fixture.incoming.at(-1).packet.input, firstResults);
+    const checkpoint = peer.frames.length;
+    peer.send({ ...original, previous_response_id: recovered.response.id, input: [toolResult(customCall)] });
+    await cutAfter(lastTool);
+    const handoff = await peer.terminal(checkpoint);
+    assert.deepEqual(handoff.response.output, [done, lastTool]);
+    assert.equal(await peer.wait(() => peer.closeCode, "handoff closed"), 1000);
+    const retained = peer.frames.filter(frame => frame.type === "response.output_item.done").flatMap(({ item }) => {
+      if (item.type !== "reasoning") return [item, toolResult(item)];
+      const { status, ...rest } = item;
+      return [{ ...rest, content: null }];
+    });
+    assert.deepEqual(retained.filter(item => item.type === "reasoning").map(item => item.id),
+      priorRetry ? [early.id, replacement.id, done.id] : [replacement.id, done.id]);
+    const resume = { ...original, input: [...original.input, ...retained, timeReminder] };
+    if (priorRetry) {
+      const altered = structuredClone(resume);
+      altered.input.find(item => item.id === early.id).encrypted_content = "changed-earlier";
+      await assertBlocked(fixture, altered, "changed prior reasoning");
+      await assertBlocked(fixture, { ...resume, input: resume.input.filter(item => item.type !== "custom_tool_call_output") },
+        "missing historical result");
+      await assertBlocked(fixture, { ...resume, input: resume.input.slice(0, -2) }, "missing last result");
+    }
+    const continuation = await fixture.connect();
+    continuation.send(resume);
+    const next = await continuation.terminal();
+    assert.deepEqual(next.response.output, [nextCall]);
+    assert.deepEqual(fixture.incoming.at(-1).packet.input, resume.input);
+    const step = continuation.frames.length;
+    continuation.send({ ...original, previous_response_id: next.response.id, input: [toolResult(nextCall)] });
+    assert.deepEqual((await continuation.terminal(step)).response.output, [answer]);
+    assert.deepEqual(fixture.incoming.at(-1).packet.input, [toolResult(nextCall)]);
+    assert.equal(fixture.incoming.length, replies.length);
+    await assertBlocked(fixture, resume, "consumed retry history");
+  });
 
 test("WS -> HTTP -> WS recovery after worker restart retains both tool receipts", { timeout: 15000 }, async context => {
   const first = await startFixture(context, [reasoning, message, functionCall], { relay: true });

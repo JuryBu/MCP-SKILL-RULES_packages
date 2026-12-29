@@ -97,6 +97,14 @@ const diagnosticCloseCategories = new Map([[1000, "normal"], [1001, "going_away"
   [1009, "message_too_large"], [1010, "extension_required"], [1011, "server_error"], [1012, "service_restart"],
   [1013, "try_again_later"], [1014, "bad_gateway"], [1015, "tls_failure"]]);
 
+function lastResetDetails(session) {
+  return {
+    lastResetReason: session.lastResetReason ?? null, lastResetAt: session.lastResetAt ?? null,
+    lastResetWasIdle: session.lastResetWasIdle ?? null, lastResetCloseCode: session.lastResetCloseCode ?? null,
+    lastResetCloseCategory: session.lastResetCloseCategory ?? null,
+  };
+}
+
 function metadataDiagnostic(config) {
   let remaining = 64;
   function capture(value, present, path, depth) {
@@ -463,6 +471,7 @@ export function createIncrementalResponsesTransport(options = {}) {
       acceptance: record.acceptance,
       reasonCode: record.reasonCode,
       requestTransmissionState: record.requestTransmissionState,
+      ...(record.generationEverStarted ? { generationEverStarted: true } : {}),
       phase: record.phase,
       generation: record.generation,
       ...(record.connectionOpenedAt !== undefined ? { connectionOpenedAt: record.connectionOpenedAt } : {}),
@@ -545,6 +554,8 @@ export function createIncrementalResponsesTransport(options = {}) {
       && session.completedIds.has(session.previousId) && session.idleContinuationProof?.responseId === session.previousId
       ? session.idleContinuationProof : null;
     session.lastResetReason = reason;
+    session.lastResetGeneration = session.generation;
+    session.lastResetRetainedBytes = details?.retainedBytes;
     session.lastResetAt = new Date().toISOString();
     session.lastResetWasIdle = !session.active;
     const closeCode = details?.closeCode;
@@ -1756,7 +1767,8 @@ export function createIncrementalResponsesTransport(options = {}) {
     } else {
       job.response.complete = true;
       settle(job, undefined, undefined, false, publish);
-      if (retainedBytes(session) > maxSessionBytes) resetConnection(session, "session_bytes_exceeded");
+      const settledBytes = retainedBytes(session);
+      if (settledBytes > maxSessionBytes) resetConnection(session, "session_bytes_exceeded", { retainedBytes: settledBytes });
     }
   }
 
@@ -1785,6 +1797,10 @@ export function createIncrementalResponsesTransport(options = {}) {
           session.idleContinuationProof = null;
           try { job.onPreparationProgress?.({ operationId: job.operationId, phase: "native_idle_context_rebuild",
             reason: idleProof.kind === "interrupted" ? "verified_interrupted_history" : "verified_completed_history",
+            previousGeneration: session.generation, resetObserved: session.lastResetGeneration === session.generation,
+            ...(session.lastResetGeneration === session.generation ? lastResetDetails(session) : {}),
+            ...(session.lastResetGeneration === session.generation && session.lastResetRetainedBytes !== undefined
+              ? { retainedBytes: session.lastResetRetainedBytes, maxSessionBytes } : {}),
             inputItems: job.fullInput.length, requestTransmissionState: "not_sent" }); } catch {}
           previousId = null;
         }
@@ -1794,9 +1810,7 @@ export function createIncrementalResponsesTransport(options = {}) {
             bindingMatches: session.binding === job.binding, connectionOpen: session.socket?.readyState === 1,
             previousIdMatches: session.previousId === previousId, previousIdKnown: session.completedIds.has(previousId),
             latestPreviousIdPresent: Boolean(session.previousId), generation: session.generation,
-            lastResetReason: session.lastResetReason ?? null, lastResetAt: session.lastResetAt ?? null,
-            lastResetWasIdle: session.lastResetWasIdle ?? null, lastResetCloseCode: session.lastResetCloseCode ?? null,
-            lastResetCloseCategory: session.lastResetCloseCategory ?? null,
+            ...lastResetDetails(session),
           };
           return settle(job, "WS_NATIVE_PREVIOUS_RESPONSE_MISMATCH");
         }
@@ -1915,9 +1929,7 @@ export function createIncrementalResponsesTransport(options = {}) {
           : !prefixMatches ? "input_prefix_changed" : reuseCancelledAnchor ? "cancelled_reasoning_anchor_reused"
             : session.socket?.readyState !== 1 ? "connection_unavailable" : "reused",
         changedConfigFields, clientMetadataChanges, rawClientMetadataChanges, connectionWasOpen, previousResponsePresent, cacheMissReasons,
-        lastResetReason: session.lastResetReason ?? null, lastResetAt: session.lastResetAt ?? null,
-        lastResetWasIdle: session.lastResetWasIdle ?? null, lastResetCloseCode: session.lastResetCloseCode ?? null,
-        lastResetCloseCategory: session.lastResetCloseCategory ?? null,
+        ...lastResetDetails(session),
         mismatchIndex, mismatchItemType: before?.type ?? null, changedItemFields, changedItemMetadata,
         previousInputItems: previousPrefix.length, incomingInputItems: job.payload.input.length,
         ...(reuseCancelledAnchor ? { anchorInputItems: anchor.prefixItems,

@@ -10,7 +10,8 @@ import { inspectJsonBodySource } from "./source-json-inspection.mjs";
 import { registerRootSourcePayload, rootSourcePayload, isRootInputProjection, retainRootInput, releaseRootInput,
   combineRootInputs, projectRootSourcePayload, composeRootSourceBody } from "./source-root-admission.mjs";
 import { classifyModelFailure, isKnownIncompleteResponse, modelRecoveryAction } from "./model-failure-policy.mjs";
-import { CONSUMED_CONTINUATION, PRESENTED_SAFETY_REPLAY, PRESENTED_TOOL_NOTICE } from "./model-operation-ledger.mjs";
+import { bindRetryHistory, completedRetryHistory, CONSUMED_CONTINUATION,
+  PRESENTED_SAFETY_REPLAY, PRESENTED_TOOL_NOTICE } from "./model-operation-ledger.mjs";
 import { allowsLocalToolHandoff, deliveredClientContinuationItem } from "./source-input-proof.mjs";
 import { evaluateStopOrReconciliationBoundary, isClientExecutableModelToolItem, isDirtyModelConnectionFault,
   modelEventMayRunRemoteCall, modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
@@ -1262,6 +1263,9 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           && (job.httpFallback ? failureOperation?.canRetry
             : (recoveryAction === "retry_request" || compactionNativeRetry) && !nativeWsCapacityFailure(error)) ? failureOperation : null;
         if (operation) {
+          if (operation.generationEverStarted || job.httpFallback && ["started", "finished", "response_received"].includes(operation.requestTransmissionState)) {
+            job.context?.recordSafetyNoticePresentation?.noteGenerationStarted?.();
+          }
           job.recoveryStartedAt ??= Date.now();
           job.managedWaiting = true;
           job.waiting = true;
@@ -1674,6 +1678,9 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           const fullInput = sourceDocument ? rootSourcePayload(payload).input : !payload.previous_response_id ? payload.input : anchor?.id === payload.previous_response_id
             ? [...anchor.input, ...anchor.output, ...payload.input] : null;
           job.fullInput = fullInput;
+          if (!sourceDocument && payload.previous_response_id && anchor?.id === payload.previous_response_id) {
+            bindRetryHistory(fullInput, anchor.retryHistory);
+          }
           job.onlyLocalTools = allowsLocalToolHandoff(payload);
           job.requestMayRunExternalEffects = requestMayRunExternalEffects(payload, { sourceDocument });
           job.httpRequestMayRunExternalEffects = job.requestMayRunExternalEffects;
@@ -1729,6 +1736,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           job.sawNonLocalSideEffect = false;
           if (job.released || peerClosed || peer.readyState !== webSocketOpen || job.abort.signal.aborted || isClosing?.()) { job.cancel(); return; }
           job.attemptStarted = performance.now();
+          job.earlierDoneCount = job.delivery?.items.length ?? 0;
           job.reasoningProgress.beginAttempt();
           job.upstreamStarted = true;
           let upstreamPayload = (job.capacityRetry || job.networkRetry || localAnchor) && replayPayload ? replayPayload : payload;
@@ -2019,6 +2027,9 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                         && typeof item.call_id === "string" && !outputCallIds.has(item.call_id));
                     if (missingDeliveredTool) invalidateResponseIds(event.response.id, job.publicResponseId, job.upstreamResponseId);
                     setAnchor(missingDeliveredTool ? null : { id: event.response.id, upstreamId: job.upstreamResponseId, input: fullInput, output: event.response.output,
+                      retryHistory: managedRecovery && job.ordinaryTurn && !sourceDocument
+                        ? completedRetryHistory(fullInput, job.earlierDoneCount ? job.delivery?.items.slice(0, job.earlierDoneCount) : null,
+                          event.response.output) : undefined,
                       ...(job.preparationInterrupted || job.httpFallback ? { local: true } : {}) });
                   }
                   if (!acknowledgedInterrupt && event.type !== "response.completed" && !recordedCapacity) {
