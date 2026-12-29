@@ -2229,7 +2229,7 @@
       "feature": "events",
       "definition": {
         "name": "communication_events",
-        "description": "按本次传入的本机对话 caller 订阅、试匹配、管理或发射通用钩子事件（回执原样回显传入对话）。跑本地后台 CLI / Agent CLI 长任务优先挂 local_file 或 local_event 钩子秒级唤醒。支持 github、local_file、local_event、timer、webhook 五类源；local_file 默认放行本机任意常规非敏感路径（自动展开 ~/ 与 %TEMP%，支持监听尚未创建的文件）；topic_pattern 中 `*` 仅匹配单段、`**` 才跨多段（如 devin.blind.**）；match 支持 12 种条件/进度阈值/忽略作者，并同时兼容 field 写裸字段或 payload.*；一次性任务钩子可设 max_triggers=1（命中首条终态后自动停采并待投递送达后收尾）；可用 action=\"test_match\" 不发信试匹配规则。外部事件正文始终标记为不可信数据。",
+        "description": "按本次传入的本机对话 caller 订阅、试匹配、管理或发射通用钩子事件（回执原样回显传入对话）。跑本地后台 CLI / Agent CLI 长任务优先挂 local_file 或 local_event 钩子秒级唤醒。支持 github、local_file、local_event、timer、webhook 五类源。GitHub 只接收外部推送，不主动拉取或补查；本地订阅成功、试匹配命中均不能证明仓库已接通完工通知。没有推送时，后台等原作业全部结束后再用 local_event 或 local_file 唤醒。local_file 默认放行本机任意常规非敏感路径（自动展开 ~/ 与 %TEMP%，支持监听尚未创建的文件）；topic_pattern 中 `*` 仅匹配单段、`**` 才跨多段（如 devin.blind.**）；match 支持 12 种条件/进度阈值/忽略作者，并同时兼容 field 写裸字段或 payload.*；一次性任务钩子可设 max_triggers=1（首条匹配即停采，不等于整套 CI 完成；多项请按本次运行逐一核对终态）；可用 action=\"test_match\" 不发信试匹配规则。外部事件正文始终标记为不可信数据。",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -2312,7 +2312,7 @@
             "source": {
               "type": "object",
               "additionalProperties": true,
-              "description": "事件源配置对象（按 provider 填写）：timer={kind:\"cron\",expr:\"*/12 * * * *\",timezone?,title?,summary?,payload?,cancel_pending_on_unsubscribe?} 或 {kind:\"once\",at:\"ISO8601\"|delay_sec} 或 {kind:\"interval\",interval_sec}；local_file={path（支持 ~/ 与 %TEMP%，可尚不存在）,format?:\"jsonl\"|\"json\"|\"text_lines\"|\"dir_new_files\"|\"modified\",encoding?,topic?,max_triggers?}；local_event={topic_pattern（`*`匹配单段、`**`跨多段，如 devin.blind.**）,allowed_emitters?,max_triggers?}；github={repo:\"owner/name\",events?,state?,per_page?,auth_profile?}；webhook={topic_pattern?,hook_token?}"
+              "description": "事件源配置对象（按 provider 填写）：timer={kind:\"cron\",expr:\"*/12 * * * *\",timezone?,title?,summary?,payload?,cancel_pending_on_unsubscribe?} 或 {kind:\"once\",at:\"ISO8601\"|delay_sec} 或 {kind:\"interval\",interval_sec}；local_file={path（支持 ~/ 与 %TEMP%，可尚不存在）,format?:\"jsonl\"|\"json\"|\"text_lines\"|\"dir_new_files\"|\"modified\",encoding?,topic?,max_triggers?}；local_event={topic_pattern（`*`匹配单段、`**`跨多段，如 devin.blind.**）,allowed_emitters?,max_triggers?}；github={repo:\"owner/name\",topic_pattern?}，需仓库推送 JSON 完工通知；云推的 payload.event 取自事件头，直收和试匹配须自行提供 payload.event 及 payload.repository.full_name。示例 match={\"conditions\":[{\"field\":\"payload.event\",\"op\":\"eq\",\"value\":\"workflow_run\"},{\"field\":\"payload.workflow_run.head_sha\",\"op\":\"eq\",\"value\":\"<本次提交完整 SHA>\"},{\"field\":\"payload.workflow_run.workflow_id\",\"op\":\"eq\",\"value\":12345},{\"field\":\"payload.action\",\"op\":\"eq\",\"value\":\"completed\"},{\"field\":\"payload.workflow_run.status\",\"op\":\"eq\",\"value\":\"completed\"}]}（替换提交与数字工作流 ID，成功和失败都算结束。已知具体运行或重跑次数时再按 payload.workflow_run.id、payload.workflow_run.run_attempt 筛选；多工作流分别等待，不共用一次触发）；webhook={topic_pattern?,hook_token?}"
             },
             "match": {
               "type": "object",
@@ -2526,7 +2526,7 @@
                   "type": "null"
                 }
               ],
-              "description": "可选触发次数上限（一次性任务钩子填 1）：按去重后匹配事件数封口采集，已排通知送达后自动收尾。"
+              "description": "可选触发次数上限（一次性任务钩子填 1）：按去重后的匹配事件计数，1 表示首条匹配即停采，已排通知送达后自动收尾。"
             }
           },
           "required": [

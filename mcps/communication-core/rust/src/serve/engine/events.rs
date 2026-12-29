@@ -2,7 +2,10 @@
 //! Supports `timer` (interval / once), `local_event`, `local_file`, `github`/`webhook` matching,
 //! `when_idle` persistent queue (`ttl_ms = None`), and `[EXTERNAL_EVENT]` prompt-injection fencing.
 
-use std::collections::{HashMap, HashSet};
+mod github_push;
+
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,7 +38,7 @@ use crate::serve::store::{
     EventDeliveryOutcome, EventDeliveryPolicy, EventDeliverySettlement, EventIdentity, EventInput,
     EventMisfirePolicy, EventNotifyMode, EventProvider, EventRecordBatch, EventSubscription,
     EventSubscriptionCreate, EventSubscriptionGuard, EventSubscriptionOptions,
-    EventSubscriptionPatch, EventSubscriptionStatus, EventTarget, EventTime, StoreIdentity,
+    EventSubscriptionPatch, EventSubscriptionStatus, EventTarget, EventTime, StoreError, StoreIdentity,
 };
 
 enum SourceTopicFilter<'a> {
@@ -1135,7 +1138,7 @@ pub fn handle_events_tool(
                 .into_iter()
                 .map(|sub| {
                     let health = store.event_delivery_health(&sub.subscription_id).ok();
-                    json!({
+                    let mut item = json!({
                         "subscription_id": sub.subscription_id,
                         "alias": sub.alias,
                         "note": sub.note,
@@ -1157,7 +1160,9 @@ pub fn handle_events_tool(
                         "updated_at": sub.updated_at,
                         "pending_deliveries": health.as_ref().map(|h| h.pending_deliveries).unwrap_or(0),
                         "last_delivery_issue": health.and_then(|h| h.last_delivery_issue),
-                    })
+                    });
+                    github_push::annotate(&mut item, &sub);
+                    item
                 })
                 .collect();
             Ok(json!({
@@ -1238,6 +1243,14 @@ pub fn handle_events_tool(
                         "initialized_at": now_iso,
                     });
                 }
+            } else if provider == EventProvider::Github {
+                github_push::validate_source(&source)?;
+                if options.poll_interval_ms.is_some() {
+                    return Err(EngineError::invalid_input(
+                        "GitHub 只接收外部推送，不主动拉取，请省略 poll_interval_sec。",
+                    ));
+                }
+                next_poll_at = Some(0);
             } else if provider == EventProvider::LocalEvent {
                 validate_local_event_source(&source)?;
                 next_poll_at = Some(0);
@@ -1291,15 +1304,22 @@ pub fn handle_events_tool(
                 max_subscriptions_per_owner: Some(64),
                 options,
             };
+            let requested_github =
+                (create.provider == EventProvider::Github && create.dedupe_key.is_some())
+                    .then(|| create.clone());
             let mut store = engine.lock_store();
             let res = store
                 .create_event_subscription(create, now_ms)
                 .map_err(EngineError::from_store)?;
+            if let Some(request) = requested_github.filter(|_| res.duplicate) {
+                github_push::check_duplicate(&request, &res.subscription)?;
+            }
             let mut resp = json!({
                 "caller": caller,
                 "subscription": res.subscription,
                 "duplicate": res.duplicate,
             });
+            github_push::annotate(&mut resp["subscription"], &res.subscription);
             if let Some(hint) = emit_hint {
                 resp["emit_hint"] = json!(hint);
             }
@@ -1318,12 +1338,19 @@ pub fn handle_events_tool(
                 .map(|p| p.events)
                 .unwrap_or_default();
             let health = store.event_delivery_health(&sub.subscription_id).ok();
-            Ok(json!({
+            let mut resp = json!({
                 "caller": caller,
                 "subscription": sub,
                 "delivery_health": health,
                 "recent_events": recent,
-            }))
+            });
+            github_push::annotate(&mut resp["subscription"], &sub);
+            if sub.provider == EventProvider::Github {
+                resp["subscription"]["github_push"]["recent_events_checked"] = json!(recent.len());
+                resp["subscription"]["github_push"]["recent_workflow_completion_received_at"] =
+                    json!(github_push::recent_completion(&sub.source, &recent));
+            }
+            Ok(resp)
         }
         "read_events" => {
             let selector = select_sub_id_or_alias(args)?;
@@ -1367,6 +1394,20 @@ pub fn handle_events_tool(
                 options,
             };
             let mut store = engine.lock_store();
+            let requests_polling = patch.options.poll_interval_ms.is_some();
+            if args.get("source").is_some() || requests_polling {
+                if store
+                    .get_event_subscription(&owner_key, selector)
+                    .map_err(EngineError::from_store)?
+                    .is_some_and(|prior| prior.provider == EventProvider::Github
+                        && (requests_polling
+                            || args.get("source").is_some_and(|source| prior.source != *source)))
+                {
+                    return Err(EngineError::invalid_input(
+                        "GitHub 不轮询，也不支持修改既有 source。请省略 poll_interval_sec；更换仓库请新建订阅，调整筛选请用 update 的 match。",
+                    ));
+                }
+            }
             let updated = store
                 .update_event_subscription(&owner_key, selector, patch, now_ms)
                 .map_err(|err| match err {
@@ -1378,7 +1419,9 @@ pub fn handle_events_tool(
                     other => EngineError::from_store(other),
                 })?
                 .ok_or_else(|| EngineError::new("event_subscription_not_found", "未找到本对话的事件订阅"))?;
-            Ok(json!({ "caller": caller, "subscription": updated }))
+            let mut resp = json!({ "caller": caller, "subscription": updated });
+            github_push::annotate(&mut resp["subscription"], &updated);
+            Ok(resp)
         }
         "unsubscribe" => {
             let selector = select_sub_id_or_alias(args)?;
@@ -1655,6 +1698,7 @@ pub fn handle_events_tool(
             let title = args.get("title").and_then(Value::as_str);
             let summary = args.get("summary").and_then(Value::as_str);
             let trusted_emitter = derive_trusted_emitter(caller);
+            let mut github_source = None;
 
             let (rule_raw, topic_pattern_state, runtime_state, allowed_emitters) =
                 if args.get("subscription_id").is_some() || args.get("alias").is_some() {
@@ -1679,10 +1723,20 @@ pub fn handle_events_tool(
                         }
                     };
                     let ae = sub.source.get("allowed_emitters").cloned();
+                    if sub.provider == EventProvider::Github {
+                        github_source = Some(sub.source);
+                    }
                     (sub.match_filter, pat_state, sub.match_state, ae)
                 } else {
                     let rule = args.get("match").cloned().unwrap_or_else(|| json!({}));
-                    let pat = if let Some(src) = args.get("source") {
+                    let pat = if args.get("provider").and_then(Value::as_str) == Some("github") {
+                        let source = args.get("source").ok_or_else(|| {
+                            EngineError::invalid_input("GitHub 试匹配请指定 source.repo 或已有订阅。")
+                        })?;
+                        let pattern = github_push::validate_source(source)?;
+                        github_source = Some(source.clone());
+                        pattern
+                    } else if let Some(src) = args.get("source") {
                         let obj = src.as_object().ok_or_else(|| {
                             EngineError::invalid_input("test_match 的 source 必须是 JSON 对象")
                         })?;
@@ -1725,12 +1779,17 @@ pub fn handle_events_tool(
                 Ok(_) => (true, None),
             };
             let mut input = EventMatchInput::new(topic, &payload);
-            input.author = Some(&trusted_emitter);
-            input.emitter = Some(&trusted_emitter);
+            if github_source.is_none() {
+                input.author = Some(&trusted_emitter);
+                input.emitter = Some(&trusted_emitter);
+            }
             input.title = title;
             input.summary = summary;
             let eval = evaluate_match(&normalized_rule, &input, &runtime_state)?;
-            let matched = emitter_allowed && topic_matched && eval.matched;
+            let repo_matched = github_source
+                .as_ref()
+                .map(|source| github_push::repo_matches(source, &payload));
+            let matched = emitter_allowed && topic_matched && eval.matched && repo_matched.unwrap_or(true);
             let mut resp = json!({
                 "caller": caller,
                 "dry_run": true,
@@ -1742,6 +1801,10 @@ pub fn handle_events_tool(
                 "normalized_match": normalized_rule,
                 "next_match_state": eval.next_state,
             });
+            if let Some(ok) = repo_matched {
+                resp["repo_matched"] = json!(ok);
+                resp["github_hint"] = json!("只试样例，不接收真实推送。仓库完工通知接通情况未知。");
+            }
             if !emitter_allowed {
                 resp["emitter_hint"] = json!(
                     "试匹配按当前调用者的身份校验来源，样例字段不会改变身份。请保留 allowed_emitters，核对实际发射者是否在允许列表中。"
@@ -1782,12 +1845,14 @@ pub fn handle_events_tool(
                     }))
                 }
                 EventProvider::Webhook | EventProvider::Github | EventProvider::HttpPoll => {
-                    Ok(json!({
+                    let mut resp = json!({
                         "caller": caller,
                         "subscription_id": sub.subscription_id,
                         "pulled": false,
                         "reason": "push_or_timer_managed",
-                    }))
+                    });
+                    github_push::annotate(&mut resp, &sub);
+                    Ok(resp)
                 }
             }
         }
@@ -2005,47 +2070,107 @@ pub fn ingest_external_webhook_event(
     event_id: &str,
     payload: Value,
 ) -> usize {
+    ingest_webhook(engine, topic, title, summary, event_id, payload, false).recorded
+}
+
+#[derive(Default)]
+pub(super) struct WebhookRetries {
+    frames: VecDeque<(String, HashMap<String, i64>)>,
+}
+
+impl WebhookRetries {
+    fn restrict(&self, event_id: &str, active: &mut Vec<EventSubscription>) {
+        if let Some((_, members)) = self.frames.iter().find(|(id, _)| id == event_id) {
+            active.retain(|sub| members.get(&sub.subscription_id) == Some(&sub.revision));
+        }
+    }
+
+    fn finish(&mut self, event_id: &str, failed: HashMap<String, i64>) {
+        const MAX_RETRY_FRAMES: usize = 32;
+        if let Some(index) = self.frames.iter().position(|(id, _)| id == event_id) {
+            if failed.is_empty() {
+                self.frames.remove(index);
+            } else {
+                self.frames[index].1 = failed;
+            }
+        } else if !failed.is_empty() {
+            if self.frames.len() >= MAX_RETRY_FRAMES {
+                self.frames.pop_front();
+            }
+            self.frames.push_back((event_id.to_owned(), failed));
+        }
+    }
+}
+
+#[test]
+fn webhook_retry_window_keeps_insertion_order_and_releases_resolved_frames() {
+    let mut retries = WebhookRetries::default();
+    let failed = HashMap::from([("pending".to_owned(), 1)]);
+    for index in 0..32 {
+        retries.finish(&index.to_string(), failed.clone());
+    }
+    retries.finish("0", HashMap::from([("changed".to_owned(), 2)]));
+    assert_eq!(retries.frames.len(), 32);
+    assert!(retries.frames[0].1.contains_key("changed"));
+    assert!(!retries.frames[0].1.contains_key("pending"));
+    retries.finish("32", failed);
+    assert_eq!(retries.frames.len(), 32);
+    assert_eq!(retries.frames[0].0, "1");
+    retries.finish("1", HashMap::new());
+    assert_eq!(retries.frames.len(), 31);
+    assert_eq!(retries.frames[0].0, "2");
+}
+
+#[derive(Default)]
+pub(super) struct WebhookIngest {
+    recorded: usize,
+    pub(super) retry: bool,
+}
+
+pub(super) fn ingest_webhook(
+    engine: &CoreEngine,
+    topic: &str,
+    title: &str,
+    summary: &str,
+    event_id: &str,
+    payload: Value,
+    cloud_wrapper: bool,
+) -> WebhookIngest {
+    let mut outcome = WebhookIngest::default();
     if !engine.events_config.as_ref().is_some_and(|c| c.enabled) {
-        return 0;
+        return outcome;
     }
     let topic = topic.trim();
     let title = title.trim();
     let event_id = event_id.trim();
     if topic.is_empty() || title.is_empty() || event_id.is_empty() {
-        return 0;
+        return outcome;
     }
-    let effective_payload = match serde_json::to_vec(&payload) {
-        Ok(bytes) if bytes.len() <= 16 * 1024 => payload,
-        Ok(bytes) => {
-            let mut summary_obj = serde_json::Map::new();
-            summary_obj.insert("truncated".to_string(), json!(true));
-            summary_obj.insert("original_bytes".to_string(), json!(bytes.len()));
-            for k in ["hook_token", "source", "event", "repo"] {
-                if let Some(s) = payload.get(k).and_then(Value::as_str) {
-                    summary_obj.insert(k.to_string(), json!(safe_utf8_prefix(s, 256)));
-                }
-            }
-            if let Some(full_name) = payload.pointer("/repository/full_name").and_then(Value::as_str) {
-                summary_obj.insert(
-                    "repository".to_string(),
-                    json!({ "full_name": safe_utf8_prefix(full_name, 256) }),
-                );
-            }
-            let truncated_val = Value::Object(summary_obj);
-            if serde_json::to_vec(&truncated_val).map(|b| b.len()).unwrap_or(usize::MAX) <= 16 * 1024 {
-                truncated_val
-            } else {
-                json!({ "truncated": true, "original_bytes": bytes.len() })
-            }
-        }
-        Err(_) => json!({}),
+    let github_body = if cloud_wrapper {
+        github_push::decode_relay(&payload)
+    } else {
+        None
     };
+    let github_summary = github_body.as_ref().map(github_push::notification_summary);
+    let compact_outer = OnceCell::new();
+    let compact_inner = OnceCell::new();
     let now_ms = Utc::now().timestamp_millis();
     let mut store = engine.lock_store();
-    let Ok(active) = store.list_active_event_subscriptions() else {
-        return 0;
+    let mut active = match store.list_active_event_subscriptions() {
+        Ok(active) => active,
+        Err(error) => {
+            outcome.retry = matches!(error, StoreError::Sqlite(_));
+            if !outcome.retry {
+                engine.webhook_retries.lock().unwrap_or_else(|err| err.into_inner())
+                    .finish(event_id, HashMap::new());
+            }
+            return outcome;
+        }
     };
-    let mut matched_subs = 0usize;
+    engine.webhook_retries.lock().unwrap_or_else(|err| err.into_inner())
+        .restrict(event_id, &mut active);
+    let mut failed = HashMap::new();
+    let mut lost_diagnostics = 0usize;
     for sub in active {
         if !matches!(sub.provider, EventProvider::Webhook | EventProvider::Github)
             || subscription_intake_exhausted(&sub)
@@ -2068,7 +2193,7 @@ pub fn ingest_external_webhook_event(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                let actual_tok = effective_payload
+                let actual_tok = payload
                     .get("hook_token")
                     .and_then(Value::as_str);
                 if actual_tok != Some(expected_tok) {
@@ -2076,66 +2201,98 @@ pub fn ingest_external_webhook_event(
                 }
             }
         }
-        if sub.provider == EventProvider::Github {
-            if let Some(expected_repo) = sub.source.get("repo").and_then(Value::as_str) {
-                let actual_repo = effective_payload
-                    .pointer("/repository/full_name")
-                    .or_else(|| effective_payload.get("repo"))
-                    .and_then(Value::as_str);
-                let Some(actual) = actual_repo else {
-                    continue;
-                };
-                if !actual.eq_ignore_ascii_case(expected_repo) {
-                    continue;
-                }
-            }
+        let (body, compact, summary) = if sub.provider == EventProvider::Github
+            && sub.source.get("repo").is_some()
+            && cloud_wrapper
+        {
+            let Some(body) = github_body.as_ref() else {
+                continue;
+            };
+            (body, &compact_inner, github_summary.as_deref().unwrap_or_default())
+        } else {
+            (&payload, &compact_outer, summary)
+        };
+        if sub.provider == EventProvider::Github && !github_push::repo_matches(&sub.source, body) {
+            continue;
         }
-        let mut input = EventMatchInput::new(topic, &effective_payload);
+        match store.has_event_record(&sub.subscription_id, event_id) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(StoreError::Sqlite(_)) => {
+                failed.insert(sub.subscription_id, sub.revision);
+                continue;
+            }
+            Err(_) => continue,
+        }
+        let mut input = EventMatchInput::new(topic, body);
         input.title = Some(title);
         input.summary = Some(summary);
         input.external_event_id = Some(event_id);
         let Ok(match_res) = evaluate_match(&sub.match_filter, &input, &sub.match_state) else {
             continue;
         };
-        if !match_res.matched {
-            if match_res.next_state != sub.match_state {
-                let _ = store.record_matched_events_and_advance_cursor(
-                    EventRecordBatch {
-                        subscription_id: sub.subscription_id.clone(),
-                        expected_revision: sub.revision,
-                        next_match_state: Some(match_res.next_state),
-                        ..Default::default()
-                    },
-                    now_ms,
-                );
-            }
+        if !match_res.matched && match_res.next_state == sub.match_state {
             continue;
         }
-        if let Ok(res) = store.record_matched_events_and_advance_cursor(
+        let events = if match_res.matched {
+            vec![EventInput {
+                external_event_id: event_id.to_string(),
+                topic: topic.to_string(),
+                title: title.to_string(),
+                summary: summary.to_string(),
+                payload: compact
+                    .get_or_init(|| github_push::compact_body(body))
+                    .as_ref()
+                    .unwrap_or(body)
+                    .clone(),
+                trace_id: None,
+                hop_count: 0,
+                occurred_at: Some(EventTime::UnixMillis(now_ms)),
+            }]
+        } else {
+            Vec::new()
+        };
+        match store.record_matched_events_and_advance_cursor(
             EventRecordBatch {
                 subscription_id: sub.subscription_id.clone(),
                 expected_revision: sub.revision,
-                events: vec![EventInput {
-                    external_event_id: event_id.to_string(),
-                    topic: topic.to_string(),
-                    title: title.to_string(),
-                    summary: summary.to_string(),
-                    payload: effective_payload.clone(),
-                    trace_id: None,
-                    hop_count: 0,
-                    occurred_at: Some(EventTime::UnixMillis(now_ms)),
-                }],
+                events,
                 next_match_state: Some(match_res.next_state),
                 ..Default::default()
             },
             now_ms,
         ) {
-            if res.recorded > 0 {
-                matched_subs += 1;
+            Ok(result) => outcome.recorded += usize::from(result.recorded > 0),
+            Err(StoreError::Sqlite(_)) => {
+                failed.insert(sub.subscription_id, sub.revision);
             }
+            Err(StoreError::Conflict("event_backpressure")) => {
+                let marked = store.mark_event_poll_failure(
+                    &sub.subscription_id,
+                    sub.revision,
+                    Some(sub.next_poll_at),
+                    Some("event_backpressure"),
+                    now_ms,
+                );
+                if !matches!(marked, Ok(true)) {
+                    lost_diagnostics += 1;
+                }
+            }
+            Err(_) => {}
         }
     }
-    matched_subs
+    outcome.retry = !failed.is_empty();
+    engine.webhook_retries.lock().unwrap_or_else(|err| err.into_inner())
+        .finish(event_id, failed);
+    drop(store);
+    if lost_diagnostics != 0 {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "event_backpressure diagnostic_write_failed count={lost_diagnostics}"
+        );
+    }
+    outcome
 }
 
 fn select_sub_id_or_alias(args: &Value) -> Result<&str, EngineError> {

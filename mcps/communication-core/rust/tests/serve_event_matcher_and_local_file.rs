@@ -16,6 +16,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod github_push;
+
 const NOW: i64 = 1_797_600_000_000;
 
 struct Fixture(PathBuf);
@@ -56,8 +58,12 @@ fn matches(rule: &Value, event: &EventInput) -> bool {
 }
 
 fn isolated_engine(fixture: &Fixture) -> std::sync::Arc<CoreEngine> {
+    isolated_engine_with_routes(fixture, json!([]))
+}
+
+fn isolated_engine_with_routes(fixture: &Fixture, routes: Value) -> std::sync::Arc<CoreEngine> {
     let setup = json!({
-        "local_machine_id":"synthetic-dev","adapters":[],"targets":[],"conversation_routes":[],
+        "local_machine_id":"synthetic-dev","adapters":[],"targets":[],"conversation_routes":routes,
         "adapter_mode":"mock",
         "principals":[{
             "id":"authorized-codex-host","token":"synthetic-fixture-0123456789",

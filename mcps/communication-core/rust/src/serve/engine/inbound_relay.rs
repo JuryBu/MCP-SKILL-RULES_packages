@@ -230,8 +230,7 @@ pub async fn ingest_relay_inbound_event(engine: &Arc<CoreEngine>, event: RelayIn
             let eng = Arc::clone(engine);
             engine
                 .run_blocking_serialized(move || ingest_cloud_webhook(&eng, &event))
-                .await;
-            true
+                .await
         }
         other => {
             eprintln!(
@@ -2009,7 +2008,7 @@ fn ingest_board_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
     }
 }
 
-fn ingest_cloud_webhook(engine: &CoreEngine, event: &RelayInboundEvent) {
+fn ingest_cloud_webhook(engine: &CoreEngine, event: &RelayInboundEvent) -> bool {
     let raw_payload = event
         .frame
         .get("payload")
@@ -2057,14 +2056,23 @@ fn ingest_cloud_webhook(engine: &CoreEngine, event: &RelayInboundEvent) {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let _ = crate::serve::engine::events::ingest_external_webhook_event(
+    let cloud_wrapper = event.frame.pointer("/origin/kind").and_then(Value::as_str) == Some("external_event")
+        && event.frame.pointer("/origin/channel").and_then(Value::as_str) == Some("cloud_relay")
+        && event.frame.get("source").and_then(Value::as_str).is_some_and(|source| source.starts_with("cloud/webhook/"))
+        && event.frame.pointer("/payload/op").and_then(Value::as_str) == Some("external_event")
+        && raw_payload.get("source").and_then(Value::as_str).is_some_and(|source| source.starts_with("webhook/"))
+        && raw_payload.get("repository").is_none()
+        && raw_payload.get("repo").is_none();
+    let outcome = crate::serve::engine::events::ingest_webhook(
         engine,
         &topic,
         &title,
         safe_utf8_prefix(&summary, 1800),
         &event.relay_id,
         raw_payload,
+        cloud_wrapper,
     );
+    !outcome.retry
 }
 
 async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEvent) -> bool {
