@@ -140,7 +140,20 @@ test("same time but changed content, gaps, replacement, shrink, hidden prefix ed
     const conflict = "conflict";
     await fixture(conflict, source, source.replace("答1", "错1"));
     await assert.rejects(readAntigravityRecent(await candidate(conflict), target(conflict), 1), /WINDOW_CONFLICT/u);
-    for (const [id, log] of [["gap", turn(0) + turn(2)], ["repeated", turn(1) + turn(1)], ["broken", turn(0) + "{bad}\n"]]) {
+    await fixture("gap", turn(0) + turn(2));
+    const gap = await readAntigravityRecent(await candidate("gap"), target("gap"), 2);
+    assert.equal(gap.partial, true);
+    assert.equal(gap.rangeComplete, false);
+    assert.deepEqual(gap.rounds.map(round => round.userMessage), ["问2"]);
+    assert.equal(gap.logWindow?.startStep, 4);
+    assert.equal(gap.logWindow?.endStep, 5);
+    assert.equal(gap.logWindow?.hasEarlierSteps, false);
+    assert.equal(gap.logWindow?.earlierAnchor, undefined);
+    assert.equal(gap.logWindow?.earlierUnavailableReason, "step_conflict");
+    assert.equal(gap.logWindow?.conflict?.kind, "step-gap");
+    assert.equal(gap.logWindow?.conflict?.olderStep, 1);
+    assert.equal(gap.logWindow?.conflict?.newerStep, 4);
+    for (const [id, log] of [["gap-split-tail", turn(0) + row(5, "PLANNER_RESPONSE", "答2", { status: "DONE" })], ["repeated", turn(1) + turn(1)], ["broken", turn(0) + "{bad}\n"]]) {
         await fixture(id!, log!);
         await assert.rejects(readAntigravityRecent(await candidate(id!), target(id!), 2), /WINDOW_CONFLICT/u);
     }

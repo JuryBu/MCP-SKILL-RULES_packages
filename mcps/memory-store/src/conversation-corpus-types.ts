@@ -27,6 +27,9 @@ export interface CodexPersonalCoverage {
     openAtSnapshot: boolean;
     stopReason: "requested" | "history-start" | "scan-limit" | "ancestry-unverified";
     limit?: "bytes" | "records" | "record-size";
+    earlierPage?: boolean;
+    verificationBytes?: number;
+    earlierStopReason?: string;
 }
 
 export interface CorpusVerifiedIdentity {
@@ -83,6 +86,42 @@ export interface CorpusConversation {
     agentNickname?: string;
 }
 
+export interface AntigravityAnchorLogProof {
+    fileIdentityHash: string;
+    capturedSize: number;
+    capturedMtimeNs: string;
+    capturedCtimeNs: string;
+    headEnd: number;
+    headSha256: string;
+    boundaryStart: number;
+    boundaryEnd: number;
+    boundarySha256: string;
+    prefixSha256?: string;
+}
+
+export interface AntigravityEarlierAnchor {
+    version: 1;
+    conversationId: string;
+    beforeStep: number;
+    endOffset: number;
+    logCount: 1 | 2;
+    primary: AntigravityAnchorLogProof;
+    mirror?: AntigravityAnchorLogProof & { endOffset?: number };
+}
+
+export interface AntigravityLogConflict {
+    kind: "step-rollback" | "step-gap" | "step-duplicate" | "broken-record" | "mirror-mismatch";
+    olderStep?: number;
+    newerStep?: number;
+    expectedOlderStep?: number;
+    contiguousTailStartStep?: number;
+    contiguousTailEndStep?: number;
+    contiguousTailRounds?: number;
+    fullSourceWithinBudget: boolean;
+    hasFullFallbackSource: boolean;
+    unrecoveredEarlier: boolean;
+}
+
 export interface AntigravityLogWindow {
     capturedAt: string;
     startStep: number;
@@ -94,6 +133,10 @@ export interface AntigravityLogWindow {
     openTailExcluded: boolean;
     paired: boolean;
     unmergedSources: Array<"db" | "pb">;
+    hasEarlierSteps?: boolean;
+    earlierAnchor?: AntigravityEarlierAnchor;
+    earlierUnavailableReason?: "at_start" | "step_conflict" | "merged_full_snapshot" | "window_budget" | "missing_prefix";
+    conflict?: AntigravityLogConflict;
 }
 
 export interface CorpusProjection {
@@ -201,7 +244,10 @@ export interface CorpusRoundReadRequest {
     revision: string;
 }
 
-export type CorpusFastReadRequest = Omit<CorpusRoundReadRequest, "revision"> & { retryAntigravityWal?: true };
+export type CorpusFastReadRequest = Omit<CorpusRoundReadRequest, "revision"> & {
+    retryAntigravityWal?: true;
+    earlierAnchor?: AntigravityEarlierAnchor;
+};
 
 export interface CorpusRangeProvider extends CorpusProvider {
     readRounds(conversation: CorpusConversation, request: CorpusRoundReadRequest, control?: CorpusReadControl): Promise<CorpusProjection>;

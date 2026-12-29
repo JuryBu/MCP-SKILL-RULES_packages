@@ -41,7 +41,12 @@ class FixtureChild extends EventEmitter {
     kill() { this.kills++; return true; }
     exit() { this.emit("exit", 0, null); }
     close() { if (!this.closed) { this.closed = true; this.connected = false; this.emit("close", 0, null); } }
-    complete() { this.emit("message", { type: "result", result: "synthetic worker finished" }); this.exit(); this.close(); }
+    complete() {
+        const result = JSON.stringify({ taskId: this.payload?.taskId, continueFull: false });
+        this.emit("message", { type: "result", result });
+        this.exit();
+        this.close();
+    }
 }
 
 async function until(check: () => boolean | Promise<boolean>) {
@@ -224,6 +229,35 @@ test("invalid requests are rejected before persistence or worker dispatch", asyn
     assert.deepEqual((await promises.readdir(directory)).sort(), before);
 }));
 
+test("a changed session header only offers resume before publication, preserving the original task and any ready reference", async () => withChildren(async children => {
+    for (const isPublished of [false, true]) {
+        const sample = await recorded("running");
+        const range = isPublished ? await published(sample) : undefined;
+        const previousCount = children.length;
+        await background.recoverBackgroundTask(sample.record.backgroundTaskId);
+        await until(() => children.length === previousCount + 1);
+        const worker = children[previousCount]!;
+        worker.emit("message", { type: "error", error: "Codex history changed while reading its session header" });
+        worker.exit();
+        worker.close();
+        await until(() => background.getBackgroundTask(sample.record.backgroundTaskId)?.status === "error");
+        const status = await tasks.getProgressiveTaskStatus(sample.identity) as any;
+        assert.equal(status.status, isPublished ? "partial" : "error");
+        if (range) {
+            assert.equal(status.afterWrite, undefined);
+            assert.equal((await tasks.openProgressiveTaskCache(sample.identity, range.ref)).row?.round.userMessage, "fictional-body-1");
+        } else {
+            assert.deepEqual(status.afterWrite, { action: "prepare_resume", taskId: sample.identity.taskId,
+                conversationId: sample.identity.ownerId, dataChain: "codex" });
+            const retry = await tasks.resumeProgressivePreparation({ taskId: status.afterWrite.taskId, ownerId: status.afterWrite.conversationId }) as any;
+            assert.equal(retry.taskId, sample.identity.taskId);
+            await until(() => children.length === previousCount + 2);
+            children[previousCount + 1]!.complete();
+            await until(() => background.getBackgroundTask(retry.backgroundTaskId)?.status === "done");
+        }
+    }
+}));
+
 test("status waits for fresh revisions despite existing ready, cache updates, progress and completion", async () => withChildren(async children => {
     const sample = await recorded("running");
     const range = await published(sample);
@@ -315,7 +349,12 @@ test("a new process recovers the same persisted task, retains ready refs, owner 
             child.send = (message, callback) => {
                 assert.equal(message.payload.request.link, 'summary');
                 callback?.(null);
-                setImmediate(() => { child.emit('message', { type: 'result', result: 'synthetic restart done' }); child.emit('exit', 0, null); child.emit('close', 0, null); });
+                setImmediate(() => {
+                    const result = JSON.stringify({ taskId: message.payload.taskId, continueFull: false });
+                    child.emit('message', { type: 'result', result });
+                    child.emit('exit', 0, null);
+                    child.emit('close', 0, null);
+                });
             };
             child.kill = () => true;
             return child;

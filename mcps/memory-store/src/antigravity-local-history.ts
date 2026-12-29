@@ -46,13 +46,16 @@ async function readJsonl(file: AntigravityLocalFile, options: AntigravityLocalOp
     const events: AntigravityLocalEvent[] = [];
     const hash = createHash("sha256");
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    let remaining = Buffer.alloc(0);
+    const pendingChunks: Buffer[] = [];
+    let pendingBytes = 0;
     let line = 0;
+    let previousStepIndex: number | undefined;
+    const seenSteps = new Set<number>();
     const consume = (bytes: Buffer, trailing: boolean) => {
         line += 1;
+        if (bytes.byteLength > maximumLine) throw new Error("ANTIGRAVITY_JSONL_LINE_BUDGET");
         const content = decoder.decode(bytes).replace(/^\uFEFF/u, "").trim();
         if (!content) return;
-        if (bytes.byteLength > maximumLine) throw new Error("ANTIGRAVITY_JSONL_LINE_BUDGET");
         let raw: Record<string, unknown>;
         try {
             const parsed: unknown = JSON.parse(content);
@@ -68,10 +71,17 @@ async function readJsonl(file: AntigravityLocalFile, options: AntigravityLocalOp
             diagnose("ANTIGRAVITY_UNRECOGNIZED_JSONL_RECORD", `line ${line} has no safe step_index/type`, file.path);
             return;
         }
-        events.push({ stepIndex: Number(index), type: raw.type.replace(/^CORTEX_STEP_TYPE_/u, ""), createdAt: typeof raw.created_at === "string" ? raw.created_at : undefined, raw, sourcePath: file.path, line });
+        const stepIndex = Number(index);
+        if ((previousStepIndex !== undefined && stepIndex <= previousStepIndex) || seenSteps.has(stepIndex)) {
+            diagnose("ANTIGRAVITY_JSONL_STEP_CONFLICT", `line ${line} step ${stepIndex} is non-monotonic after step ${previousStepIndex ?? stepIndex}`, file.path);
+        }
+        seenSteps.add(stepIndex);
+        previousStepIndex = stepIndex;
+        events.push({ stepIndex, type: raw.type.replace(/^CORTEX_STEP_TYPE_/u, ""), createdAt: typeof raw.created_at === "string" ? raw.created_at : undefined, raw, sourcePath: file.path, line });
     };
-    const stream = fs.createReadStream(file.path, { highWaterMark: 64 * 1024 });
+    const stream = fs.createReadStream(file.path, { highWaterMark: 256 * 1024 });
     let readBytes = 0;
+    let sinceYield = 0;
     try {
         for await (const chunk of stream) {
             assertAntigravityReadActive(options);
@@ -79,17 +89,47 @@ async function readJsonl(file: AntigravityLocalFile, options: AntigravityLocalOp
             readBytes += bytes.byteLength;
             if (readBytes > file.size) throw new Error("Antigravity JSONL grew during projection");
             hash.update(bytes);
-            const buffer = remaining.length ? Buffer.concat([remaining, bytes]) : bytes;
             let start = 0;
-            for (let end = buffer.indexOf(10, start); end >= 0; end = buffer.indexOf(10, start)) {
-                consume(buffer.subarray(start, end), false);
+            let end = bytes.indexOf(10, start);
+            if (end < 0) {
+                pendingBytes += bytes.byteLength;
+                if (pendingBytes > maximumLine) throw new Error("ANTIGRAVITY_JSONL_LINE_BUDGET");
+                pendingChunks.push(bytes);
+            } else {
+                if (pendingChunks.length) {
+                    const tail = bytes.subarray(0, end);
+                    const total = pendingBytes + tail.byteLength;
+                    if (total > maximumLine) throw new Error("ANTIGRAVITY_JSONL_LINE_BUDGET");
+                    pendingChunks.push(tail);
+                    consume(Buffer.concat(pendingChunks, total), false);
+                    pendingChunks.length = 0;
+                    pendingBytes = 0;
+                } else {
+                    consume(bytes.subarray(0, end), false);
+                }
                 start = end + 1;
+                for (end = bytes.indexOf(10, start); end >= 0; end = bytes.indexOf(10, start)) {
+                    consume(bytes.subarray(start, end), false);
+                    start = end + 1;
+                }
+                if (start < bytes.byteLength) {
+                    const rest = Buffer.from(bytes.subarray(start));
+                    pendingBytes = rest.byteLength;
+                    if (pendingBytes > maximumLine) throw new Error("ANTIGRAVITY_JSONL_LINE_BUDGET");
+                    pendingChunks.push(rest);
+                }
             }
-            remaining = Buffer.from(buffer.subarray(start));
-            if (remaining.byteLength > maximumLine) throw new Error("ANTIGRAVITY_JSONL_LINE_BUDGET");
-            await new Promise<void>(resolve => setImmediate(resolve));
+            sinceYield += bytes.byteLength;
+            if (sinceYield >= 1024 * 1024) {
+                sinceYield = 0;
+                await new Promise<void>(resolve => setImmediate(resolve));
+                assertAntigravityReadActive(options);
+            }
         }
-        if (remaining.length) consume(remaining, true);
+        assertAntigravityReadActive(options);
+        if (pendingChunks.length) {
+            consume(pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks, pendingBytes), true);
+        }
         if (readBytes !== file.size) throw new Error("Antigravity JSONL shrank during projection");
     } finally { stream.destroy(); }
     return { events, sha256: hash.digest("hex") };
@@ -97,7 +137,7 @@ async function readJsonl(file: AntigravityLocalFile, options: AntigravityLocalOp
 
 async function hashFile(file: AntigravityLocalFile, options: AntigravityLocalOptions): Promise<string> {
     const hash = createHash("sha256");
-    for await (const chunk of fs.createReadStream(file.path, { highWaterMark: 64 * 1024 })) {
+    for await (const chunk of fs.createReadStream(file.path, { highWaterMark: 256 * 1024 })) {
         assertAntigravityReadActive(options);
         hash.update(chunk);
     }
@@ -288,8 +328,9 @@ export async function loadAntigravityLocalConversation(conversationId: string, o
     const maximumIndex = events.reduce((maximumIndex, event) => Math.max(maximumIndex, event.stepIndex), -1);
     const totalSteps = Math.max(maximumIndex + 1, metadata.stepCount || 0);
     const startStep = events.length ? Math.min(...events.map(event => event.stepIndex)) : 0;
-    const coverageComplete = persistedIndices ? persistedIndices.length > 0 && persistedIndices.every(index => indices.has(index))
-        : indices.size === totalSteps && startStep === 0;
+    const hasStepConflict = sourceDiagnostics.some(diagnostic => diagnostic.code === "ANTIGRAVITY_JSONL_STEP_CONFLICT");
+    const coverageComplete = !hasStepConflict && (persistedIndices ? persistedIndices.length > 0 && persistedIndices.every(index => indices.has(index))
+        : indices.size === totalSteps && startStep === 0);
     if (!coverageComplete) diagnose("ANTIGRAVITY_STEP_COVERAGE_PARTIAL", `Available ${indices.size} distinct step positions in [${startStep}, ${maximumIndex + 1}); metadata total ${totalSteps}${persistedIndices ? `; authoritative DB positions ${persistedIndices.length}` : ""}`);
     const internalTrajectoryIds = [...new Set(pbResults.map(result => result.trajectory.id).filter((id): id is string => Boolean(id)))];
     const rounds = antigravityEventsToRounds(events.map(event => ({ ...event, raw: { ...event.raw, memoryStoreHostKind: metadata.root.kind } })));

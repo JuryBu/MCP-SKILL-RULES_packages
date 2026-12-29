@@ -17,9 +17,12 @@ import { openProgressiveCache, ProgressiveCacheError } from "./conversation-prog
 import { runProgressiveWorker } from "./conversation-progressive-worker-client.js";
 import { progressiveCompletedProgress, progressiveWarningView, selectedProgressiveStatus } from "./conversation-progressive-presentation.js";
 import {
-    isProgressiveRequest, isProgressiveTaskPayload, type ProgressiveReadyState,
+    isProgressiveRequest, isProgressiveTaskPayload, type EarlierPage, type ProgressiveReadyState,
     type ProgressiveRequest, type ProgressiveTaskPayload,
 } from "./conversation-progressive-task-types.js";
+import type { ProgressiveSource } from "./conversation-progressive-types.js";
+import { availableProgressiveRoles } from "./conversation-progressive-projection.js";
+import { earlierCall, pageRecovery } from "./conversation-earlier.js";
 
 interface TaskRecord { version: 1; payload: ProgressiveTaskPayload; attempt: number; backgroundTaskId: string }
 export interface ProgressiveTaskIdentity { ownerId: string; taskId: string; root?: string }
@@ -95,6 +98,47 @@ async function recordFor(identity: ProgressiveTaskIdentity): Promise<TaskRecord>
     return record;
 }
 
+function pageKey(owner: ProgressiveRequest, taskId: string, revision: string, page: EarlierPage): string {
+    return hash(JSON.stringify([owner.ownerId, taskId, owner.dataChain, owner.conversationId, revision, page]));
+}
+
+export async function saveEarlierPage(payload: ProgressiveTaskPayload, ready: ProgressiveReadyState, source: ProgressiveSource, page?: EarlierPage): Promise<void> {
+    delete ready.earlierPage;
+    if (!page || payload.request.direction !== "latest") return;
+    const key = pageKey(payload.request, payload.taskId, source.revision, page);
+    await writeProgressiveState(path.join(payload.directory, "earlier-" + key + ".json"), page);
+    ready.earlierPage = { revision: source.revision, key };
+}
+
+async function earlierInput(request: ProgressiveRequest, root?: string): Promise<EarlierPage> {
+    const before = request.before!;
+    const unavailable = () => new ToolBusinessError("EARLIER_PAGE_UNAVAILABLE",
+        "上一页与当前调用不匹配，或这一页没有可核实的更早范围。", "请复制同一调用者上一页返回的 earlier 参数；原 taskId 和固定引用仍可读。", "not_ready");
+    try {
+        const record = await recordFor({ ownerId: request.ownerId, taskId: before.taskId, root });
+        const previous = record.payload.request;
+        if (previous.dataChain !== request.dataChain || previous.conversationId !== request.conversationId
+            || previous.direction !== "latest" || previous.interactionView !== request.interactionView
+            || previous.depth !== request.depth || previous.link !== request.link) throw unavailable();
+        const ready = await readyFor(record);
+        if (!ready?.current || ready.current.source.revision !== before.revision
+            || ready.earlierPage?.revision !== before.revision
+            || !/^[a-f0-9]{64}$/.test(ready.earlierPage.key)) throw unavailable();
+        const status = await (await openReadyGeneration(ready.current)).status();
+        if (status.complete) throw unavailable();
+        const allowed = availableProgressiveRoles(status.source);
+        if (!request.messageRoles?.every(role => allowed.includes(role))) throw unavailable();
+        const page = await readJson<EarlierPage>(path.join(record.payload.directory, "earlier-" + ready.earlierPage.key + ".json"));
+        if (!page || pageKey(previous, before.taskId, before.revision, page) !== ready.earlierPage.key
+            || (request.dataChain === "codex" ? page.kind !== "codex-personal"
+                : !["antigravity-log", "antigravity-rounds"].includes(page.kind))) throw unavailable();
+        return page;
+    } catch (error) {
+        if (error instanceof ToolBusinessError) throw error;
+        throw unavailable();
+    }
+}
+
 async function runRegisteredWorker(record: TaskRecord, context: BackgroundTaskContext): Promise<string> {
     const { payload } = record;
     if (running.has(payload.taskId)) throw new Error("Cancellation cleanup is still running; keep the original taskId");
@@ -102,7 +146,8 @@ async function runRegisteredWorker(record: TaskRecord, context: BackgroundTaskCo
     const deadlineAt = phase === "initial" ? payload.initialDeadlineAt : undefined;
     const work = withConversationSourcePressure(phase === "initial" ? "foreground" : "background", async () => {
         await readyFor(record);
-        return runProgressiveWorker({ ...payload, phase }, context, { deadlineAt });
+        const page = payload.request.before ? await earlierInput(payload.request, path.dirname(path.dirname(payload.directory))) : undefined;
+        return runProgressiveWorker({ ...payload, phase, ...(page ? { earlierInput: page } : {}) }, context, { deadlineAt });
     }, { deadlineAt, shouldCancel: () => context.isCancelled() || context.isSettled(),
         timeoutMessage: "Initial progressive range deadline exceeded; published ranges remain readable" });
     running.set(payload.taskId, work);
@@ -141,6 +186,7 @@ registerBackgroundTaskRecoveryHandler("conversation-progressive", async task => 
 export async function startProgressivePreparation(request: ProgressiveRequest, options: { root?: string } = {}): Promise<unknown> {
     if (!isProgressiveRequest(request)) throw new Error("Invalid progressive preparation request");
     request = { ...request, ownerId: request.ownerId.trim(), conversationId: request.conversationId.trim() };
+    if (request.before) await earlierInput(request, options.root);
     const owner = ownerDirectory(request.ownerId, options.root);
     const indexDirectory = path.join(owner, "requests", hash(JSON.stringify(request)));
     const existingStart = starts.get(indexDirectory);
@@ -246,6 +292,8 @@ export async function getProgressiveTaskStatus(identity: ProgressiveTaskIdentity
                 detail: "完整历史准备已结束并返回错误，已经就绪的范围仍可使用", updatedAt: task.updatedAt }
                 : progressiveCompletedProgress(task?.progress, task?.status === "done" && ready?.phase === "complete" && Boolean(ready.fullFetchCache), ready?.fullFetchCache?.roundCount),
             error: partialFailure ? undefined : task?.error,
+            ...(task?.status === "error" && !rangeAvailable && record.payload.phase !== "full"
+                ? pageRecovery(record.payload.request, identity.taskId, task.error) : {}),
             preparationError: partialFailure ? task?.error : undefined,
             backgroundPreparation: { status: task?.status || "unknown", error: task?.error },
             updatedAt, revision,
@@ -257,6 +305,8 @@ export async function getProgressiveTaskStatus(identity: ProgressiveTaskIdentity
                     link: record.payload.request.link || "reference", startRound: 1, endRound: Math.min(3, ready.fullFetchCache.roundCount) || 1 } } } : {}),
             rangeAvailable, cancellationPending,
             ...logWindowFields(status?.source),
+            ...(status && !status.complete && ready?.earlierPage?.revision === status.source.revision
+                ? { earlier: earlierCall(record.payload.request, identity.taskId, status.source) } : {}),
             ...(limit ? { readLimit: { ...limit, ...(rangeAvailable
                 ? { nextStep: "已固定的正文可以直接用原 taskId 调用 read_ready，不用重新准备。" } : {}) } } : {}),
             warnings: [...(ready?.warnings || []), ...(partialFailure ? [`PREPARATION_FAILED_WITH_READABLE_RANGE: ${task?.error}`] : [])],

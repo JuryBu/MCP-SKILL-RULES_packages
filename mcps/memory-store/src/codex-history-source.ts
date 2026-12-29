@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import fsPromises from "node:fs/promises";
+import fsPromises, { type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { materializeCodexHistoryArchive, materializeCodexHistoryArchiveSync, resolveCodexHistoryArchiveStreamLimits, streamCodexHistoryArchive, type CodexHistoryArchiveOptions, type CodexHistoryArchiveView, type CodexHistoryArchiveStreamIdentity } from "./codex-history-archive.js";
@@ -431,7 +431,11 @@ interface LoadedRollout {
     header: RolloutHeader;
 }
 
-const streamingHeaderCache = new Map<string, { header: RolloutHeader; physical: CodexHistoryPhysicalIdentity }>();
+type StreamingHeader = { header: RolloutHeader; physical: CodexHistoryPhysicalIdentity; recentVersion?: fs.BigIntStats };
+type StreamingHeaderRetry = { used: boolean };
+
+const streamingHeaderCache = new Map<string, StreamingHeader>();
+const attemptedStreamingHeaderRetries = new WeakSet<StreamingHeaderRetry>();
 let streamingHeaderCacheBytes = 0;
 
 function sha256(value: Buffer | string): string {
@@ -517,26 +521,33 @@ function readFirstLineSync(filePath: string): Buffer {
 
 async function readFirstLine(filePath: string): Promise<Buffer> {
     const handle = await fsPromises.open(filePath, "r");
-    const chunks: Buffer[] = [];
-    let position = 0;
     try {
-        while (position <= MAX_HEADER_BYTES) {
-            const chunk = Buffer.allocUnsafe(Math.min(HEADER_READ_CHUNK_BYTES, MAX_HEADER_BYTES + 1 - position));
-            const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
-            if (bytesRead === 0) break;
-            const used = chunk.subarray(0, bytesRead);
-            const newline = used.indexOf(0x0a);
-            if (newline >= 0) {
-                chunks.push(used.subarray(0, newline));
-                return Buffer.concat(chunks);
-            }
-            chunks.push(used);
-            position += bytesRead;
-        }
+        return (await readFirstLineBytes(filePath, handle)).line;
     } finally {
         await handle.close();
     }
-    if (position <= MAX_HEADER_BYTES && chunks.length > 0) return Buffer.concat(chunks);
+}
+
+async function readFirstLineBytes(filePath: string, handle: FileHandle, endByte = MAX_HEADER_BYTES + 1, isCancelled?: () => boolean): Promise<{ line: Buffer; readAhead?: Buffer }> {
+    const chunks: Buffer[] = [];
+    const limit = Math.min(endByte, MAX_HEADER_BYTES + 1);
+    let position = 0;
+    while (position < limit) {
+        throwIfCodexReadCancelled(isCancelled);
+        const chunk = Buffer.allocUnsafe(Math.min(HEADER_READ_CHUNK_BYTES, limit - position));
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+        throwIfCodexReadCancelled(isCancelled);
+        if (bytesRead === 0) break;
+        const used = chunk.subarray(0, bytesRead);
+        const newline = used.indexOf(0x0a);
+        if (newline >= 0) {
+            chunks.push(used.subarray(0, newline));
+            return { line: Buffer.concat(chunks), readAhead: used.subarray(newline) };
+        }
+        chunks.push(used);
+        position += bytesRead;
+    }
+    if (position <= MAX_HEADER_BYTES && chunks.length > 0) return { line: Buffer.concat(chunks) };
     throw new Error(`Codex rollout header exceeds ${MAX_HEADER_BYTES} bytes: ${filePath}`);
 }
 
@@ -1289,18 +1300,112 @@ async function* streamingHistoryBytes(filePath: string, physical: CodexHistoryPh
     } finally { input.destroy(); }
 }
 
-async function streamingHeader(filePath: string, options: CodexHistoryArchiveOptions): Promise<{ header: RolloutHeader; physical: CodexHistoryPhysicalIdentity }> {
+function changedStreamingHeader(): CodexHistorySourceMismatchError {
+    return new CodexHistorySourceMismatchError("Codex history changed while reading its session header");
+}
+
+async function recentHeaderFileStat(filePath: string): Promise<fs.BigIntStats> {
+    await assertCodexUnlinkedPath(path.dirname(filePath));
+    const stats = await fsPromises.lstat(filePath, { bigint: true });
+    if (!stats.isFile() || stats.isSymbolicLink()) throw new CodexHistorySourceMismatchError("Codex history requires an unlinked regular file");
+    return stats;
+}
+
+function sameHeaderFileIdentity(stats: fs.BigIntStats, expected: fs.BigIntStats): boolean {
+    return stats.isFile() && stats.nlink === expected.nlink
+        && stats.dev === expected.dev && stats.ino === expected.ino && stats.birthtimeNs === expected.birthtimeNs;
+}
+
+function sameHeaderFileVersion(stats: fs.BigIntStats, expected: fs.BigIntStats): boolean {
+    return sameHeaderFileIdentity(stats, expected)
+        && stats.size === expected.size && stats.mtimeNs === expected.mtimeNs && stats.ctimeNs === expected.ctimeNs;
+}
+
+function recentHeaderPhysicalIdentity(stats: fs.BigIntStats): CodexHistoryPhysicalIdentity {
+    const milliseconds = (nanoseconds: bigint) => {
+        const fraction = ((nanoseconds % 1_000_000_000n) + 1_000_000_000n) % 1_000_000_000n;
+        return Number((nanoseconds - fraction) / 1_000_000_000n) * 1000 + Number(fraction) / 1_000_000;
+    };
+    return {
+        size: Number(stats.size), mtimeMs: milliseconds(stats.mtimeNs), ctimeMs: milliseconds(stats.ctimeNs),
+        birthtimeMs: milliseconds(stats.birthtimeNs), ino: Number(BigInt.asUintN(64, stats.ino)), dev: Number(BigInt.asUintN(64, stats.dev)),
+    };
+}
+
+async function readPlainHeaderAt<Result>(
+    filePath: string, expected: fs.BigIntStats, isCancelled: (() => boolean) | undefined,
+    read: (handle: FileHandle) => Promise<Result>,
+): Promise<Result> {
+    throwIfCodexReadCancelled(isCancelled);
+    const handle = await fsPromises.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+        const opened = await handle.stat({ bigint: true });
+        throwIfCodexReadCancelled(isCancelled);
+        if (!sameHeaderFileVersion(opened, expected)) throw changedStreamingHeader();
+        return await read(handle);
+    } finally {
+        await handle.close();
+    }
+}
+
+async function readRecentStreamingHeader(
+    filePath: string, before: fs.BigIntStats, retry: StreamingHeaderRetry, isCancelled?: () => boolean,
+): Promise<StreamingHeader> {
+    const { line, readAhead } = await readPlainHeaderAt(filePath, before, isCancelled, handle => readFirstLineBytes(filePath, handle, Number(before.size), isCancelled));
+    throwIfCodexReadCancelled(isCancelled);
+    const header = parseHeader(filePath, line);
+    throwIfCodexReadCancelled(isCancelled);
+    const after = await recentHeaderFileStat(filePath);
+    throwIfCodexReadCancelled(isCancelled);
+    if (sameHeaderFileVersion(after, before)) return { header, physical: recentHeaderPhysicalIdentity(before), recentVersion: before };
+
+    if (!readAhead || after.size <= before.size || !sameHeaderFileIdentity(after, before) || retry.used || attemptedStreamingHeaderRetries.has(retry)) {
+        throw changedStreamingHeader();
+    }
+    attemptedStreamingHeaderRetries.add(retry);
+    await readPlainHeaderAt(filePath, after, isCancelled, async handle => {
+        const probe = Buffer.allocUnsafe(HEADER_READ_CHUNK_BYTES);
+        let position = 0;
+        for (const bytes of [line, readAhead]) {
+            for (let offset = 0; offset < bytes.length;) {
+                throwIfCodexReadCancelled(isCancelled);
+                const { bytesRead } = await handle.read(probe, 0, Math.min(probe.length, bytes.length - offset), position);
+                throwIfCodexReadCancelled(isCancelled);
+                if (!bytesRead || !probe.subarray(0, bytesRead).equals(bytes.subarray(offset, offset + bytesRead))) throw changedStreamingHeader();
+                position += bytesRead;
+                offset += bytesRead;
+            }
+        }
+        const verified = await handle.stat({ bigint: true });
+        throwIfCodexReadCancelled(isCancelled);
+        if (!sameHeaderFileVersion(verified, after)) throw changedStreamingHeader();
+    });
+    throwIfCodexReadCancelled(isCancelled);
+    const paths = await existingHistoryFilesAsync(filePath);
+    throwIfCodexReadCancelled(isCancelled);
+    if (paths.length !== 1) throw changedStreamingHeader();
+    const confirmed = await recentHeaderFileStat(filePath);
+    throwIfCodexReadCancelled(isCancelled);
+    if (!sameHeaderFileVersion(confirmed, after)) throw changedStreamingHeader();
+    retry.used = true;
+    return { header, physical: recentHeaderPhysicalIdentity(after), recentVersion: after };
+}
+
+async function streamingHeader(filePath: string, options: CodexHistoryArchiveOptions, retry?: StreamingHeaderRetry): Promise<StreamingHeader> {
     options = { ...options, streamChunkBytes: 64 * 1024 };
     throwIfCodexReadCancelled(options.isCancelled);
-    const physical = codexHistoryPhysicalIdentity(await codexRegularFileStat(filePath));
+    const recent = retry && !retry.used && !attemptedStreamingHeaderRetries.has(retry) && /\.jsonl$/iu.test(filePath)
+        && !/(?:^|[\\/])archived_sessions[\\/]/iu.test(filePath) ? await recentHeaderFileStat(filePath) : undefined;
+    const physical = recent ? recentHeaderPhysicalIdentity(recent) : codexHistoryPhysicalIdentity(await codexRegularFileStat(filePath));
+    if (retry) throwIfCodexReadCancelled(options.isCancelled);
     const cacheKey = `${filePath}\0${JSON.stringify(resolveCodexHistoryArchiveStreamLimits(options))}\0${options.decoder ?? "auto"}`;
     const previous = streamingHeaderCache.get(cacheKey);
-    if (previous && JSON.stringify(previous.physical) === JSON.stringify(physical)) return previous;
+    if (previous && (recent
+        ? previous.recentVersion && sameHeaderFileVersion(recent, previous.recentVersion)
+        : JSON.stringify(previous.physical) === JSON.stringify(physical))) return previous;
     if (previous) { streamingHeaderCacheBytes -= previous.header.header.length; streamingHeaderCache.delete(cacheKey); }
-    const remember = async (header: RolloutHeader) => {
-        throwIfCodexReadCancelled(options.isCancelled);
-        if (JSON.stringify(physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await codexRegularFileStat(filePath)))) throw new CodexHistorySourceMismatchError("Codex history changed while reading its session header");
-        const entry = { header, physical };
+    const remember = (entry: StreamingHeader) => {
+        const { header } = entry;
         if (header.header.length <= 1024 * 1024) {
             while (streamingHeaderCacheBytes + header.header.length > 8 * 1024 * 1024 || streamingHeaderCache.size >= 128) {
                 const oldest = streamingHeaderCache.entries().next().value;
@@ -1313,7 +1418,18 @@ async function streamingHeader(filePath: string, options: CodexHistoryArchiveOpt
         }
         return entry;
     };
-    if (!/\.zst$/iu.test(filePath)) return remember(parseHeader(filePath, await readFirstLine(filePath)));
+    const rememberStable = async (header: RolloutHeader) => {
+        throwIfCodexReadCancelled(options.isCancelled);
+        if (JSON.stringify(physical) !== JSON.stringify(codexHistoryPhysicalIdentity(await codexRegularFileStat(filePath)))) throw changedStreamingHeader();
+        if (retry) throwIfCodexReadCancelled(options.isCancelled);
+        return remember({ header, physical });
+    };
+    if (!/\.zst$/iu.test(filePath)) {
+        if (recent?.nlink === 1n && recent.ino !== 0n && retry) {
+            return remember(await readRecentStreamingHeader(filePath, recent, retry, options.isCancelled));
+        }
+        return rememberStable(parseHeader(filePath, await readFirstLine(filePath)));
+    }
     const chunks: Buffer[] = [];
     let bytes = 0;
     for await (const chunk of streamingHistoryBytes(filePath, physical, options)) {
@@ -1322,20 +1438,26 @@ async function streamingHeader(filePath: string, options: CodexHistoryArchiveOpt
         chunks.push(selected);
         bytes += selected.length;
         if (bytes > MAX_HEADER_BYTES) throw new Error("Codex session header exceeds the safe read limit");
-        if (newline >= 0) return remember(parseHeader(filePath, Buffer.concat(chunks)));
+        if (newline >= 0) return rememberStable(parseHeader(filePath, Buffer.concat(chunks)));
     }
     throw new Error("Codex compressed history has no complete session header");
 }
 
-export async function readCodexStreamingSessionMeta(filePath: string, options: CodexHistoryArchiveOptions = {}): Promise<Record<string, unknown>> {
-    const sourcePath = await resolveCodexHistoryFilePathAsync(filePath);
-    const { header } = await streamingHeader(sourcePath, options);
-    return JSON.parse(header.header.toString("utf8").replace(/^\uFEFF/u, "")).payload;
+export async function readCodexStreamingSessionMeta(filePath: string, options: CodexHistoryArchiveOptions & { headerRetry?: StreamingHeaderRetry } = {}): Promise<Record<string, unknown>> {
+    const { headerRetry, ...archive } = options;
+    if (headerRetry) throwIfCodexReadCancelled(archive.isCancelled);
+    const matches = await existingHistoryFilesAsync(filePath);
+    const sourcePath = matches[0]!;
+    const retry = matches.length === 1 && sourcePath === normalizeCodexHistoryPath(filePath) ? headerRetry : undefined;
+    const { header } = await streamingHeader(sourcePath, archive, retry);
+    const metadata: Record<string, unknown> = JSON.parse(header.header.toString("utf8").replace(/^\uFEFF/u, "")).payload;
+    if (headerRetry) throwIfCodexReadCancelled(archive.isCancelled);
+    return metadata;
 }
 
 export async function resolveCodexStreamingHistorySource(
     rolloutPath: string,
-    options: { roots?: string[]; pathsByRolloutId?: Map<string, string[]>; archive?: CodexHistoryArchiveOptions; isCancelled?: () => boolean; deferAncestors?: boolean } = {},
+    options: { roots?: string[]; pathsByRolloutId?: Map<string, string[]>; archive?: CodexHistoryArchiveOptions; isCancelled?: () => boolean; deferAncestors?: boolean; headerRetry?: StreamingHeaderRetry } = {},
 ): Promise<CodexStreamingHistorySource> {
     const archive = { ...options.archive, isCancelled: options.isCancelled ?? options.archive?.isCancelled };
     const requestedPath = normalizeCodexHistoryPath(rolloutPath);
@@ -1356,7 +1478,8 @@ export async function resolveCodexStreamingHistorySource(
         matches = [...new Set(currentMatches.flat())];
         assertReplicaPair(matches);
         const selectedPath = matches.includes(requestedPath) ? requestedPath : [...matches].sort((left, right) => Number(/\.zst$/iu.test(left)) - Number(/\.zst$/iu.test(right)) || left.localeCompare(right))[0]!;
-        const { header, physical } = await streamingHeader(selectedPath, archive);
+        const retry = !reverse.length && matches.length === 1 && selectedPath === requestedPath ? options.headerRetry : undefined;
+        const { header, physical } = await streamingHeader(selectedPath, archive, retry);
         if (!leafPath) leafPath = selectedPath;
         if (seen.has(header.identity.rolloutId)) throw new Error("Circular Codex history_base reference");
         seen.add(header.identity.rolloutId);

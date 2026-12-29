@@ -56,6 +56,43 @@ const control = (provider: CorpusRangeProvider) => ({ provider, isCancelled: () 
 const providerFor = (fast: CorpusProjection, full: CorpusProjection): CorpusRangeProvider => ({ list: async () => [conversation],
     readFast: async () => fast, readRounds: async () => full, read: async () => full });
 
+test("the previous-page call is available as soon as the last initial batch is ready", async () => {
+    const target: CorpusConversation = { ...conversation, id: "fixed-logs", source: "antigravity" };
+    const job = await payload("earlier-boundary", { conversationId: target.id, dataChain: target.source, initialRounds: 26, buildFull: false });
+    const latest = projection(Array.from({ length: 26 }, (_, index) => index + 75), { conversation: target });
+    const provider = { ...providerFor(latest, projection([])), list: async () => [target] };
+    const observations: Array<[number, boolean]> = [];
+    await executeHostProgressivePreparation(job, { ...control(provider), onProgress: async event => {
+        if ((event as { stage?: string }).stage !== "range-ready") return;
+        const status = await getProgressiveTaskStatus(identity(job)) as { ready: { coveredAbsoluteRounds: number }; earlier?: { beforeTaskId: string } };
+        observations.push([status.ready.coveredAbsoluteRounds, status.earlier?.beforeTaskId === job.taskId]);
+    } });
+    assert.deepEqual(observations, [[1, false], [26, true]]);
+});
+
+test("a completed full source cannot offer an obsolete same-revision page", async () => {
+    const target: CorpusConversation = { ...conversation, id: "merged-source", source: "antigravity" };
+    const job = await payload("same-revision", { conversationId: target.id, dataChain: target.source });
+    const fast = projection([5, 6], { conversation: target, totalRounds: 6 });
+    const complete = projection([1, 2, 3, 4, 5, 6], { conversation: target, totalRounds: 6, complete: true });
+    const provider = { ...providerFor(fast, complete), list: async () => [target] };
+    const { executeHostProgressivePreparation: phase } = await import("../src/conversation-progressive-worker-hosts.js");
+    await phase({ ...job, phase: "initial" }, control(provider));
+    assert.ok((await stateFor(job)).earlierPage);
+    const original = await openProgressiveTaskCache(identity(job));
+    const ref = (await original.cache.read()).rows[0]!.ref;
+    await phase({ ...job, phase: "full" }, control(provider));
+    const status = await getProgressiveTaskStatus(identity(job)) as { fullSourceComplete: boolean; earlier?: object };
+    assert.equal(status.fullSourceComplete, true);
+    assert.equal((await stateFor(job)).earlierPage, undefined);
+    assert.equal(status.earlier, undefined);
+    const response = await runProgressiveAction({ action: "search_ready", taskId: job.taskId,
+        dataChain: target.source, conversationId: job.request.ownerId, query: "none" }) as { next?: object; earlier?: object };
+    assert.equal(response.earlier, undefined);
+    assert.equal(response.next, undefined);
+    assert.equal((await openProgressiveTaskCache(identity(job), ref)).row!.ref, ref);
+});
+
 test("a complete source cache cut to a two-round window does not finish the progressive source", async () => {
     const job = await payload("complete-cut", { buildFull: false });
     await executeHostProgressivePreparation(job, control(providerFor(projection([99, 100], { complete: true }), projection([]))));
@@ -170,6 +207,7 @@ test("empty canonical rounds and assistant-only projection preserve exact full c
     const input = projection([2, 3], { complete: true, totalRounds: 3 });
     input.rounds = [1, 2, 3].map(roundIndex => ({ roundIndex, startStep: roundIndex, endStep: roundIndex, userMessage: roundIndex === 2 ? "PRIVATE USER" : "",
         userMessages: roundIndex === 2 ? [{ text: "PRIVATE USER", stepIndex: 2 }] : [],
+        mediaAttachments: [],
         aiResponses: roundIndex === 3 ? [{ stepIndex: 3, response: "answer", thinking: "", toolCalls: [] }] : [],
         toolCalls: [], taskBoundaries: [], codeActions: [], subagentSummaries: [] }));
     input.messages = [{ id: "u2", round: 2, role: "user", text: "PRIVATE USER", position: { ordinal: 2 } },

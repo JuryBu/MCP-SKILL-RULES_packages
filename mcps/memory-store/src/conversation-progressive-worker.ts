@@ -7,7 +7,7 @@ import { getCodexThreadAsync } from "./codex-client.js";
 import { readCodexStreamingSessionMeta } from "./codex-history-source.js";
 import { codexCorpusThreadOrigin, projectCodexCorpusRound } from "./conversation-corpus-reader-projection.js";
 import { openProgressiveCache } from "./conversation-progressive-cache.js";
-import { writeProgressiveState } from "./conversation-progressive-task.js";
+import { saveEarlierPage, writeProgressiveState } from "./conversation-progressive-task.js";
 import { isProgressiveTaskPayload, normalizeProgressiveProjection, type ProgressiveReadyState, type ProgressiveTaskPayload } from "./conversation-progressive-task-types.js";
 import { projectProgressiveInput, projectProgressiveRound, projectProgressiveSource, publishProgressiveBlocks } from "./conversation-progressive-projection.js";
 import type { ProgressiveCache, ProgressiveSource, ProgressiveWriter } from "./conversation-progressive-types.js";
@@ -35,9 +35,12 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
             onActive: value => { active = value; } });
     }
     const { request, directory } = payload;
+    const page = payload.earlierInput;
+    if (request.before && page?.kind !== "codex-personal") throw new Error("EARLIER_PAGE_UNAVAILABLE: 缺少本人交流的上一页。");
+    const headerRetry = !page && payload.phase !== "full" && request.direction === "latest" ? { used: false } : undefined;
     const thread = await getCodexThreadAsync(request.conversationId);
     if (!thread?.rolloutPath) throw new Error("Codex conversation source is unavailable");
-    const metadata = await readCodexStreamingSessionMeta(thread.rolloutPath, { isCancelled: () => { check(); return false; } });
+    const metadata = await readCodexStreamingSessionMeta(thread.rolloutPath, { headerRetry, isCancelled: () => { check(); return false; } });
     const origin = codexCorpusThreadOrigin(metadata, request.conversationId);
     if (origin.sourceThreadId !== request.conversationId.toLowerCase()) throw new Error("Codex conversation header identity mismatch");
     const directChild = origin.isChildThread && request.interactionView !== "personal" ? {
@@ -57,6 +60,10 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
     const projection = normalizeProgressiveProjection(request.messageRoles, request.depth);
     let ready: ProgressiveReadyState = { version: 1, phase: "source", previous: [], requestedRangeComplete: false,
         updatedAt: new Date().toISOString(), warnings: [] };
+    const markHeaderRetry = () => {
+        const warning = "CODEX_HEADER_RECAPTURED: 读取期间有新消息，已重新核对会话头，按核实后的范围读取。";
+        if (headerRetry?.used && !ready.warnings.includes(warning)) ready.warnings.push(warning);
+    };
     try { ready = JSON.parse(await fs.readFile(path.join(directory, "ready.json"), "utf8")); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     const writeReady = async (): Promise<void> => {
@@ -75,6 +82,7 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
     const ancestryWarning = "CODEX_HISTORY_ANCESTRY_PENDING: 当前明文窗口已发布为相对轮号，声明的祖先尚未认证，完整范围仍未完成";
     const publishRaw = async (range: CodexHistoryWindowRange): Promise<void> => {
         check();
+        markHeaderRetry();
         const interactionCoverage = range.interactionCoverage;
         const source = projectProgressiveSource(interactionCoverage ? { ...range.source,
             revision: hash([range.source.revision, "personal", interactionCoverage, range.canonicalSha256]) }
@@ -127,6 +135,8 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
         ready.requestedRangeComplete = sourceRangeVerified && (interactionCoverage ? range.coverage.requestedRangeComplete : status.relativeReadyRounds >= request.initialRounds
             || range.coverage.requestedRangeComplete
             || (request.direction === "latest" ? range.coverage.historyStartReached : range.coverage.snapshotEndReached));
+        if (interactionCoverage) await saveEarlierPage(payload, ready, source, range.earlierAnchor
+            ? { kind: "codex-personal", anchor: range.earlierAnchor } : undefined);
         await select(cacheDirectory, source);
         await send({ type: "progress", stage: ready.phase, current: interactionCoverage?.matched ?? status.relativeReadyRounds,
             detail: interactionCoverage ? `已辨认 ${interactionCoverage.matched} 次本人交流；另保留 ${interactionCoverage.coveredUnknownRounds} 轮来源未知的原文。`
@@ -140,6 +150,7 @@ async function execute(payload: ProgressiveTaskPayload): Promise<string> {
             conversationId: request.conversationId, sourcePath: thread.rolloutPath,
             direction: request.direction, maxRounds: request.initialRounds,
             interactionView: request.interactionView,
+            headerRetry, earlierAnchor: page?.kind === "codex-personal" ? page.anchor : undefined,
             directChild,
             continueHistory: false,
             fillRequestedRange: true,

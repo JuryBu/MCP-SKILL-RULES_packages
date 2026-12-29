@@ -127,6 +127,10 @@ async function gracefulExit(
 ): Promise<void> {
     if (isClosing) return;
     isClosing = true;
+    const abortSnapshotProbes = (globalThis as Record<symbol, (() => void) | undefined>)[
+        Symbol.for("memory-store.abort-antigravity-snapshot-probes")
+    ];
+    abortSnapshotProbes?.();
     logBeforeCleanup?.();
 
     const shutdownTimeoutMs = shutdownTimeoutFromEnv("MEMORY_STORE_SHUTDOWN_TIMEOUT_MS", DEFAULT_SHUTDOWN_TIMEOUT_MS, 1);
@@ -386,6 +390,14 @@ console.error(`[memory-store] MCP Server v${VERSION} 启动中... (ppid=${proces
                 sweepTemporaryCodexViews();
             } catch (error) {
                 console.error("[memory-store] Codex 临时视图清理失败:", error);
+            }
+        }
+        if (!isClosing) {
+            try {
+                const { scheduleAntigravitySnapshotSweep } = await import("./antigravity-snapshot-retention.js");
+                if (!isClosing) await scheduleAntigravitySnapshotSweep();
+            } catch (error) {
+                console.error("[memory-store] Antigravity 临时快照清理失败:", error);
             }
         }
     });

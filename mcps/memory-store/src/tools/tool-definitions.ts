@@ -223,11 +223,13 @@ fetch/search/read/recall/export 必须传 conversationId（共享 broker 后端�
             afterRevision: z.number().int().min(0).optional()
                 .describe("[search_all_status] 首次传0；续取传已消费的changes.throughRevision（或nextAfterRevision），changes.hasMore为true继续取；顶层revision是任务最新版本"),
             sourceRevision: z.string().min(1).optional()
-                .describe("[read_hit] 搜索命中项的来源版本，确保轮次和原文对应"),
+                .describe("[read_hit/往前翻页] 使用命中结果的原版本，或照用 earlier 返回的上一页版本，不手填轮次推算。"),
             lastRounds: z.number().int().min(1).max(100000).optional()
                 .describe("[prepare/read_hit/read_fast/read_ready及带progressiveTaskId的read/export] 读取最后几轮，与startRound/endRound择一；旧read未带progressiveTaskId时请改用read_fast，冷来源需扫描采用链以取得正式末轮"),
+            beforeTaskId: z.string().optional()
+                .describe("[read_fast/prepare] 向前一页，使用上页返回的 earlier 参数（包括原任务 ID 和 sourceRevision）。适用于反重力局部日志和 Codex 本人交流，不改变原任务。"),
             interactionView: z.enum(["all", "personal"]).optional()
-                .describe("[Codex read_fast/prepare/read_ready 最近范围] all或省略沿用原样；personal按可核来源查最近本人交流（新任务默认3次），未知来源另标。续读同一任务默认沿用原视图，固定rangeRef不变。"),
+                .describe("[Codex read_fast/prepare/read_ready] all或省略沿用原样；personal按可核来源查本人交流（新任务默认3次），未知来源另标。按 earlier 往前翻页，固定rangeRef不变。"),
             prepareCache: z.boolean().optional()
                 .describe("[read_fast/prepare] 仅在read_fast配interactionView=personal时默认false，只取本人近期范围。其余默认true，继续准备完整正文缓存。可显式选择并沿原taskId查询、取消或恢复。"),
             progressive: z.boolean().optional()

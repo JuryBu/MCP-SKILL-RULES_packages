@@ -1,4 +1,4 @@
-# MCP Memory Store v1.34.1
+# MCP Memory Store v1.35.0
 
 原文各入口统一使用`conversationId`记录调用者、`conversationIds`选择目标。单条`fetch/search/read/recall/export`接受一个目标，旧调用省略目标数组时仍按`conversationId`读取；批量导出显式使用`exportBatch=true`。历史范围先准备所需内容，再把完整构建沿原任务排入后台，已发布引用继续可读。
 
@@ -16,7 +16,7 @@ Codex采用明文追加段时，近期窗口可先返回局部正文，旧压缩
 
 五端的末N轮 `read_fast` 和 `prepare` 支持先返回分段准备任务，Codex适用的大型 `fetch` 继续使用这一路线。`conversationId` 表示调用者，`conversationIds` 指定一个目标，并显式填写目标 `dataChain`；`buildOrder="latest"` 优先最新内容，`oldest` 优先最早内容，`lastRounds` 设置优先准备的轮数。`prepareCache=false` 只准备所需窗口；除下述本人交流快读外，默认继续补齐完整缓存。
 
-要找 Codex 里本人最近的交代，可用 `read_fast` 配 `interactionView="personal"`，默认只准备近期范围。省略视图仍按原轮次读取。Antigravity 的长日志支持先读已固定的近期正文，未结束的轮次和未合并来源会单独说明。[查看用法、上限与来源说明](docs/five-host-search.md#各端的读取与复用)。
+要找 Codex 里本人最近的交代，可用 `read_fast` 配 `interactionView="personal"`，默认只准备近期范围并支持在分段预算内沿返回 `earlier` 参数（`beforeTaskId` + `sourceRevision`）继续向前翻页，不漏不重、不以协作或工具事件顶替本人；省略视图仍按原轮次读取。Antigravity 的长日志支持先读已固定的近期正文，并可沿服务端私有锚点继续向前分页；超 128 MiB 整源检索未搜完时按返回 `searchNext` / `earlier` 局部续查并保持旧固定引用可读，日志出现步号回跳或缺失时绝不跨冲突拼接，仅保留可证连续尾段并给出精确步号与可执行下一步。未结束的轮次和未合并来源会单独说明。[查看用法、上限与来源说明](docs/five-host-search.md#各端的读取与复用)。
 
 `MEMORY_STORE_ANTIGRAVITY_WINDOW_BURST` 默认值为 `1`；设为 `0` 可恢复每次都新开读取进程。只在读取 Antigravity 最近 1～25 轮、未要求完整缓存且运行条件允许时，短暂复用读取进程。不在调用者之间复用正文或引用。
 

@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { streamCodexHistoryArchive, type CodexHistoryArchiveOptions } from "./codex-history-archive.js";
 import { readCodexStreamingSessionMeta, resolveCodexStreamingHistorySource, type CodexStreamingHistorySource, type CodexStreamingHistorySegment, type CodexStreamingHistoryPosition } from "./codex-history-source.js";
-import { createCodexHistoryWindowSourceGuard } from "./codex-history-stream-proof.js";
+import { createCodexHistoryWindowSourceGuard, type CodexWindowProofs } from "./codex-history-stream-proof.js";
+import { pageActivity, personalPageBoundary, verifyPersonalPage, type CodexEarlierAnchor } from "./codex-personal-pages.js";
 import { CODEX_JSONL_COMPACTION_RECORD_BYTES, codexJsonlRecordByteLimit } from "./codex-jsonl-record-limit.js";
 import { CODEX_PERSONAL_COMPACTION_BYTES, CODEX_PERSONAL_COMPACTION_RECORD_BYTES } from "./codex-interaction-window.js";
 import { createCodexCorpusCollector, codexCorpusThreadOrigin, type CodexCorpusInputProjection, type CodexCorpusThreadOrigin } from "./conversation-corpus-reader-projection.js";
@@ -30,6 +31,7 @@ export interface CodexHistoryWindowRange {
     anchor: { first?: CodexStreamingHistoryPosition; last?: CodexStreamingHistoryPosition };
     coverage: { kind: "chunk-local"; startRound: number; endRound: number; requestedRounds: number; requestedRangeComplete: boolean; historyStartReached: boolean; snapshotEndReached: boolean; openAtSnapshot: boolean; absoluteEndRound?: number };
     interactionCoverage?: CodexPersonalCoverage;
+    earlierAnchor?: CodexEarlierAnchor;
     canonicalSha256: string;
     progress: CodexHistoryWindowProgress;
 }
@@ -48,6 +50,8 @@ export interface CodexHistoryWindowOptions {
     messageRoles?: CorpusMessageRole[];
     directChild?: CodexCorpusThreadOrigin;
     interactionView?: CodexInteractionView;
+    earlierAnchor?: CodexEarlierAnchor;
+    headerRetry?: { used: boolean };
     interactionRecordBudget?: number;
     interactionBodyBudget?: number;
     interactionCompactionBudget?: number;
@@ -277,13 +281,52 @@ function project(entries: WindowEntry[], options: CodexHistoryWindowOptions, ori
     return rounds;
 }
 
+function restorePersonalRemainder(page: CodexEarlierAnchor, source: CodexStreamingHistorySource,
+    options: CodexHistoryWindowOptions, progress: CodexHistoryWindowProgress): WindowEntry[] {
+    let prior = page.beforeOrdinal - 1;
+    let total = 0;
+    const handles = new Map<string, number>();
+    try {
+        return page.carry.map(([index, ordinal, startByte, endByte, marker]) => {
+            cancelled(options);
+            const segment = source.segments[index];
+            const size = endByte - startByte;
+            if (!marker) total += size;
+            if (!segment || segment.ordinalMode !== "explicit" || /\.zst$/iu.test(segment.path)
+                || ![index, ordinal, startByte, endByte].every(Number.isSafeInteger) || ordinal <= prior
+                || startByte < 0 || size < 1 || endByte > (segment.endByte ?? segment.physical.size)
+                || total > Math.min(4 * 1024 ** 2, options.maxReadBytes ?? Infinity)) {
+                throw new Error("CODEX_PAGE_CHANGED: 上一页未完成的轮次已无法核实。");
+            }
+            if (marker) {
+                prior = ordinal;
+                return { position: { path: segment.path, ordinal, startByte, endByte }, event: pageActivity(marker, ordinal) };
+            }
+            const descriptor = handles.get(segment.path) ?? fs.openSync(segment.path, "r");
+            handles.set(segment.path, descriptor);
+            const bytes = Buffer.allocUnsafe(size);
+            if (fs.readSync(descriptor, bytes, 0, size, startByte) !== size) throw new Error("CODEX_PAGE_CHANGED: 历史来源变短。");
+            progress.bytesRead += size;
+            const raw = bytes.at(-1) === 10 ? bytes.subarray(0, -1) : bytes;
+            const event = parse({ raw, startByte, endByte, terminated: raw !== bytes });
+            if (event.ordinal !== ordinal) throw new Error("CODEX_PAGE_CHANGED: 历史序号发生变化。");
+            prior = ordinal;
+            return { position: { path: segment.path, ordinal, startByte, endByte },
+                event: event.type === "compacted" ? { ...event, payload: {} } : slim(event, options.messageRoles ?? ["user", "assistant"]) };
+        });
+    } finally { for (const descriptor of handles.values()) fs.closeSync(descriptor); }
+}
+
 export async function readCodexHistoryWindow(options: CodexHistoryWindowOptions): Promise<CodexHistoryWindowRange> {
     const maximum = options.maxRounds ?? 100;
     const batch = options.rangeRounds ?? 25;
     const direction = options.direction ?? "latest";
     if (!Number.isSafeInteger(maximum) || maximum < 1 || !Number.isSafeInteger(batch) || batch < 1) throw new Error("Invalid Codex window round count");
     const personal = options.interactionView === "personal";
-    const recordBudget = Math.min(options.interactionRecordBudget ?? CODEX_PERSONAL_SCAN_RECORDS, CODEX_PERSONAL_SCAN_RECORDS);
+    const page = options.earlierAnchor;
+    if (page && !personal) throw new Error("CODEX_PAGE_CHANGED: 续页只适用于本人交流。");
+    const recordBudget = Math.min(options.interactionRecordBudget ?? CODEX_PERSONAL_SCAN_RECORDS,
+        CODEX_PERSONAL_SCAN_RECORDS - (page?.carry.length ?? 0));
     let bodyBudget = Math.min(options.interactionBodyBudget ?? CODEX_PERSONAL_SCAN_BYTES, CODEX_PERSONAL_SCAN_BYTES);
     let compactionBudget = Math.min(options.interactionCompactionBudget ?? CODEX_PERSONAL_COMPACTION_BYTES, CODEX_PERSONAL_COMPACTION_BYTES);
     if (personal) {
@@ -309,15 +352,21 @@ export async function readCodexHistoryWindow(options: CodexHistoryWindowOptions)
     const cancelledSource = () => Boolean(options.isCancelled?.() || options.archive?.isCancelled?.());
     const resolveSource = (leaf: string, deferAncestors: boolean) => resolveCodexStreamingHistorySource(leaf, {
         roots: options.roots, pathsByRolloutId: options.pathsByRolloutId, archive: options.archive, isCancelled: options.isCancelled, deferAncestors,
+        ...(deferAncestors && !page && options.headerRetry ? { headerRetry: options.headerRetry } : {}),
     });
-    let snapshot = captureSnapshot(structuredClone(options.source ?? await resolveSource(sourcePath!, direction === "latest" && !options.continueHistory)));
-    let assertSource = await createCodexHistoryWindowSourceGuard(snapshot, cancelledSource);
+    let snapshot = captureSnapshot(structuredClone(options.source ?? await resolveSource(sourcePath!, page?.deferred ?? (direction === "latest" && !options.continueHistory))));
+    if (page) verifyPersonalPage(snapshot, page);
+    const resumeSegment = page ? snapshot.segments[page.segment]! : undefined;
+    const previousBoundary = page && resumeSegment ? { path: resumeSegment.path, endByte: page.endByte } : undefined;
+    const proofs: CodexWindowProofs | undefined = personal ? { previous: page?.witnesses, captured: [], verificationBytes: 0 } : undefined;
+    let assertSource = await createCodexHistoryWindowSourceGuard(snapshot, cancelledSource, proofs);
     await assertSource();
     const describeSource = () => ({ conversationId: options.conversationId, host: "codex" as const, revision: sha256(canonicalJson(snapshot)), snapshot });
     let source = describeSource();
     const progress: CodexHistoryWindowProgress = { phase: "reading", bytesRead: 0, recordsRead: 0, segmentsRead: 0, roundsReady: 0 };
     const origins = new Map<string, CodexCorpusThreadOrigin>();
-    let entries: WindowEntry[] = [];
+    let entries: WindowEntry[] = page ? restorePersonalRemainder(page, snapshot, options, progress) : [];
+    if (page) bodyBudget -= progress.bytesRead;
     let historyStartReached = false;
     let snapshotEndReached = direction === "latest";
     let interactionLimit: CodexPersonalCoverage["limit"];
@@ -342,7 +391,14 @@ export async function readCodexHistoryWindow(options: CodexHistoryWindowOptions)
         const terminal = [...activeEntries].reverse().find(entry => entry.event.type === "event_msg" && ["task_complete", "turn_aborted"].includes(entry.event.payload?.type));
         const human = [...activeEntries].reverse().find(entry => entry.event.type === "response_item" && entry.event.payload?.role === "user" || entry.event.type === "event_msg" && entry.event.payload?.type === "user_message");
         const openAtEnd = snapshotEndReached && Boolean(human && (!terminal || activeEntries.indexOf(terminal) < activeEntries.indexOf(human)));
+        const boundary = personalSelection && proofs ? personalPageBoundary({ source: snapshot, witnesses: proofs.captured,
+            entries: activeEntries, available, selected, requestedMet: personalSelection.matched >= maximum,
+            historyStartReached, mirrors: identifyLiteralInputs(activeEntries, origins).mirrors,
+            keepTools: Boolean(options.messageRoles?.includes("tool")), previous: previousBoundary }) : undefined;
         const interactionCoverage: CodexPersonalCoverage | undefined = personalSelection && {
+            ...(page ? { earlierPage: true } : {}),
+            verificationBytes: proofs?.verificationBytes,
+            ...(boundary?.reason ? { earlierStopReason: boundary.reason } : {}),
             requested: maximum, matched: personalSelection.matched, coveredUnknownRounds: personalSelection.unknownRows.length,
             personalRows: personalSelection.personalRows, unknownRows: personalSelection.unknownRows,
             inspectedRounds: eligible.length, inspectedRecords: progress.recordsRead, readBytes: progress.bytesRead,
@@ -363,6 +419,7 @@ export async function readCodexHistoryWindow(options: CodexHistoryWindowOptions)
         cancelled(options);
         const requestedRangeComplete = interactionCoverage ? interactionCoverage.matched >= maximum && !interactionCoverage.coveredUnknownRounds && snapshotEndReached : count >= maximum;
         result = { source, rangeId: sha256(`${source.revision}:${direction}:${personal ? `personal:${maximum}` : options.continueHistory ? canonicalJson([messages[0]?.position, messages.at(-1)?.position]) : "cumulative"}`), publication: options.continueHistory ? "append" : "replace", deduplicateBy: "message.id", direction, rounds, rows, messages, anchor: { first: anchor(messages[0]), last: anchor(messages.at(-1)) }, coverage: { kind: "chunk-local", startRound: count ? 1 : 0, endRound: count, requestedRounds: maximum, requestedRangeComplete, historyStartReached: rangeStartsHistory, snapshotEndReached: rangeEndsSnapshot, openAtSnapshot, ...(!personal && !options.continueHistory && direction === "latest" && historyStartReached && snapshotEndReached ? { absoluteEndRound: all.length } : {}) }, ...(interactionCoverage ? { interactionCoverage } : {}), canonicalSha256: hashCodexHistoryWindowCanonical(messages), progress: { ...progress, phase: "ready" } };
+        if (boundary?.earlier) result.earlierAnchor = boundary.earlier;
         const childOrigin = [...origins.values()].find(origin => origin.isChildThread && origin.sourceThreadId === options.conversationId);
         if (childOrigin) result.childOrigin = childOrigin;
         if (options.continueHistory && count > 0 || !options.continueHistory && (count > published || final && !published)) {
@@ -410,11 +467,14 @@ export async function readCodexHistoryWindow(options: CodexHistoryWindowOptions)
         } else if (snapshot.unverifiedHistoryBase) throw new Error("Codex window deferred ancestry declaration mismatch");
         origins.set(segment.path, codexCorpusThreadOrigin(metadata, options.conversationId));
         options = { ...options, cwd: options.cwd ?? metadata.cwd as string | undefined };
+        if (resumeSegment && segmentIndex > snapshot.segments.indexOf(resumeSegment)) continue;
+        const resumeHere = page && segment === resumeSegment;
         const reverse = direction === "latest" && !/\.zst$/iu.test(segment.path) && segment.ordinalMode === "explicit";
         const compressed = /\.zst$/iu.test(segment.path);
-        const records = reverse ? reverseRecords(segment, progress, options) : forwardRecords(segment, progress, options);
+        const records = reverse ? reverseRecords(resumeHere ? { ...segment, endByte: page.endByte } : segment, progress, options)
+            : forwardRecords(segment, progress, options);
         const segmentEntries: WindowEntry[] = [];
-        let previousOrdinal: number | undefined;
+        let previousOrdinal = resumeHere ? page.beforeOrdinal : undefined;
         let forwardOrdinal = segment.startOrdinal;
         let boundaryChecked = false;
         let reachedStart = false;
@@ -441,7 +501,7 @@ export async function readCodexHistoryWindow(options: CodexHistoryWindowOptions)
             }
             const ordinal = event.ordinal ?? forwardOrdinal;
             if (segment.ordinalMode === "explicit" && event.ordinal === undefined || !Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal < segment.startOrdinal || !Number.isSafeInteger(ordinal + 1) || previousOrdinal !== undefined && (reverse ? ordinal >= previousOrdinal : ordinal <= previousOrdinal)) throw new Error("Codex window ordinal ordering mismatch");
-            if (!boundaryChecked && reverse && segment.endOrdinalExclusive !== undefined && ordinal !== segment.endOrdinalExclusive - 1) throw new Error("Codex window adopted ordinal boundary mismatch");
+            if (!resumeHere && !boundaryChecked && reverse && segment.endOrdinalExclusive !== undefined && ordinal !== segment.endOrdinalExclusive - 1) throw new Error("Codex window adopted ordinal boundary mismatch");
             previousOrdinal = ordinal; forwardOrdinal = ordinal + 1; boundaryChecked = true;
             if (record.startByte === 0) {
                 reachedStart = true;
@@ -510,7 +570,7 @@ export async function readCodexHistoryWindow(options: CodexHistoryWindowOptions)
             const ancestors = complete.segments.slice(0, -1);
             const expanded = captureSnapshot({ ...complete, segments: [...ancestors, segment] });
             const verifyLeaf = assertSource;
-            const verifyAncestors = await createCodexHistoryWindowSourceGuard({ ...expanded, segments: ancestors }, cancelledSource);
+            const verifyAncestors = await createCodexHistoryWindowSourceGuard({ ...expanded, segments: ancestors }, cancelledSource, proofs);
             await verifyLeaf();
             await verifyAncestors();
             assertSource = async () => { await verifyLeaf(); await verifyAncestors(); };

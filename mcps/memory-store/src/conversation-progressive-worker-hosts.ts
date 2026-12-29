@@ -6,7 +6,9 @@ import { createMultiCorpusProvider } from "./conversation-corpus-reader-multi.js
 import { corpusProjectionIdentityMatches } from "./conversation-host-binary.js";
 import { openProgressiveCache } from "./conversation-progressive-cache.js";
 import { projectProgressiveInput, projectProgressiveSource, publishProgressiveBlocks } from "./conversation-progressive-projection.js";
-import { writeProgressiveState } from "./conversation-progressive-task.js";
+import { saveEarlierPage, writeProgressiveState } from "./conversation-progressive-task.js";
+import { assertHostEarlierPage, hostEarlierPage } from "./conversation-earlier.js";
+import { publicLogProjection } from "./conversation-read-guidance.js";
 import { normalizeProgressiveProjection, type ProgressiveReadyState, type ProgressiveTaskPayload } from "./conversation-progressive-task-types.js";
 import type { CorpusMessage, CorpusProjection, CorpusRangeProvider } from "./conversation-corpus-types.js";
 import type { ProgressiveCache, ProgressiveSource, ProgressiveWriter } from "./conversation-progressive-types.js";
@@ -56,6 +58,10 @@ export function hostProjectionRounds(projection: CorpusProjection): Conversation
 
 export async function executeHostProgressivePreparation(payload: ProgressiveTaskPayload, control: HostProgressiveControl): Promise<string> {
     const { request, directory } = payload;
+    const page = payload.earlierInput;
+    if (request.before && (!page || page.kind === "codex-personal" || request.dataChain !== "antigravity")) {
+        throw new Error("EARLIER_PAGE_UNAVAILABLE: 未找到同一来源的上页范围。请先核对上一页的任务和版本。");
+    }
     const provider = control.provider ?? createMultiCorpusProvider();
     let projection = normalizeProgressiveProjection(request.messageRoles, request.depth);
     const deadlineAt = payload.phase === "full" ? undefined : payload.initialDeadlineAt;
@@ -69,6 +75,7 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     const writeReady = async (): Promise<void> => {
         check();
+        if (ready.phase === "complete") delete ready.earlierPage;
         ready.updatedAt = new Date().toISOString();
         await writeProgressiveState(path.join(directory, "ready.json"), ready);
     };
@@ -98,6 +105,7 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
     };
     const select = async (cacheDirectory: string, source: ProgressiveSource): Promise<void> => {
         if (ready.current?.directory !== cacheDirectory) {
+            if (payload.phase === "full") delete ready.earlierPage;
             if (ready.current && !ready.previous.some(item => item.directory === ready.current!.directory)) ready.previous.push(ready.current);
             ready.current = { directory: cacheDirectory, source };
         }
@@ -119,7 +127,8 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
             throw new Error("Conversation projection source identity changed");
         }
         if (/^pending(?:[:/-]|$)/u.test(input.revision)) throw new Error("Unverified source revisions cannot publish ready ranges");
-        const rounds = hostProjectionRounds(input);
+        const visible = publicLogProjection(input);
+        const rounds = hostProjectionRounds(visible);
         if (rounds.some(round => !Number.isSafeInteger(round.roundIndex) || round.roundIndex < 1)) throw new Error("Source returned invalid round numbers");
         const kind = input.roundNumbering ?? "absolute";
         if (initial) initialWindow = { revision: input.revision, kind,
@@ -134,8 +143,8 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
         ready.historicalWarnings = [...new Set([...(ready.historicalWarnings ?? []), ...currentWarnings.historicalWarnings])];
         const source = projectProgressiveSource({ conversationId: request.conversationId, host: request.dataChain,
             revision: input.revision, snapshot: { source: request.dataChain, conversationId: input.conversation.id, revision: input.revision, sourceRangeVerified,
-                ...(input.logWindow ? { logWindow: input.logWindow } : {}) },
-            totalRounds, conversation: input.conversation }, request);
+                ...(visible.logWindow ? { logWindow: visible.logWindow } : {}) },
+            totalRounds, conversation: visible.conversation }, request);
         const cacheDirectory = path.join(directory, "ranges", hash([source.revision, kind, initial ? "window" : "full", totalRounds ?? null,
             sourceRangeVerified, ...(input.logWindow ? [input.logWindow.capturedAt] : [])]));
         const cache = await openProgressiveCache({ root: cacheDirectory, source });
@@ -162,12 +171,13 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
                     order: batch[0]!.roundIndex,
                     coverage: { kind, startRound: batch[0]!.roundIndex, endRound: batch.at(-1)!.roundIndex },
                     anchor: { source: request.dataChain, revision: input.revision, first: batch[0]!.roundIndex, last: batch.at(-1)!.roundIndex },
-                    rounds: batch, messages: input.messages.filter(message => indices.has(message.round)),
+                    rounds: batch, messages: visible.messages.filter(message => indices.has(message.round)),
                 }, request, input.conversation.isChildThread), check);
                 const status = await cache.status();
                 const count = kind === "relative" ? status.relativeReadyRounds : status.coveredAbsoluteRounds;
                 ready.phase = initial ? "range-ready" : "publishing-full-ranges";
-                const requestedEnd = request.direction === "oldest" ? Math.min(request.initialRounds, totalRounds ?? request.initialRounds)
+                const requestedEnd = page?.kind === "antigravity-rounds" ? page.beforeRound - 1
+                    : request.direction === "oldest" ? Math.min(request.initialRounds, totalRounds ?? request.initialRounds)
                     : totalRounds ?? (initialWindow?.kind === kind && initialWindow.revision === input.revision ? initialWindow.endRound : undefined);
                 const requestedStart = request.direction === "oldest" ? 1
                     : requestedEnd === undefined ? undefined : Math.max(1, requestedEnd - request.initialRounds + 1);
@@ -180,6 +190,9 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
                 }
                 const verifiedBatch = sourceRangeVerified && nextRound !== undefined && requestedEnd !== undefined
                     && nextRound > requestedEnd && (kind === "absolute" || input.requestedRangeComplete === true);
+                if (initial && batch === batches.at(-1)) {
+                    await saveEarlierPage(payload, ready, source, hostEarlierPage(input, rounds[0]?.roundIndex));
+                }
                 if (!ready.current || initial || verifiedBatch) {
                     ready.requestedRangeComplete = verifiedBatch;
                     await select(cacheDirectory, source);
@@ -198,6 +211,10 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
             } else {
                 await cache.release(writer);
                 if (!ready.current && !rounds.length) await select(cacheDirectory, source);
+                if (initial && !batches.length && ready.current?.directory === cacheDirectory) {
+                    await saveEarlierPage(payload, ready, source, hostEarlierPage(input, rounds[0]?.roundIndex));
+                    await writeReady();
+                }
             }
         } catch (error) {
             await cache.cancel(writer).catch(() => undefined);
@@ -215,9 +232,13 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
         let readFailed = false;
         let readError: unknown;
         try {
-            window = await provider.readFast(conversation, request.direction === "latest"
-                ? { lastRounds: request.initialRounds, ...(request.dataChain === "antigravity" ? { retryAntigravityWal: true as const } : {}) }
-                : { startRound: 1, endRound: request.initialRounds }, {
+            const range = page?.kind === "antigravity-rounds"
+                ? { startRound: Math.max(1, page.beforeRound - request.initialRounds), endRound: page.beforeRound - 1 }
+                : page?.kind === "antigravity-log" ? { lastRounds: request.initialRounds, earlierAnchor: page.anchor }
+                : request.direction === "latest"
+                    ? { lastRounds: request.initialRounds, ...(request.dataChain === "antigravity" ? { retryAntigravityWal: true as const } : {}) }
+                    : { startRound: 1, endRound: request.initialRounds };
+            window = await provider.readFast(conversation, range, {
                 messageRoles: projection.messageRoles, isCancelled: control.isCancelled, deadlineAt,
                 onProgress: progress => {
                     if (!acceptingProgress || progressPending || progressFailed || control.isCancelled()) return;
@@ -235,6 +256,7 @@ export async function executeHostProgressivePreparation(payload: ProgressiveTask
         if (readFailed) throw readError;
         if (progressFailed) throw progressError;
         if (!window) throw new Error("Conversation source did not return an initial projection");
+        if (page) assertHostEarlierPage(page, window, request.initialRounds);
         return window;
     };
     if (payload.phase !== "full") {

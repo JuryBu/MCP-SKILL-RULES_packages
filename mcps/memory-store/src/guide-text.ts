@@ -39,6 +39,9 @@ Codex、Claude Code、Windsurf/Devin、Antigravity、DeepSeek Harness 共用正�
 
 - 找 Codex 本人最近几次交代：read_fast 或 prepare 使用 interactionView="personal"、lastRounds=3。此时 read_fast 默认只取近期范围，prepare 默认继续准备全量；可用 prepareCache 显式选择；沿返回的 next 用原 taskId 读 read_ready。interactionCoverage 分开已辨认次数、保留的未知来源和扫描边界。本人粘贴的通知照读；转交按记录来源标识，不作为权限证明。省略视图或 all 按原轮次。检索、提取和非固定范围导出请使用原样任务；固定 rangeRef 始终重读原块。
 - Antigravity 长日志只取最近几轮：read_fast(dataChain="antigravity",lastRounds=3,prepareCache=false)。logWindow 标出固定时间和原步骤；写入途中只取能核实的范围。未合并数据库或 PB、尾轮未结束时，不代表整个对话最新状态。整组超限不能靠减少轮数完成全读，先看 rangeAvailable，再用原 taskId 读 read_ready。
+- Antigravity 单目标 search_all 超限返回 partial 时，0 条不代表全篇没有。nextKind=recent 的 next 先准备末 12 轮。按原 taskId 查 prepare_status；就绪后照用 searchNext（search_ready 只查本页），hits[].next 展开原轮。没找到时照用 earlier 继续往前查，条件不变。步号冲突不跨段。
+- Antigravity 最近范围和 Codex 本人交流可用 earlier 往前翻页。把完整参数传回，保留 beforeTaskId 和 sourceRevision；新页有自己的 taskId，旧引用不变。本人视图按页计数，即使本页找到 0 次也要看 earlier 和警告。来源有变且无法核清时停止续读。
+- 局部阅读里的相对轮号只属于这一页。没有 earlier 时先看 pageBoundaryNote：到达日志开头和缺少开头是两回事。首次读取赶上写入且没有发布内容，可在写入稳定后用 afterWrite 接着原任务；若上一页的版本已无法核实，newestPage 是另查最新记录，不接续原来的页。
 
 完整fetch继续用于完整规范化缓存、recall及Record等需要完整来源的任务；日常快读和关键词找对话直接选择对应新入口。requestedRangeComplete表示本次所需范围可确认完整，fullSourceComplete表示整个来源完成，未查范围不能计作零命中。来源改变后核修订，失败保留已发布缓存，不跳过内容认证。
 

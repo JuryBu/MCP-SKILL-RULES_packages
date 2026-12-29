@@ -44,7 +44,9 @@ export function withCorpusOutputFormat(value: unknown, format: "markdown" | "jso
     const progress = object(entry.progress);
     if (preparationStopped(entry) && Object.keys(progress).length) output.progress = { ...progress, stage: entry.status,
         detail: string(entry.error) || string(entry.preparationError) || `任务已结束，状态：${entry.status}` };
-    if (entry.next) output.next = nextFormat(entry.next, format);
+    for (const field of ["next", "earlier", "searchNext", "newestPage", "afterWrite"]) {
+        if (entry[field]) output[field] = nextFormat(entry[field], format);
+    }
     for (const key of ["cachePreparation", "fullFetchCache", "ready", "prepared", "changes", "match"]) {
         if (entry[key]) output[key] = withCorpusOutputFormat(entry[key], format);
     }
@@ -267,6 +269,8 @@ function readLines(result: ResultObject, params: CorpusToolParams): string[] {
     const preparation = object(result.cachePreparation);
     if (preparation.taskId) lines.push(`${stopped || preparationStopped(preparation) ? "缓存准备任务（已结束）" : "⏳ 缓存准备任务"}：\`${preparation.taskId}\``);
     nextCall(lines, result.next || preparation.next);
+    if (result.pageBoundaryNote) lines.push(string(result.pageBoundaryNote));
+    nextCall(lines, result.earlier, "⬅️ 接着看更早的一页");
     return lines;
 }
 
@@ -277,18 +281,22 @@ function searchLines(result: ResultObject, params: CorpusToolParams): string[] {
     const lines = ["# 🔍 对话正文搜索", `任务：\`${result.taskId || params.taskId || ""}\``];
     if (result.status || result.phase) lines.push(`状态：${typeof result.status === "string" ? result.status : result.phase || "已就绪范围"}`);
     for (const key of ["revision", "viewRevision", "sourceRevision", "cacheRevision", "originRevision"]) if (result[key] !== undefined) lines.push(`${key}：${result[key]}`);
+    if (result.searchScopeNote) lines.push(string(result.searchScopeNote));
+    if (result.pageBoundaryNote) lines.push(string(result.pageBoundaryNote));
     if (result.totalMatches !== undefined) lines.push(`已找到${result.totalMatches}个对话，本页${matches.length}个`);
     for (const match of matches) {
         const conversation = object(match.conversation);
         lines.push("", `## ${conversation.title || conversation.id || "命中对话"}`, `${conversation.source || params.dataChain || ""} · ${conversation.id || ""}`);
-        lines.push(`出现${match.occurrences ?? 0}次 · 命中${match.matchedMessages ?? 0}条消息 · 轮次：${Array.isArray(match.rounds) ? match.rounds.join("、") : match.round ?? ""}`);
+        const relativeMatch = match.roundNumbering === "relative" || Boolean(result.logWindow)
+            || match === single && objects(result.hits).some(hit => hit.kind === "relative");
+        lines.push(`出现${match.occurrences ?? 0}次 · 命中${match.matchedMessages ?? 0}条消息 · ${relativeMatch ? "相对轮次" : "轮次"}：${Array.isArray(match.rounds) ? match.rounds.join("、") : match.round ?? ""}`);
         const counts = Object.entries(object(match.termCounts)).map(([term, count]) => `「${term}」${count}次`);
         if (counts.length) lines.push(counts.join(" · "));
         if (match.latestMatchAt) lines.push(`最近命中：${match.latestMatchAt}`);
         if (match.sourceRevision) lines.push(`来源版本：\`${match.sourceRevision}\``);
         if (match.provisional) lines.push("⚠️ 当前计数与来源仍在核实，结果会继续更新");
         for (const snippet of objects(match.snippets)) {
-            const relative = snippet.roundNumbering === "relative" || match.roundNumbering === "relative";
+            const relative = snippet.roundNumbering === "relative" || relativeMatch;
             lines.push("", `### ${relative ? "相对轮次" : "轮次"} ${snippet.round} · ${snippet.role}`, string(snippet.text));
             if (params.action !== "search_ready") {
                 const revision = string(snippet.sourceRevision || match.sourceRevision);
@@ -321,7 +329,7 @@ function searchLines(result: ResultObject, params: CorpusToolParams): string[] {
     }
     lines.push(...coverageLines(result));
     for (const hit of objects(result.hits)) {
-        lines.push("", `### 命中轮次 ${hit.round ?? ""}`, string(hit.text || hit.snippet));
+        lines.push("", `### 命中${hit.kind === "relative" ? "相对轮次" : "轮次"} ${hit.round ?? ""}`, string(hit.text || hit.snippet));
         if (hit.ref) lines.push(`固定引用：\`${readableRef(hit.ref)}\``);
         nextCall(lines, hit.next);
     }
@@ -334,7 +342,8 @@ function searchLines(result: ResultObject, params: CorpusToolParams): string[] {
     if (changes.hasMore === true || ["running", "queued", "pending", "cancelling"].includes(string(result.status))) nextCall(lines, { ...continuation,
         afterRevision: result.nextAfterRevision ?? changes.throughRevision ?? params.afterRevision ?? result.revision ?? 0, waitSeconds: 1 }, "➡️ 继续消费变化参数");
     if (result.status === "resumable") nextCall(lines, { ...continuation, action: "search_all_resume" }, "➡️ 恢复原搜索任务");
-    nextCall(lines, result.next);
+    if (result.earlier) nextCall(lines, result.earlier, "⬅️ 准备更早一页，沿用原搜索条件");
+    else nextCall(lines, result.next);
     lines.push(...warningLines(result.warnings));
     if (result.error) lines.push(`⚠️ ${result.error}`);
     return lines;
@@ -360,7 +369,16 @@ function preparationLines(result: ResultObject): string[] {
     lines.push(...warnings.filter(line => !result.preparationError || !line.includes(string(result.preparationError))));
     if (result.error) lines.push(`⚠️ ${result.error}`);
     if (result.preparationError) lines.push(`⚠️ 完整历史准备失败：${result.preparationError}`);
-    nextCall(lines, result.next);
+    if (result.recoveryNote) lines.push(string(result.recoveryNote));
+    nextCall(lines, result.afterWrite, "写入稳定后再试原任务");
+    nextCall(lines, result.newestPage, "另查最新一页（不会接到旧页）");
+    const actions = object(result.next);
+    if (actions.read) nextCall(lines, actions.read, "➡️ 读取已准备的范围");
+    else nextCall(lines, result.next);
+    if (result.searchNext || actions.search) nextCall(lines, result.searchNext || actions.search, "🔍 只查已准备的范围");
+    if (actions.status) nextCall(lines, actions.status, "🔄 查询准备进度");
+    if (result.pageBoundaryNote) lines.push(string(result.pageBoundaryNote));
+    nextCall(lines, result.earlier, "⬅️ 接着查更早的一页");
     return lines;
 }
 

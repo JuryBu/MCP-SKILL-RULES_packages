@@ -2,6 +2,7 @@ import { codexCorpusAttachmentReferences } from "./conversation-corpus-reader-pr
 import { projectProgressiveRound } from "./conversation-progressive-projection.js";
 import { normalizeProgressiveProjection } from "./conversation-progressive-task-types.js";
 import type { CorpusMessageRole, CorpusProjection } from "./conversation-corpus-types.js";
+import { publicLogProjection } from "./conversation-read-guidance.js";
 import type { ConversationRound, Depth, ExtraType } from "./trajectory.js";
 
 export interface CorpusReadOutputOptions {
@@ -47,7 +48,7 @@ export function formatCorpusReadProjection(
 ): unknown {
     const selection = normalizeProgressiveProjection(options.messageRoles === undefined && projection.conversation.isChildThread ? ["subagent"] : options.messageRoles, options.depth);
     const extraTypes = new Set(options.extraTypes || []);
-    const { rounds: canonicalRounds, messages: canonicalMessages, ...metadata } = projection;
+    const { rounds: canonicalRounds, messages: canonicalMessages, ...metadata } = publicLogProjection(projection);
     const subagentSource = projection.conversation.isChildThread && projection.conversation.source === "codex"
         ? "codex-child" : Boolean(projection.conversation.isChildThread);
     const messages = canonicalMessages.filter(message => selection.messageRoles.includes(message.role))

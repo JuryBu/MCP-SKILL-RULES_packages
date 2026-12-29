@@ -18,7 +18,8 @@ function withSearchContinuation(result: unknown, ownerId: string): unknown {
     if (!result || typeof result !== "object") return result;
     const state = result as Parameters<typeof corpusSearchContinuation>[0];
     if (!state.taskId || !state.status || !state.request?.dataChains?.length) return result;
-    return { ...result, ...corpusSearchContinuation({ ...state, ownerId }) };
+    const { warnings, ...continuation } = corpusSearchContinuation({ ...state, ownerId });
+    return { ...result, ...continuation, ...(warnings ? { warnings: [...new Set([...(state.warnings ?? []), ...warnings])] } : {}) };
 }
 
 export function isCorpusAction(action: string): boolean {

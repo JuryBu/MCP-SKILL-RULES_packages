@@ -1,11 +1,50 @@
 import { ToolBusinessError, toolBusinessFailure } from "./tool-business-error.js";
-import type { AntigravityLogWindow } from "./conversation-corpus-types.js";
+import type { AntigravityLogWindow, CorpusProjection } from "./conversation-corpus-types.js";
 import type { ProgressiveSource } from "./conversation-progressive-types.js";
 
-export function logWindowFields(source?: ProgressiveSource) {
+function publicSourceRecord(text: string | undefined, stepIndex: number | undefined) {
+    let meta: { step_index?: number; line?: number } | undefined;
+    try { meta = JSON.parse(text ?? ""); } catch { return JSON.stringify({ step_index: stepIndex }); }
+    return JSON.stringify({
+        step_index: Number.isSafeInteger(meta?.step_index) ? meta?.step_index : stepIndex,
+        ...(Number.isSafeInteger(meta?.line) ? { line: meta?.line } : {}),
+    });
+}
+
+export function publicLogProjection(input: CorpusProjection): CorpusProjection & { pageBoundaryNote?: string } {
+    if (!input.logWindow || input.conversation.source !== "antigravity") return input;
+    const { earlierAnchor: _anchor, ...logWindow } = input.logWindow;
+    const { rolloutPath: _logPath, ...conversation } = input.conversation;
+    const messages = input.messages.map(message => {
+        if (!message.position.path) return message;
+        const { path: _path, ...position } = message.position;
+        return { ...message, position };
+    });
+    const rounds = input.rounds?.map(round => !round.semanticEvents?.length ? round : {
+        ...round, semanticEvents: round.semanticEvents.map(event => event.kind !== "source_record" ? event : {
+            ...event, text: publicSourceRecord(event.text, event.stepIndex),
+        }),
+    });
+    const note = pageBoundaryNote(logWindow);
+    return { ...input, conversation, logWindow, messages, ...(rounds ? { rounds } : {}), ...(note ? { pageBoundaryNote: note } : {}) };
+}
+
+function pageBoundaryNote(log: AntigravityLogWindow) {
+    switch (log.earlierUnavailableReason) {
+        case "at_start": return "已到这份日志的开头。";
+        case "missing_prefix": return `本页最早是步骤 ${log.startStep}，之前的部分没有覆盖。请在原宿主核对更早记录。`;
+        case "step_conflict": return `本页之前的记录不连续或有冲突，不能跨过去拼接。最早核实到步骤 ${log.startStep}。`;
+        case "window_budget": return "这页之前的位置无法在本次读取上限内核实，不能据此断定已到开头。";
+        case "merged_full_snapshot": return "这次按合并后的完整来源定位，不使用日志相对轮号。";
+    }
+}
+
+export function logWindowFields(source?: ProgressiveSource): { logWindow?: AntigravityLogWindow; pageBoundaryNote?: string } {
     const logWindow = source?.host === "antigravity"
         ? (source.snapshot as { source?: { logWindow?: AntigravityLogWindow } } | undefined)?.source?.logWindow : undefined;
-    return logWindow ? { logWindow } : {};
+    if (!logWindow) return {};
+    const note = pageBoundaryNote(logWindow);
+    return { logWindow, ...(note ? { pageBoundaryNote: note } : {}) };
 }
 
 export interface ReadLimit {
@@ -62,7 +101,7 @@ export function readBusinessFailure(error: unknown, params: {
             { callerConversationId: params.conversationId, taskId: params.progressiveTaskId });
     }
     const limit = readLimit(error.message);
-    const issue = /^ANTIGRAVITY_WINDOW_(?:CONFLICT|CHANGED|PENDING)(?=:)/u.exec(error.message)?.[0];
+    const issue = /^(?:ANTIGRAVITY_WINDOW_(?:CONFLICT|CHANGED|PENDING)|ANTIGRAVITY_ANCHOR_INVALID|CODEX_PAGE_CHANGED)(?=:)/u.exec(error.message)?.[0];
     if (!limit && !issue) return;
     const taskId = params.progressiveTaskId || params.taskId;
     const target = params.conversationIds?.[0] || params.conversationId;

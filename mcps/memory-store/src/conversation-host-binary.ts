@@ -12,6 +12,7 @@ import type { HostCorpusReaderOptions } from "./conversation-corpus-reader-hosts
 import type { CorpusConversation, CorpusFastReadRequest, CorpusReadControl, CorpusSearchRequest, CorpusSourceStatus, CorpusVerifiedIdentity } from "./conversation-corpus-types.js";
 import { discoverDirectLocalCandidate, listAntigravityLocalConversations, loadAntigravityLocalConversation, type AntigravityLocalCandidate } from "./antigravity-local-history.js";
 import { assertAntigravityReadActive } from "./antigravity-local-sources.js";
+import { invalidAnchor } from "./antigravity-recent-file.js";
 
 const verifiedIdentities = new WeakMap<CorpusConversation, CorpusVerifiedIdentity>();
 
@@ -173,6 +174,63 @@ async function walSourceIdentity(origin: AntigravityLocalCandidate | null) {
     return { wal: database.path + "-wal", identity };
 }
 
+interface NonWalFileIdentity {
+    path: string;
+    kind: "jsonl" | "db" | "pb";
+    dev: string;
+    ino: string;
+    birthtimeNs: string;
+    size: number;
+    mtimeMs: number;
+    ctimeMs: number;
+}
+
+async function captureStableSourceIdentities(origin: AntigravityLocalCandidate | null): Promise<NonWalFileIdentity[] | undefined> {
+    if (!origin) return undefined;
+    const items: NonWalFileIdentity[] = [];
+    for (const file of origin.files) {
+        if (file.kind === "db" && file.path.endsWith("-wal")) continue;
+        const stat = await fs.stat(file.path, { bigint: true }).catch(() => undefined);
+        if (!stat || !stat.isFile() || stat.ino === 0n || Number(stat.ino) !== file.ino) return undefined;
+        items.push({
+            path: file.path,
+            kind: file.kind,
+            dev: String(stat.dev),
+            ino: String(stat.ino),
+            birthtimeNs: String(stat.birthtimeNs),
+            size: file.size,
+            mtimeMs: file.mtimeMs,
+            ctimeMs: file.ctimeMs,
+        });
+    }
+    return items;
+}
+
+async function verifyNonJsonlSourceRefresh(origin: AntigravityLocalCandidate, before: NonWalFileIdentity[], fresh: AntigravityLocalCandidate | null): Promise<boolean> {
+    if (!fresh || fresh.id !== origin.id || fresh.root.kind !== origin.root.kind || fresh.root.root !== origin.root.root) return false;
+    if (before.some(item => item.kind === "jsonl") || fresh.files.some(file => file.kind === "jsonl")) return false;
+    const nextNonWal = fresh.files.filter(file => !(file.kind === "db" && file.path.endsWith("-wal")));
+    if (nextNonWal.length !== before.length) return false;
+    for (let index = 0; index < before.length; index++) {
+        const previous = before[index]!;
+        const current = nextNonWal[index]!;
+        if (current.path !== previous.path || current.kind !== previous.kind) return false;
+        const stat = await fs.stat(current.path, { bigint: true }).catch(() => undefined);
+        if (!stat || !stat.isFile() || stat.ino === 0n) return false;
+        if (String(stat.dev) !== previous.dev || String(stat.ino) !== previous.ino || String(stat.birthtimeNs) !== previous.birthtimeNs) {
+            return false;
+        }
+        if (current.kind === "pb" && current.size < previous.size) return false;
+    }
+    return true;
+}
+
+function isRetryableSourceChangeError(error: unknown): boolean {
+    if (!(error instanceof Error)) return false;
+    return /^Antigravity (?:local source set changed|JSONL grew) during projection$/u.test(error.message)
+        || /changed while taking SQLite snapshot/u.test(error.message);
+}
+
 export function createBinaryHostReader(source: "windsurf" | "antigravity", options: HostCorpusReaderOptions) {
     let preparedState: PreparedState | undefined;
     let antigravityFull: HostCorpusSnapshot | undefined;
@@ -249,17 +307,32 @@ export function createBinaryHostReader(source: "windsurf" | "antigravity", optio
         return snapshot;
     };
     const projectAntigravity = async (conversation: CorpusConversation, request: CorpusFastReadRequest | undefined,
-        control: CorpusReadControl, origin: AntigravityLocalCandidate | null, started: number): Promise<HostCorpusSnapshot> => {
+        control: CorpusReadControl, origin: AntigravityLocalCandidate | null, started: number, forceWitness = false): Promise<HostCorpusSnapshot> => {
         const id = conversation.canonicalId || conversation.id;
         const controlOptions = { maxBytes: options.maxSourceBytes, isCancelled: control.isCancelled, deadlineMs: control.deadlineAt };
+        if (request?.earlierAnchor) {
+            if (!request.lastRounds) throw invalidAnchor("翻页请求缺少有效的轮数");
+            if (!origin?.files.some(file => file.kind === "jsonl")) throw invalidAnchor("原对话的日志来源已不存在");
+            const { readAntigravityRecent } = await import("./antigravity-recent.js");
+            return readAntigravityRecent(origin, conversation, request.lastRounds, controlOptions, undefined, {
+                earlierAnchor: request.earlierAnchor,
+                forceWitness,
+            });
+        }
         if (origin?.root.kind === "gui" && origin.files.length && origin.files.every(file => file.kind === "pb")) return readPb(conversation, request, control);
         if (request?.lastRounds && origin?.files.some(file => file.kind === "jsonl")) {
             const textSize = origin.files.filter(file => file.kind !== "db").reduce((sum, file) => sum + file.size, 0);
             const { readAntigravityRecent } = await import("./antigravity-recent.js");
             const mixed = origin.files.some(file => file.kind !== "jsonl");
             const withinBudget = textSize <= (options.maxSourceBytes ?? 128 * 1024 * 1024);
-            return readAntigravityRecent(origin, conversation, request.lastRounds, controlOptions,
-                withinBudget && (mixed || textSize < 1024 * 1024) ? () => read(conversation, undefined, control) : undefined);
+            return readAntigravityRecent(
+                origin,
+                conversation,
+                request.lastRounds,
+                controlOptions,
+                withinBudget && (mixed || textSize < 1024 * 1024) ? () => read(conversation, undefined, control) : undefined,
+                { forceWitness },
+            );
         }
         if (!control.forceRefresh && antigravityFull?.conversation?.id === conversation.id) {
             const { fingerprintAntigravityLocalConversation } = await import("./antigravity-local-history.js");
@@ -288,32 +361,48 @@ export function createBinaryHostReader(source: "windsurf" | "antigravity", optio
             const id = conversation.canonicalId || conversation.id;
             const controlOptions = { maxBytes: options.maxSourceBytes, isCancelled: control.isCancelled, deadlineMs: control.deadlineAt };
             const origin = await discoverDirectLocalCandidate(id, controlOptions);
-            if (!request?.lastRounds || !request.retryAntigravityWal) {
+            if (!request?.lastRounds || !request.retryAntigravityWal || request.earlierAnchor) {
                 return projectAntigravity(conversation, request, control, origin, started);
             }
-            const initial = await walSourceIdentity(origin);
+            const initialWal = await walSourceIdentity(origin);
+            const initialFiles = await captureStableSourceIdentities(origin);
             try {
                 return await projectAntigravity(conversation, request, control, origin, started);
             } catch (error) {
-                if (!initial || !missingWalOnOpen(error, initial.wal)) throw error;
                 assertAntigravityReadActive(controlOptions);
-                const rediscover = async () => {
-                    const current = await discoverDirectLocalCandidate(id, controlOptions);
-                    if ((await walSourceIdentity(current))?.identity !== initial.identity) throw changedWalSource();
-                    assertAntigravityReadActive(controlOptions);
-                    return current;
-                };
-                const fresh = await rediscover();
-                let result: HostCorpusSnapshot;
-                try {
-                    result = await projectAntigravity(conversation, request, { ...control, forceRefresh: true }, fresh, started);
-                } catch (retryError) {
-                    assertAntigravityReadActive(controlOptions);
-                    if (missingWalOnOpen(retryError, initial.wal)) throw changedWalSource();
-                    throw retryError;
+                if (initialWal && missingWalOnOpen(error, initialWal.wal)) {
+                    const rediscover = async () => {
+                        const current = await discoverDirectLocalCandidate(id, controlOptions);
+                        if ((await walSourceIdentity(current))?.identity !== initialWal.identity) throw changedWalSource();
+                        assertAntigravityReadActive(controlOptions);
+                        return current;
+                    };
+                    const fresh = await rediscover();
+                    let result: HostCorpusSnapshot;
+                    try {
+                        result = await projectAntigravity(conversation, request, { ...control, forceRefresh: true }, fresh, started, true);
+                    } catch (retryError) {
+                        assertAntigravityReadActive(controlOptions);
+                        if (missingWalOnOpen(retryError, initialWal.wal)) throw changedWalSource();
+                        throw retryError;
+                    }
+                    await rediscover();
+                    return { ...result, timings: { ...result.timings, walRefreshes: 1, totalMs: performance.now() - started } };
                 }
-                await rediscover();
-                return { ...result, timings: { ...result.timings, walRefreshes: 1, totalMs: performance.now() - started } };
+                const liveSourceChange = isRetryableSourceChangeError(error);
+                if (!origin || !initialFiles || !liveSourceChange) throw error;
+                const fresh = await discoverDirectLocalCandidate(id, controlOptions);
+                assertAntigravityReadActive(controlOptions);
+                if (!await verifyNonJsonlSourceRefresh(origin, initialFiles, fresh)) throw error;
+                const result = await projectAntigravity(conversation, request, { ...control, forceRefresh: true }, fresh, started, true);
+                return {
+                    ...result,
+                    warnings: [
+                        ...(result.warnings || []),
+                        "ANTIGRAVITY_WINDOW_REFRESHED: 首次读取期间数据库或配套来源发生变化，已丢弃初次结果并在同一期限内重新安全固定范围。",
+                    ],
+                    timings: { ...result.timings, sourceRefreshes: 1, totalMs: performance.now() - started },
+                };
             }
         }
         const ownedIdentityCache = options.devinOptions?.identityCache ? undefined : new DevinIdentityCache();
