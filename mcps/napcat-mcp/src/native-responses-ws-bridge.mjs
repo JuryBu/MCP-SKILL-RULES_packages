@@ -168,6 +168,14 @@ function nativeFailureNotice(error) {
   if (diagnosis.category === "safety") return upstreamSafetyNotice;
   if (diagnosis.reasonCode === "context_length_exceeded") return "本次请求超过上游上下文长度限制，已停止自动重试，请缩减或压缩上下文后再试。";
   if (nativeWsCapacityFailure(error)) return "当前模型暂时满载，本轮已保留已有信息，请稍后继续。";
+  if (diagnosis.category === "permanent" && diagnosis.acceptance === "rejected"
+    && diagnosis.reasonCode.toLowerCase() === "invalid_request_error") {
+    const rejection = error?.error ?? error?.response?.error ?? error;
+    if (typeof rejection?.message === "string" && /^request blocked\.?$/iu.test(rejection.message.trim())) {
+      return "上游拦截了本次请求，未说明具体原因。本轮已暂停，未自动重试。";
+    }
+    return "上游拒绝了本次请求，本轮已停止自动重试。";
+  }
   return "本次模型响应未完成，已有信息已保留，请继续。";
 }
 

@@ -153,6 +153,83 @@ async function createBridgeFixture(context, {
   return { server, bridge, transport, upstream, upstreamCalls, upstreamSockets, bridgeEvents, recoveryEvents, ledger, connect };
 }
 
+test("a blocked incremental tool result stops once with a neutral notice and leaves a fresh turn usable", { timeout: 8000 }, async context => {
+  const command = { type: "custom_tool_call", id: "ctc_read", name: "read", call_id: "call_read", input: "sample", status: "completed" };
+  const receipt = { type: "custom_tool_call_output", call_id: command.call_id, output: "fixture result" };
+  const state = await createBridgeFixture(context, {
+    respond({ calls, send }) {
+      if (calls.length === 2) {
+        send({ type: "error", error: { type: "invalid_request_error", code: "invalid_request_error", message: "Request blocked." } });
+        return;
+      }
+      const id = calls.length === 1 ? "resp_tool" : "resp_next";
+      const item = calls.length === 1 ? command : assistantMessage("msg_next", "new turn received");
+      send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+      send({ type: "response.output_item.done", output_index: 0, item });
+      send({ type: "response.completed", response: { id, status: "completed", output: [item] } });
+    },
+  });
+  const client = await state.connect();
+  async function exchange(packet) {
+    const start = client.seen.length;
+    client.peer.send(JSON.stringify(packet));
+    await until(() => client.seen.slice(start).some(event => event.type === "response.completed"));
+    return client.seen.slice(start);
+  }
+  const tool = await exchange(makePacket("turn-read", [{ type: "message", role: "user", content: "read fixture" }]));
+  const previous = tool.find(event => event.type === "response.completed").response.id;
+  const blocked = await exchange(makePacket("turn-read", [receipt], previous));
+  assert.equal(state.upstreamCalls.length, 2);
+  assert.equal(state.upstreamCalls[1].previous_response_id, "resp_tool");
+  assert.deepEqual(state.upstreamCalls[1].input, [receipt]);
+  const event = state.bridgeEvents.find(entry => entry.type === "native_ws_terminal_notice");
+  assert.equal(event.operationAcceptance, "rejected");
+  assert.equal(event.failureCategory, "permanent");
+  assert.equal(event.canRetry, false);
+  assert.equal(event.anchorInvalidated, true);
+  const notices = blocked.filter(entry => entry.type === "response.output_item.done" && entry.item.type === "message");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].item.content[0].text.trim(), "上游拦截了本次请求，未说明具体原因。本轮已暂停，未自动重试。");
+  assert.doesNotMatch(JSON.stringify(blocked), /请继续|Request blocked|invalid_request_error|安全策略/u);
+  const fresh = await exchange(makePacket("turn-new", [{ type: "message", role: "user", content: "separate request" }]));
+  assert.match(JSON.stringify(fresh), /new turn received/u);
+  assert.equal(state.upstreamCalls.length, 3);
+  assert.equal(state.upstreamCalls[2].previous_response_id, undefined);
+  assert.equal(state.upstreamCalls.flatMap(packet => packet.input).filter(item => item.call_id === command.call_id).length, 1);
+  assert.equal(client.seen.filter(entry => entry.type === "response.output_item.done" && entry.item.type === "custom_tool_call").length, 1);
+});
+
+for (const [label, failure, expected] of [
+  ["unexplained block", { type: "invalid_request_error", code: "invalid_request_error", message: "Request blocked." },
+    "上游拦截了本次请求，未说明具体原因。本轮已暂停，未自动重试。"],
+  ["invalid input", { type: "invalid_request_error", code: "invalid_request_error", message: "PRIVATE_INPUT_DETAIL" },
+    "上游拒绝了本次请求，本轮已停止自动重试。"],
+  ["explicit policy", { type: "invalid_request_error", code: "cyber_policy", message: "Request blocked." },
+    "上游安全策略拒绝了本次请求，本轮已停止自动重试，已有信息已保留。"],
+  ["explicit safety message", { type: "invalid_request_error", message: "Request blocked by safety policy: PRIVATE_INPUT_DETAIL" },
+    "上游安全策略拒绝了本次请求，本轮已停止自动重试，已有信息已保留。"],
+]) {
+  test(`native rejection after text preserves the original output and stops once: ${label}`, { timeout: 6000 }, async context => {
+    const state = await createBridgeFixture(context, {
+      respond({ send }) {
+        const id = "resp_partial";
+        const message = assistantMessage("msg_original", "retained first part");
+        send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+        send({ type: "response.output_item.done", output_index: 0, item: message });
+        send({ type: "response.failed", response: { id, status: "failed", error: failure, output: [message] } });
+      },
+    });
+    const client = await state.connect();
+    client.peer.send(JSON.stringify(makePacket("turn-partial", [{ type: "message", role: "user", content: "fixture" }])));
+    await until(() => client.seen.some(event => event.type === "response.completed"));
+    const finished = client.seen.filter(event => event.type === "response.completed");
+    assert.equal(finished.length, 1);
+    assert.deepEqual(finished[0].response.output.map(item => item.content[0].text.trim()), ["retained first part", expected]);
+    assert.doesNotMatch(JSON.stringify(client.seen), /请继续|Request blocked|PRIVATE_INPUT_DETAIL/u);
+    assert.equal(state.upstreamCalls.length, 1);
+  });
+}
+
 test("Case 1 (14:41 incident): WS_CONNECTION_CLOSED 1012 after 2 completed reasoning items reconnects silently and keeps next incremental turn healthy", async context => {
   const state = await createBridgeFixture(context, {
     respond: ({ socket, calls, send }) => {
