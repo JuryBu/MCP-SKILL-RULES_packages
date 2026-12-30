@@ -28,6 +28,16 @@
 
 原有唤醒冷却保持不变，仅 `idle` 可以提前通过空闲核验。`not_loaded` 保留存在性并等待原冷却流程。
 
+## 只读目录与最近几轮的可见摘要
+
+查询单个对话的状态时，向 `POST /v1/threads/list` 传入 `thread_id` 和 `limit: 1`，不传游标。服务在原目录权限内按 ID 查询，不恢复对话。目录读取限时 8 秒，快照限时 4 秒。超时返回 `504 read_deadline`，不能据此认定对话不存在或宿主离线。
+
+目录权限不授予正文读取权。只有绑定运行实例、版本清单与配置摘要的读取端显式设置 `thread_read.snapshot_scope: "current_account"`，并使用独立读取凭据请求 `POST /v1/threads/snapshot` 时，才能查询当前账号的普通未归档对话。调用方还须独立核实来源与目标的读取权限。请求体指定 `thread_id` 和 `last_rounds`（1 至 5，默认 3）。新策略下不带请求头只取轮次状态；带一个 `X-Codex-Snapshot-View: native_summary` 才读取持久摘要。旧配置继续按原名单处理，不因新请求头扩大范围。
+
+摘要按时间从早到晚返回。服务在读取前后核对账号下的目标，逐轮核对第一项、提醒登记和原生摘要。可确认的开轮消息与明确的终答标作 `body_visibility: "native_summary"`，覆盖说明包含 `native_display_summary`。单独开轮的提醒按可见开头处理，中途插话、工具、本地错误提示不在摘要里。无法确认的轮次只给状态，标作 `unavailable`。摘要不表示观察了整轮，也不替代原有的 `verified`。
+
+每条摘要预览最多 8192 个 UTF-8 字节，截断时附 `truncated: true` 和 `original_bytes`。整个响应最多 64 KiB，放不下时优先保留较新的轮次正文，较早轮次仍保留状态，覆盖说明包含 `result_limited`。摘要不写回历史，调用方不得因拒读或摘要缺失自动改读原始记录。
+
 ## 真正唤醒保持恢复动作
 
 ```text

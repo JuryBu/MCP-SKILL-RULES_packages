@@ -15,6 +15,7 @@ import { createReasoningPlaceholderView } from "./reasoning-placeholder.mjs";
 import { createTurnLifecycleObserver } from "./turn-observability.mjs";
 import { createCodexDisplayPolicyManager, createCodexDisplayPolicyControl } from "./codex-display-policy.mjs";
 import { createCodexRequestMetadata } from "./codex-request-metadata.mjs";
+import { accountReadMonitorFor } from "./codex-thread-read.mjs";
 import { matchesHistoryDisplayRepair, createHistoryDisplayRepairView, desktopHistoryReadBudget } from "./codex-history-display-repair.mjs";
 import { manualWorkerExitControl } from "./manual-worker-exit-control.mjs";
 import { InternalMemoryResultUnknown } from "./internal-memory-request-authority.mjs";
@@ -928,6 +929,7 @@ export class CodexAppServerProxy {
       candidateRoot: options.displayPolicyRoot, instanceId: options.instanceToken ?? this.writerEpoch, onEvent: this.onEvent,
     });
     this.clients = new Set();
+    accountReadMonitorFor(this);
     this.modelRecovery = options.modelRecoveryControl ? createRecoveryNotificationRouter({
       ...options.modelRecoveryControl,
       sendNotification: (client, notification, binding) => this._liveNotifyClient(client, notification, binding),
@@ -1277,6 +1279,9 @@ export class CodexAppServerProxy {
         displayRepairRevision: client.historyDisplayRepairView?.capture(message),
         includeTurns: message.params?.includeTurns === true });
       client.desktopRequestBytes += requestIdBytes;
+      if (message.method === "account/login/cancel") {
+        accountReadMonitorFor(this).rememberCancel(client.desktopRequestIds.get(message.id), message.params?.loginId);
+      }
       if (this._liveIsInternalRequestId(message.id)) {
         const forwardedId = this._liveAllocateRequestId(client);
         client.forwardedRequestIds.set(forwardedId, message.id);
@@ -1303,7 +1308,7 @@ export class CodexAppServerProxy {
         providerEnvelope.bytes.subarray(paramsRange.end)]);
     }
     const payloadBytes = payload === data ? originalByteLength : messageByteLength(payload);
-    const observation = { id: message.id, method: message.method, threadId: message.params?.threadId };
+    const observation = { id: message.id, method: message.method, threadId: message.params?.threadId, reply: isRpcResponse(message) };
     if ((!client.turnPreflightPending || isRpcResponse(message) || message.method === "initialized")
       && client.upstreamReady && client.upstream?.readyState === this.WebSocketImpl.OPEN) {
       this._liveForwardDesktopMessage(client, client.upstream, { data: payload, isBinary, bytes: payloadBytes, observation });
@@ -1577,14 +1582,22 @@ export class CodexAppServerProxy {
           client.initialized = true;
           client.initializedUpstream = upstream;
         }
-        this.communicationAttachment?.threadReadObservation?.()?.reply(client, this.writerEpoch, tracking, message);
+        const observer = this.communicationAttachment?.threadReadObservation?.();
+        const account = accountReadMonitorFor(this);
+        if (observer !== account) observer?.reply(client, this.writerEpoch, tracking, message);
+        account.reply(client, this.writerEpoch, tracking, message ?? rpcMessage);
         this._liveObserveAcceptedNativeTurn(client, message, tracking, metadataGeneration);
         client.turnObserver.observeUpstream(rpcMessage);
         client.desktopRequestBytes -= tracking.bytes;
         client.desktopRequestIds.delete(rpcMessage.id);
       }
+    } else if (rpcMessage.method === "account/chatgptAuthTokens/refresh" && Object.hasOwn(rpcMessage, "id")) {
+      accountReadMonitorFor(this).refreshRequested(client, rpcMessage.id);
     } else if (typeof rpcMessage.method === "string" && !Object.hasOwn(rpcMessage, "id")) {
-      this.communicationAttachment?.threadReadObservation?.()?.notify(client, this.writerEpoch, rpcMessage);
+      const observer = this.communicationAttachment?.threadReadObservation?.();
+      const account = accountReadMonitorFor(this);
+      if (observer !== account) observer?.notify(client, this.writerEpoch, rpcMessage);
+      account.notify(client, this.writerEpoch, rpcMessage);
       if (["turn/started", "turn/completed"].includes(rpcMessage.method)) {
         this._liveObserveNativeBoundary(client, rpcMessage, metadataGeneration);
       } else this.modelRecovery?.observeNative(client, rpcMessage, metadataGeneration);
@@ -1753,10 +1766,16 @@ export class CodexAppServerProxy {
       if (client.closed || client.upstream !== upstream) return;
       if (this._liveRejectNativeUnsubscribe(client, observation)) return;
       if (this._liveSendOrClose(client, upstream, queued.data, queued.isBinary, "downstream_to_upstream")) {
-        const tracking = client.desktopRequestIds.get(observation.id);
+        if (observation.reply) accountReadMonitorFor(this).refreshReplied(client, observation.id);
+        const tracking = observation.reply ? null : client.desktopRequestIds.get(observation.id);
         if (tracking) tracking.written = true;
-        if (tracking) this.communicationAttachment?.threadReadObservation?.()?.forwarded(
-          client, this.writerEpoch, observation.method, observation.threadId, tracking);
+        if (tracking) {
+          const observer = this.communicationAttachment?.threadReadObservation?.();
+          const account = accountReadMonitorFor(this);
+          if (observer !== account) observer?.forwarded(client, this.writerEpoch, observation.method, observation.threadId, tracking);
+          account.forwarded(
+            client, this.writerEpoch, observation.method, observation.threadId, tracking);
+        }
         if (observation.method === "thread/unsubscribe") {
           (client.nativeUnsubscribedThreads ??= new Set()).add(observation.threadId);
         }
@@ -2003,6 +2022,7 @@ export class CodexAppServerProxy {
   _liveCloseClient(client, reason, error = null, closeCode = 1000) {
     if (client.closed) return;
     client.closed = true;
+    accountReadMonitorFor(this).disconnected(client);
     this.modelRecovery?.closeClient(client);
     this._liveCloseMetadataConnection(client.metadataDownstreamGeneration);
     this._liveCloseMetadataConnection(client.metadataUpstreamGeneration);

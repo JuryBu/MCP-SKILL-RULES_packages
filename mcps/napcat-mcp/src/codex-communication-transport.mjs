@@ -1023,6 +1023,43 @@ export function createCodexCommunicationTransport(proxy) {
     return undefined;
   }
 
+  function projectNativeOpening(threadId, turnId, item) {
+    if (visibilitySource?.readable?.() !== true || !identifier(threadId) || !identifier(turnId)
+      || item?.type !== "userMessage" || !identifier(item.id) || !Array.isArray(item.content)
+      || !item.content.length || item.content.length > 32) return null;
+    const parts = item.content.filter(part => part?.type === "text");
+    if (!parts.length || item.content.some(part => !["text", "image", "localImage"].includes(part?.type))
+      || parts.some(part => typeof part.text !== "string" || (part.text_elements != null
+        && (!Array.isArray(part.text_elements) || part.text_elements.length)))) return null;
+    const text = parts.map(part => part.text).join("\n");
+    if (!text.trim() || text.includes("\0")) return null;
+    const itemKey = JSON.stringify([threadId, turnId, item.id]);
+    const opening = visibilitySource.openingDelivery?.(threadId, turnId);
+    if (opening === undefined) return null;
+    const byKey = visibilitySource.lookup({ itemKey, threadId, turnId });
+    const byClient = item.clientId == null ? null : visibilitySource.lookup({ clientId: item.clientId, threadId, turnId });
+    if (opening) {
+      const expectedClient = visibilityClientId(opening.delivery_id);
+      if (opening.thread_id !== threadId || opening.turn_id !== turnId || opening.injection_method !== "turn/start"
+        || opening.status !== "confirmed" || item.content.length !== 1
+        || (opening.visibility_item_key != null && opening.visibility_item_key !== itemKey)
+        || (item.clientId != null && item.clientId !== expectedClient)
+        || (!opening.visibility_item_key && item.clientId !== expectedClient)
+        || (opening.visibility_item_key && byKey?.delivery_id !== opening.delivery_id)
+        || (item.clientId != null && byClient?.delivery_id !== opening.delivery_id)
+        || (byKey && byKey.delivery_id !== opening.delivery_id)
+        || visibilityHash(externalInput(visibilityPayload(opening))) !== visibilityHash(text)) return null;
+    } else if (byKey || byClient || (item.clientId != null && (typeof item.clientId !== "string" || !DESKTOP_ORDINARY_CLIENT_ID.test(item.clientId)))
+      || parts.some(part => /^\s*【(?:外部代理协作|主人猫猫连线|主人QQ回复)/u.test(part.text))) return null;
+    for (const value of new Set([text, ...parts.map(part => part.text)])) {
+      const single = { ...item, content: [{ type: "text", text: value }] };
+      if (!isUnregisteredNativeInput(proxy, threadId, single)
+        || proxy.displayPolicy?.readSavedReminderProjection?.(threadId, turnId, single) !== undefined) return null;
+    }
+    return text;
+  }
+
   return { inspectAndDispatch, readCompletedReplies, restoreVisibility, setVisibilitySource, visibilitySnapshot, projectKnownHistoryItem,
-    readVisibilityRevision: threadId => visibilitySource?.readVisibilityRevision?.(threadId) ?? null };
+    projectNativeOpening,
+    readVisibilityRevision: (threadId, summaryTurnId) => visibilitySource?.readVisibilityRevision?.(threadId, summaryTurnId) ?? null };
 }

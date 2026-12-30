@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { THREAD_READ_BODY_BYTES, THREAD_READ_RESULT_BYTES, THREAD_READ_TIMEOUT_MS, ThreadReadError } from "./codex-thread-read.mjs";
+import { THREAD_READ_BODY_BYTES, THREAD_READ_RESULT_BYTES, THREAD_READ_TIMEOUT_MS, THREAD_LIST_TIMEOUT_MS, ThreadReadError } from "./codex-thread-read.mjs";
 
 const hash = token => createHash("sha256").update(token, "utf8").digest();
 const loopback = address => ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(address);
@@ -45,6 +45,7 @@ export function createCodexThreadReadHandler({ readToken, access, readThread, ca
   }
   const allowed = Object.freeze({ list: access.list === true,
     listScope: access.listScope === "current_account" ? "current_account" : "allowed_threads",
+    snapshotScope: access.snapshotScope === "current_account" ? "current_account" : "allowed_threads",
     threadIds: new Set(access.threadIds) });
   const expected = hash(readToken);
   let occupied = false;
@@ -53,8 +54,9 @@ export function createCodexThreadReadHandler({ readToken, access, readThread, ca
     if (!kind) return false;
     if (request.destroyed || request.aborted || response.destroyed) return true;
     const controller = new AbortController();
-    const deadline = performance.now() + THREAD_READ_TIMEOUT_MS;
-    const timer = setTimeout(() => controller.abort(new ThreadReadError(504, "read_deadline")), THREAD_READ_TIMEOUT_MS);
+    const budget = kind === "list" ? THREAD_LIST_TIMEOUT_MS : THREAD_READ_TIMEOUT_MS;
+    const deadline = performance.now() + budget;
+    const timer = setTimeout(() => controller.abort(new ThreadReadError(504, "read_deadline")), budget);
     timer.unref();
     const disconnected = () => controller.abort(new ThreadReadError(499, "read_cancelled"));
     let ownsLane = false;
@@ -71,6 +73,14 @@ export function createCodexThreadReadHandler({ readToken, access, readThread, ca
       const parts = typeof request.headers.authorization === "string" && /^Bearer (\S{32,128})$/iu.exec(request.headers.authorization);
       const repeated = request.rawHeaders.filter((key, index) => index % 2 === 0 && key.toLowerCase() === "authorization").length !== 1;
       if (repeated || !parts || !timingSafeEqual(hash(parts[1]), expected)) throw new ThreadReadError(401, "unauthorized");
+      const summaryHeader = "x-codex-snapshot-view";
+      const views = request.rawHeaders.filter((key, index) => index % 2 === 0 && key.toLowerCase() === summaryHeader);
+      const view = request.headers[summaryHeader];
+      if (views.length || view !== undefined) {
+        if (views.length !== 1 || kind !== "snapshot" || view !== "native_summary") {
+          throw new ThreadReadError(400, "invalid_thread_read_request");
+        }
+      }
       if (request.method !== "POST") throw new ThreadReadError(405, "method_not_allowed");
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?\s*$/iu.test(request.headers["content-type"] ?? "")
         || ![undefined, "identity"].includes(request.headers["content-encoding"])) throw new ThreadReadError(415, "json_required");
@@ -81,6 +91,7 @@ export function createCodexThreadReadHandler({ readToken, access, readThread, ca
       let responseCheck;
       const result = await readThread(kind, input, allowed, {
         deadline,
+        view,
         signal: controller.signal,
         registerResponseCheck(check) {
           if (responseCheck || typeof check !== "function") throw new ThreadReadError(500, "thread_read_failed");
@@ -90,6 +101,7 @@ export function createCodexThreadReadHandler({ readToken, access, readThread, ca
       if (controller.signal.aborted) throw controller.signal.reason;
       if (!canRespond()) throw new ThreadReadError(503, "control_closing");
       responseCheck?.();
+      if (performance.now() >= deadline) throw new ThreadReadError(504, "read_deadline");
       respond(200, result);
     } catch (error) {
       request.resume();

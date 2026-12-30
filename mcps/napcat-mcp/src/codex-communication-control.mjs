@@ -478,14 +478,29 @@ export function createCodexCommunicationControl(options = {}) {
     return written;
   }
 
-  function readVisibilityRevision(threadId) {
+  function readVisibilityRevision(threadId, summaryTurnId) {
     if (closed || !ledger.writable) return null;
     for (const record of ledger.values()) {
-      if ((record.thread_id ?? record.target_conversation_id) === threadId
-        && (["prepared", "dispatching", "unknown"].includes(record.status) || sentHiddenSteer(record)
-          && !(visibilityItemByDelivery.get(record.delivery_id) ?? record.visibility_item_key))) return null;
+      if ((record.thread_id ?? record.target_conversation_id ?? record.target?.conversation_id) !== threadId) continue;
+      if (["prepared", "dispatching", "unknown"].includes(record.status)) return null;
+      if (sentHiddenSteer(record) && !(visibilityItemByDelivery.get(record.delivery_id) ?? record.visibility_item_key)) {
+        if (!summaryTurnId || !identifier(record.turn_id) || record.turn_id === summaryTurnId) return null;
+      }
     }
     return visibilityRevision;
+  }
+
+  function openingDelivery(threadId, turnId) {
+    if (closed || !ledger.writable) return undefined;
+    let match = null;
+    for (const record of ledger.values()) {
+      if (record.thread_id !== threadId || record.turn_id !== turnId || record.injection_method !== "turn/start"
+        || record.request_sent === false) continue;
+      if (match || record.status !== "confirmed" || record.request_sent !== true) return undefined;
+      match = record;
+    }
+    return match && { ...nativeTransportInput(match),
+      visibility_item_key: visibilityItemByDelivery.get(match.delivery_id) ?? match.visibility_item_key ?? null };
   }
 
   function lookupVisibility({ clientId, itemKey, threadId, turnId }) {
@@ -800,7 +815,7 @@ export function createCodexCommunicationControl(options = {}) {
           ledger.open();
           for (const record of ledger.values()) indexVisibility(record);
           transport.setVisibilitySource?.({ lookup: lookupVisibility, onBound: visibilityBound, readable: () => !closed && ledger.writable,
-            retired: retiredVisibility, hasUnboundHidden, canReplace: canReplaceVisibility, readVisibilityRevision });
+            retired: retiredVisibility, hasUnboundHidden, canReplace: canReplaceVisibility, readVisibilityRevision, openingDelivery });
           serving = true;
           return { host, port: server.address().port };
         } catch (error) {

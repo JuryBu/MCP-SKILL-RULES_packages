@@ -24,7 +24,7 @@ export function communicationWriterFingerprint(configPath, expectedConfiguration
   const shared = Object.fromEntries(fields.map(key => [key, config[key]]));
   return crypto.createHash("sha256").update(JSON.stringify(shared)).digest("hex");
 }
-import { createLiveCodexThreadReader } from "./codex-thread-read.mjs";
+import { accountReadMonitorFor, createLiveCodexThreadReader } from "./codex-thread-read.mjs";
 import { createNativeReadObservation } from "./native-read-observation.mjs";
 import { sourceNativeReadObservationApproval } from "./codex-communication-read-approval.mjs";
 
@@ -50,10 +50,12 @@ function observationThreadId(config, binding, approval, consumed) {
 function configuredThreadRead(config, proxy, transport, binding, approval, receiveTokenBytes, consumed) {
   if (config === undefined) return undefined;
   if (!config || typeof config !== "object" || Array.isArray(config)
-    || Object.keys(config).some(key => !["token_file", "list", "list_scope", "thread_ids", "native_observation_thread_id"].includes(key))
+    || Object.keys(config).some(key => !["token_file", "list", "list_scope", "snapshot_scope", "thread_ids", "native_observation_thread_id"].includes(key))
     || !path.isAbsolute(config.token_file ?? "") || typeof config.list !== "boolean"
     || (config.list_scope !== undefined && !["allowed_threads", "current_account"].includes(config.list_scope))
     || (config.list_scope === "current_account" && !config.list)
+    || (config.snapshot_scope !== undefined && (config.snapshot_scope !== "current_account"
+      || !binding || Object.hasOwn(config, "native_observation_thread_id")))
     || !Array.isArray(config.thread_ids) || config.thread_ids.length > 50
     || config.thread_ids.some(id => typeof id !== "string" || !id || id.length > 512 || /[\u0000-\u001f]/u.test(id))
     || new Set(config.thread_ids).size !== config.thread_ids.length) throw new Error("COMMUNICATION_THREAD_READ_CONFIGURATION_INVALID");
@@ -73,14 +75,32 @@ function configuredThreadRead(config, proxy, transport, binding, approval, recei
     )) throw Object.assign(new Error("Source正文试点的口令文件已变化"), { code: "COMMUNICATION_THREAD_READ_OBSERVATION_NOT_APPROVED" });
     readToken = tokenBytes.toString("utf8").trim();
   } finally { fs.closeSync(descriptor); }
-  const access = { list: config.list, listScope: config.list_scope ?? "allowed_threads", threadIds: new Set(config.thread_ids) };
+  const access = { list: config.list, listScope: config.list_scope ?? "allowed_threads",
+    snapshotScope: config.snapshot_scope ?? "allowed_threads", threadIds: new Set(config.thread_ids) };
   const observation = observedThread === null ? null : createNativeReadObservation({ allowed: new Set([observedThread]), registryStamp(threadId) {
     const journal = readProxyWakeVisibilityRevision(proxy, threadId);
     const communication = transport.readVisibilityRevision(threadId);
     const selection = proxy.liveCodeRuntime?.status?.()?.selected?.manifestSha256 ?? null;
     return journal && communication ? [journal, communication, selection] : null;
   } });
-  return { readToken, access, observation, readThread: createLiveCodexThreadReader(proxy, transport.projectKnownHistoryItem, observation) };
+  const attachedEpoch = proxy.writerEpoch;
+  const account = access.snapshotScope === "current_account" ? accountReadMonitorFor(proxy) : null;
+  const summary = access.snapshotScope === "current_account" ? {
+    revision: account.revision,
+    isBound(client) {
+      const parent = proxy.liveCodeRuntime?.status?.();
+      return !account.pending(client) && proxy.writerEpoch === attachedEpoch && parent?.instanceId === binding.instance_id
+        && parent.busy === false && parent.failed === false && parent.selected?.manifestSha256 === binding.manifest_sha256;
+    },
+    stamp(threadId, turnId) {
+      const journal = readProxyWakeVisibilityRevision(proxy, threadId);
+      const communication = transport.readVisibilityRevision(threadId, turnId);
+      return journal && communication ? [journal, communication, proxy.displayPolicy, proxy.displayPolicy?.status?.()?.revision] : null;
+    },
+    projectOpening: transport.projectNativeOpening,
+  } : null;
+  return { readToken, access, observation, account,
+    readThread: createLiveCodexThreadReader(proxy, transport.projectKnownHistoryItem, observation, summary) };
 }
 
 export function createCodexCommunicationAttachment(proxy, { nativeReadObservationApproval = sourceNativeReadObservationApproval } = {}) {
@@ -97,6 +117,7 @@ export function createCodexCommunicationAttachment(proxy, { nativeReadObservatio
   let endpoint = null;
   let binding = null;
   let readObservation = null;
+  let accountMonitor = null;
   let observationApprovalConsumed = false;
   let operation = Promise.resolve();
 
@@ -180,6 +201,7 @@ export function createCodexCommunicationAttachment(proxy, { nativeReadObservatio
       endpoint = `http://127.0.0.1:${address.port}`;
       binding = expected;
       readObservation = threadRead?.observation ?? null;
+      accountMonitor = threadRead?.account ?? null;
       if (readApproval?.singleUse === true && readObservation !== null) observationApprovalConsumed = true;
       return status();
     } catch (error) {
@@ -193,6 +215,7 @@ export function createCodexCommunicationAttachment(proxy, { nativeReadObservatio
     return serialize(async () => {
       if (control) await control.close();
       readObservation = null;
+      accountMonitor = null;
       releaseProxyWakeJournalReader(proxy);
       control = null;
       configurationPath = null;
@@ -203,7 +226,7 @@ export function createCodexCommunicationAttachment(proxy, { nativeReadObservatio
   }
 
   return { status, attach, close,
-    threadReadObservation: () => readObservation,
+    threadReadObservation: () => readObservation ?? accountMonitor,
     hasOwnedProjection: () => hasCommunicationProjection(proxy),
     rememberProjectionClient: client => rememberCommunicationProjectionClient(proxy, client),
     transferProjection: startPrevious => transferCommunicationProjection(proxy, startPrevious),
