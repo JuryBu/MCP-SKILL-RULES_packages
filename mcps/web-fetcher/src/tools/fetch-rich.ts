@@ -259,7 +259,7 @@ export function registerFetchRich(server: McpServer): void {
                 });
 
                 // 截图有效性验证
-                if (!readiness.complete && screenshotBuffer.length < 5 * 1024) {
+                if (!readiness.complete && !readiness.previewWarningOnly && screenshotBuffer.length < 5 * 1024) {
                     await page.waitForTimeout(3000);
                     screenshotBuffer = await page.screenshot({
                         type: "jpeg",

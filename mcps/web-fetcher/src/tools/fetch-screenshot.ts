@@ -11,6 +11,7 @@ import { browserManager } from "../browser.js";
 import { sessionManager } from "../session.js";
 import { samePageTarget } from "../page-access.js";
 import { viewportSchema, assertViewportTarget, applyExplicitViewport, UnsupportedViewportTargetError } from "../viewport.js";
+import { allowedLocalImagesSchema, markdownImagesUsage, checkMarkdownImagesInput, MarkdownPreviewError, markdownDocumentPath } from "../markdown-preview-input.js";
 import { categorizeFile } from "../converter.js";
 import { extractPdfStructure, resolvePdfPathFromUrl, renderPdfRegion, searchPdfTextRegion } from "../inspector/pdf-inspector.js";
 import { searchPptxTextRegion } from "../inspector/pptx-inspector.js";
@@ -122,6 +123,7 @@ function parsePages(pagesStr: string, totalPages: number, limit = Infinity): num
 
 const FetchScreenshotInputSchema = z.object({
     viewport: viewportSchema.optional(),
+    allowedLocalImages: allowedLocalImagesSchema,
     sessionId: z.string().optional().describe("已有网页会话 ID；借用当前页截图，不导航、不读取缓存"),
     ownerId: z.string().optional().describe("会话所属 ownerId"),
     url: z
@@ -413,6 +415,7 @@ async function captureWithBrowser(params: FetchScreenshotInput, qConfig: Quality
         });
         page = params.sessionId ? sessionManager.get(params.sessionId, params.ownerId) ?? undefined : await browserManager.navigateTo(params.url, {
             viewport: params.viewport,
+            allowedLocalImages: params.allowedLocalImages,
             preferredViewport,
             waitFor: params.selector,
             timeout: params.timeout,
@@ -469,7 +472,7 @@ async function captureWithBrowser(params: FetchScreenshotInput, qConfig: Quality
         }
         // Small-buffer retry guard: only for full-page/viewport shots, NOT for target/selector crops
         const isTargetCrop = !!(params.target || params.selector) && buffer.length > 0;
-        if (!isTargetCrop && !readiness.complete && buffer.length < 5 * 1024) {
+        if (!isTargetCrop && !readiness.complete && !readiness.previewWarningOnly && buffer.length < 5 * 1024) {
             console.error(`[web-fetcher] 截图过小 (${buffer.length} bytes)，等待 3s 重试...`);
             await page.waitForTimeout(3000);
             const retryShot = await capturePageBuffer(page, qConfig.jpegQuality, params.fullPage ?? false);
@@ -485,7 +488,7 @@ async function captureWithBrowser(params: FetchScreenshotInput, qConfig: Quality
             }
         } catch { }
 
-        const smallWarning = (!isTargetCrop && !readiness.complete && buffer.length < 5 * 1024)
+        const smallWarning = (!isTargetCrop && !readiness.complete && !readiness.previewWarningOnly && buffer.length < 5 * 1024)
             ? "\n⚠️ 截图可能为空白页面（文件极小），页面可能未完成渲染或被反爬拦截"
             : "";
 
@@ -670,6 +673,7 @@ export function registerFetchScreenshot(server: McpServer): void {
   - ownerId (string, 可选): 借用会话的 ownerId
   - fullPage (boolean, 可选): 是否全页截图，默认 false
   - viewport (object, 可选): 网页 CSS 视口 {width,height}，如 {width:390,height:844}；优先于 quality 的旧默认宽度，不模拟设备 UA/触摸。fullPage 只扩大截图滚动范围，不改变布局宽高
+  - allowedLocalImages (string[], 可选): ${markdownImagesUsage}
   - selector (string, 可选): CSS 选择器，截取指定元素
   - target (string, 可选): 按文本内容定位局域截图，与 selector 互斥
   - scale (number, 可选): target 局域截图放大比例，默认 1.4
@@ -688,6 +692,7 @@ export function registerFetchScreenshot(server: McpServer): void {
   - inline 单次最多10张（含分片），base64总长不超过12MiB；超限请缩小范围或显式选择file`,
             inputSchema: {
                 viewport: FetchScreenshotInputSchema.shape.viewport,
+                allowedLocalImages: FetchScreenshotInputSchema.shape.allowedLocalImages,
                 url: FetchScreenshotInputSchema.shape.url,
                 sessionId: FetchScreenshotInputSchema.shape.sessionId,
                 ownerId: FetchScreenshotInputSchema.shape.ownerId,
@@ -713,6 +718,8 @@ export function registerFetchScreenshot(server: McpServer): void {
         },
         async (input: z.infer<typeof FetchScreenshotInputSchema>) => {
             touchActivity();
+            const imageError = checkMarkdownImagesInput(input);
+            if (imageError) return imageError;
             const startTime = Date.now();
             const quality: ImageQuality = input.quality || "default";
             const saveMode: SaveMode = input.saveMode || "inline";
@@ -789,7 +796,8 @@ export function registerFetchScreenshot(server: McpServer): void {
             }
 
             // ========== 单页模式（原有逻辑）==========
-            const cacheKey = params.sessionId ? randomUUID() : generateCacheKey(
+            const freshCapture = Boolean(params.sessionId || markdownDocumentPath(params.url) || (params.diff && markdownDocumentPath(params.diff)));
+            const cacheKey = freshCapture ? randomUUID() : generateCacheKey(
                 params.url,
                 quality,
                 params.fullPage,
@@ -801,7 +809,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                 params.page,
                 ...(params.viewport ? [params.viewport.width, params.viewport.height] : []),
             );
-            if (saveMode === "file" && !params.sessionId) {
+            if (saveMode === "file" && !freshCapture) {
                 const cached = getTempFile("screenshots", cacheKey, ".jpg");
                 if (cached) {
                     const stat = (await import("fs")).statSync(cached);
@@ -820,6 +828,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                 try {
                     return await handleDiffScreenshot(params, quality, qConfig, cacheKey, startTime);
                 } catch (error) {
+                    if (error instanceof MarkdownPreviewError) return error.result();
                     const message = error instanceof Error ? error.message : String(error);
                     return {
                         isError: true,
@@ -845,6 +854,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                         capture.detail,
                     );
                 } catch (error) {
+                    if (error instanceof MarkdownPreviewError) return error.result();
                     const message = error instanceof Error ? error.message : String(error);
                     return {
                         isError: true,
@@ -866,6 +876,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                 });
                 page = borrowedPage ?? await browserManager.navigateTo(params.url, {
                     viewport: params.viewport,
+                    allowedLocalImages: params.allowedLocalImages,
                     preferredViewport,
                     waitFor: params.selector,
                     timeout: params.timeout,
@@ -921,7 +932,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                 }
 
                 // 截图有效性验证
-                if (!params.selector && !readiness.complete && screenshotBuffer.length < 5 * 1024) {
+                if (!params.selector && !readiness.complete && !readiness.previewWarningOnly && screenshotBuffer.length < 5 * 1024) {
                     console.error(
                         `[web-fetcher] 截图过小 (${screenshotBuffer.length} bytes)，等待 3s 重试...`
                     );
@@ -932,7 +943,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                 }
 
                 const sizeKB = (screenshotBuffer.length / 1024).toFixed(1);
-                const warning = readinessWarning + (!params.selector && !readiness.complete && screenshotBuffer.length < 5 * 1024
+                const warning = readinessWarning + (!params.selector && !readiness.complete && !readiness.previewWarningOnly && screenshotBuffer.length < 5 * 1024
                     ? "\n⚠️ 截图可能为空白页面（文件极小），页面可能未完成渲染或被反爬拦截"
                     : "");
 
@@ -985,6 +996,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                     }, startTime, browserManager.lastRetryCount);
                 }
             } catch (error) {
+                if (error instanceof MarkdownPreviewError) return error.result();
                 const message = error instanceof Error ? error.message : String(error);
                 let hint = "";
                 if (message.includes("ERR_CONNECTION_CLOSED") || message.includes("ERR_CONNECTION_RESET")) {

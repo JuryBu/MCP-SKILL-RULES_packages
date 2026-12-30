@@ -44,9 +44,9 @@ test('real server advertises additive 7.3 tool and resource contracts', { timeou
             }
         }
         await assert.rejects(fs.stat(staleVideo), { code: 'ENOENT' });
-        assert.equal(client.getServerVersion()?.version, '7.7.2');
+        assert.equal(client.getServerVersion()?.version, '7.7.3');
         const hello = await client.readResource({ uri: 'web-fetcher://test/hello' });
-        assert.ok(hello.contents.some(item => item.text?.includes('v7.7.2')));
+        assert.ok(hello.contents.some(item => item.text?.includes('v7.7.3')));
         const listed = await client.listTools();
         assert.equal(listed.tools.length, 33);
         const byName = new Map(listed.tools.map(tool => [tool.name, tool]));
@@ -93,6 +93,8 @@ test('real server advertises additive 7.3 tool and resource contracts', { timeou
         assert.notEqual(missingFileDownload.isError, true, 'regular web_download business error should not set MCP isError:true');
         assert.equal(missingFileDownload.structuredContent?.ok, false);
         assert.equal(missingFileDownload.structuredContent?.error?.code, 'FILE_NOT_FOUND');
+        const screenshotTool = byName.get('web_fetch_screenshot');
+        assert.ok(screenshotTool.inputSchema.properties.allowedLocalImages, 'web_fetch_screenshot.allowedLocalImages');
         for (const name of ['web_fetch_page', 'web_fetch_rich', 'web_fetch_screenshot']) assert.ok(byName.get(name).inputSchema.properties.sessionId);
         const sessions = await client.callTool({ name: 'web_list_sessions', arguments: { ownerId: 'release-contract' } });
         assert.ok(!sessions.isError);

@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SUMMARY_CHAIN_VALUES } from "./constants.js";
 import { withRequestStage } from "./request-context.js";
 import { viewportSchema } from "./viewport.js";
+import { allowedLocalImagesSchema, markdownImagesUsage } from "./markdown-preview-input.js";
 import { HumanBrowserOpenInputSchema, LoginBrowserInputSchema, humanCloseDescription, humanOpenDescription, loginBrowserDescription } from "./manual-login-input.js";
 
 /**
@@ -200,6 +201,7 @@ const FetchHtmlInputSchema = z.object({
 // ========== 3. web_fetch_screenshot ==========
 const FetchScreenshotInputSchema = z.object({
     viewport: viewportSchema.optional(),
+    allowedLocalImages: allowedLocalImagesSchema,
     sessionId: z.string().optional().describe("已有网页会话 ID；借用当前页截图，不导航、不读取缓存"),
     ownerId: z.string().optional().describe("会话所属 ownerId"),
     url: z
@@ -947,6 +949,7 @@ export function registerAllLazyTools(server: McpServer): void {
   - ownerId (string, 可选): 借用会话的 ownerId
   - fullPage (boolean, 可选): 是否全页截图，默认 false
   - viewport (object, 可选): 网页 CSS 视口 {width,height}，如 {width:390,height:844}；优先于 quality 的旧默认宽度，不模拟设备 UA/触摸。fullPage 只扩大截图滚动范围，不改变布局宽高
+  - allowedLocalImages (string[], 可选): ${markdownImagesUsage}
   - selector (string, 可选): CSS 选择器，截取指定元素
   - target (string, 可选): 按文本内容定位局域截图，与 selector 互斥
   - scale (number, 可选): target 局域截图放大比例，默认 1.4
@@ -965,6 +968,7 @@ export function registerAllLazyTools(server: McpServer): void {
   - inline 单次最多10张（含分片），base64总长不超过12MiB；超限请缩小范围或显式选择file`,
             inputSchema: {
                 viewport: FetchScreenshotInputSchema.shape.viewport,
+                allowedLocalImages: FetchScreenshotInputSchema.shape.allowedLocalImages,
                 url: FetchScreenshotInputSchema.shape.url,
                 sessionId: FetchScreenshotInputSchema.shape.sessionId,
                 ownerId: FetchScreenshotInputSchema.shape.ownerId,

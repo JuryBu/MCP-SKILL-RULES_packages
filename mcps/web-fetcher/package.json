@@ -1,6 +1,6 @@
 {
   "name": "web-fetcher-mcp-server",
-  "version": "7.7.2",
+  "version": "7.7.3",
   "description": "MCP Server - 使用已登录浏览器 Cookie 抓取网页内容",
   "type": "module",
   "main": "dist/index.js",
@@ -10,7 +10,7 @@
     "test:runtime-status": "node --import tsx --test tests/runtime-status.test.mjs",
     "test:runtime-status:integration": "npm run build && node --test --test-concurrency=1 tests/runtime-lifecycle.test.mjs",
     "dev": "tsx watch src/index.ts",
-    "build": "tsc && node scripts/copy-inspector-assets.mjs",
+    "build": "tsc && node scripts/copy-inspector-assets.mjs && node scripts/copy-markdown-assets.mjs",
     "clean": "rimraf dist",
     "test:portable": "npm run build",
     "test:images": "node --import tsx --test tests/image-output.test.mjs tests/inspection-output.test.mjs",
@@ -29,8 +29,9 @@
     "test:navigation:browser": "node --import tsx --test --test-concurrency=1 tests/navigation-read-browser.test.mjs tests/navigation-read-document-gap.test.mjs tests/redirect-interception-browser.test.mjs tests/native-navigation-browser.test.mjs",
     "test:models": "node --import tsx --test --test-concurrency=1 tests/antigravity-*.test.mjs tests/codex-model-selection.test.mjs",
     "test:antigravity-rework": "node --import tsx --test --test-concurrency=1 tests/inspect-rework.test.mjs tests/cli-lifecycle-rework.test.mjs tests/viewport-stealth-rework.test.mjs",
-    "test": "npm run build && npm run test:images && npm run test:login && npm run test:resources && npm run test:verification && npm run test:navigation && npm run test:runtime-status && npm run test:models && npm run test:antigravity-rework && npm run test:cdp && node --test tests/inspection-runtime-assets.test.mjs && node --import tsx --test --test-concurrency=1 tests/cold-start-audit.test.mjs tests/localstorage-index.test.mjs tests/scroll-and-spa-readiness.test.mjs tests/shadow-dom-and-extract.test.mjs tests/x-extractor.test.mjs tests/media-download.test.mjs tests/browser-perf-and-cleanup.test.mjs tests/local-media-range.test.mjs",
+    "test": "npm run build && npm run test:images && npm run test:login && npm run test:resources && npm run test:verification && npm run test:navigation && npm run test:runtime-status && npm run test:models && npm run test:antigravity-rework && npm run test:cdp && node --test tests/inspection-runtime-assets.test.mjs && node --import tsx --test --test-concurrency=1 tests/cold-start-audit.test.mjs tests/localstorage-index.test.mjs tests/scroll-and-spa-readiness.test.mjs tests/shadow-dom-and-extract.test.mjs tests/x-extractor.test.mjs tests/media-download.test.mjs tests/browser-perf-and-cleanup.test.mjs tests/local-media-range.test.mjs tests/markdown-renderer.test.mjs tests/markdown-preview.test.mjs",
     "test:local-media:browser": "node --import tsx --test --test-concurrency=1 tests/local-media-range-browser.test.mjs",
+    "test:markdown:browser": "node --import tsx --test --test-concurrency=1 tests/markdown-preview-browser.test.mjs",
     "test:cdp": "node --import tsx --test --test-concurrency=1 tests/cdp-endpoint.test.mjs tests/cdp-bridge.test.mjs tests/cdp-session.test.mjs"
   },
   "engines": {
@@ -40,6 +41,7 @@
     "@modelcontextprotocol/sdk": "^1.6.1",
     "@mozilla/readability": "^0.6.0",
     "jsdom": "^25.0.0",
+    "parse5": "7.3.0",
     "playwright": "^1.49.0",
     "sharp": "^0.34.5",
     "turndown": "^7.2.0",
@@ -50,6 +52,7 @@
     "@types/node": "^22.10.0",
     "@types/sharp": "^0.31.1",
     "@types/turndown": "^5.0.5",
+    "marked": "15.0.12",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   }

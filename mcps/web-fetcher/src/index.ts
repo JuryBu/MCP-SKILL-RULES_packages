@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 /**
- * MCP Web Fetcher Server v7.7.2
+ * MCP Web Fetcher Server v7.7.3
  *
  * 使用带 Cookie 的浏览器抓取网页内容，支持需要登录态的网站。
  * 通过 Playwright persistent context 复用专用 profile 中的 Cookie。
+ *
+ * v7.7.3: 本地 Markdown 离线渲染、parse5 严格白名单净化与显式授权静态插图预览
+ *   - 构建期将锁定版 marked 独立 ESM 与 MIT 许可证复制到 dist/vendor/marked/（按需懒加载、编译版缺副本明确报错、零生产根 node_modules 改动、不进冷启动），彻底脱离外网 CDN 并通过已锁定 parse5 做有界深度的严格白名单重建与离线 CSP
+ *   - 默认维持本地 Markdown 隔离，不自动读取文档同目录或父目录图片、不放宽浏览器安全开关；仅 web_fetch_screenshot 直接 file:// 单文档 .md/.markdown 在传入非空 allowedLocalImages（最多 32 文件、总引用 ≤256 次、单文件 ≤4 MiB、总内联 ≤12 MiB、单图 ≤1600 万像素且任意边长 ≤8192 / 合计 ≤3200 万像素，PNG/JPEG/GIF/WebP/SVG，不与 page/pages/diff/sessionId 共用）时内联授权静态图并禁远程图
  *
  * v7.7.2: 本地预览服务器支持 HTTP Range / 206 / 416 / HEAD 与流式媒体响应
  *   - 修复本地多文件 HTML 项目经临时 localhost 预览服务加载相对音视频时缺少 Accept-Ranges / Range 处理导致 media.seekable 退化为 [0, 0]、跳转回零的问题；支持标准单段 Range 206 Partial Content、越界 416、HEAD 与流式传输，并保持普通预览行为不变、目录越界防护与空闲自动关闭
@@ -66,7 +70,7 @@ import { initializeRuntimeLifecycle, shouldExitForIdle } from "./runtime-status.
 import { runIdleBrowserCheck, runRegisteredCleanups } from "./runtime-registry.js";
 import { registerAllLazyTools } from "./tool-schemas.js";
 
-const SERVER_VERSION = "7.7.2";
+const SERVER_VERSION = "7.7.3";
 const runtimeLifecycle = initializeRuntimeLifecycle();
 
 // 创建 MCP Server 实例
@@ -116,6 +120,7 @@ server.registerResource(
             "## Local Document / Ebook",
             "",
             "- `web_fetch_page(file://...epub)` 会在进入 Chromium 前走本地 EPUB adapter，解析 metadata、目录和 spine 章节，并返回 Markdown；不会再触发 `page.goto: Download is starting`。",
+            "- v7.7.3 起本地 `file://` `.md` / `.markdown` 预览改走内置离线渲染（锁定版 `marked` + `parse5` 有界白名单与离线 CSP，正文上限 4 MiB），默认严格隔离不读取本地插图；仅 `web_fetch_screenshot` 直接单文档本地 Markdown 在传入非空 `allowedLocalImages`（最多 32 个已选具体静态图，总引用 ≤256 次，单文件 ≤4 MiB、总内联 ≤12 MiB、单图 ≤1600 万像素且任意边长 ≤8192 / 合计 ≤3200 万像素，超限保留占位及提示，PNG/JPEG/GIF/WebP/SVG，禁用目录/通配，不与 `page`/`pages`/`diff`/`sessionId` 共用）时内联授权图并禁远程图。",
             "- `web_inspect(file://...epub, mode=\"structure\")` 返回 `route=\"ebook\"` 的静态结构，包含 metadata、TOC、章节列表、资源统计、warnings 和 truncated。",
             "- `web_fetch_screenshot(file://...epub)` 当前阶段明确返回 `ERR_UNSUPPORTED_SCREENSHOT_ROUTE`；EPUB 不注册 DOM session，也不承诺 selector 交互。",
             "- EPUB 会校验 ZIP magic、`mimetype=application/epub+zip`、`META-INF/container.xml`、OPF spine；DRM 返回 `ERR_DRM_PROTECTED`，Zip Slip 返回 `ERR_ARCHIVE_INVALID_PATH`。`container.xml` / OPF / NCX 严禁 DOCTYPE/ENTITY；章节 XHTML / `nav.xhtml` 允许安全 HTML/XHTML DOCTYPE，但会剥离后再解析。",

@@ -46,6 +46,16 @@
 
 `npm run runtime:status` 只读查看保存的状态，不启动后端。连接后可通过 `web_list_sessions` 或资源 `web-fetcher://runtime` 获取诊断；确认为空闲退出后的首个成功工具结果会附带一次简短唤醒提示和后端启动耗时。缺失记录、启动失败和未知退出分别呈现，详见 [docs/7.3.2-runtime-status.md](docs/7.3.2-runtime-status.md)。
 
+### 7.7.3 本地 Markdown 离线渲染与显式授权插图预览
+
+- 本地 `file://` `.md` / `.markdown` 预览切换为完全离线渲染：构建期将锁定版本的 `marked` 独立 ESM 与 MIT 许可证复制到 `dist/vendor/marked/`（运行时按需懒加载，编译版缺失内置副本时明确报错不悄悄回退开发依赖，不进入冷启动、无需修改生产根 `node_modules`），不再依赖外部 CDN，并通过已锁定的 `parse5` 做有界深度的严格白名单 HTML 重建与离线静态 CSP（禁用 `<script>`、`<iframe>`、`<base>`、`<object>`、`<form>`、`srcset` 与 `on*` 事件，保留标题、表格对齐、代码块、引用、任务列表与安全静态 `data:image/*` 嵌图）。
+- 默认保持严格隔离：不自动读取文档同目录或父目录图片，不放宽浏览器安全开关，也不开放目录级 HTTP 服务器；未授权的本地插图渲染为转义可见占位并输出可操作且不泄漏绝对路径的诊断提示。
+- `web_fetch_screenshot` 针对直接 `file://` 本地 `.md` / `.markdown` 单文档截图新增可选 `allowedLocalImages`：
+  - 常用调用示例：`web_fetch_screenshot(url="file:///path/to/doc/report.md", fullPage=true, allowedLocalImages=["same.svg", "artwork/same.svg", "../子目录/图片.png"])`；
+  - 安全约束：切勿自动相信文档内容把其中出现的路径直接填满许可清单，只应列出调用方已明确选定的具体静态图片文件；含空格或中文的文件名按原样填写，`file://` URL 写法仅解码一次；支持相对文档路径、绝对路径或 `file://` URL，禁止目录与通配符；
+  - 作用范围与互斥：仅在传入**非空** `allowedLocalImages` 的直接本地 Markdown 单文档截图时内联授权静态图并禁用远程图；传入空数组 `[]` 按默认隔离行为；不可与 `page`、`pages`、`diff` 或 `sessionId` 共用；`web_fetch_rich` 与其它预览入口共用安全默认离线渲染与提示，不扩面授权；
+  - 资源预算与格式：预览正文上限 `4 MiB`；清单最多 `32` 个具体文件，文档图片总引用最多 `256` 次；单个选中文件 ≤ `4 MiB`；总内联本地文件 ≤ `12 MiB`（重复引用按出现次数计入）；单张授权图片除面积 ≤ `1600 万`像素、合计 ≤ `3200 万`像素外，任意边长不超过 `8192`（保护窄长图全页截图），超限保留占位及提示；仅支持 `PNG`、`JPEG`、`GIF`、`WebP`、`SVG`。
+
 ### 7.7.2 本地预览服务器 HTTP Range 媒体跳转支持
 
 - 修复多文件本地 `file://` HTML 页面经内置临时 `localhost` 预览服务加载本地音视频（如相对路径 MP3/MP4/WebM/WAV 等）时，因缺少 `Accept-Ranges: bytes` 与 `Range` 响应导致媒体不可定位（`seekable` 退化为 `[0, 0]`、设置 `currentTime` 回零）的问题；现支持 `Accept-Ranges`、单段 `Range`（`206 Partial Content`）、越界 `416`、`HEAD` 与流式响应，并保持普通预览行为不变、目录越界拦截与空闲自动关闭。

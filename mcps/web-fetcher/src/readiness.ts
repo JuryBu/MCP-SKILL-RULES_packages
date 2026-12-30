@@ -20,6 +20,7 @@ export interface ReadinessResult {
     uninspectedFrames?: number;
     documentReady?: boolean;
     note?: string;
+    previewWarningOnly?: boolean;
 }
 
 export interface ReadinessOptions {
@@ -32,6 +33,13 @@ export interface ReadinessOptions {
 
 const latestResults = new WeakMap<Page, ReadinessResult>();
 const contentTarget = new AsyncLocalStorage<string>();
+
+const markdownPreviews = new WeakMap<Page, string>();
+
+export function markMarkdownPreview(page: Page, warning: string): void {
+    markdownPreviews.set(page, warning);
+    page.once('framenavigated', () => markdownPreviews.delete(page));
+}
 
 export function withContentReadinessTarget<Result>(selector: string | undefined, run: () => Result): Result {
     return selector ? contentTarget.run(selector, run) : run();
@@ -66,11 +74,13 @@ export async function waitForPageReadiness(page: Page, options: ReadinessOptions
         const started = performance.now();
         const budget = Math.max(0, Math.min(options.maxWait, remainingRequestMs(options.maxWait)));
         const deadline = started + budget;
-        const minimumObserve = options.minimumObserveMs ?? (options.mode === 'visual' ? 1500 : 500);
-        const quietMs = options.quietMs ?? (options.mode === 'visual' ? 500 : 350);
+        const warning = options.mode === 'visual' ? markdownPreviews.get(page) : undefined;
+        const staticPreview = warning !== undefined;
+        const minimumObserve = options.minimumObserveMs ?? (staticPreview ? 120 : options.mode === 'visual' ? 1500 : 500);
+        const quietMs = options.quietMs ?? (staticPreview ? 100 : options.mode === 'visual' ? 500 : 350);
         const requestedSelector = options.mode === 'content' ? contentTarget.getStore() : undefined;
         const probeRunId = options.mode === 'visual' ? randomUUID() : undefined;
-        let lazyComplete = options.mode !== 'visual' || !options.fullPage;
+        let lazyComplete = staticPreview || options.mode !== 'visual' || !options.fullPage;
         let lazyDocumentVersion: number | undefined;
         if (!lazyComplete) {
             try {
@@ -112,7 +122,7 @@ export async function waitForPageReadiness(page: Page, options: ReadinessOptions
                     }
                     throw error;
                 }
-                if (options.mode === 'visual' && options.fullPage && lazyDocumentVersion !== snapshot.documentVersion) {
+                if (!staticPreview && options.mode === 'visual' && options.fullPage && lazyDocumentVersion !== snapshot.documentVersion) {
                     lazyComplete = false;
                     if (performance.now() + 300 < deadline) {
                         try {
@@ -178,6 +188,11 @@ export async function waitForPageReadiness(page: Page, options: ReadinessOptions
                 final.uninspectedFrames ? `${final.uninspectedFrames} 个跨域或深层嵌入页面未检查` : '',
             ].filter(Boolean);
             final.note = `就绪检查未完整通过：${reasons.join('；') || '内容或布局尚未稳定'}，已返回当前状态`;
+        }
+        if (warning) {
+            final.previewWarningOnly = final.complete;
+            final.complete = false;
+            final.note = [warning, final.note].filter(Boolean).join(' ');
         }
         latestResults.set(page, final);
         return final;

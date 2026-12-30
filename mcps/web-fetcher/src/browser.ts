@@ -46,7 +46,8 @@ import {
 } from "./human-verification.js";
 import { logHumanVerificationAudit } from "./human-audit.js";
 import { BrowserAuthState, installOriginStorage } from "./browser-auth-state.js";
-import { waitForContentReadiness, waitForPageReadiness, type ReadinessResult } from './readiness.js';
+import { waitForContentReadiness, waitForPageReadiness, markMarkdownPreview, type ReadinessResult } from './readiness.js';
+import { markdownDocumentPath } from './markdown-preview-input.js';
 import { scrollPageContainerAware } from './scroll-container.js';
 import { getRequestContext, getActiveRequestCount, remainingRequestMs, throwIfRequestExpired, withRequestStage, withSuspendedRequestDeadline } from './request-context.js';
 import { PageAdmissionController, type PageLease } from './page-admission.js';
@@ -468,6 +469,7 @@ class BrowserManager {
             pageNumber?: number;
             pageNumbers?: number[];
             viewport?: ResponsiveViewport;
+            allowedLocalImages?: string[];
             preferredViewport?: Pick<ResponsiveViewport, 'width'>;
         }
     ): Promise<Page> {
@@ -514,12 +516,18 @@ class BrowserManager {
         const timeout = options?.timeout ?? DEFAULT_TIMEOUT;
 
         // ========== 本地文件快捷通道 ==========
-        const isFileProtocol = url.startsWith("file://") || url.startsWith("file:///");
+        const markdownPath = markdownDocumentPath(url);
+        const isFileProtocol = url.startsWith("file://") || markdownPath !== undefined;
         if (isFileProtocol) {
             try {
-                const fileCategory = (await import('./converter.js')).categorizeFile(decodeURIComponent(url.replace(/^file:\/\/\/?/, '')));
+                const fileCategory = markdownPath ? 'markdown' : (await import('./converter.js')).categorizeFile(decodeURIComponent(url.replace(/^file:\/\/\/?/, '')));
 
-                if (fileCategory === 'pdf' || fileCategory === 'office' || fileCategory === 'tex') {
+                if (markdownPath) {
+                    const { prepareMarkdownPreview } = await import('./markdown-preview.js');
+                    const preview = await prepareMarkdownPreview(markdownPath, options?.allowedLocalImages);
+                    await page.setContent(preview.html, { waitUntil: 'load', timeout: Math.max(1, Math.min(timeout, remainingRequestMs(timeout))) });
+                    markMarkdownPreview(page, preview.warning);
+                } else if (fileCategory === 'pdf' || fileCategory === 'office' || fileCategory === 'tex') {
                     // PDF / Office / TeX → pdf.js 渲染
                     // Office/TeX 先转为 PDF
                     let pdfFilePath: string;
@@ -762,42 +770,6 @@ class BrowserManager {
                             await page.goto(url, { waitUntil: "domcontentloaded", timeout });
                             await page.waitForTimeout(500);
                         }
-                    } else if (localExt === '.md' || localExt === '.markdown') {
-                        // Markdown 文件：渲染为 HTML
-                        const mdContent = fs.readFileSync(localFilePath, 'utf-8');
-                        const escapedMd = JSON.stringify(mdContent);
-                        await page.setContent(`
-                            <!DOCTYPE html>
-                            <html><head>
-                            <style>
-                                body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; 
-                                       max-width: 900px; margin: 0 auto; padding: 40px 20px; color: #1f2328; line-height: 1.6; background: #fff; }
-                                h1 { font-size: 2em; border-bottom: 1px solid #d1d9e0; padding-bottom: .3em; }
-                                h2 { font-size: 1.5em; border-bottom: 1px solid #d1d9e0; padding-bottom: .3em; }
-                                h3 { font-size: 1.25em; }
-                                code { background: #eff1f3; padding: 0.2em 0.4em; border-radius: 6px; font-size: 85%; font-family: 'SFMono-Regular', Consolas, monospace; }
-                                pre { background: #f6f8fa; padding: 16px; border-radius: 6px; overflow-x: auto; }
-                                pre code { background: none; padding: 0; }
-                                blockquote { border-left: 4px solid #d1d9e0; padding: 0 16px; color: #656d76; margin: 0 0 16px 0; }
-                                table { border-collapse: collapse; width: 100%; }
-                                th, td { border: 1px solid #d1d9e0; padding: 6px 13px; }
-                                th { background: #f6f8fa; font-weight: 600; }
-                                img { max-width: 100%; }
-                                a { color: #0969da; text-decoration: none; }
-                                hr { border: none; border-top: 1px solid #d1d9e0; margin: 24px 0; }
-                                ul, ol { padding-left: 2em; }
-                                li { margin: 0.25em 0; }
-                            </style>
-                            <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-                            </head>
-                            <body><div id="content">正在渲染 Markdown...</div>
-                            <script>
-                                document.getElementById('content').innerHTML = marked.parse(${escapedMd});
-                            </script>
-                            </body></html>
-                        `, { waitUntil: 'load' });
-                        await page.waitForTimeout(500);
-                        console.error(`[web-fetcher] Markdown 渲染完成: ${path.basename(localFilePath)}`);
                     } else {
                         await page.goto(url, { waitUntil: "domcontentloaded", timeout });
                         await page.waitForTimeout(500);
