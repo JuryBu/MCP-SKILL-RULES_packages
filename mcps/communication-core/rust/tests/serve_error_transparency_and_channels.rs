@@ -169,6 +169,31 @@ fn remote_query_error_mapping_uses_local_allowlist_and_blocks_unsafe_codes() {
 }
 
 #[test]
+fn missing_codex_desktop_is_explained_locally_for_both_remote_reads() {
+    let reason = "codex_native_connection_unavailable";
+    for (op, code) in [
+        ("snapshot_reply", "host_snapshot_unavailable"),
+        ("list_reply", "host_list_unavailable"),
+    ] {
+        let error = decode_remote_rpc_reply(
+            op,
+            &json!({"meta":{"ok":false,"error":{
+                "code":code,"reason_code":reason,"message":"DO_NOT_ECHO","next_step":"DO_NOT_ECHO"
+            }},"body":""}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(error.reason_code.as_deref(), Some(reason));
+        assert!(error.expose_message);
+        assert!(error.message.contains("远端") && error.message.contains("没有可用的桌面连接"));
+        assert!(!error.message.contains("关闭") && !error.message.contains("返回异常"));
+        assert!(!error.message.contains("DO_NOT_ECHO"));
+        let next = error.next_step.as_deref().unwrap();
+        assert!(next.contains("桌面连接") && !next.contains("DO_NOT_ECHO"));
+    }
+}
+
+#[test]
 fn remote_rpc_reply_decoder_handles_legacy_shapes_and_rejects_malformed_or_bare_error() {
     // 1) New peer meta error with safe reason_code maps strictly through local table (ignores raw message)
     let err_new = decode_remote_rpc_reply(

@@ -239,6 +239,14 @@ pub fn is_safe_reason_code(raw: &str) -> bool {
 pub fn map_remote_query_error(code: &str, reason_code: Option<&str>) -> EngineError {
     let safe_reason = reason_code.filter(|r| is_safe_reason_code(r));
     match (code, safe_reason) {
+        (
+            "host_snapshot_unavailable" | "host_list_unavailable",
+            Some(reason @ "codex_native_connection_unavailable"),
+        ) => {
+            EngineError::new(code, "远端 Codex 控制代理已响应，但当前没有可用的桌面连接。")
+                .with_reason_code(reason)
+                .with_next_step("请等远端 Codex 桌面连接可用后再查。")
+        }
         ("host_snapshot_unavailable", Some(rc)) => {
             let mapped = match rc {
                 "codex_snapshot_not_allowed" => Some((

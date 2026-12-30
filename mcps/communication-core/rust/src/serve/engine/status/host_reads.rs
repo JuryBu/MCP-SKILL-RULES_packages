@@ -16,6 +16,8 @@ use tokio::time::{timeout, Instant};
 
 pub(super) const LIST: &str = "host_list_unavailable";
 pub(super) const SNAPSHOT: &str = "host_snapshot_unavailable";
+pub(super) const NO_DESKTOP_CONNECTION: &str = "native_connection_unavailable";
+pub(super) const NO_DESKTOP_CONNECTION_REASON: &str = "codex_native_connection_unavailable";
 pub(super) const CODEX_LIST_MS: u64 = 8_500;
 const CODEX_SNAPSHOT_MS: u64 = 4_800;
 
@@ -27,6 +29,7 @@ pub(super) fn read_error(operation: &str, reason: &'static str, host: &str) -> E
         "codex_read_busy" => "Codex 控制代理正在处理另一项读取。",
         "codex_read_timeout" => "Codex 本次读取超时，未取得完整结果。",
         "codex_proxy_unavailable" => "Codex 本地控制代理未配置或暂不可达。",
+        NO_DESKTOP_CONNECTION_REASON => "Codex 控制代理已响应，但当前没有可用的桌面连接。",
         "codex_visibility_unavailable" => "Codex 未能确认可展示的对话正文。",
         "antigravity_host_offline" => "未找到可用的 Antigravity 本地服务。",
         "antigravity_conversation_not_found" => "在可查的 Antigravity 对话中未找到该目标。",
@@ -41,6 +44,7 @@ pub(super) fn read_error(operation: &str, reason: &'static str, host: &str) -> E
         "codex_snapshot_not_allowed" | "codex_list_not_allowed" => "请让目标机维护方核对读取范围。",
         "codex_auth_failed" => "请让目标机维护方核对读取凭据。",
         "codex_read_busy" | "codex_read_timeout" => "可稍后缩小读取范围再查。",
+        NO_DESKTOP_CONNECTION_REASON => "请等 Codex 桌面连接可用后再查。",
         "antigravity_conversation_not_found" => "请核对目标对话 ID 和宿主。",
         "host_unsupported" => "",
         _ => "请核对目标宿主和本机读取服务状态。",
@@ -89,6 +93,7 @@ pub(super) fn codex_error(operation: &str, err: CodexProxyError) -> EngineError 
             ..
         }
         | HttpError(429) => "codex_read_busy",
+        ReadRejected { code: NO_DESKTOP_CONNECTION, .. } => NO_DESKTOP_CONNECTION_REASON,
         ReadRejected {
             code: "control_closing",
             ..
@@ -130,6 +135,8 @@ pub(super) fn incomplete_reason(response: &Value) -> &'static str {
         "codex_read_timeout"
     } else if has_reason(response, "thread_read_busy") {
         "codex_read_busy"
+    } else if has_reason(response, NO_DESKTOP_CONNECTION) {
+        NO_DESKTOP_CONNECTION_REASON
     } else if has_reason(response, "visibility_unavailable") {
         "codex_visibility_unavailable"
     } else {
@@ -195,6 +202,7 @@ where
     let retry = match &first {
         Ok(rows) => {
             codex_list_is_partial(rows)
+                && !has_reason(rows, NO_DESKTOP_CONNECTION)
                 && codex_threads(rows).is_some_and(<[Value]>::is_empty)
                 && rows
                     .get("next_cursor")

@@ -1143,6 +1143,7 @@ fn codex_error_requires_short_circuit(err: &CodexProxyError) -> bool {
 
 fn codex_list_error_is_retryable_small_page(err: &CodexProxyError) -> bool {
     match err {
+        CodexProxyError::ReadRejected { code: host_reads::NO_DESKTOP_CONNECTION, .. } => false,
         CodexProxyError::HttpError(status)
         | CodexProxyError::ReadRejected { http_status: status, .. } => {
             matches!(status, 429 | 502 | 503 | 504)
@@ -1279,6 +1280,9 @@ async fn probe_codex_thread(
         }
         if has_reason(&response, "thread_read_not_allowed") {
             return incomplete("codex_list_not_allowed");
+        }
+        if has_reason(&response, host_reads::NO_DESKTOP_CONNECTION) {
+            return incomplete(host_reads::NO_DESKTOP_CONNECTION_REASON);
         }
         if !legacy || codex_list_is_partial(&response) {
             break;

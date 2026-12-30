@@ -454,6 +454,67 @@ async fn status_never_falls_back_on_any_other_rejection() {
 }
 
 #[tokio::test]
+async fn codex_missing_desktop_distinguishes_proxy_reachability_without_retry_or_body_probe() {
+    for partial in [false, true] {
+        let peer = FakeHost::start(move |path, _| {
+            if !partial {
+                return (503, json!({"error":{"code":"native_connection_unavailable","message":"DO_NOT_ECHO"}}));
+            }
+            let mut reply = if path.ends_with("/snapshot") {
+                json!({"thread_id":TARGET,"turns":[]})
+            } else {
+                json!({"threads":[],"next_cursor":null})
+            };
+            reply["coverage"] = json!({"partial":true,"reasons":["native_connection_unavailable"]});
+            (200, reply)
+        })
+        .await;
+        let core = Fixture::new(peer.port, &[]).await;
+        let reason = "codex_native_connection_unavailable";
+        let status = core.call(STATUS, "codex").await;
+        assert_eq!(status["host_online"], true, "{status}");
+        assert_eq!(status["raw_status"], "unknown");
+        for key in ["conversation_exists", "conversation_running", "can_deliver"] {
+            assert_eq!(status.get(key), Some(&Value::Null), "{status}");
+        }
+        assert_eq!(status["reason_code"], reason, "{status}");
+        assert!(status["next_step"].as_str().unwrap().contains("桌面连接"));
+        let list = core.call_with(LIST, "codex", json!({"limit":20})).await;
+        let snapshot = core.call(SNAPSHOT, "codex").await;
+        for (op, reply) in [(LIST, list), (SNAPSHOT, snapshot)] {
+            check_error(&reply, op, reason);
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert!(message.contains("没有可用的桌面连接"), "{reply}");
+            assert!(!message.contains("关闭") && !message.contains("返回异常"));
+        }
+        let calls = peer.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[0].1, json!({"thread_id":TARGET,"limit":1}));
+        assert_eq!(calls[1].1["limit"], 20);
+        assert!(calls[..2].iter().all(|(path, _, view)| path.ends_with("/list") && view.is_none()));
+        assert!(calls[2].0.ends_with("/snapshot"));
+        assert_eq!(calls[2].2.as_deref(), Some("native_summary"));
+    }
+}
+
+#[tokio::test]
+async fn ordinary_codex_503_still_recovers_with_a_smaller_page() {
+    let peer = FakeHost::start(|_, request| {
+        if request["limit"] == 5 {
+            (200, json!({"threads":[{"thread_id":TARGET,"title":"Ready"}]}))
+        } else {
+            (503, json!({"error":{"code":"native_read_unavailable","message":"DO_NOT_ECHO"}}))
+        }
+    })
+    .await;
+    let core = Fixture::new(peer.port, &[]).await;
+    let reply = core.call_with(LIST, "codex", json!({"limit":20})).await;
+    assert_eq!(reply["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["partial"], true);
+    assert_eq!(peer.count(), 2);
+}
+
+#[tokio::test]
 async fn scoped_status_hit_never_reads_body_or_uses_old_pagination() {
     let peer = FakeHost::start(|_, _| {
         (
@@ -496,7 +557,9 @@ async fn mixed_native_summary_and_hidden_turn_preserve_visible_text_and_truncati
 async fn codex_http_failures_are_bounded_and_do_not_reveal_upstream_messages() {
     for (status, code, reason) in [
         (401, "unauthorized", "codex_auth_failed"),
+        (403, "native_connection_unavailable", "codex_snapshot_not_allowed"),
         (429, "thread_read_busy", "codex_read_busy"),
+        (503, "native_read_unavailable", "codex_upstream_error"),
         (504, "read_deadline", "codex_read_timeout"),
         (200, "thread_read_not_allowed", "codex_snapshot_not_allowed"),
         (500, "DO_NOT_ECHO", "codex_upstream_error"),
