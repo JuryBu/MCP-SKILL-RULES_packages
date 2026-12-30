@@ -1,6 +1,6 @@
 [package]
 name = "agy-media-guard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Antigravity 2.0 PreToolUse hook for high-fidelity media slicing and lossless-first slimming"
 

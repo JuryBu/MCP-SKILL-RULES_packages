@@ -43,6 +43,11 @@ pub struct AudioConfig {
     pub lossless_target_bitrate: String,
     /// Minimum output/input ratio required to adopt rewritten file (e.g. 0.80 = at least 20% smaller).
     pub min_savings_ratio: f64,
+    /// When stream-copied lossy slice still exceeds this size AND effective bitrate >= lossy_reencode_min_bitrate_bps,
+    /// transparently transcode to lossless_target_bitrate (prevents 320kbps 2-3min slices eating 5+ MiB each).
+    pub lossy_copy_reencode_min_bytes: u64,
+    /// Minimum effective bitrate (bps) before a huge stream-copied lossy slice is eligible for transparent re-encoding.
+    pub lossy_reencode_min_bitrate_bps: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,7 +71,9 @@ pub struct ImageConfig {
 pub struct VideoConfig {
     pub enabled: bool,
     pub disable_from_antigravity_version: Option<String>,
-    /// Only slice videos larger than this threshold (default 8 MiB).
+    /// Minimum original file size to slice when VideoOptions is explicitly passed (default 1.5 MiB).
+    pub min_slice_file_bytes: u64,
+    /// Minimum original file size to slice when VideoOptions is omitted (default 8 MiB).
     pub min_file_bytes: u64,
     /// Only slice if requested window < total_duration * max_window_ratio (default 0.80).
     pub max_window_ratio: f64,
@@ -104,6 +111,8 @@ impl Default for AudioConfig {
             min_full_file_bytes: 2_097_152,  // 2.0 MiB
             lossless_target_bitrate: "192k".to_string(),
             min_savings_ratio: 0.80,
+            lossy_copy_reencode_min_bytes: 2_621_440, // 2.5 MiB
+            lossy_reencode_min_bitrate_bps: 224_000,  // 224 kbps
         }
     }
 }
@@ -127,7 +136,8 @@ impl Default for VideoConfig {
         Self {
             enabled: true,
             disable_from_antigravity_version: None,
-            min_file_bytes: 8_388_608, // 8 MiB
+            min_slice_file_bytes: 1_572_864, // 1.5 MiB
+            min_file_bytes: 8_388_608,       // 8 MiB
             max_window_ratio: 0.80,
             crf: 18,
             preset: "veryfast".to_string(),

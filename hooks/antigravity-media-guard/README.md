@@ -13,10 +13,10 @@ Antigravity 2.0 的 `read_file` 在每轮推理时会重复上传当前未压缩
 | 模态 | 触发阈值 | 处理策略 |
 |---|---|---|
 | **普通文本 / 代码 / PDF** | 任意 | 按扩展名秒级短路放行（`~2–5 ms`） |
-| **有损音频（MP3/M4A/AAC/OPUS）** | 有窗口且 `> 1.5 MiB`，或无窗口且超 5 分钟 | 优先 `ffmpeg -c:a copy` **100% 原始比特零损直切**；若 copy 成功但省幅不足 20% 直接放行原件（绝不二次有损重编码）；仅在 copy 失败或 OGG 容器时走 192k 精确编码 |
+| **有损音频（MP3/M4A/AAC/OPUS）** | 有窗口且 `> 1.5 MiB`，或无窗口且超 5 分钟 | 优先 `ffmpeg -c:a copy` **100% 原始比特零损直切**；普通码率/短段省幅不足直接放行绝不二次有损重编码；仅对超高码率超长段（`>=224 kbps` 且直切仍 `> 2.5 MiB`）透明压至 `192 kbps` MP3；OGG 走精确切片 |
 | **无损巨音频（WAV/FLAC/AIFF/ALAC）** | 有窗口且 `> 1.5 MiB`，或无窗口 `> 2 MiB` | 按原声道与合法 MPEG 采样率（保 16k/44.1k/48k、96k 整数倍降 48k）物理裁切，编码为透明级 **192kbps 立体声 MP3** |
 | **大图片（PNG/JPG/BMP/TIFF）** | `> 400 KiB`（单帧静态图，自动跳过 APNG/多帧动图） | **100% 保留原分辨率**；PNG/BMP 先试数学无损 WebP，否则高保真 `q=90` WebP 择优 |
-| **大视频（MP4/WebM/MOV/MKV）** | `> 8 MiB` 且窗口显著短于全片（纯 `transcript` 跳过） | 帧精确、视觉无损截段（`libx264 -crf 18 -preset veryfast` + 自动偶数填充防奇数分辨率失败 + 192k 音频） |
+| **大视频（MP4/WebM/MOV/MKV）** | 显式窗口且 `> 1.5 MiB`（无窗口 `> 8 MiB`）且窗口显著短于全片（纯 `transcript` 跳过） | 帧精确、视觉无损截段（`libx264 -crf 18 -preset veryfast` + 自动偶数填充 + 低码率代理片防膨大）；`ContentLayers=["frames"]` 自动去音轨（`-an`） |
 
 - **原时间轴防错位与前向透传**：音频/视频切片文件名自动标明原区间（如 `a_<hash>__agyslice_15000ms_to_30000ms.mp3`）；`overwrite` 从原参数克隆，完整保留顶层与嵌套对象中的所有未来未知字段；未显式传 `AudioOptions` / `VideoOptions` 或调用 `view_file` 时绝不凭空注入选项。
 - **防套娃、TTL 保护与自动滚清**：命中缓存目录或 `__agyslice_` / `__agyslim_` 标记直接跳过；缓存统一落于 `%LOCALAPPDATA%\agy-media-guard\cache`，命中刷新 `mtime` 且每次惰性 GC 严格豁免当次返回路径（彻底杜绝过期瞬间被删致 ENOENT）。

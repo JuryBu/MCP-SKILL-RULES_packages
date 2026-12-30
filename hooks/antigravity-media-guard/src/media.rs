@@ -552,27 +552,46 @@ fn optimize_audio(
             let dur_ms = clamped_e.saturating_sub(s);
             if dur_ms >= 200 {
                 let win_s = format!("{s}-{clamped_e}");
-                let fast_mode = if copy_supported {
-                    "copy"
-                } else {
-                    cfg.audio.lossless_target_bitrate.as_str()
-                };
-                let hash = fingerprint_hex(&["audio", &path_s, &sz_s, &mtime, &win_s, fast_mode]);
-                let short = &hash[..12];
-                let fast_ext = if copy_supported { src_ext.as_str() } else { "mp3" };
-                let candidate = cache_dir.join(format!(
-                    "a_{short}{SLICE_MARKER}{s}ms_to_{clamped_e}ms.{fast_ext}"
+                let copy_hash = fingerprint_hex(&["audio", &path_s, &sz_s, &mtime, &win_s, "copy"]);
+                let enc_hash = fingerprint_hex(&[
+                    "audio",
+                    &path_s,
+                    &sz_s,
+                    &mtime,
+                    &win_s,
+                    cfg.audio.lossless_target_bitrate.as_str(),
+                ]);
+                let copy_candidate = cache_dir.join(format!(
+                    "a_{}{SLICE_MARKER}{s}ms_to_{clamped_e}ms.{src_ext}",
+                    &copy_hash[..12]
                 ));
-                if is_valid_cached(&candidate, in_bytes, cfg.audio.min_savings_ratio, cfg.cache_ttl_days) {
-                    touch_mtime_now(&candidate);
+                let enc_candidate = cache_dir.join(format!(
+                    "a_{}{SLICE_MARKER}{s}ms_to_{clamped_e}ms.mp3",
+                    &enc_hash[..12]
+                ));
+                if copy_supported
+                    && is_valid_cached(&copy_candidate, in_bytes, cfg.audio.min_savings_ratio, cfg.cache_ttl_days)
+                {
+                    touch_mtime_now(&copy_candidate);
                     let ow = build_overwrite(
                         path_key,
-                        &candidate,
+                        &copy_candidate,
                         args,
                         opt_key_for_overwrite,
                         opt_key_for_overwrite.map(|_| (0, dur_ms)),
                     );
-                    return Some((ow, candidate));
+                    return Some((ow, copy_candidate));
+                }
+                if is_valid_cached(&enc_candidate, in_bytes, cfg.audio.min_savings_ratio, cfg.cache_ttl_days) {
+                    touch_mtime_now(&enc_candidate);
+                    let ow = build_overwrite(
+                        path_key,
+                        &enc_candidate,
+                        args,
+                        opt_key_for_overwrite,
+                        opt_key_for_overwrite.map(|_| (0, dur_ms)),
+                    );
+                    return Some((ow, enc_candidate));
                 }
             }
         }
@@ -662,6 +681,7 @@ fn optimize_audio(
 
     // Strategy 1: Bitstream-lossless `-c:a copy` for MP3/M4A/AAC/OPUS.
     // Note: OGG Vorbis page-granule seek drifts ~1s under -c:a copy, so OGG uses accurate Strategy 2 directly.
+    let mut kept_copy_tmp: Option<(PathBuf, u64)> = None;
     if allow_stream_copy {
         let tmp = temp_path_for(&copy_path);
         let mut ff_args = vec![
@@ -694,28 +714,43 @@ fn optimize_audio(
         if let Some((true, _)) = run_bounded(&ffmpeg, &ff_args, step_max, total_deadline, false) {
             let out_sz = fs::metadata(&tmp).ok().map(|m| m.len()).unwrap_or(0);
             if out_sz > 0 {
-                // Bitstream copy succeeded! If it did not save enough size (e.g. reading 90% of a 320k MP3),
-                // strictly DO NOT fall back to Strategy 2 lossy re-encoding (prevents generation loss!).
-                if meets_savings(out_sz, in_bytes, cfg.audio.min_savings_ratio) {
-                    if commit_temp_file(&tmp, &copy_path).is_ok() {
-                        let ow = build_overwrite(
-                            path_key,
-                            &copy_path,
-                            args,
-                            opt_key_for_overwrite,
-                            opt_key_for_overwrite.map(|_| (0, dur_ms)),
-                        );
-                        return Some((ow, copy_path));
+                // Only consider transparent 192k re-encoding for HUGE high-bitrate long slices
+                // (e.g. 2-3 min of 320kbps MP3/M4A still > 2.5 MiB after stream copy).
+                let eff_bps = out_sz.saturating_mul(8_000).checked_div(dur_ms).unwrap_or(0);
+                let high_bitrate_giant = cfg.audio.lossy_copy_reencode_min_bytes > 0
+                    && out_sz > cfg.audio.lossy_copy_reencode_min_bytes
+                    && eff_bps >= cfg.audio.lossy_reencode_min_bitrate_bps;
+
+                if high_bitrate_giant {
+                    kept_copy_tmp = Some((tmp, out_sz));
+                } else {
+                    // Normal lossy copy succeeded: if it did not save enough size (e.g. reading 90% of a 320k MP3
+                    // under 2.5 MiB, or any 128-192k track), strictly DO NOT re-encode (prevents generation loss!).
+                    if meets_savings(out_sz, in_bytes, cfg.audio.min_savings_ratio) {
+                        if commit_temp_file(&tmp, &copy_path).is_ok() {
+                            let ow = build_overwrite(
+                                path_key,
+                                &copy_path,
+                                args,
+                                opt_key_for_overwrite,
+                                opt_key_for_overwrite.map(|_| (0, dur_ms)),
+                            );
+                            return Some((ow, copy_path));
+                        }
                     }
+                    let _ = fs::remove_file(&tmp);
+                    return None;
                 }
+            } else {
                 let _ = fs::remove_file(&tmp);
-                return None;
             }
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
-        let _ = fs::remove_file(&tmp);
     }
 
-    // Strategy 2: High-fidelity transparent stereo MP3 (for lossless WAV/FLAC/AIFF/ALAC, OGG, or when copy failed).
+    // Strategy 2: High-fidelity transparent stereo MP3 (for lossless WAV/FLAC/AIFF/ALAC, OGG,
+    // high-bitrate giant lossy long-slices > 2.5 MiB, or when copy failed).
     let tmp = temp_path_for(&enc_path);
     let ch = probe
         .as_ref()
@@ -750,9 +785,18 @@ fn optimize_audio(
 
     if let Some((true, _)) = run_bounded(&ffmpeg, &ff_args, step_max, total_deadline, false) {
         let out_sz = fs::metadata(&tmp).ok().map(|m| m.len()).unwrap_or(0);
-        if meets_savings(out_sz, in_bytes, cfg.audio.min_savings_ratio)
+        // If we came from a valid high-bitrate copy, only adopt transcoded MP3 if it meaningfully shrinks the copy (>=15%).
+        let beats_copy = match kept_copy_tmp {
+            Some((_, copy_sz)) => out_sz > 0 && (out_sz as f64) < (copy_sz as f64) * 0.85,
+            None => true,
+        };
+        if beats_copy
+            && meets_savings(out_sz, in_bytes, cfg.audio.min_savings_ratio)
             && commit_temp_file(&tmp, &enc_path).is_ok()
         {
+            if let Some((cp_tmp, _)) = kept_copy_tmp {
+                let _ = fs::remove_file(&cp_tmp);
+            }
             let ow = build_overwrite(
                 path_key,
                 &enc_path,
@@ -764,6 +808,23 @@ fn optimize_audio(
         }
     }
     let _ = fs::remove_file(&tmp);
+
+    // Fallback to the valid lossless copy if transparent re-encoding didn't beat it by >= 15%.
+    if let Some((cp_tmp, copy_sz)) = kept_copy_tmp {
+        if meets_savings(copy_sz, in_bytes, cfg.audio.min_savings_ratio)
+            && commit_temp_file(&cp_tmp, &copy_path).is_ok()
+        {
+            let ow = build_overwrite(
+                path_key,
+                &copy_path,
+                args,
+                opt_key_for_overwrite,
+                opt_key_for_overwrite.map(|_| (0, dur_ms)),
+            );
+            return Some((ow, copy_path));
+        }
+        let _ = fs::remove_file(&cp_tmp);
+    }
     None
 }
 
@@ -984,6 +1045,19 @@ pub fn compute_video_window_ms(
     Some((start_ms, end_ms))
 }
 
+pub fn video_wants_audio(video_opts: Option<&Map<String, Value>>) -> bool {
+    let Some((_, val)) = video_opts.and_then(|m| find_key_ci(m, "ContentLayers")) else {
+        return true; // Default ContentLayers = ["frames", "audio"]
+    };
+    let Some(layers) = val.as_array() else {
+        return true;
+    };
+    if layers.is_empty() {
+        return true;
+    }
+    layers.iter().any(|v| v.as_str() == Some("audio"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn optimize_video(
     path_key: &str,
@@ -996,9 +1070,6 @@ fn optimize_video(
     total_deadline: Instant,
 ) -> Option<(PreToolOutput, PathBuf)> {
     let in_bytes = meta.len();
-    if in_bytes <= cfg.video.min_file_bytes {
-        return None;
-    }
 
     let video_entry = find_key_ci(args, "VideoOptions");
     let (video_opt_key, video_opts) = match video_entry {
@@ -1009,11 +1080,21 @@ fn optimize_video(
         },
         None => (None, None),
     };
+    let has_explicit_opts = video_opts.is_some();
+    if has_explicit_opts {
+        if in_bytes <= cfg.video.min_slice_file_bytes {
+            return None;
+        }
+    } else if in_bytes <= cfg.video.min_file_bytes {
+        return None;
+    }
+
     let opt_key_for_overwrite = if allow_option_rewrite {
         video_opt_key
     } else {
         None
     };
+    let include_audio = video_wants_audio(video_opts);
 
     let probe = probe_media(src_path, cfg, total_deadline)?;
     let total_ms = probe.duration_ms?;
@@ -1031,9 +1112,31 @@ fn optimize_video(
     ensure_cache_dir(cache_dir).ok()?;
     let mtime = file_mtime_nanos(meta).to_string();
     let sz_s = in_bytes.to_string();
+    // Prevent CRF 18 from bloating already-low-bitrate proxy videos above their source bitrate.
+    let src_avg_kbps = in_bytes.saturating_mul(8).checked_div(total_ms).unwrap_or(0);
+    let maxrate_kbps = if src_avg_kbps > 0 && src_avg_kbps < 2500 {
+        Some(((src_avg_kbps * 125) / 100).max(200))
+    } else {
+        None
+    };
+    let can_copy_video_audio = probe
+        .audio_codec
+        .as_deref()
+        .map(|c| matches!(c.to_ascii_lowercase().as_str(), "aac" | "mp3"))
+        .unwrap_or(false);
+    let audio_tag = if !include_audio {
+        "vo"
+    } else if can_copy_video_audio {
+        "ac"
+    } else {
+        "ae"
+    };
     let win_s = format!(
-        "{start_ms}-{end_ms}-crf{}-{}-{}",
-        cfg.video.crf, cfg.video.preset, cfg.video.audio_bitrate
+        "{start_ms}-{end_ms}-{audio_tag}-crf{}-{}-{}-mr{}",
+        cfg.video.crf,
+        cfg.video.preset,
+        cfg.video.audio_bitrate,
+        maxrate_kbps.unwrap_or(0)
     );
     let path_s = src_path.to_string_lossy();
     let hash = fingerprint_hex(&["video", &path_s, &sz_s, &mtime, &win_s]);
@@ -1061,7 +1164,7 @@ fn optimize_video(
     let t_arg = format!("{:.3}", dur_ms as f64 / 1000.0);
 
     // Frame-accurate visually-lossless slice (CRF 18, original resolution padded to even dims for yuv420p).
-    let ff_args = vec![
+    let mut ff_args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
@@ -1074,8 +1177,12 @@ fn optimize_video(
         t_arg,
         "-map".into(),
         "0:v:0".into(),
-        "-map".into(),
-        "0:a:0?".into(),
+    ];
+    if include_audio {
+        ff_args.push("-map".into());
+        ff_args.push("0:a:0?".into());
+    }
+    ff_args.extend([
         "-vf".into(),
         "pad=ceil(iw/2)*2:ceil(ih/2)*2".into(),
         "-avoid_negative_ts".into(),
@@ -1088,14 +1195,34 @@ fn optimize_video(
         cfg.video.preset.clone(),
         "-pix_fmt".into(),
         "yuv420p".into(),
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        cfg.video.audio_bitrate.clone(),
+    ]);
+    if let Some(mr) = maxrate_kbps {
+        ff_args.extend([
+            "-maxrate".into(),
+            format!("{mr}k"),
+            "-bufsize".into(),
+            format!("{}k", mr.saturating_mul(2)),
+        ]);
+    }
+    if include_audio {
+        if can_copy_video_audio {
+            ff_args.extend(["-c:a".into(), "copy".into()]);
+        } else {
+            ff_args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                cfg.video.audio_bitrate.clone(),
+            ]);
+        }
+    } else {
+        ff_args.push("-an".into());
+    }
+    ff_args.extend([
         "-movflags".into(),
         "+faststart".into(),
         tmp.to_string_lossy().into_owned(),
-    ];
+    ]);
 
     if let Some((true, _)) = run_bounded(&ffmpeg, &ff_args, step_max, total_deadline, false) {
         let out_sz = fs::metadata(&tmp).ok().map(|m| m.len()).unwrap_or(0);
@@ -1194,6 +1321,17 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(compute_video_window_ms(Some(&m_str_fps), Some(120_000)), None);
+    }
+
+    #[test]
+    fn video_audio_layer_detection_works() {
+        assert!(video_wants_audio(None));
+        let m_frames = json!({"ContentLayers": ["frames"]}).as_object().unwrap().clone();
+        assert!(!video_wants_audio(Some(&m_frames)));
+        let m_both = json!({"ContentLayers": ["frames", "audio"]}).as_object().unwrap().clone();
+        assert!(video_wants_audio(Some(&m_both)));
+        let m_ft = json!({"ContentLayers": ["frames", "transcript"]}).as_object().unwrap().clone();
+        assert!(!video_wants_audio(Some(&m_ft)));
     }
 
     #[test]
