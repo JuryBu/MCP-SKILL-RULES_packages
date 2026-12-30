@@ -159,7 +159,7 @@ impl ToolCallOutput {
     pub fn into_mcp_result_with_limit(self, hard_response_bytes: usize) -> Value {
         let hard_limit = hard_response_bytes.max(64 * 1024);
         let has_media_attach = self.media.has_attachment();
-        let media_wire_bytes = self.media.estimated_wire_bytes();
+        let media_wire_bytes = self.media.estimated_wire_bytes_for(hard_limit);
         let media_min_overhead = self.media.min_attach_overhead_bytes();
         let mut content_text = self.text;
         let structured = match self.structured {
@@ -208,18 +208,46 @@ impl ToolCallOutput {
                         hard_limit
                     };
 
-                    if serialized_text_bytes <= STRUCTURED_TEXT_MIRROR_BYTE_LIMIT
-                        && mirrored_response_bytes <= mirror_limit
+                    // 若正文极短（不长于转传提示本身），镜像双份反而比替换为提示更省字节，且保住 content[0].text
+                    let short_text_worth_mirroring = serialized_text_bytes <= transfer_notice_bytes
+                        && mirrored_response_bytes <= single_copy_limit;
+                    if (serialized_text_bytes <= STRUCTURED_TEXT_MIRROR_BYTE_LIMIT
+                        && mirrored_response_bytes <= mirror_limit)
+                        || short_text_worth_mirroring
                     {
                         map.insert("text".to_string(), Value::String(content_text.clone()));
                     } else if single_copy_response_bytes <= single_copy_limit {
                         map.insert("text".to_string(), Value::String(content_text));
                         content_text = STRUCTURED_TEXT_TRANSFER_NOTICE.to_string();
+                    } else if has_media_attach {
+                        // 携带媒体或媒体警告且超单份响应保护线时，对 content[0].text 同步施以有界头尾预览，
+                        // 防止进入 attach() 后超过 hard_limit - 512 触发 compact() 将整段正文彻底抹成通用报错。
+                        let fixed_overhead = serialized_metadata_bytes
+                            .saturating_add(JSON_RPC_ENVELOPE_OVERHEAD_BYTES)
+                            .saturating_add(media_min_overhead)
+                            .saturating_add(256);
+                        let avail_for_text = hard_limit.saturating_sub(fixed_overhead);
+                        let preview_byte_budget = (avail_for_text / 4)
+                            .min(PREVIEW_EDGE_CHARS * 2 + 256);
+                        let preview = build_text_preview_bounded(&content_text, preview_byte_budget);
+                        let preview_encoded = serde_json::to_string(&preview)
+                            .map(|s| s.len())
+                            .unwrap_or(preview.len());
+                        let content_budget = avail_for_text
+                            .saturating_sub(preview_encoded.saturating_add(64))
+                            .max(256);
+                        content_text = build_text_preview_bounded(&content_text, content_budget);
+                        if content_text.is_empty() {
+                            content_text = "工具文本超过响应保护线，请结合结构化字段与已保存产物查看。".to_string();
+                        }
+                        if !preview.is_empty() {
+                            map.insert("textPreview".to_string(), Value::String(preview));
+                        }
+                        map.insert("textTruncated".to_string(), Value::Bool(true));
                     } else {
                         let base_bytes = serialized_text_bytes
                             .saturating_add(serialized_metadata_bytes)
-                            .saturating_add(JSON_RPC_ENVELOPE_OVERHEAD_BYTES)
-                            .saturating_add(media_min_overhead);
+                            .saturating_add(JSON_RPC_ENVELOPE_OVERHEAD_BYTES);
                         let preview_byte_budget = hard_limit
                             .saturating_sub(base_bytes)
                             .min(PREVIEW_EDGE_CHARS * 2 + 256);
@@ -617,6 +645,53 @@ mod tests {
             .filter(|b| b["type"] == "image")
             .count();
         assert_eq!(imgs, 4, "all 4 long-CJK images must be preserved");
+        assert!(serde_json::to_vec(&res).unwrap().len() <= 65_536);
+    }
+
+    #[test]
+    fn media_warning_with_huge_text_preserves_bounded_head_tail_without_compact_wiping() {
+        let media = crate::media::Media::rejected(
+            "本次启用了媒体，但没有收到片段。请检查 emit 调用与命令结果。",
+        );
+        let huge = format!("HEAD_KEEP_{}_TAIL_KEEP", "汉".repeat(25_000));
+        let out = ToolCallOutput::ok(huge, Some(json!({ "ok": true, "exitCode": 0 })))
+            .with_media(media);
+        let res = out.into_mcp_result_with_limit(65_536);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("HEAD_KEEP_") && text.contains("_TAIL_KEEP"), "head/tail wiped: {text}");
+        assert!(text.contains("没有收到片段"), "media warning lost: {text}");
+        assert_eq!(res["structuredContent"]["textTruncated"], json!(true));
+        assert!(serde_json::to_vec(&res).unwrap().len() <= 65_536);
+    }
+
+    #[test]
+    fn short_text_with_large_media_keeps_original_content_instead_of_longer_notice() {
+        use base64::Engine;
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(vec![0u8; 46_000]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let line = serde_json::to_vec(&vec![json!({
+            "type": "image",
+            "mimeType": "image/png",
+            "data": b64,
+            "origin": root.join("big.png"),
+            "start": 0.0,
+            "end": 0.0,
+            "truncated": false,
+            "source": "big.png"
+        })])
+        .unwrap();
+        let media = crate::media::Media::parse(&line, root);
+        let short = "✅ 成功 | 执行 12ms";
+        let out = ToolCallOutput::ok(short, Some(json!({ "ok": true, "exitCode": 0 })))
+            .with_media(media);
+        let res = out.into_mcp_result_with_limit(65_536);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(short),
+            "short text must not be replaced by longer transfer notice: {text}"
+        );
         assert!(serde_json::to_vec(&res).unwrap().len() <= 65_536);
     }
 }

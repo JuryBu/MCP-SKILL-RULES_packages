@@ -1,4 +1,4 @@
-use super::MAX_BLOCKS;
+use super::{validate_mp3_xing_info, MAX_AUDIO_RAW_BYTES, MAX_BLOCKS};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,6 +21,16 @@ struct Preview {
     note: Option<String>,
     #[serde(default, skip_serializing)]
     static_image: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    width: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channels: Option<u8>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     task_index: Option<usize>,
 }
@@ -37,10 +47,13 @@ impl Preview {
     fn valid(&self) -> bool {
         if !(0.0..=86400.0).contains(&self.start)
             || !(self.start..=86400.1).contains(&self.end)
-            || self.end - self.start > 10.1
+            || self.end - self.start > 30.1
             || self.source.len() > 512
             || self.source.chars().any(char::is_control)
-            || self.note.as_ref().is_some_and(|s| s.len() > 512 || s.chars().any(char::is_control))
+            || self
+                .note
+                .as_ref()
+                .is_some_and(|s| s.len() > 512 || s.chars().any(char::is_control))
         {
             return false;
         }
@@ -49,15 +62,28 @@ impl Preview {
         };
         match (self.kind.as_str(), self.mime_type.as_str()) {
             ("image", "image/png") => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-            ("image", "image/jpeg") => bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9]),
-            ("audio", "audio/wav") => bytes.len() >= 44 && bytes.len() <= 325_000
-                && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE",
+            ("image", "image/jpeg") => {
+                bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9])
+            }
+            ("image", "image/webp") => {
+                bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+            }
+            ("audio", "audio/wav") => {
+                bytes.len() >= 44
+                    && bytes.len() <= MAX_AUDIO_RAW_BYTES
+                    && bytes.starts_with(b"RIFF")
+                    && &bytes[8..12] == b"WAVE"
+            }
+            ("audio", "audio/mpeg") => validate_mp3_xing_info(&bytes),
             _ => false,
         }
     }
 
     fn summary(&self) -> String {
-        let task = self.task_index.map(|index| format!("#{index} ")).unwrap_or_default();
+        let task = self
+            .task_index
+            .map(|index| format!("#{index} "))
+            .unwrap_or_default();
         let is_static_image = self.kind == "image"
             && self.start == 0.0
             && self.end == 0.0
@@ -77,9 +103,54 @@ impl Preview {
         } else {
             format!(" {:.3}–{:.3}s", self.start, self.end)
         };
-        let suffix = if self.truncated { "（已截短）" } else { "" };
+        let detail = if self.kind == "image" {
+            let fmt = match self.mime_type.as_str() {
+                "image/png" => "PNG",
+                "image/webp" => "WebP",
+                "image/jpeg" => "JPEG",
+                _ => "",
+            };
+            let dims = match (self.width, self.height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => {
+                    if self.resized {
+                        format!(" {w}×{h}（已缩小）")
+                    } else {
+                        format!(" {w}×{h}")
+                    }
+                }
+                _ => String::new(),
+            };
+            if fmt.is_empty() {
+                dims
+            } else {
+                format!("{dims} [{fmt}]")
+            }
+        } else {
+            let codec = match self.mime_type.as_str() {
+                "audio/mpeg" => "MP3",
+                "audio/wav" => "WAV",
+                _ => "",
+            };
+            match (self.sample_rate, codec) {
+                (Some(rate), c) if rate > 0 && !c.is_empty() => {
+                    format!(" [{}kHz {c}]", rate / 1000)
+                }
+                _ => String::new(),
+            }
+        };
+        let suffix = if self.truncated {
+            if is_static_image {
+                "（预算降质）"
+            } else {
+                "（已截短）"
+            }
+        } else {
+            ""
+        };
         let note = self.note.as_deref().unwrap_or("");
-        format!("{task}{kind} {}{time}{suffix} {note}", self.source).trim_end().to_string()
+        format!("{task}{kind} {}{time}{detail}{suffix} {note}", self.source)
+            .trim_end()
+            .to_string()
     }
 }
 
@@ -101,6 +172,13 @@ impl Media {
             if line == b"!" {
                 if result.warnings.is_empty() {
                     result.warnings.push("部分媒体未能生成，请核对源文件、时间范围和大小限制。".into());
+                }
+                continue;
+            }
+            if line == b">" {
+                let overflow_msg = "单次媒体累计超过捕获上限，后续部分媒体片段未返回。请缩短时间、减少帧数或分开读取。";
+                if !result.warnings.iter().any(|w| w == overflow_msg) {
+                    result.warnings.push(overflow_msg.into());
                 }
                 continue;
             }
@@ -136,8 +214,14 @@ impl Media {
     }
 
     pub fn text_budget(&self, limit: usize) -> usize {
-        let payload = self.groups.iter().flatten().map(|item| item.data.len() + 1024).sum::<usize>();
-        limit.saturating_sub(payload.min(limit * 3 / 4))
+        if !self.has_attachment() {
+            return limit;
+        }
+        // 与 attach() 同口径预扣实际可装入的媒体字节，留出 18～64 KiB 正文/artifact 摘要下限，
+        // 消除 185–240 KiB 正文不落盘又挤爆 820 KiB 媒体的失配区间。
+        let media_need = self.estimated_wire_bytes_for(limit);
+        let floor = (limit / 8).clamp(18 * 1024, 64 * 1024).min(limit);
+        limit.saturating_sub(media_need.min(limit.saturating_sub(floor)))
     }
 
     pub fn has_attachment(&self) -> bool {
@@ -160,15 +244,19 @@ impl Media {
         note_encoded.saturating_mul(2).saturating_add(960)
     }
 
-    /// 精确计算 `attach()` 保留全部媒体组与提示所需的总预算（与 `attach()` 内 `size` 同口径，含 2048B 留白），
-    /// 供 `mcp.rs` 决定是否主动降单份转移以保住完整正文与全部媒体块。
-    pub fn estimated_wire_bytes(&self) -> usize {
+    /// 按 `attach()` 同口径计算在给定 `hard_limit` 下实际可装入的媒体组与提示预算（受 `MAX_BLOCKS` 与单响应上限约束），
+    /// 供 `mcp.rs` 决定是否降单份转移及 `text_budget()` 预留媒体空间。
+    pub fn estimated_wire_bytes_for(&self, hard_limit: usize) -> usize {
         if !self.has_attachment() {
             return 0;
         }
-        let mut total = self.min_attach_overhead_bytes();
+        let overhead = self.min_attach_overhead_bytes();
+        let cap = hard_limit.saturating_sub(overhead.max(2048));
+        let mut fitted = 0usize;
+        let mut count = 0usize;
         let mut content_idx = 1usize;
         for group in &self.groups {
+            let mut group_cost = 0usize;
             for item in group {
                 let mut info = json!(item);
                 if item.end > item.start {
@@ -183,11 +271,21 @@ impl Media {
                     .saturating_add(cost(&block))
                     .saturating_add(cost(&json!(&line)).saturating_mul(2))
                     .saturating_add(24);
-                total = total.saturating_add(item_cost);
+                group_cost = group_cost.saturating_add(item_cost);
             }
+            if fitted.saturating_add(group_cost) > cap || count + group.len() > MAX_BLOCKS {
+                continue;
+            }
+            fitted = fitted.saturating_add(group_cost);
+            count += group.len();
         }
-        // 与 attach() 中 remaining = hard_limit.saturating_sub(cost(&base) + 2048) 对齐留足 2048B
-        total.saturating_add(2048)
+        // 与 attach() 中 remaining = hard_limit.saturating_sub(cost(&base) + overhead.max(2048)) 对齐
+        fitted.saturating_add(overhead.max(2048))
+    }
+
+    #[allow(dead_code)]
+    pub fn estimated_wire_bytes(&self) -> usize {
+        self.estimated_wire_bytes_for(1024 * 1024)
     }
 }
 
@@ -199,7 +297,8 @@ pub fn attach(mut base: Value, media: Media, hard_limit: usize) -> Value {
     if media.groups.is_empty() && media.warnings.is_empty() {
         return base;
     }
-    let mut remaining = hard_limit.saturating_sub(cost(&base) + 2048);
+    let reserve = media.min_attach_overhead_bytes().max(2048);
+    let mut remaining = hard_limit.saturating_sub(cost(&base).saturating_add(reserve));
     let mut metadata = Vec::new();
     let mut labels = Vec::new();
     let mut omitted = 0;
@@ -240,8 +339,10 @@ pub fn attach(mut base: Value, media: Media, hard_limit: usize) -> Value {
     }
     labels.extend(media.warnings.into_iter().take(3));
     let note = format!("\n\n媒体：{}", labels.join("\n"));
-    if let Some(text) = content[0]["text"].as_str() {
-        content[0]["text"] = json!(format!("{text}{note}"));
+    if let Some(first) = content.first_mut() {
+        if let Some(text) = first["text"].as_str() {
+            first["text"] = json!(format!("{text}{note}"));
+        }
     }
     let structured = &mut base["structuredContent"];
     structured["media"] = Value::Array(metadata);
@@ -299,7 +400,7 @@ fn compact(mut base: Value, limit: usize) -> Value {
 pub fn extend_catalog(tools: &mut [Value], guide: &mut Value) {
     let flag = json!({
         "type": "boolean",
-        "description": "显式返回 cwd 中本机媒体。Python: import sandbox; sandbox.emit_image('a.png'); sandbox.emit_audio('b.wav',start=0,end=3); sandbox.emit_video('c.mp4',start=0,end=3,frames=3)。Node: sandbox.emitAudio('b.wav',{start:0,end:3})。旧入口可在代码首行写 # sandbox:media 或 // sandbox:media。仅在可将片段交给当前模型时开启。"
+        "description": "显式返回 cwd 中本机媒体。Python: import sandbox; sandbox.emit_image('a.png'); sandbox.emit_audio('b.wav',start=0,end=3); sandbox.emit_video('c.mp4',start=0,end=3,frames=3)。Node: sandbox.emitAudio('b.wav',{start:0,end:3})。默认10秒窗、显式end最长30秒（单音频6秒内且预算充裕用24k WAV，>6秒/低限/带画面视频用24k带索引MP3，显式wav限10秒；画面1280/1920px起），可选audio_format/audioFormat='auto'|'wav'|'mp3'。旧入口可在代码首行写 # sandbox:media 或 // sandbox:media。仅在可将片段交给当前模型时开启。"
     });
     for tool in tools {
         match tool["name"].as_str() {
@@ -314,7 +415,9 @@ pub fn extend_catalog(tools: &mut [Value], guide: &mut Value) {
             text.replacen("v2.0.0", &version, 1)
         } else if let Some(rest) = text.strip_prefix("# MCP Sandbox v") {
             if let Some(idx) = rest.find(' ') {
-                format!("# MCP Sandbox {version}{}", &rest[idx..])
+                let old_ver = format!("v{}", &rest[..idx]);
+                // 仅更新标题与紧邻版本概述行，保留正文中各历史特性引入的版本标（如 v2.2.2+）
+                text.replacen(&old_ver, &version, 2)
             } else {
                 text.to_string()
             }
@@ -467,5 +570,81 @@ mod tests {
             text.contains("画面 demo.mp4 0.000s"),
             "video frame at t=0.0s must still show 0.000s: {text}"
         );
+    }
+
+    #[test]
+    fn accepts_webp_and_indexed_mp3_and_rejects_headless_mp3() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let webp = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let mut mp3 = vec![0u8; 576];
+        mp3[0] = 0xff;
+        mp3[1] = 0xf3;
+        mp3[2] = 0xa4;
+        mp3[3] = 0xc0;
+        mp3[13..17].copy_from_slice(b"Info");
+        mp3[17..21].copy_from_slice(&0x03u32.to_be_bytes());
+        mp3[21..25].copy_from_slice(&1u32.to_be_bytes());
+        let mp3_len = mp3.len() as u32;
+        mp3[25..29].copy_from_slice(&mp3_len.to_be_bytes());
+        mp3[288] = 0xff;
+        mp3[289] = 0xf3;
+        mp3[290] = 0xa4;
+        mp3[291] = 0xc0;
+
+        let line = serde_json::to_vec(&vec![
+            json!({
+                "type": "audio",
+                "mimeType": "audio/mpeg",
+                "data": base64::engine::general_purpose::STANDARD.encode(&mp3),
+                "origin": root.join("long.mp3"),
+                "start": 0.0,
+                "end": 25.0,
+                "truncated": false,
+                "source": "long.mp3",
+                "sampleRate": 24000,
+                "channels": 1
+            }),
+            json!({
+                "type": "image",
+                "mimeType": "image/webp",
+                "data": base64::engine::general_purpose::STANDARD.encode(webp),
+                "origin": root.join("hd.png"),
+                "start": 0.0,
+                "end": 0.0,
+                "truncated": false,
+                "source": "hd.png",
+                "staticImage": true,
+                "width": 1920,
+                "height": 1080
+            }),
+        ])
+        .unwrap();
+        let media = Media::parse(&line, root);
+        let base = json!({
+            "content": [{ "type": "text", "text": "✅ 成功 | 执行 10ms" }],
+            "structuredContent": { "ok": true, "exitCode": 0, "text": "✅ 成功 | 执行 10ms" }
+        });
+        let res = attach(base, media, 1024 * 1024);
+        assert_eq!(res["structuredContent"]["mediaComplete"], json!(true));
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("[24kHz MP3]"), "missing mp3 summary: {text}");
+        assert!(text.contains("1920×1080 [WebP]"), "missing dimensions/format summary: {text}");
+
+        // 无 Xing/Info 头的 MP3 必须被 delivery 拒收
+        let mut headless = mp3;
+        headless[13..17].copy_from_slice(b"\0\0\0\0");
+        let bad_line = serde_json::to_vec(&vec![json!({
+            "type": "audio",
+            "mimeType": "audio/mpeg",
+            "data": base64::engine::general_purpose::STANDARD.encode(&headless),
+            "origin": root.join("bad.mp3"),
+            "start": 0.0,
+            "end": 1.0,
+            "truncated": false,
+            "source": "bad.mp3"
+        })])
+        .unwrap();
+        let bad = Media::parse(&bad_line, root);
+        assert!(bad.groups.is_empty(), "headless mp3 must be rejected");
     }
 }

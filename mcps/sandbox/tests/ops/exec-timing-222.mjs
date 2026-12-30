@@ -243,12 +243,12 @@ test("rust: sandbox_exec 正常/参数错/超时全路径返回脱敏不重叠�
                 SANDBOX_MAX_TOTAL_MEMORY_MB: "2048",
             },
             async ({ rpc }) => {
-                // 0) MCP 标准 resources/templates/list 与 sandbox://guide 2.2.2 运行态契约
+                // 0) MCP 标准 resources/templates/list 与 sandbox://guide v2.2.x 运行态契约
                 const tmplRes = await rpc("resources/templates/list", {});
                 assert.deepEqual(tmplRes, { resourceTemplates: [] });
                 const guideRes = await rpc("resources/read", { uri: "sandbox://guide" });
                 const guideText = guideRes?.contents?.[0]?.text || "";
-                assert.match(guideText, /^# MCP Sandbox v2\.2\.2 使用指南/);
+                assert.match(guideText, /^# MCP Sandbox v2\.2\.\d+ 使用指南/);
                 assert.match(guideText, /对外 12 工具协议/);
                 assert.match(guideText, /### sandbox_read/);
                 assert.match(guideText, /ifVersion/);

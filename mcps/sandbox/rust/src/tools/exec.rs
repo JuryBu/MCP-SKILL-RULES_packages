@@ -75,6 +75,7 @@ pub struct ExecParams {
     pub gpu: bool,
     pub max_vram_mb: Option<u64>,
     pub response_byte_budget: Option<usize>,
+    pub media_share_count: usize,
 }
 
 /// Runner 子进程内部观测的子阶段耗时（全部已包含在顶层 `processRunMs + stopWaitMs` 内，切勿与顶层串联字段重复相加）。
@@ -894,6 +895,7 @@ pub fn parse_exec_params(
         gpu,
         max_vram_mb,
         response_byte_budget: None,
+        media_share_count: 1,
     })
 }
 
@@ -1144,7 +1146,12 @@ async fn execute_single_from(
 
     let capture = if params.media {
         let capture = match crate::media::Capture::create(
-            &ctx.config.temp_dir, &cwd_path, &self_exe, &mut env_map,
+            &ctx.config.temp_dir,
+            &cwd_path,
+            &self_exe,
+            &mut env_map,
+            ctx.config.hard_response_bytes,
+            params.media_share_count,
         ) {
             Ok(capture) => capture,
             Err(err) => {

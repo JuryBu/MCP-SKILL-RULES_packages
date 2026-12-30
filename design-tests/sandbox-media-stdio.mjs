@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { unlinkSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -24,14 +25,16 @@ function isolatedEnv(root) {
     const scratch = path.join(root, "scratch");
     return {
         ...inherited, TMP: scratch, TEMP: scratch, TMPDIR: scratch,
+        ...Object.fromEntries(["SANDBOX_FFMPEG_PATH", "SANDBOX_FFPROBE_PATH"]
+            .filter(name => process.env[name]).map(name => [name, process.env[name]])),
         HOME: scratch, USERPROFILE: scratch, APPDATA: scratch, LOCALAPPDATA: scratch,
         PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1", PYTHONNOUSERSITE: "1",
     };
 }
 
 function ffmpeg(cwd, env, args, input) {
-    const run = spawnSync("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1", ...args], {
-        cwd, env, input, windowsHide: true, timeout: 12_000, maxBuffer: 256 * 1024,
+    const run = spawnSync(env.SANDBOX_FFMPEG_PATH || "ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1", ...args], {
+        cwd, env, input, windowsHide: true, timeout: 12_000, maxBuffer: 2 * 1024 * 1024,
     });
     assert.ifError(run.error);
     assert.equal(run.status, 0, `ffmpeg ${args.join(" ")}: ${run.stderr?.toString("utf8").trim()}`);
@@ -63,7 +66,7 @@ function tone(seconds, frequency, rate = sampleRate, channels = 1) {
     return wave;
 }
 
-function waveSamples(bytes) {
+function waveSamples(bytes, rate = sampleRate) {
     assert.ok(bytes.length >= 44 && bytes.toString("ascii", 0, 4) === "RIFF"
         && bytes.toString("ascii", 8, 12) === "WAVE", "Expected a RIFF/WAVE payload");
     const riffSize = bytes.readUInt32LE(4);
@@ -85,7 +88,7 @@ function waveSamples(bytes) {
     assert.ok(format === 1 || (format === 0xfffe && fmt.length >= 40 && fmt.readUInt16LE(18) === 16
         && fmt.subarray(24, 40).toString("hex") === "0100000000001000800000aa00389b71"), "Expected PCM WAV");
     assert.deepEqual([fmt.readUInt16LE(2), fmt.readUInt32LE(4), fmt.readUInt32LE(8),
-        fmt.readUInt16LE(12), fmt.readUInt16LE(14)], [1, sampleRate, sampleRate * 2, 2, 16]);
+        fmt.readUInt16LE(12), fmt.readUInt16LE(14)], [1, rate, rate * 2, 2, 16]);
     return pcm;
 }
 
@@ -277,7 +280,10 @@ function imagePixel(block, cwd, env) {
     assert.equal(block?.type, "image");
     const decoded = bytes(block);
     if (block.mimeType === "image/png") assert.equal(decoded.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
-    else {
+    else if (block.mimeType === "image/webp") {
+        assert.equal(decoded.toString("ascii", 0, 4), "RIFF");
+        assert.equal(decoded.toString("ascii", 8, 12), "WEBP");
+    } else {
         assert.equal(block.mimeType, "image/jpeg");
         assert.equal(decoded.subarray(0, 3).toString("hex"), "ffd8ff");
     }
@@ -288,10 +294,26 @@ function image(block, cwd, env, channel) {
     checkColor(imagePixel(block, cwd, env), channel, "MCP image");
 }
 
-function audio(block) {
+function audio(block, cwd, env) {
     assert.equal(block?.type, "audio");
-    assert.equal(block.mimeType, "audio/wav");
-    return waveSamples(bytes(block));
+    const data = bytes(block);
+    if (block.mimeType === "audio/wav") {
+        const rate = data.readUInt32LE(24);
+        assert.ok(rate === sampleRate || rate === 24_000, "Unexpected WAV sample rate");
+        const pcm = waveSamples(data, rate);
+        if (rate === sampleRate) return pcm;
+        return waveSamples(ffmpeg(cwd, env, ["-f", "wav", "-i", "pipe:0", ...wavOutput], data));
+    }
+    assert.equal(block.mimeType, "audio/mpeg");
+    const header = data.subarray(0, 512);
+    assert.ok(header.includes("Xing") || header.includes("Info"), "Missing MP3 duration index");
+    const encoded = path.join(cwd, "check-window.mp3");
+    writeFileSync(encoded, data, { flag: "wx" });
+    try {
+        return waveSamples(ffmpeg(cwd, env, ["-i", encoded, ...wavOutput]));
+    } finally {
+        unlinkSync(encoded);
+    }
 }
 
 function metadata(result) {
@@ -316,11 +338,11 @@ function checkAudioTiming(entry, pcm, start, end, label) {
     assert.equal(entry.truncated, false, `${label}: the whole requested window should fit`);
 }
 
-function audioWindow(result, start, end, frequency) {
+function audioWindow(result, start, end, frequency, cwd, env) {
     const blocks = binaryBlocks(result);
     assert.equal(blocks.length, 1);
     const [block] = blocks;
-    const pcm = audio(block);
+    const pcm = audio(block, cwd, env);
     const entry = metadata(result).find(item => item.type === "audio");
     assert.ok(entry, "Audio timing metadata missing");
     assert.equal(entry.mimeType, block.mimeType);
@@ -347,7 +369,7 @@ function checkVideo(video, cwd, env) {
     const track = videoBlocks.filter(block => block.type === "audio");
     assert.equal(frames.length, 2, "Expected exactly two sparse video frames");
     assert.equal(track.length, 1, "Expected the real MP4 sound track");
-    const videoPcm = audio(track[0]);
+    const videoPcm = audio(track[0], cwd, env);
     const descriptions = metadata(video);
     const timed = descriptions.find(entry => entry.type === "audio");
     assert.ok(timed, "Video sound track timing metadata missing");
@@ -392,7 +414,7 @@ async function probeNormal(call, cwd, env) {
 
     const sound = await run("python", audioCode(files.audio, 0.1, 0.7));
     okay(sound);
-    audioWindow(sound, 0.1, 0.7, 880);
+    audioWindow(sound, 0.1, 0.7, 880, cwd, env);
     const multi = await run("node", [
         'console.log("node-media-text");',
         `sandbox.emitAudio(${quote(files.audio)}, { start: 0.1, end: 0.7 });`,
@@ -405,7 +427,7 @@ async function probeNormal(call, cwd, env) {
     assert.deepEqual(multiBlocks.map(block => block.type).sort(), ["audio", "audio", "image"], "Repeated media lost");
     image(multiBlocks.find(block => block.type === "image"), cwd, env, 0);
     const pitches = multiBlocks.filter(block => block.type === "audio").map(block => {
-        const pcm = audio(block);
+        const pcm = audio(block, cwd, env);
         near(pcm.length / (2 * sampleRate), 0.6, timingTolerance, "Repeated audio duration");
         return toneHz(pcm, "Distinct repeated audio");
     }).sort((left, right) => left - right);
@@ -421,7 +443,7 @@ async function probeNormal(call, cwd, env) {
     const long = await run("python", audioCode("long.wav", 0, longSeconds));
     okay(long);
     assert.equal(binaryBlocks(long).length, 1);
-    const longAudio = audio(binaryBlocks(long)[0]);
+    const longAudio = audio(binaryBlocks(long)[0], cwd, env);
     const duration = longAudio.length / (2 * sampleRate);
     const clipped = metadata(long).find(entry => entry.type === "audio");
     assert.ok(duration > 0 && duration < longSeconds && clipped?.truncated === true, "40 s audio must be clipped and labeled");
@@ -455,7 +477,7 @@ async function probeNormal(call, cwd, env) {
     assert.match(visible(batch), /ordinary-batch-media-stdio/u);
     const batchMedia = binaryBlocks(batch);
     assert.deepEqual(batchMedia.map(block => block.type).sort(), ["audio", "image"]);
-    const batchPcm = audio(batchMedia.find(block => block.type === "audio"));
+    const batchPcm = audio(batchMedia.find(block => block.type === "audio"), cwd, env);
     near(batchPcm.length / (2 * sampleRate), 0.6, timingTolerance, "Batch audio duration");
     checkTone(batchPcm, 1175, "Batch audio");
     image(batchMedia.find(block => block.type === "image"), cwd, env, 0);
@@ -463,25 +485,31 @@ async function probeNormal(call, cwd, env) {
     console.log("Batch: both media items decode, ordinary sibling remains visible, and individual exit codes are zero.");
 }
 
-async function probeLowLimit(call, cwd) {
-    const tasks = Array.from({ length: 3 }, () => ({
+async function probeLowLimit(call, cwd, env) {
+    const tasks = Array.from({ length: 5 }, () => ({
         ...options(cwd), language: "python", media: true, code: audioCode(files.other, 0.1, 0.95),
     }));
     const single = await call("sandbox_exec", tasks[0]);
     okay(single.result);
-    audioWindow(single.result, 0.1, 0.95, 1175);
+    audioWindow(single.result, 0.1, 0.95, 1175, cwd, env);
     assert.ok(single.wireBytes <= lowReplyLimit, "Single MCP reply exceeded low limit");
     assert.ok(binaryBlocks(single.result)[0].data.length * tasks.length > lowReplyLimit,
         "Audio payloads alone must pressure the aggregate reply limit");
+    const longer = await call("sandbox_exec", { ...tasks[0], code: audioCode(files.other, 0.1, 1.35) });
+    okay(longer.result);
+    audioWindow(longer.result, 0.1, 1.35, 1175, cwd, env);
+    assert.ok(longer.wireBytes <= lowReplyLimit);
     const batch = await call("sandbox_batch", { parallel: false, tasks });
     assert.ok(batch.wireBytes <= lowReplyLimit, `Full JSON-RPC batch reply is ${batch.wireBytes} > ${lowReplyLimit} bytes`);
-    assert.deepEqual(batch.result.structuredContent?.tasks?.map(task => task.exitCode), [0, 0, 0],
+    assert.deepEqual(batch.result.structuredContent?.tasks?.map(task => task.exitCode), tasks.map(() => 0),
         "The low response budget must not prevent the commands from running");
     const retained = binaryBlocks(batch.result);
     const shortened = batch.result.structuredContent?.media?.some(entry => entry.truncated === true);
     assert.ok(retained.length <= tasks.length && (retained.length < tasks.length || shortened),
         "Oversized batch should omit or shorten media");
-    for (const block of retained) checkTone(audio(block), 1175, "Retained bounded audio");
+    assert.ok(retained.length > 0, "At least one full audio block fits the limited batch");
+    assert.equal(batch.result.structuredContent.mediaComplete, false);
+    for (const block of retained) checkTone(audio(block, cwd, env), 1175, "Retained bounded audio");
     assert.match(visible(batch.result),
         /(?:媒体|音频|media|audio).{0,80}(?:超限|限制|未返回|省略|截短|过大|limit|omitt|dropp|clipp|truncat)|(?:超限|限制|未返回|省略|截短|过大|limit|omitt|dropp|clipp|truncat).{0,80}(?:媒体|音频|media|audio)/iu,
         "A budget-limited response should explain why some media was not delivered");
@@ -503,7 +531,7 @@ async function main() {
         await createFixtures(cwd, env);
         if (exe) {
             await withEndpoint(exe, cwd, path.join(root, "normal-data"), env, 1024 * 1024, call => probeNormal(call, cwd, env));
-            await withEndpoint(exe, cwd, path.join(root, "low-limit-data"), env, lowReplyLimit, call => probeLowLimit(call, cwd));
+            await withEndpoint(exe, cwd, path.join(root, "low-limit-data"), env, lowReplyLimit, call => probeLowLimit(call, cwd, env));
         }
     } catch (error) {
         preserve = error.keepScratch === true;

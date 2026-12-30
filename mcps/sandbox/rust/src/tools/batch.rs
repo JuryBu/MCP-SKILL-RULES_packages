@@ -239,10 +239,29 @@ pub async fn handle(
     );
 
     // 按任务数平分共享响应字节预算（扣除顶层元数据与安全裕量，并补偿 deliver_output 内部减去的 DEFAULT_METADATA_RESERVE_BYTES）
-    let shared_inline_pool = ctx
-        .config
-        .hard_response_bytes
-        .saturating_sub(DEFAULT_METADATA_RESERVE_BYTES.saturating_add(64 * 1024));
+    let media_task_count = tasks_raw
+        .iter()
+        .filter(|item| {
+            item.as_object().is_some_and(|obj| match obj.get("media") {
+                Some(Value::Bool(b)) => *b,
+                None => crate::media::requested(
+                    obj.get("code").and_then(Value::as_str),
+                    obj.get("command").and_then(Value::as_str),
+                ),
+                _ => false,
+            })
+        })
+        .count();
+    let any_media = media_task_count > 0;
+    let shared_inline_pool = if any_media && ctx.config.hard_response_bytes >= 256 * 1024 {
+        // 当批量包含媒体任务时为整批媒体保留充足响应池，避免兄弟纯文本任务占满空间挤掉媒体组
+        (ctx.config.hard_response_bytes / 4)
+            .saturating_sub(DEFAULT_METADATA_RESERVE_BYTES.saturating_add(16 * 1024))
+    } else {
+        ctx.config
+            .hard_response_bytes
+            .saturating_sub(DEFAULT_METADATA_RESERVE_BYTES.saturating_add(64 * 1024))
+    };
     let per_task_inline_budget = (shared_inline_pool / task_count).max(1024);
     let per_task_response_budget = per_task_inline_budget
         .saturating_add(DEFAULT_METADATA_RESERVE_BYTES)
@@ -343,8 +362,12 @@ pub async fn handle(
             );
         }
 
-        // 收紧每项响应字节预算和内联字符预算，确保整批汇总不突破 1MiB
+        // 收紧每项响应字节预算和内联字符预算，确保整批汇总不突破 1MiB；
+        // 媒体子项仅在彼此之间均分 WAV 偏好预算（保留整包单次 encode_limit，不压死单条长片）。
         params.response_byte_budget = Some(per_task_response_budget);
+        if params.media {
+            params.media_share_count = media_task_count.max(1);
+        }
         let capped_chars = params
             .max_output
             .map_or(per_task_inline_budget, |m| m.min(per_task_inline_budget))

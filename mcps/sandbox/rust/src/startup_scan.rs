@@ -212,10 +212,10 @@ fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
 }
 
 fn is_whitelisted_media_file(name: &std::ffi::OsStr) -> bool {
-    matches!(
-        name.to_str(),
-        Some("blocks.jsonl" | "sandbox.py" | "sandbox.cjs")
-    )
+    name.to_str().is_some_and(|s| {
+        matches!(s, "blocks.jsonl" | "sandbox.py" | "sandbox.cjs" | ".capture.lock")
+            || crate::media::is_render_temp_name(s)
+    })
 }
 
 fn inspect_media_temp_dir(
@@ -257,26 +257,42 @@ fn inspect_media_temp_dir(
     Some((all_whitelisted, latest_mtime, total_bytes, files))
 }
 
-/// 跨进程占有探测：在删除任何白名单辅助脚本前，先探测 `blocks.jsonl` 是否仍被其他 MCP 实例持有。
+/// 跨进程占有探测：仅在确认过期后调用，探测 `blocks.jsonl`/`.capture.lock` 是否仍被其他 MCP 实例持有。
 fn is_media_blocks_in_use(dir: &Path) -> bool {
-    let blocks = dir.join("blocks.jsonl");
-    let Ok(meta) = std::fs::symlink_metadata(&blocks) else {
-        return false;
-    };
-    if is_reparse_or_symlink(&meta) || !meta.is_file() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        let blocks = dir.join("blocks.jsonl");
+        let Ok(meta) = std::fs::symlink_metadata(&blocks) else {
+            return false;
+        };
+        if is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return true;
+        }
         // 若其他进程仍持有 blocks.jsonl 句柄（share_mode=3），share_mode=0 独占打开将失败
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).share_mode(0);
         if opts.open(&blocks).is_err() {
             return true;
         }
+        return false;
     }
-    false
+    #[cfg(not(windows))]
+    {
+        let lock = dir.join(".capture.lock");
+        if let Ok(meta) = std::fs::symlink_metadata(&lock) {
+            if is_reparse_or_symlink(&meta) || !meta.is_file() {
+                return true;
+            }
+            let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&lock) else {
+                return true;
+            };
+            if file.try_lock().is_err() {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub fn cleanup_expired_temp_files(temp_dir: &Path, max_age: Duration) -> TempCleanupStats {
@@ -322,9 +338,12 @@ pub fn cleanup_expired_temp_files(temp_dir: &Path, max_age: Duration) -> TempCle
                     .ok()
                     .map(|age| age > max_age)
                     .unwrap_or(false);
-                // 进程内活跃登记或跨进程 blocks.jsonl 句柄占用时，绝不触碰目录内任何文件
-                let in_use = crate::media::is_active_media_dir(&p) || is_media_blocks_in_use(&p);
-                if all_whitelisted && expired && !in_use {
+                // 仅当全部为白名单且已过期时再短路核查进程内/跨进程占有，绝不触碰未过期活跃目录
+                if all_whitelisted
+                    && expired
+                    && !crate::media::is_active_media_dir(&p)
+                    && !is_media_blocks_in_use(&p)
+                {
                     // 优先删除 blocks.jsonl，若删不掉立刻中止，避免误删运行中任务的 sandbox.py/sandbox.cjs
                     files.sort_by_key(|f| {
                         if f.file_name().and_then(|n| n.to_str()) == Some("blocks.jsonl") {
@@ -407,6 +426,11 @@ mod tests {
         std::fs::write(expired_media.join("blocks.jsonl"), b"").unwrap();
         std::fs::write(expired_media.join("sandbox.py"), b"# helper").unwrap();
         std::fs::write(expired_media.join("sandbox.cjs"), b"// helper").unwrap();
+        std::fs::write(
+            expired_media.join("render-01234567-89ab-4cde-8f01-23456789abcd.tmp"),
+            b"mp3tmp",
+        )
+        .unwrap();
 
         let unknown_media = base.join("media-unknown-2");
         std::fs::create_dir_all(&unknown_media).unwrap();
@@ -448,6 +472,17 @@ mod tests {
             opts.share_mode(3);
         }
         let _held = opts.open(&blocks_path).unwrap();
+        #[cfg(not(windows))]
+        let _held_lock = {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(active_media.join(".capture.lock"))
+                .unwrap();
+            f.lock_shared().unwrap();
+            f
+        };
         std::fs::write(active_media.join("sandbox.py"), b"# active py").unwrap();
         std::fs::write(active_media.join("sandbox.cjs"), b"// active cjs").unwrap();
         std::thread::sleep(Duration::from_millis(20));
@@ -460,6 +495,8 @@ mod tests {
         let (ov_count, ov_bytes) = stat_temp_files(&base);
         assert_eq!(ov_count, stats_active.retained);
         assert_eq!(ov_bytes, stats_active.total_bytes);
+        #[cfg(not(windows))]
+        drop(_held_lock);
         drop(_held);
 
         let _ = std::fs::remove_dir_all(&base);

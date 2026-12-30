@@ -1,11 +1,12 @@
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{self, Read, Seek};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 const DECODERS: &str = concat!(
     "png,mjpeg,webp,h264,hevc,mpeg4,prores,av1,libdav1d,vp8,vp9,",
@@ -63,6 +64,7 @@ pub(super) struct Source {
     demuxer: &'static str,
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
+    deadline: Instant,
 }
 
 #[derive(Debug)]
@@ -93,12 +95,23 @@ impl Source {
                 return Err("打开后的媒体位置与选定路径不符，未读取".into());
             }
         }
+        let step_timeout = decode_timeout();
+        let total_budget = step_timeout.saturating_mul(2).min(Duration::from_secs(25)).max(step_timeout);
         Ok(Self {
             ffmpeg: executable("FFmpeg", "SANDBOX_MEDIA_FFMPEG")?,
             ffprobe: executable("FFprobe", "SANDBOX_MEDIA_FFPROBE")?,
             file,
             demuxer,
+            deadline: Instant::now() + total_budget,
         })
+    }
+
+    fn remaining_timeout(&self) -> Result<Duration, String> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err("媒体解码总耗时超出上限，请缩短时间范围或减少帧数分段读取".into());
+        }
+        Ok(self.deadline.saturating_duration_since(now).min(decode_timeout()))
     }
 
     fn input(&mut self, command: &mut Command) -> Result<(), String> {
@@ -136,15 +149,16 @@ impl Source {
     }
 
     pub(super) fn probe(&mut self) -> Result<Vec<u8>, String> {
+        let timeout = self.remaining_timeout()?;
         let mut command = new_command(&self.ffprobe);
         self.input(&mut command)?;
         command.args([
             "-show_entries",
-            "format=duration:stream=index,codec_type,width,height:stream_disposition=attached_pic",
+            "format=duration:stream=index,codec_type,width,height,pix_fmt,sample_rate,channels:stream_disposition=attached_pic:stream_side_data=rotation:stream_tags=rotate",
             "-of",
             "json",
         ]);
-        capture(command, "FFprobe", 32 * 1024)?
+        capture_with_timeout(command, "FFprobe", 32 * 1024, timeout)?
             .map(|output| output.bytes)
             .ok_or_else(|| "媒体轨道信息超过大小限制".into())
     }
@@ -156,6 +170,7 @@ impl Source {
         args: &[&str],
         size_limit: usize,
     ) -> Result<Option<Capture>, String> {
+        let timeout = self.remaining_timeout()?;
         let mut command = new_command(&self.ffmpeg);
         command.args([
             "-nostdin",
@@ -174,8 +189,263 @@ impl Source {
         }
         self.input(&mut command)?;
         command.args(args);
-        capture(command, "FFmpeg", size_limit)
+        capture_with_timeout(command, "FFmpeg", size_limit, timeout)
     }
+
+    /// 将精确裁切后的纯净 `s16le` PCM 内存切片经 `pipe:0` 喂给 FFmpeg，
+    /// 并通过 `-fd 1 fd:` 输出到受控独占可 seek 临时文件（零源元数据、完整回写 Xing/Info 索引头）。
+    pub(super) fn encode_pcm_seekable(
+        &self,
+        scratch_dir: &Path,
+        sample_rate: usize,
+        channels: usize,
+        pcm: &[u8],
+        out_args: &[&str],
+        size_limit: usize,
+    ) -> Result<Option<Capture>, String> {
+        let timeout = self.remaining_timeout()?;
+        let mut command = new_command(&self.ffmpeg);
+        let rate_str = sample_rate.to_string();
+        let ch_str = channels.to_string();
+        let fs_cap = size_limit.saturating_add(4096).to_string();
+        command.args([
+            "-nostats",
+            "-xerror",
+            "-filter_threads",
+            "1",
+            "-protocol_whitelist",
+            "pipe,fd",
+            "-f",
+            "s16le",
+            "-ar",
+            &rate_str,
+            "-ac",
+            &ch_str,
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-map_metadata",
+            "-1",
+            "-threads",
+            "1",
+        ]);
+        command.args(out_args);
+        command.args(["-fs", &fs_cap, "-fd", "1", "fd:"]);
+        capture_seekable_with_stdin(
+            command,
+            "FFmpeg",
+            scratch_dir,
+            pcm.to_vec(),
+            size_limit,
+            timeout,
+        )
+    }
+}
+
+struct TempFileGuard {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn file_mut(&mut self) -> &mut File {
+        self.file.as_mut().expect("temp file handle active")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        // Windows 须先关闭自身句柄再删除临时文件，确保 100% 0 残留
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn create_render_temp(scratch_dir: &Path) -> Result<TempFileGuard, String> {
+    for _ in 0..4 {
+        let path = scratch_dir.join(format!("render-{}.tmp", Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // 真正独占访问（try_clone 复制内核句柄对象无需外部共享，防止同沙箱其他代码读写/重命名）
+            opts.share_mode(0);
+        }
+        match opts.open(&path) {
+            Ok(file) => {
+                return Ok(TempFileGuard {
+                    file: Some(file),
+                    path,
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("无法创建媒体临时输出文件：{err}")),
+        }
+    }
+    Err("无法创建唯一的媒体临时输出文件".into())
+}
+
+fn capture_seekable_with_stdin(
+    mut command: Command,
+    name: &str,
+    scratch_dir: &Path,
+    stdin_bytes: Vec<u8>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Option<Capture>, String> {
+    let mut temp = create_render_temp(scratch_dir)?;
+    let total_stdin_len = stdin_bytes.len();
+    let child_stdout = temp
+        .file_mut()
+        .try_clone()
+        .map_err(|error| format!("无法准备 {name} 输出句柄：{error}"))?;
+    let spawned = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(child_stdout))
+        .stderr(Stdio::piped())
+        .spawn();
+    // 无论 spawn 成败都先释放 Command 中保留的 child_stdout 副本句柄，确保 TempFileGuard::drop 100% 干净删除
+    drop(command);
+    let mut child = spawned.map_err(|error| format!("无法启动 {name}：{error}"))?;
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let feed_in = std::thread::Builder::new().spawn(move || -> io::Result<usize> {
+        let mut offset = 0usize;
+        while offset < stdin_bytes.len() {
+            let end = (offset + 64 * 1024).min(stdin_bytes.len());
+            match stdin.write(&stdin_bytes[offset..end]) {
+                Ok(0) => break,
+                Ok(n) => offset += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
+                Err(err) => return Err(err),
+            }
+        }
+        let _ = stdin.flush();
+        Ok(offset)
+    });
+    let feed_in = match feed_in {
+        Ok(feed) => feed,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("无法写入 {name} 音频输入：{error}"));
+        }
+    };
+
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let drain_err = std::thread::Builder::new().spawn(move || -> io::Result<Vec<u8>> {
+        let mut log = Vec::new();
+        stderr.by_ref().take(STDERR_CAP).read_to_end(&mut log)?;
+        io::copy(&mut stderr, &mut io::sink())?;
+        Ok(log)
+    });
+    let drain_err = match drain_err {
+        Ok(drain) => drain,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = feed_in.join();
+            return Err(format!("无法读取 {name} 的解码信息：{error}"));
+        }
+    };
+
+    let started = Instant::now();
+    let mut timed_out = false;
+    let mut oversized = false;
+    let mut exit_status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_status = Some(Ok(status));
+                break;
+            }
+            Ok(None) => {
+                if temp
+                    .file_mut()
+                    .metadata()
+                    .is_ok_and(|meta| meta.len() > limit as u64)
+                {
+                    oversized = true;
+                    let _ = child.kill();
+                    break;
+                }
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                exit_status = Some(Err(error));
+                break;
+            }
+        }
+    }
+
+    let status = match exit_status {
+        Some(res) => res,
+        None => child.wait(),
+    };
+    let feed_joined = feed_in.join();
+    let err_joined = drain_err.join();
+
+    if oversized
+        || temp
+            .file_mut()
+            .metadata()
+            .is_ok_and(|meta| meta.len() > limit as u64)
+    {
+        return Ok(None);
+    }
+    if timed_out {
+        return Err(format!(
+            "{name} 编码超时（超过 {}ms），已终止子进程，请缩短时间范围或检查文件",
+            timeout.as_millis()
+        ));
+    }
+    let status = status.map_err(|error| format!("无法确认 {name} 的结果：{error}"))?;
+    let log = err_joined
+        .map_err(|_| format!("读取 {name} 的解码信息失败"))?
+        .map_err(|error| format!("无法读取 {name} 的解码信息：{error}"))?;
+    if !status.success() {
+        let details = String::from_utf8_lossy(&log);
+        let reason = if details.contains("Protocol not found")
+            || details.contains("Unknown protocol")
+            || details.contains("Unrecognized option")
+        {
+            "请使用支持 fd: 输出与 libmp3lame 的 FFmpeg 9 与 FFprobe"
+        } else {
+            "音频编码失败或文件已损坏"
+        };
+        return Err(format!("{name} 无法编码：{reason}"));
+    }
+    let written = feed_joined
+        .map_err(|_| format!("写入 {name} 音频输入线程异常中止"))?
+        .map_err(|error| format!("无法完整写入 {name} 音频输入：{error}"))?;
+    if written != total_stdin_len {
+        return Err(format!(
+            "{name} 音频输入写入不完整（已写入 {written}/{total_stdin_len} 字节），已拒绝截断结果"
+        ));
+    }
+    temp.file_mut()
+        .rewind()
+        .map_err(|error| format!("无法定位 {name} 临时输出：{error}"))?;
+    let mut bytes = Vec::new();
+    Read::by_ref(temp.file_mut())
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("无法读取 {name} 的输出：{error}"))?;
+    if bytes.len() > limit {
+        return Ok(None);
+    }
+    Ok(Some(Capture { bytes, log }))
 }
 
 fn new_command(path: &Path) -> Command {
@@ -197,10 +467,6 @@ fn new_command(path: &Path) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
-}
-
-fn capture(command: Command, name: &str, limit: usize) -> Result<Option<Capture>, String> {
-    capture_with_timeout(command, name, limit, decode_timeout())
 }
 
 fn capture_with_timeout(
@@ -279,6 +545,7 @@ fn capture_with_timeout(
             }
             Err(error) => {
                 let _ = child.kill();
+                let _ = child.wait();
                 exit_status = Some(Err(error));
                 break;
             }
@@ -318,6 +585,10 @@ fn capture_with_timeout(
         let details = String::from_utf8_lossy(&log);
         let reason = if details.contains("max pixel") || details.contains("exceeds the maximum") {
             "图像解码尺寸超过限制"
+        } else if details.contains("Unknown encoder")
+            || (details.contains("Encoder") && details.contains("not found"))
+        {
+            "编码器不可用"
         } else if details.contains("Protocol not found")
             || details.contains("Unknown protocol")
             || details.contains("Unrecognized option 'stats_enc_pre'")
@@ -368,5 +639,54 @@ mod tests {
         cmd.args(["/C", "for /L %i in (1,1,500) do @echo 0123456789ABCDEF0123456789ABCDEF"]);
         let res = capture_with_timeout(cmd, "FFmpeg", 64, Duration::from_secs(5)).unwrap();
         assert!(res.is_none(), "oversized stdout must yield Ok(None)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_seekable_writes_bytes_and_cleans_temp_file_on_success_and_oversize() {
+        let dir = std::env::temp_dir().join(format!("sb-seekable-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut ok_cmd = Command::new("cmd.exe");
+        ok_cmd.args(["/C", "echo hello-seekable"]);
+        let res = capture_seekable_with_stdin(
+            ok_cmd,
+            "FFmpeg",
+            &dir,
+            Vec::new(),
+            1024,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(String::from_utf8_lossy(&res.bytes).contains("hello-seekable"));
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "temp file must be removed after success"
+        );
+
+        let mut big_cmd = Command::new("cmd.exe");
+        big_cmd.args([
+            "/C",
+            "for /L %i in (1,1,200) do @echo 0123456789ABCDEF0123456789ABCDEF",
+        ]);
+        let big = capture_seekable_with_stdin(
+            big_cmd,
+            "FFmpeg",
+            &dir,
+            Vec::new(),
+            64,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(big.is_none(), "oversized seekable output must return Ok(None)");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "temp file must be removed after oversize"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

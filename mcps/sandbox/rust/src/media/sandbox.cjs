@@ -2,11 +2,15 @@
 
 const { spawnSync } = require("node:child_process");
 
-function emit(kind, path, { start = 0, end, frames = 3 } = {}) {
+function emit(kind, path, { start = 0, end, frames = 3, audioFormat = "auto" } = {}) {
     if (typeof path !== "string" || !path) throw new TypeError("Expected a local path");
-    const result = spawnSync(process.env.SANDBOX_MEDIA_EXE, [
+    const args = [
         "--emit-media", kind, path, String(start), end == null ? "" : String(end), String(frames),
-    ], {
+    ];
+    if (audioFormat != null && audioFormat !== "auto") {
+        args.push(String(audioFormat));
+    }
+    const result = spawnSync(process.env.SANDBOX_MEDIA_EXE, args, {
         stdio: ["ignore", "ignore", "pipe"], windowsHide: true, encoding: "utf8", maxBuffer: 65536,
     });
     if (result.error) throw result.error;
