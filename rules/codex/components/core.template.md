@@ -164,13 +164,10 @@ Exa MCP 通过 broker 暴露为 `http://127.0.0.1:14588/exa/mcp`，常用工具�
 
 ### spawn 规范
 
-- `fork_context=true` 让子代理继承完整上下文，此时不要同时手动指定 `model` 或 `reasoning_effort`，否则 `spawn_agent` 会被拦截
-- 需要指定模型/思考额度时用 `fork_context=false`，通过 `items` 精准传入材料
-- 所有已指定模型/强度的子任务都采用独立上下文并明确填参，不能用继承主线覆盖已约定的模型与额度；未知字段不得照搬历史调用
-- 复杂任务、需要理解用户长期偏好或沿用本轮讨论结论时，只有继承结果符合约定模型和额度才使用 `fork_context=true`；否则独立派发并传足必要上下文
-- 独立小任务（只读文件、跑测试、检查目录）用 `fork_context=false` + `items` 投喂必要证据
-- 需要子代理看截图、报告、网页状态时，优先通过 `items` 传图片
-- `items` 是给子代理的结构化输入，适合传 text 摘录、image 截图、skill 工作流，比把材料混在长提示里更清楚
+- 指定模型或推理档位时，用 `fork_context=false` 独立派发，明确填 `model` 和 `reasoning_effort`。核对首轮 `turn_context` 中的 `model` 和 `effort`。
+- 临时子代理收齐结果就关。用 `resume_agent` 恢复时，可能改用主线的模型和档位。原代理已关闭，补查或复核仍有模型或档位要求时，按原授权新派，带上已有证据和待核问题。
+- 确需完整上下文，且继承后符合模型和额度约定时，才用 `fork_context=true`，此时不传 `model` 或 `reasoning_effort`。
+- 继承不合约定或只做独立小任务时，用 `fork_context=false`，通过 `items` 传足上下文（`text` 摘录、`image` 截图、`skill` 工作流），看画面优先传图。字段以当前接口为准。
 
 ### 子代理边界
 
