@@ -1,15 +1,21 @@
 import { createHash } from "node:crypto";
 import { isExplicitSubagent } from "./codex-child-view.js";
-import fs from "node:fs/promises";
-import { codexHistoryPhysicalIdentity, readCodexStreamingSessionMeta, resolveCodexStreamingHistorySource, type CodexHistoryPhysicalIdentity, type CodexStreamingHistorySegment } from "./codex-history-source.js";
-import { CodexHistorySourceMismatchError, throwIfCodexReadCancelled } from "./codex-history-integrity.js";
+import { codexHistoryPhysicalIdentity, readCodexStreamingSessionMeta, resolveCodexStreamingHistorySource, type CodexHistoryPhysicalIdentity, type CodexStreamingHistorySource, type CodexStreamingHistorySegment } from "./codex-history-source.js";
+import { codexRegularFileStat, CodexHistorySourceMismatchError, throwIfCodexReadCancelled } from "./codex-history-integrity.js";
 import type { CodexHistoryArchiveOptions } from "./codex-history-archive.js";
 import type { CorpusConversation, CorpusMessageRole, CorpusProjection, CorpusReadControl } from "./conversation-corpus-types.js";
+
+export interface CodexSearchBodySource {
+    source: CodexStreamingHistorySource;
+    metadata: Map<string, Record<string, unknown>>;
+    recaptured: boolean;
+}
 
 export interface CodexRoleProofOptions {
     roots: string[];
     pathsByRolloutId?: Map<string, string[]>;
     archive?: CodexHistoryArchiveOptions;
+    onBodySource?: (snapshot: CodexSearchBodySource) => void;
 }
 
 export interface CodexRoleProofSegment extends CodexStreamingHistorySegment {
@@ -49,10 +55,25 @@ export async function readRoleExcludedCodexProjection(
     const roles = [...new Set(control.messageRoles ?? ["user", "assistant"])].sort() as CorpusMessageRole[];
     if (!roles.length || roles.some(role => role !== "user" && role !== "assistant") || conversation.source !== "codex" || !conversation.rolloutPath) return null;
     const archive = { ...options.archive, isCancelled };
-    const resolve = () => resolveCodexStreamingHistorySource(conversation.rolloutPath!, {
-        roots: options.roots, pathsByRolloutId: options.pathsByRolloutId, archive, isCancelled,
-    });
-    const source = await resolve();
+    const headerRetry = { used: false };
+    const resolve = async () => {
+        const metadata = new Map<string, Record<string, unknown>>();
+        try {
+            const source = await resolveCodexStreamingHistorySource(conversation.rolloutPath!, {
+                roots: options.roots, pathsByRolloutId: options.pathsByRolloutId,
+                archive, isCancelled, headerRetry, onSessionMeta: (path, payload) => metadata.set(path, payload),
+            });
+            return { source, metadata };
+        } catch (error) {
+            checkCancelled();
+            if (error instanceof CodexHistorySourceMismatchError && error.message === "Codex history changed while reading its session header") {
+                throw new CodexHistorySourceMismatchError("Codex role-proof source changed while reading metadata");
+            }
+            throw error;
+        }
+    };
+    const discovered = await resolve();
+    const { source } = discovered;
     checkCancelled();
     const leaf = source.segments.at(-1);
     if (!leaf || leaf.threadId.toLowerCase() !== conversation.id.toLowerCase()) throw new CodexHistorySourceMismatchError("Codex role-proof conversation identity mismatch");
@@ -61,28 +82,47 @@ export async function readRoleExcludedCodexProjection(
     const sourceIdentities: CodexRoleExcludedProjection["sourceIdentities"] = [];
     const physicalIdentity = async (filePath: string): Promise<CodexHistoryPhysicalIdentity> => {
         checkCancelled();
-        try { return codexHistoryPhysicalIdentity(await fs.stat(filePath)); }
+        try { return codexHistoryPhysicalIdentity(await codexRegularFileStat(filePath)); }
         catch (error) {
             checkCancelled();
             if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new CodexHistorySourceMismatchError("Codex role-proof source disappeared");
             throw error;
         }
     };
+    let observedLeaf = leaf.physical;
+    const observe = (filePath: string, expected: CodexHistoryPhysicalIdentity, current: CodexHistoryPhysicalIdentity) => {
+        const before = filePath === leaf.path ? observedLeaf : expected;
+        if (canonical(current) === canonical(before)) return;
+        if (filePath !== leaf.path || leaf.replicas.length || !/\.jsonl$/iu.test(filePath)
+            || /(?:^|[\\/])archived_sessions[\\/]/iu.test(filePath)
+            || !before.ino || before.ino !== current.ino || before.dev !== current.dev
+            || before.birthtimeMs !== current.birthtimeMs || current.size <= before.size) {
+            throw new CodexHistorySourceMismatchError("Codex role-proof source changed after discovery");
+        }
+        observedLeaf = current;
+    };
     let eligible = true;
     for (const segment of source.segments) {
         checkCancelled();
         if (segment.endOrdinalExclusive !== undefined && segment.endOrdinalExclusive < segment.startOrdinal) throw new CodexHistorySourceMismatchError("Codex role-proof adopted ordinal bounds are reversed");
         if (segment.endByte !== undefined && !/\.zst$/iu.test(segment.path) && segment.endByte > segment.physical.size) throw new CodexHistorySourceMismatchError("Codex role-proof adopted byte bounds exceed the source");
-        const before = await physicalIdentity(segment.path);
-        if (canonical(before) !== canonical(segment.physical)) throw new CodexHistorySourceMismatchError("Codex role-proof source changed after discovery");
-        const metadata = await readCodexStreamingSessionMeta(segment.path, archive);
+        const metadata = discovered.metadata.get(segment.path);
+        if (!metadata) throw new CodexHistorySourceMismatchError("Codex role-proof session metadata unavailable");
         checkCancelled();
         const metadataSha256 = digest(metadata);
         eligible &&= isExplicitSubagent(metadata);
         const replicas: CodexRoleProofSegment["replicaIdentities"] = [];
         for (const replicaPath of segment.replicas) {
             const replicaBefore = await physicalIdentity(replicaPath);
-            const replicaMetadata = await readCodexStreamingSessionMeta(replicaPath, archive);
+            let replicaMetadata: Record<string, unknown>;
+            try { replicaMetadata = await readCodexStreamingSessionMeta(replicaPath, archive); }
+            catch (error) {
+                checkCancelled();
+                if (error instanceof CodexHistorySourceMismatchError && error.message === "Codex history changed while reading its session header") {
+                    throw new CodexHistorySourceMismatchError("Codex role-proof replica changed while reading metadata");
+                }
+                throw error;
+            }
             checkCancelled();
             if (digest(replicaMetadata) !== metadataSha256) throw new CodexHistorySourceMismatchError("Conflicting Codex role-proof replica metadata");
             if (canonical(await physicalIdentity(replicaPath)) !== canonical(replicaBefore)) throw new CodexHistorySourceMismatchError("Codex role-proof replica changed while reading metadata");
@@ -90,18 +130,32 @@ export async function readRoleExcludedCodexProjection(
             replicas.push({ path: replicaPath, physical: replicaBefore, metadataSha256 });
             sourceIdentities.push({ path: replicaPath, identity: canonical(replicaBefore) });
         }
-        if (canonical(await physicalIdentity(segment.path)) !== canonical(before)) throw new CodexHistorySourceMismatchError("Codex role-proof source changed while reading metadata");
-        sourceIdentities.push({ path: segment.path, identity: canonical(before) });
-        segments.push({ ...segment, replicas: [...segment.replicas], physical: { ...before }, metadataSha256, replicaIdentities: replicas });
         control.onProgress?.({ phase: "role-proof-headers" });
         checkCancelled();
+        observe(segment.path, segment.physical, await physicalIdentity(segment.path));
+        sourceIdentities.push({ path: segment.path, identity: canonical(segment.physical) });
+        segments.push({ ...segment, replicas: [...segment.replicas], physical: { ...segment.physical }, metadataSha256, replicaIdentities: replicas });
     }
-    if (canonical(await resolve()) !== sourceSnapshot) throw new CodexHistorySourceMismatchError("Codex role-proof source chain changed while proving roles");
-    for (const identity of sourceIdentities) {
-        if (canonical(await physicalIdentity(identity.path)) !== identity.identity) throw new CodexHistorySourceMismatchError("Codex role-proof source changed before completion");
+    const confirmed = await resolve();
+    checkCancelled();
+    const latest = confirmed.source.segments.at(-1);
+    if (!latest || canonical({ ...confirmed.source, segments: [
+        ...confirmed.source.segments.slice(0, -1), { ...latest, physical: leaf.physical },
+    ] }) !== sourceSnapshot) throw new CodexHistorySourceMismatchError("Codex role-proof source chain changed while proving roles");
+    observe(leaf.path, leaf.physical, latest.physical);
+    for (const segment of segments) {
+        observe(segment.path, segment.physical, await physicalIdentity(segment.path));
+        for (const replica of segment.replicaIdentities) {
+            if (canonical(await physicalIdentity(replica.path)) !== canonical(replica.physical)) throw new CodexHistorySourceMismatchError("Codex role-proof replica changed before completion");
+        }
     }
     checkCancelled();
-    if (!eligible) return null;
+    const recaptured = observedLeaf !== leaf.physical || headerRetry.used;
+    if (!eligible) {
+        options.onBodySource?.({ ...confirmed, recaptured });
+        return null;
+    }
+    if (recaptured) throw new CodexHistorySourceMismatchError("Codex role-proof source chain changed while proving roles");
     sourceIdentities.sort((left, right) => left.path.localeCompare(right.path));
     const roleExclusion: CodexRoleExcludedProjection["roleExclusion"] = {
         version: "codex-role-exclusion/v1", requestedRoles: roles, sourceContentValidated: false,

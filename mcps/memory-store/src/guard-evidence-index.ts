@@ -155,6 +155,13 @@ const TEXT_EXTENSIONS = new Set([
     ".xml", ".html", ".htm", ".log", ".sql", ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".c", ".cc", ".cpp",
     ".h", ".hpp", ".java", ".go", ".rs", ".sh", ".ps1", ".bat", ".cmd",
 ]);
+const CHECKSUM_MANIFEST_EXTENSIONS = new Set([
+    ".sha256", ".sha256sum", ".sha256sums",
+    ".sha384", ".sha384sum", ".sha384sums",
+    ".sha512", ".sha512sum", ".sha512sums",
+    ".sha1", ".sha1sum", ".sha1sums",
+    ".md5", ".md5sum", ".md5sums",
+]);
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".svg"]);
 const PDF_EXTENSIONS = new Set([".pdf"]);
 const DOC_EXTENSIONS = new Set([".docx", ".doc"]);
@@ -202,6 +209,22 @@ export function guardEvidenceIndexDir(preview = false): string {
     return directory;
 }
 
+function isChecksumManifestPath(filePath: string): boolean {
+    let baseName = path.basename(filePath);
+    if (process.platform === "win32") {
+        const streamIndex = baseName.indexOf(":");
+        if (streamIndex >= 0) baseName = baseName.slice(0, streamIndex);
+    }
+    return CHECKSUM_MANIFEST_EXTENSIONS.has(path.extname(baseName).toLowerCase());
+}
+
+class ChecksumManifestInvalidError extends Error {
+    constructor(readonly classifiedKind: GuardEvidenceKind, message: string) {
+        super(message);
+        this.name = "ChecksumManifestInvalidError";
+    }
+}
+
 function classifyEvidencePath(filePath: string, explicitType?: string): GuardEvidenceKind {
     const rawType = explicitType?.toLowerCase().trim();
     if (rawType && ["text", "csv", "image", "pdf", "doc", "sheet", "epub", "video", "binary"].includes(rawType)) {
@@ -215,7 +238,7 @@ function classifyEvidencePath(filePath: string, explicitType?: string): GuardEvi
     if (EPUB_EXTENSIONS.has(extension)) return "epub";
     if (VIDEO_EXTENSIONS.has(extension)) return "video";
     if (extension === ".csv" || extension === ".tsv") return "csv";
-    if (TEXT_EXTENSIONS.has(extension)) return "text";
+    if (TEXT_EXTENSIONS.has(extension) || CHECKSUM_MANIFEST_EXTENSIONS.has(extension)) return "text";
     return "binary";
 }
 
@@ -246,7 +269,140 @@ function parseRange(range: string | undefined, lines: string[], prefixTruncated:
     throw new Error(`不支持的文本范围: ${range}`);
 }
 
-function readUtf8Prefix(filePath: string, maxBytes: number): { text: string; truncated: boolean; sha256?: string; prefixSha256?: string } {
+interface Utf8PrefixReadResult {
+    text: string;
+    truncated: boolean;
+    sha256?: string;
+    prefixSha256?: string;
+    sizeBytes?: number;
+    mtimeMs?: number;
+}
+
+function sameRegularFileIdentity(before: fs.BigIntStats, after: fs.BigIntStats): boolean {
+    return before.isFile() && after.isFile()
+        && before.dev === after.dev
+        && before.ino === after.ino
+        && before.size === after.size
+        && before.mtimeNs === after.mtimeNs
+        && before.ctimeNs === after.ctimeNs;
+}
+
+function trimIncompleteUtf8Tail(bytes: Buffer): Buffer {
+    let index = bytes.length - 1;
+    let continuations = 0;
+    while (index >= 0 && continuations < 3 && (bytes[index] & 0xc0) === 0x80) {
+        index--;
+        continuations++;
+    }
+    if (index < 0) return bytes;
+    const lead = bytes[index];
+    if (lead === 0xc0 || lead === 0xc1 || lead > 0xf4) return bytes;
+    let expected = 0;
+    if ((lead & 0xe0) === 0xc0) expected = 2;
+    else if ((lead & 0xf0) === 0xe0) expected = 3;
+    else if ((lead & 0xf8) === 0xf0) expected = 4;
+    else return bytes;
+    if (bytes.length - index >= expected) return bytes;
+    if (continuations > 0) {
+        const second = bytes[index + 1];
+        if (lead === 0xe0 && second < 0xa0) return bytes;
+        if (lead === 0xed && second > 0x9f) return bytes;
+        if (lead === 0xf0 && second < 0x90) return bytes;
+        if (lead === 0xf4 && second > 0x8f) return bytes;
+    }
+    return bytes.subarray(0, index);
+}
+
+function hasDisallowedControlChars(text: string): boolean {
+    for (let position = 0; position < text.length; position++) {
+        const code = text.charCodeAt(position);
+        if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || (code >= 0x7f && code <= 0x9f)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function readStrictChecksumTextPrefix(filePath: string, maxBytes: number): Utf8PrefixReadResult {
+    const lstatBefore = fs.lstatSync(filePath, { bigint: true });
+    if (lstatBefore.isSymbolicLink()) {
+        throw new ChecksumManifestInvalidError("binary", "checksum_manifest_symlink: 校验清单为符号链接，拒绝作为可读文本");
+    }
+    if (!lstatBefore.isFile()) {
+        throw new ChecksumManifestInvalidError("binary", "需要常规文件");
+    }
+    const openFlags = (fs.constants.O_RDONLY || 0) | (fs.constants.O_NOFOLLOW || 0);
+    let descriptor: number;
+    try {
+        descriptor = fs.openSync(filePath, openFlags);
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === "ELOOP") {
+            throw new ChecksumManifestInvalidError("binary", "checksum_manifest_symlink: 校验清单为符号链接，拒绝作为可读文本");
+        }
+        if (code === "ENOENT") {
+            throw new ChecksumManifestInvalidError("binary", "checksum_manifest_changed: 校验清单读取期间被替换或删除，拒绝采信");
+        }
+        throw error;
+    }
+    try {
+        const fdBefore = fs.fstatSync(descriptor, { bigint: true });
+        if (!sameRegularFileIdentity(lstatBefore, fdBefore)) {
+            throw new ChecksumManifestInvalidError("binary", "checksum_manifest_changed: 校验清单读取期间被替换或修改，拒绝采信");
+        }
+        if (fdBefore.size === 0n) {
+            throw new ChecksumManifestInvalidError("text", "checksum_manifest_empty: 校验清单为空文件，未作为可读文本");
+        }
+        const byteCount = Math.min(Number(fdBefore.size), maxBytes);
+        const buffer = Buffer.allocUnsafe(byteCount);
+        let filled = 0;
+        while (filled < byteCount) {
+            const count = fs.readSync(descriptor, buffer, filled, byteCount - filled, filled);
+            if (!count) break;
+            filled += count;
+        }
+        const fdAfter = fs.fstatSync(descriptor, { bigint: true });
+        let namedAfter: fs.BigIntStats;
+        try {
+            namedAfter = fs.lstatSync(filePath, { bigint: true });
+        } catch {
+            throw new ChecksumManifestInvalidError("binary", "checksum_manifest_changed: 校验清单读取期间被替换或删除，拒绝采信");
+        }
+        if (filled !== byteCount || !sameRegularFileIdentity(fdBefore, fdAfter) || !sameRegularFileIdentity(fdBefore, namedAfter)) {
+            throw new ChecksumManifestInvalidError("binary", "checksum_manifest_changed: 校验清单读取期间被替换或修改，拒绝采信");
+        }
+        const bytes = buffer.subarray(0, filled);
+        const truncated = BigInt(filled) < fdBefore.size;
+        if (bytes.includes(0)) {
+            throw new ChecksumManifestInvalidError("binary", "checksum_manifest_binary: 校验清单包含 NUL 字节，疑似二进制文件，拒绝作为可读文本");
+        }
+        const decodeSlice = truncated ? trimIncompleteUtf8Tail(bytes) : bytes;
+        let text: string;
+        try {
+            text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(decodeSlice);
+        } catch {
+            throw new ChecksumManifestInvalidError("binary", "checksum_manifest_binary: 校验清单不是有效 UTF-8 文本，拒绝作为可读文本");
+        }
+        if (hasDisallowedControlChars(text)) {
+            throw new ChecksumManifestInvalidError("binary", "checksum_manifest_binary: 校验清单包含非法控制字符，疑似二进制文件，拒绝作为可读文本");
+        }
+        if (!text.trim().length) {
+            throw new ChecksumManifestInvalidError("text", "checksum_manifest_empty: 校验清单为空或仅含空白，未作为可读文本");
+        }
+        const digest = crypto.createHash("sha256").update(bytes).digest("hex");
+        return {
+            text,
+            truncated,
+            ...(truncated ? { prefixSha256: digest } : { sha256: digest }),
+            sizeBytes: Number(fdBefore.size),
+            mtimeMs: Number(fdBefore.mtimeMs),
+        };
+    } finally {
+        fs.closeSync(descriptor);
+    }
+}
+
+function readUtf8Prefix(filePath: string, maxBytes: number): Utf8PrefixReadResult {
     const stat = fs.statSync(filePath);
     const byteCount = Math.min(stat.size, maxBytes);
     const descriptor = fs.openSync(filePath, "r");
@@ -304,8 +460,13 @@ function metadataFor(filePath: string): { sizeBytes: number; mtimeMs: number } {
     return { sizeBytes: stat.size, mtimeMs: stat.mtimeMs };
 }
 
-function cacheKey(input: GuardEvidenceAssetInput, resolvedPath: string, kind: GuardEvidenceKind): string {
-    const metadata = metadataFor(resolvedPath);
+function cacheKey(
+    input: GuardEvidenceAssetInput,
+    resolvedPath: string,
+    kind: GuardEvidenceKind,
+    metadataOverride?: { sizeBytes: number; mtimeMs: number },
+): string {
+    const metadata = metadataOverride ?? metadataFor(resolvedPath);
     return sha256Text(JSON.stringify({
         version: GUARD_EVIDENCE_INDEX_VERSION,
         path: resolvedPath,
@@ -357,8 +518,21 @@ function writeIndexArtifact(filePath: string, suffix: string, markdown: string, 
     return artifactPath;
 }
 
-function formatBaseHeader(input: GuardEvidenceAssetInput, resolvedPath: string, kind: GuardEvidenceKind): string[] {
-    const metadata = fs.existsSync(resolvedPath) ? metadataFor(resolvedPath) : undefined;
+function formatBaseHeader(
+    input: GuardEvidenceAssetInput,
+    resolvedPath: string,
+    kind: GuardEvidenceKind,
+    metadataOverride?: { sizeBytes: number; mtimeMs: number },
+): string[] {
+    let metadata = metadataOverride;
+    if (!metadata) {
+        try {
+            const linkStat = fs.lstatSync(resolvedPath);
+            if (!linkStat.isSymbolicLink()) metadata = { sizeBytes: linkStat.size, mtimeMs: linkStat.mtimeMs };
+        } catch {
+            metadata = undefined;
+        }
+    }
     return [
         `# Guard 外部证据索引：${input.label || path.basename(resolvedPath)}`,
         "",
@@ -402,16 +576,36 @@ function buildUnreadableItem(input: GuardEvidenceAssetInput, resolvedPath: strin
     };
 }
 
-function indexTextFile(input: GuardEvidenceAssetInput, resolvedPath: string, kind: GuardEvidenceKind, preview = false): GuardEvidenceSourceItem {
-    const prefix = readUtf8Prefix(resolvedPath, DIRECT_TEXT_MAX_BYTES);
+function indexTextFile(
+    input: GuardEvidenceAssetInput,
+    resolvedPath: string,
+    kind: GuardEvidenceKind,
+    preview = false,
+    preloaded?: Utf8PrefixReadResult,
+    checksumManifest = false,
+): GuardEvidenceSourceItem {
+    const prefix = preloaded ?? readUtf8Prefix(resolvedPath, DIRECT_TEXT_MAX_BYTES);
     const jsonSelection = input.range?.startsWith("json:");
     const scoped = jsonSelection
         ? selectGuardJsonFields(prefix.text, input.range!.slice(5), prefix.truncated)
         : parseRange(input.range, prefix.text.split(/\r?\n/u), prefix.truncated);
+    const checksumTruncated = checksumManifest && prefix.truncated;
+    const effectiveComplete = scoped.complete && !checksumTruncated;
+    const gaps = checksumTruncated
+        ? [...scoped.gaps, "checksum_manifest_truncated: 校验清单超过直接读取上限，尾部字节未核验，不能标记为完整"]
+        : scoped.gaps;
+    const readModeText = jsonSelection
+        ? "指定JSON Pointer原字段；未选择字段不进入审查输入"
+        : checksumManifest
+            ? "UTF-8 校验清单纯文本前缀读取（仅作为可读文本读入，未自动核对清单内所列文件的实际摘要）"
+            : "UTF-8 前缀读取";
+    const fileMeta = prefix.sizeBytes !== undefined && prefix.mtimeMs !== undefined
+        ? { sizeBytes: prefix.sizeBytes, mtimeMs: prefix.mtimeMs }
+        : metadataFor(resolvedPath);
     const markdown = [
-        ...formatBaseHeader(input, resolvedPath, kind),
+        ...formatBaseHeader(input, resolvedPath, kind, fileMeta),
         "## 类型与读取方式",
-        `- 读取方式：${jsonSelection ? "指定JSON Pointer原字段；未选择字段不进入审查输入" : "UTF-8 前缀读取"}${prefix.truncated ? "（源文件过大，已按字节预算截断）" : ""}`,
+        `- 读取方式：${readModeText}${prefix.truncated ? "（源文件过大，已按字节预算截断）" : ""}`,
         ...(jsonSelection && prefix.sha256 ? [`- 源文件SHA256：${prefix.sha256}`] : []),
         "",
         "## 文本摘录",
@@ -420,7 +614,8 @@ function indexTextFile(input: GuardEvidenceAssetInput, resolvedPath: string, kin
         "```",
         "",
         "## 不确定性与盲点",
-        scoped.complete ? "- 已读取请求范围内文本。" : "- 请求范围未全量读取；剩余源文本字符数未知。",
+        effectiveComplete ? "- 已读取请求范围内文本。" : "- 请求范围或源文件未全量读取；剩余源文本字符数未知。",
+        ...(checksumManifest ? ["- 仅核实该清单文件本身为可读 UTF-8 文本，未自动重新计算或核验清单内引用的目标文件摘要。"] : []),
     ].join("\n");
     const artifactPath = writeIndexArtifact(resolvedPath, "text", markdown, preview);
     return {
@@ -429,19 +624,19 @@ function indexTextFile(input: GuardEvidenceAssetInput, resolvedPath: string, kin
         role: input.role,
         kind,
         ingestMode: "direct_text",
-        parser: jsonSelection ? "json-pointer-fields" : kind === "csv" ? "csv/text-prefix" : "utf8-prefix",
+        parser: jsonSelection ? "json-pointer-fields" : checksumManifest ? "utf8-checksum-text" : kind === "csv" ? "csv/text-prefix" : "utf8-prefix",
         sourceSha256: prefix.sha256,
         prefixSha256: prefix.prefixSha256,
         ok: true,
         artifactPath,
         text: markdown,
-        warnings: scoped.gaps,
+        warnings: gaps,
         requestedRange: input.range,
-        sourceReadStatus: scoped.complete ? "complete" : scoped.text ? "partial" : "unread",
-        readStatus: scoped.complete ? "complete" : scoped.text ? "partial" : "unread",
-        truncated: !scoped.complete,
-        coverageGaps: scoped.gaps,
-        ...metadataFor(resolvedPath),
+        sourceReadStatus: effectiveComplete ? "complete" : scoped.text ? "partial" : "unread",
+        readStatus: effectiveComplete ? "complete" : scoped.text ? "partial" : "unread",
+        truncated: !effectiveComplete,
+        coverageGaps: gaps,
+        ...fileMeta,
     };
 }
 
@@ -469,8 +664,9 @@ export function selectGuardJsonFields(text: string, selection: string, prefixTru
 }
 
 function indexImageMetadata(input: GuardEvidenceAssetInput, resolvedPath: string, preview = false): GuardEvidenceSourceItem {
+    const fileMeta = metadataFor(resolvedPath);
     const markdown = [
-        ...formatBaseHeader(input, resolvedPath, "image"),
+        ...formatBaseHeader(input, resolvedPath, "image", fileMeta),
         "## 类型与读取方式",
         "- 读取方式：图片元信息索引。当前 Guard 模型输入仍为纯文本；若未启用 CLI/视觉预处理，不能声称已看见图片内容。",
         "",
@@ -498,7 +694,7 @@ function indexImageMetadata(input: GuardEvidenceAssetInput, resolvedPath: string
         readStatus: "partial",
         truncated: false,
         coverageGaps: ["image_metadata_only: 图片内容未读取，源文本字符数未知"],
-        ...metadataFor(resolvedPath),
+        ...fileMeta,
     };
 }
 
@@ -949,12 +1145,28 @@ async function buildOneIndex(input: GuardEvidenceAssetInput, options: Required<B
             return unavailable(`visual_review_invalid: ${error instanceof Error ? error.message : String(error)}`);
         }
     }
-    if (!fs.existsSync(resolvedPath)) {
+    const checksumManifest = isChecksumManifestPath(resolvedPath) && (kind === "text" || kind === "csv");
+    let strictChecksumPrefix: Utf8PrefixReadResult | undefined;
+    if (checksumManifest) {
+        try {
+            strictChecksumPrefix = readStrictChecksumTextPrefix(resolvedPath, DIRECT_TEXT_MAX_BYTES);
+        } catch (error) {
+            if (error instanceof ChecksumManifestInvalidError) {
+                return buildUnreadableItem(input, resolvedPath, error.classifiedKind, error.message, options.preview);
+            }
+            if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+                return unavailable("文件不存在");
+            }
+            return buildUnreadableItem(input, resolvedPath, "binary", error instanceof Error ? error.message : String(error), options.preview);
+        }
+    } else if (!fs.existsSync(resolvedPath)) {
         return unavailable("文件不存在");
     }
-    const metadata = metadataFor(resolvedPath);
-    if (!fs.statSync(resolvedPath).isFile()) return unavailable("需要常规文件");
-    const cachePath = cachePathFor(cacheKey(input, resolvedPath, kind), options.preview);
+    const metadata = strictChecksumPrefix?.sizeBytes !== undefined && strictChecksumPrefix.mtimeMs !== undefined
+        ? { sizeBytes: strictChecksumPrefix.sizeBytes, mtimeMs: strictChecksumPrefix.mtimeMs }
+        : metadataFor(resolvedPath);
+    if (!checksumManifest && !fs.statSync(resolvedPath).isFile()) return unavailable("需要常规文件");
+    const cachePath = cachePathFor(cacheKey(input, resolvedPath, kind, metadata), options.preview);
     const imageHash = kind === "image" ? imageDigest(resolvedPath) : undefined;
     if (options.indexMode === "reuse" || options.indexMode === "auto") {
         const cached = readCachedIndex(cachePath);
@@ -963,10 +1175,15 @@ async function buildOneIndex(input: GuardEvidenceAssetInput, options: Required<B
             if (options.indexMode === "reuse") return unavailable("原图摘要变化或无法复核，不能复用旧图片索引");
         } else if (cached) {
             if (kind !== "text" && kind !== "csv") return { ...cached, cachePath };
-            const current = readUtf8Prefix(resolvedPath, DIRECT_TEXT_MAX_BYTES);
-            if (current.sha256 && current.sha256 === cached.sourceSha256) return { ...cached, cachePath };
-            if (current.prefixSha256 && current.prefixSha256 === cached.prefixSha256 && (!cached.sourceSha256 || cached.sourceReadStatus !== "complete")) return { ...cached, cachePath };
-            if (options.indexMode === "reuse") return unavailable("原件SHA已变化或来源不完整，旧索引未复用；使用auto重新读取原件");
+            const expectedChecksumParser = input.range?.startsWith("json:") ? "json-pointer-fields" : "utf8-checksum-text";
+            const parserMatches = !checksumManifest || cached.parser === expectedChecksumParser;
+            const current = strictChecksumPrefix ?? readUtf8Prefix(resolvedPath, DIRECT_TEXT_MAX_BYTES);
+            if (parserMatches && current.sha256 && current.sha256 === cached.sourceSha256) return { ...cached, cachePath };
+            const truncatedCacheSafe = checksumManifest
+                ? (!cached.sourceSha256 && cached.sourceReadStatus !== "complete" && cached.readStatus !== "complete" && cached.truncated === true)
+                : (!cached.sourceSha256 || cached.sourceReadStatus !== "complete");
+            if (parserMatches && current.prefixSha256 && current.prefixSha256 === cached.prefixSha256 && truncatedCacheSafe) return { ...cached, cachePath };
+            if (options.indexMode === "reuse") return unavailable(parserMatches ? "原件SHA已变化或来源不完整，旧索引未复用；使用auto重新读取原件" : "旧缓存解析器已升级，未复用旧索引；使用auto重新读取原件");
         }
         if (options.indexMode === "reuse") {
             return unavailable("未找到可复用索引缓存，请改用 auto 读取原件");
@@ -975,9 +1192,11 @@ async function buildOneIndex(input: GuardEvidenceAssetInput, options: Required<B
     let item: GuardEvidenceSourceItem;
     try {
         if (kind === "text" || kind === "csv") {
-            item = indexTextFile(input, resolvedPath, kind, options.preview);
+            item = indexTextFile(input, resolvedPath, kind, options.preview, strictChecksumPrefix, checksumManifest);
         } else if (kind === "image" && !shouldTryCli(kind)) {
             item = indexImageMetadata(input, resolvedPath, options.preview);
+        } else if (kind === "binary" && !shouldTryCli(kind)) {
+            return unavailable("复杂文件无本地兜底且 CLI 失败：当前类型 binary 未启用 CLI agentic 索引");
         } else if (options.preview) {
             return unavailable("preview_only: 此项需要额外索引，预检不启动模型或子进程，实际用量待定");
         } else if (deferExtraction) {
@@ -1186,7 +1405,7 @@ export async function buildGuardEvidenceIndexes(
         if (input.path.trim() && !input.path.includes("\0")) {
             try {
                 const estimatedBody = classifyEvidencePath(input.path, input.type) === "image"
-                    ? 900 : fs.statSync(path.resolve(input.path)).size;
+                    ? 900 : fs.lstatSync(path.resolve(input.path)).size;
                 estimatedChars = estimatedBody + input.path.length + (input.label?.length || 0);
             } catch {
                 estimatedChars = Number.MAX_SAFE_INTEGER;

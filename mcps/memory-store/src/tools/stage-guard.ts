@@ -631,7 +631,9 @@ export function guardEvidenceRevision(params: z.infer<typeof StageGuardSchema>, 
     });
     return { declarations: declared.declarations, gaps: declared.gaps, ...(reviews.length ? { reviews } : {}), files: paths.map(filePath => {
         try {
-            const stat = fs.statSync(filePath);
+            const linkStat = fs.lstatSync(filePath);
+            const isSymbolicLink = linkStat.isSymbolicLink();
+            const stat = isSymbolicLink ? fs.statSync(filePath) : linkStat;
             let sha256: string | undefined;
             if (stat.isFile() && stat.size <= 2 * 1024 * 1024) {
                 const descriptor = fs.openSync(filePath, "r");
@@ -646,7 +648,7 @@ export function guardEvidenceRevision(params: z.infer<typeof StageGuardSchema>, 
                     sha256 = crypto.createHash("sha256").update(buffer.subarray(0, count)).digest("hex");
                 } finally { fs.closeSync(descriptor); }
             }
-            return { path: filePath, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, sha256 };
+            return { path: filePath, isSymbolicLink, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, sha256 };
         } catch (error) { return { path: filePath, error: (error as NodeJS.ErrnoException).code || "unreadable" }; }
     }) };
 }
@@ -993,12 +995,26 @@ async function handleCheck(
             result.coverage?.executionEvidence?.coverageGaps?.some(gap => gap.startsWith("executionRecord:"))
             || result.coverage?.requiredGaps?.some(gap => gap.startsWith("executionRecord:")),
         ) && params.executionEvidenceRole !== "reference";
+        const externalCoverage = result.coverage?.externalEvidence;
+        const hasExternalAttachmentGap = externalCoverage
+            ? (externalCoverage.partialAssets > 0
+                || externalCoverage.unreadAssets > 0
+                || externalCoverage.truncated
+                || externalCoverage.coverageGaps.length > 0)
+            : Boolean(result.attachmentAdvice && !result.attachmentAdvice.includes("0 份只读到部分，0 份未读"));
+        const hasAttachmentReuseBoundary = Boolean(result.attachmentAdvice)
+            && canReuse
+            && (hasExternalAttachmentGap
+                || Boolean(result.coverage?.requiredGaps?.some(gap => gap.startsWith("evidenceIndexText:"))));
         return text([
             `🛡 Stage Guard 检查: ⚠️ 未完成（证据不足或截断风险，未计入未通过次数）`,
             ``,
             `📊 ${result.summary}`,
             ...result.missingItems.map((item, index) => `${index + 1}. ${item}`),
             result.attachmentAdvice,
+            hasAttachmentReuseBoundary
+                ? "🔁 附件补交复用边界：仅新增文件、补充空白名称、调大单项额度或补 visualReview，可保持原设置并沿末行 reuseTaskId 增量补交；若要修改已提交原件的 type、role、range、已有名称或调小额度，请不要传 reuseTaskId，直接发起普通 check（不用重新 start）并一次列齐全部原件及新增项。"
+                : "",
             hasExecutionRecordGap
                 ? [
                     "🔀 执行记录补审二选一（两种方式互斥，不要混用）：",

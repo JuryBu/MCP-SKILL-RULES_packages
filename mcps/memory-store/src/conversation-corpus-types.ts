@@ -198,7 +198,17 @@ export interface CorpusSearchRequest {
     forceRefresh?: boolean;
 }
 
+export interface CorpusInventoryCheck {
+    load: (isCancelled: () => boolean) => Promise<ReadonlyMap<string, string[]>>;
+    matches: (inventory: ReadonlyMap<string, string[]>) => boolean | Promise<boolean>;
+    publish?: () => Promise<void>;
+    retainedBytes?: number;
+    error: string;
+}
+
 export interface CorpusReadControl {
+    inventorySession?: object;
+    queueInventoryCheck?: (check: CorpusInventoryCheck) => void;
     allowPartialSource?: boolean;
     deadlineAt?: number;
     messageRoles?: CorpusMessageRole[];

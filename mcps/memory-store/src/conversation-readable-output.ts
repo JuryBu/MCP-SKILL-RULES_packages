@@ -283,7 +283,11 @@ function searchLines(result: ResultObject, params: CorpusToolParams): string[] {
     for (const key of ["revision", "viewRevision", "sourceRevision", "cacheRevision", "originRevision"]) if (result[key] !== undefined) lines.push(`${key}：${result[key]}`);
     if (result.searchScopeNote) lines.push(string(result.searchScopeNote));
     if (result.pageBoundaryNote) lines.push(string(result.pageBoundaryNote));
-    if (result.totalMatches !== undefined) lines.push(`已找到${result.totalMatches}个对话，本页${matches.length}个`);
+    const blockedAtRoles = object(result.afterWrite).action === "search_all_resume";
+    if (blockedAtRoles) lines.push(...warningLines(result.warnings));
+    if (result.totalMatches !== undefined && !(blockedAtRoles && result.totalMatches === 0)) {
+        lines.push(`已找到${result.totalMatches}个对话，本页${matches.length}个`);
+    }
     for (const match of matches) {
         const conversation = object(match.conversation);
         lines.push("", `## ${conversation.title || conversation.id || "命中对话"}`, `${conversation.source || params.dataChain || ""} · ${conversation.id || ""}`);
@@ -343,8 +347,9 @@ function searchLines(result: ResultObject, params: CorpusToolParams): string[] {
         afterRevision: result.nextAfterRevision ?? changes.throughRevision ?? params.afterRevision ?? result.revision ?? 0, waitSeconds: 1 }, "➡️ 继续消费变化参数");
     if (result.status === "resumable") nextCall(lines, { ...continuation, action: "search_all_resume" }, "➡️ 恢复原搜索任务");
     if (result.earlier) nextCall(lines, result.earlier, "⬅️ 准备更早一页，沿用原搜索条件");
-    else nextCall(lines, result.next);
-    lines.push(...warningLines(result.warnings));
+    else nextCall(lines, result.next, result.afterWrite ? "只查最近 12 轮，先准备这段内容" : undefined);
+    nextCall(lines, result.afterWrite, "完整搜索：写入稳定后再续查原任务");
+    if (!blockedAtRoles) lines.push(...warningLines(result.warnings));
     if (result.error) lines.push(`⚠️ ${result.error}`);
     return lines;
 }
@@ -391,7 +396,7 @@ export function formatCorpusReadableResult(value: unknown, params?: CorpusToolPa
         return lines.join("\n");
     }
     if (["read_fast", "read_hit", "read_ready", "locate_ready", "extract_ready"].includes(params.action) && Array.isArray(result.messages)) return readLines(result, params).join("\n");
-    if (["search_all", "search_all_status", "search_ready"].includes(params.action) && (Array.isArray(result.results) || Array.isArray(result.hits))) return searchLines(result, params).join("\n");
+    if (["search_all", "search_all_status", "search_all_resume", "search_ready"].includes(params.action) && (Array.isArray(result.results) || Array.isArray(result.hits))) return searchLines(result, params).join("\n");
     if ((params.action.startsWith("prepare") || ["read_fast", "read_ready", "search_ready"].includes(params.action)) && (result.taskId || result.phase === "details-not-prepared")) return preparationLines(result).join("\n");
     return undefined;
 }

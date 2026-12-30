@@ -165,7 +165,7 @@ function applyAssetChanges(
     patch: GuardEvidenceReuseAsset,
 ): { asset: GuardEvidenceReuseAsset; fields: Extract<GuardEvidenceReuseChange, { kind: "replaced" }>["fields"] } | ReuseRejection {
     const conflict = (field: string) => reject("EVIDENCE_CONFLICT",
-        `「${original.path}」的原${field}与补交不一致。省略该字段可保留原要求；确需改要求时请另开普通检查。`);
+        `「${original.path}」的原${field}与补交不一致。省略该字段可保留原要求并沿用 reuseTaskId；确需修改原件的${field}时，请不要传 reuseTaskId，直接发起普通 check（不用重新 start）并一次列齐全部原件及新增项。`);
     if (patch.range !== undefined && rangeOf(patch) !== rangeOf(original)) return conflict("核验范围");
     if (patch.role !== undefined && roleOf(patch.role) !== roleOf(original.role)) return conflict("证据角色");
     if (patch.type !== undefined && patch.type.trim() !== (original.type?.trim() || "")) return conflict("证据类型");
@@ -249,8 +249,8 @@ export function mergeGuardEvidenceReuse(input: GuardEvidenceReuseInput): GuardEv
     for (const filePath of updates.evidenceFiles || []) {
         const key = evidencePathKey(filePath, baseDir);
         const matches = materials.filter(item => evidencePathKey(item.asset.path, baseDir) === key);
-        if (matches.some(item => !rangeOf(item.asset) && roleOf(item.asset.role) === "required" && item.asset.type !== "manifest")) continue;
-        if (matches.length) return reject("EVIDENCE_CONFLICT", `「${filePath}」已按不同范围或角色提交，请用结构化证据字段点名原范围。`);
+        if (matches.some(item => !rangeOf(item.asset) && roleOf(item.asset.role) === "required" && item.asset.type?.trim().toLowerCase() !== "manifest")) continue;
+        if (matches.length) return reject("EVIDENCE_CONFLICT", `「${filePath}」已按不同范围、角色或清单类型提交，沿用 reuseTaskId 时请用 evidenceAssets 保留原范围与原角色；若确需修改角色、范围或类型，请不要传 reuseTaskId，直接发起普通 check（不用重新 start）并一次列齐全部原件及新增项。`);
         materials.push({ source: "file", asset: { path: filePath } });
         changes.push({ kind: "added", path: filePath });
     }
@@ -259,10 +259,10 @@ export function mergeGuardEvidenceReuse(input: GuardEvidenceReuseInput): GuardEv
         const key = evidencePathKey(patch.path, baseDir);
         const matches = materials.filter(item => evidencePathKey(item.asset.path, baseDir) === key);
         const candidates = patch.range === undefined ? matches : matches.filter(item => rangeOf(item.asset) === rangeOf(patch));
-        if (matches.length && candidates.length !== 1) {
-            return reject("EVIDENCE_CONFLICT", `「${patch.path}」不能唯一匹配原件范围，请用原路径和原范围指定一项。`);
+        const target = candidates.length === 1 ? candidates[0] : matches.length === 1 && candidates.length === 0 ? matches[0] : undefined;
+        if (matches.length && !target) {
+            return reject("EVIDENCE_CONFLICT", `「${patch.path}」不能唯一匹配原件范围，沿用 reuseTaskId 时请用原路径和原范围指定一项；若确需修改原件的核验范围，请不要传 reuseTaskId，直接发起普通 check（不用重新 start）并一次列齐全部原件及新增项。`);
         }
-        const target = candidates[0];
         if (!target) {
             const added: Material = { source: "asset", asset: { ...patch } };
             materials.push(added);

@@ -21,7 +21,7 @@ export function earlierCall(request: ProgressiveRequest, taskId: string, source:
 }
 
 export function searchPageCall(request: ProgressiveRequest, taskId: string, roles?: readonly CorpusMessageRole[]) {
-    if (!request.recentSearch || !roles || request.dataChain !== "antigravity") return;
+    if (!request.recentSearch || !roles || request.interactionView === "personal" || !["antigravity", "codex"].includes(request.dataChain)) return;
     return { action: "search_ready", conversationId: request.ownerId, dataChain: request.dataChain, taskId,
         messageRoles: [...roles], depth: request.depth, ...recentSearch(request.recentSearch) };
 }

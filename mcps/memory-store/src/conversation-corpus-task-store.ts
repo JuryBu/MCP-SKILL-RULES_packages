@@ -32,6 +32,7 @@ export interface CorpusTaskCommit {
     sourceBytes: number;
     warnings: string[];
     error?: string;
+    codexMainHeaderVerified?: true;
     changed: boolean;
     queryComputeMs?: number;
     semanticVersion?: CorpusSemanticVersion;
@@ -54,7 +55,7 @@ export interface CorpusTaskCoverage {
     mirrorMessagesSkipped: number;
     sourceBytes: number;
     warnings: string[];
-    errors: Array<{ source?: CorpusSource; conversationId: string; message: string }>;
+    errors: Array<{ source?: CorpusSource; conversationId: string; message: string; codexMainHeaderVerified?: true }>;
     sourceStatuses: CorpusSourceStatus[];
 }
 
@@ -140,6 +141,9 @@ function validateCommit(commit: CorpusTaskCommit, revision: number): void {
         || (commit.result && ((!verified && commit.result.conversation?.id !== commit.conversationId) || commit.result.conversation.source !== source))
         || (commit.prepared && ((!verified && commit.prepared.conversationId !== commit.conversationId) || (commit.prepared.source ?? "codex") !== source))) {
         throw corpusTaskError("CORPUS_TASK_CORRUPT", "Corpus task commit identity is invalid");
+    }
+    if (commit.codexMainHeaderVerified !== undefined && commit.codexMainHeaderVerified !== true) {
+        throw corpusTaskError("CORPUS_TASK_CORRUPT", "Invalid main thread classification");
     }
     if (commit.semanticVersion && [commit.semanticVersion.query, commit.semanticVersion.provider]
         .some(value => value !== null && (typeof value !== "string" || !value.trim()))) {
@@ -433,7 +437,8 @@ export function corpusResultRecords(task: CorpusTaskLoaded): CorpusTaskCommit[] 
 export function corpusCoverage(task: CorpusTaskLoaded): CorpusTaskCoverage {
     const records = corpusCurrentRecords(task);
     const committed = records.filter(record => record.complete).length;
-    const errors = records.filter(record => record.error).map(record => ({ source: corpusCommitSource(record), conversationId: record.conversationId, message: record.error! }));
+    const errors = records.filter(record => record.error).map(record => ({ source: corpusCommitSource(record), conversationId: record.conversationId, message: record.error!,
+        ...(record.codexMainHeaderVerified ? { codexMainHeaderVerified: true as const } : {}) }));
     const partial = records.filter(record => !record.complete && !record.error).length;
     const sourceStatuses = corpusTaskSources(task.request).map((source): CorpusSourceStatus => {
         const status = task.state.sourceStatuses?.find(status => status.source === source);

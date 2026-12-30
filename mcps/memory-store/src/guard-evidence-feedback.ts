@@ -35,6 +35,12 @@ function classifyIssue(item: GuardEvidenceIndexItem): string {
     const reason = item.coverageGaps.join(" ");
     if (reason.includes("visual_review_invalid:")) return item.coverageGaps[0].replace("visual_review_invalid:", "逐图核对未通过：");
     if (reason.includes("image_metadata_only")) return "仅有图片元信息，请用 visualReview 关联独立读图记录";
+    if (reason.includes("checksum_manifest_binary:")) return "校验清单含 NUL/非 UTF-8 或非法控制符（疑似二进制），拒绝作为可读文本，请核对原件";
+    if (reason.includes("checksum_manifest_empty:")) return "校验清单为空或仅含空白，请核对原件后再提交";
+    if (reason.includes("checksum_manifest_symlink:")) return "校验清单为符号链接，请提供常规文本文件原件";
+    if (reason.includes("checksum_manifest_changed:")) return "校验清单读取期间发生变化，请稳定后重新提交";
+    if (reason.includes("checksum_manifest_truncated:")) return "校验清单超过读取字节上限，尾部内容未核验，请拆小清单后再提交";
+    if (reason.includes("当前类型 binary")) return "未识别为可读文本（按 binary 未读取）；若确需为该原件改 type=\"text\"，请不要传 reuseTaskId，直接发起普通 check（不用重新 start）并列齐全部原件及新增项";
     if (reason.includes("preview_only:")) return "需另做索引，预检未调用模型，实际用量待定";
     if (reason.includes("per_file_budget_")) return "单件超额，调整此项 maxChars 或精确指定验收所需范围";
     if (reason.includes("total_budget_")) return "总额不足，先去掉重复参考材料或缩到必需的原文字段";

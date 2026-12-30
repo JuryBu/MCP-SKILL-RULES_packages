@@ -196,7 +196,7 @@ export async function runProgressiveAction(params: ProgressiveToolParams): Promi
         }
         if (params.conversationIds && params.conversationIds.length !== 1) throw new Error("Preparation accepts exactly one target conversationIds entry");
         const target = params.conversationIds?.[0] || ownerId;
-        const planSearch = dataChain === "antigravity" ? recentSearch(params) : undefined;
+        const planSearch = dataChain === "antigravity" || dataChain === "codex" && !personalOption ? recentSearch(params) : undefined;
         const request: ProgressiveRequest = {
             ...(params.beforeTaskId ? { before: { taskId: params.beforeTaskId, revision: params.sourceRevision! } } : {}),
             ...(planSearch ? { recentSearch: planSearch } : {}),

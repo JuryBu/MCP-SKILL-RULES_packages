@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { registerManagedWorkerProbe } from "./managed-worker-activity.js";
-import type { CorpusConversation, CorpusProvider, CorpusProjection, CorpusSearchRequest, CorpusSourceStatus, CorpusVerifiedIdentity } from "./conversation-corpus-types.js";
+import type { CorpusConversation, CorpusProvider, CorpusInventoryCheck, CorpusProjection, CorpusSearchRequest, CorpusSourceStatus, CorpusVerifiedIdentity } from "./conversation-corpus-types.js";
 import { corpusProjectionIdentityMatches, verifiedCorpusIdentity } from "./conversation-host-binary.js";
 import { corpusConversationKey, resolveCorpusSources, type CorpusSource } from "./conversation-corpus-sources.js";
 import {
@@ -75,6 +75,7 @@ type PendingCorpusCommit = Omit<CorpusTaskCommit, "revision" | "changed">;
 
 interface CorpusRuntime {
     task: CorpusTaskLoaded;
+    inventorySession: object;
     cancelled: boolean;
     lastCancelCheck: number;
     lastStateSave: number;
@@ -86,6 +87,9 @@ interface CorpusRuntime {
     commitQueue?: Promise<void>;
     pendingCommits: PendingCorpusCommit[];
     pendingCommitBytes: number;
+    inventoryCheck?: CorpusInventoryCheck;
+    inventoryBatch: Array<{ candidate: CorpusConversation; entry: PendingCorpusCommit; check: CorpusInventoryCheck }>;
+    inventoryBytes: number;
     commitTimer?: ReturnType<typeof setTimeout>;
     commitError?: unknown;
     deadlineAt?: number;
@@ -113,6 +117,10 @@ function cancelled(runtime: CorpusRuntime): boolean {
         runtime.cancelled = fs.existsSync(path.join(runtime.task.directory, "cancel.json"));
     }
     return runtime.cancelled;
+}
+
+function hasSearchBudget(request: CorpusSearchRequest): boolean {
+    return [request.maxFiles, request.maxBytes, request.maxHits, request.deadlineMs].some(value => value !== undefined);
 }
 
 function budgetExceeded(runtime: CorpusRuntime): boolean {
@@ -265,6 +273,41 @@ function captureSourceStatuses(task: CorpusTaskLoaded, provider: CorpusProvider,
     });
 }
 
+async function finishInventoryChecks(runtime: CorpusRuntime): Promise<void> {
+    if (!runtime.inventoryBatch.length) return;
+    const indexes = new Map<CorpusInventoryCheck["load"], ReadonlyMap<string, string[]> | null>();
+    for (const { candidate, entry, check } of runtime.inventoryBatch.splice(0)) {
+        if (cancelled(runtime)) {
+            await retractUnverified(runtime, candidate);
+            continue;
+        }
+        if (!indexes.has(check.load)) {
+            try { indexes.set(check.load, await check.load(() => cancelled(runtime))); }
+            catch { indexes.set(check.load, null); }
+        }
+        const current = indexes.get(check.load);
+        let verified = false;
+        if (current && !cancelled(runtime)) {
+            try {
+                verified = await check.matches(current);
+                if (verified && !cancelled(runtime)) await check.publish?.();
+            } catch { verified = false; }
+        }
+        if (cancelled(runtime)) {
+            await retractUnverified(runtime, candidate);
+            continue;
+        }
+        if (verified) {
+            await commitConversation(runtime, entry, true);
+        } else {
+            const reason = current ? check.error : "Codex source inventory could not be verified";
+            await commitConversation(runtime, { source: entry.source, conversationId: entry.conversationId, complete: false,
+                result: null, scannedMessages: 0, mirrorMessagesSkipped: 0, sourceBytes: 0, warnings: candidate.sourceWarnings ?? [], error: reason });
+        }
+    }
+    runtime.inventoryBytes = 0;
+}
+
 async function scanProjection(runtime: CorpusRuntime, projection: CorpusProjection, candidate: CorpusConversation, verifiedIdentity?: CorpusVerifiedIdentity): Promise<void> {
     const task = runtime.task;
     const complete = projectionComplete(projection);
@@ -287,11 +330,16 @@ async function scanProjection(runtime: CorpusRuntime, projection: CorpusProjecti
         const computeStart = performance.now();
         const result = accumulator.snapshot(complete);
         task.state.computeMs += performance.now() - computeStart;
-        await commitConversation(runtime, {
+        const entry: PendingCorpusCommit = {
             source: candidate.source, conversationId: candidate.id, complete, result, verifiedIdentity,
             scannedMessages: accumulator.scannedMessages, mirrorMessagesSkipped: accumulator.mirrorMessagesSkipped,
             sourceBytes, warnings: projection.warnings,
-        }, defer);
+        };
+        if (complete && runtime.inventoryCheck) {
+            runtime.inventoryBatch.push({ candidate, entry, check: runtime.inventoryCheck });
+            runtime.inventoryBytes += (runtime.inventoryCheck.retainedBytes ?? 0) + Buffer.byteLength(JSON.stringify(entry));
+            if (runtime.inventoryBatch.length >= 128 || runtime.inventoryBytes >= 256 * 1024) await finishInventoryChecks(runtime);
+        } else await commitConversation(runtime, entry, defer);
         lastCheckpoint = Date.now();
     };
     for (let offset = 0; offset < projection.messages.length;) {
@@ -349,6 +397,10 @@ async function readProjection(runtime: CorpusRuntime, provider: CorpusProvider, 
     runtime.settleRead = settle;
     try {
         const projection = await provider.read(candidate, {
+            ...(candidate.source === "codex" ? { inventorySession: runtime.inventorySession } : {}),
+            ...(task.candidates.length > 1 && task.request.purpose !== "prepare"
+                && !hasSearchBudget(task.request) && task.request.sourceFailureMode !== "fail"
+                ? { queueInventoryCheck: (check: CorpusInventoryCheck) => { runtime.inventoryCheck = check; } } : {}),
             messageRoles: [...task.request.messageRoles!], forceRefresh: task.request.forceRefresh,
             allowPartialSource: task.request.purpose !== "prepare",
             deadlineAt: runtime.deadlineAt,
@@ -407,7 +459,7 @@ async function readProjection(runtime: CorpusRuntime, provider: CorpusProvider, 
 
 async function executeSearch(runtime: CorpusRuntime, provider: CorpusProvider): Promise<void> {
     const task = runtime.task;
-    type CachedRead = { projection: CorpusProjection | null } | { error: unknown };
+    type CachedRead = { projection: CorpusProjection | null; check?: CorpusInventoryCheck } | { error: unknown };
     const prefetched = new Map<string, Promise<void>>();
     const completedPrefetch: Array<{ candidateId: string; cached: CachedRead }> = [];
     let wakePrefetch: (() => void) | undefined;
@@ -470,16 +522,20 @@ async function executeSearch(runtime: CorpusRuntime, provider: CorpusProvider): 
         }).sort((left, right) => (task.records.get(corpusConversationKey(left))?.revision ?? 0)
             - (task.records.get(corpusConversationKey(right))?.revision ?? 0));
         let nextPrefetch = 0;
-        const bounded = [task.request.maxFiles, task.request.maxBytes, task.request.maxHits, task.request.deadlineMs].some(value => value !== undefined);
+        const bounded = hasSearchBudget(task.request);
         const useCached = !bounded && Boolean(provider.readCached) && task.request.purpose !== "prepare" && !task.request.forceRefresh;
         const fillPrefetch = (): void => {
             if (!useCached) return;
             while (!stopPrefetch && !cancelled(runtime) && prefetched.size < 4 && nextPrefetch < pending.length) {
                 const candidate = pending[nextPrefetch++]!;
+                let check: CorpusInventoryCheck | undefined;
                 const cached = Promise.resolve().then(() => provider.readCached!(candidate, {
                     messageRoles: [...task.request.messageRoles!], isCancelled: () => stopPrefetch || cancelled(runtime),
+                    ...(candidate.source === "codex" ? { inventorySession: runtime.inventorySession,
+                        ...(task.candidates.length > 1 && task.request.sourceFailureMode !== "fail"
+                            ? { queueInventoryCheck: (pending: CorpusInventoryCheck) => { check = pending; } } : {}) } : {}),
                     allowPartialSource: task.request.purpose !== "prepare",
-                })).then(projection => { publishPrefetch(corpusConversationKey(candidate), { projection }); },
+                })).then(projection => { publishPrefetch(corpusConversationKey(candidate), { projection, check }); },
                     error => { publishPrefetch(corpusConversationKey(candidate), { error }); });
                 prefetched.set(corpusConversationKey(candidate), cached);
             }
@@ -490,6 +546,7 @@ async function executeSearch(runtime: CorpusRuntime, provider: CorpusProvider): 
             if (!canStartCandidate(runtime)) return false;
             runtime.processedConversations++;
             runtime.currentSourceBytes = 0;
+            runtime.inventoryCheck = cached && "projection" in cached && cached.projection ? cached.check : undefined;
             runtime.progress = { phase: "reading", source: candidate.source, conversationId: candidate.id };
             notify(runtime);
             try {
@@ -515,6 +572,8 @@ async function executeSearch(runtime: CorpusRuntime, provider: CorpusProvider): 
                 await commitConversation(runtime, {
                     source: candidate.source, conversationId: candidate.id, complete: false,
                     result: null, scannedMessages: 0, mirrorMessagesSkipped: 0,
+                    ...(candidate.source === "codex" && error instanceof Error && "codexMainHeaderVerified" in error
+                        && error.codexMainHeaderVerified === true ? { codexMainHeaderVerified: true as const } : {}),
                     sourceBytes: 0, warnings: candidate.sourceWarnings ?? [], error: messageOf(error),
                 });
                 if (task.request.sourceFailureMode === "fail") throw error;
@@ -541,6 +600,7 @@ async function executeSearch(runtime: CorpusRuntime, provider: CorpusProvider): 
             if (cancelled(runtime) || !await processCandidate(candidate)) break;
         }
         await settlePrefetch();
+        await finishInventoryChecks(runtime);
         await flushCommits(runtime);
         budgetExceeded(runtime);
         recordBudgetStop(runtime);
@@ -549,7 +609,10 @@ async function executeSearch(runtime: CorpusRuntime, provider: CorpusProvider): 
         await finishTask(task, cancelled(runtime) ? "cancelled" : complete ? "completed" : "partial");
     } catch (error) {
         await settlePrefetch();
-        try { await flushCommits(runtime); } catch (commitError) { error = commitError; }
+        try {
+            if (!runtime.commitError) await finishInventoryChecks(runtime);
+            await flushCommits(runtime);
+        } catch (commitError) { error = commitError; }
         task.state.error = messageOf(error);
         budgetExceeded(runtime);
         recordBudgetStop(runtime);
@@ -568,6 +631,8 @@ async function executeSearch(runtime: CorpusRuntime, provider: CorpusProvider): 
 
 function run(task: CorpusTaskLoaded, provider: CorpusProvider, release: () => Promise<void>): void {
     const runtime: CorpusRuntime = { task, cancelled: false, lastCancelCheck: 0, lastStateSave: Date.now(), waiters: new Set(), release,
+        inventorySession: {},
+        inventoryBatch: [], inventoryBytes: 0,
         pendingCommits: [], pendingCommitBytes: 0, processedConversations: 0, processedSourceBytes: 0, currentSourceBytes: 0,
         initialMatchingConversations: [...task.records.values()].filter(record => record.result).length,
         deadlineAt: task.request.deadlineMs === undefined ? undefined : Date.now() + task.request.deadlineMs };

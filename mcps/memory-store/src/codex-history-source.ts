@@ -1457,7 +1457,7 @@ export async function readCodexStreamingSessionMeta(filePath: string, options: C
 
 export async function resolveCodexStreamingHistorySource(
     rolloutPath: string,
-    options: { roots?: string[]; pathsByRolloutId?: Map<string, string[]>; archive?: CodexHistoryArchiveOptions; isCancelled?: () => boolean; deferAncestors?: boolean; headerRetry?: StreamingHeaderRetry } = {},
+    options: { roots?: string[]; pathsByRolloutId?: Map<string, string[]>; archive?: CodexHistoryArchiveOptions; isCancelled?: () => boolean; deferAncestors?: boolean; headerRetry?: StreamingHeaderRetry; onSessionMeta?: (filePath: string, payload: Record<string, unknown>) => void } = {},
 ): Promise<CodexStreamingHistorySource> {
     const archive = { ...options.archive, isCancelled: options.isCancelled ?? options.archive?.isCancelled };
     const requestedPath = normalizeCodexHistoryPath(rolloutPath);
@@ -1480,6 +1480,7 @@ export async function resolveCodexStreamingHistorySource(
         const selectedPath = matches.includes(requestedPath) ? requestedPath : [...matches].sort((left, right) => Number(/\.zst$/iu.test(left)) - Number(/\.zst$/iu.test(right)) || left.localeCompare(right))[0]!;
         const retry = !reverse.length && matches.length === 1 && selectedPath === requestedPath ? options.headerRetry : undefined;
         const { header, physical } = await streamingHeader(selectedPath, archive, retry);
+        options.onSessionMeta?.(selectedPath, JSON.parse(header.header.toString("utf8").replace(/^\uFEFF/u, "")).payload);
         if (!leafPath) leafPath = selectedPath;
         if (seen.has(header.identity.rolloutId)) throw new Error("Circular Codex history_base reference");
         seen.add(header.identity.rolloutId);
