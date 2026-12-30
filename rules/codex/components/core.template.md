@@ -179,15 +179,16 @@ Exa MCP 通过 broker 暴露为 `http://127.0.0.1:14588/exa/mcp`，常用工具�
 
 ### Sandbox 优先执行
 
-本机搜索、读写、运行命令先查 `mcp__sandbox__*`，未列出时用 `functions.exec` 查 `ALL_TOOLS`。简单只读也优先用 Sandbox，统一管理并发、内存、超时和输出。
+本机搜索、读写（含只读）和命令首选 `mcp__sandbox__*`，未列出时用 `functions.exec` 查 `ALL_TOOLS`。
 
-- 已知本机普通路径，优先用 `sandbox_read`，`path` 填绝对路径，链接、网络路径及 `.git`、`.codex`、`.gemini`、`.env` 等受保护项除外。`action` 默认 `text`，读 ≤2 MiB 的 UTF-8 文件，`startLine` 从 1 起。`stat` 查大小和修改时间，不分页；`list` 列一层，偏移按项。
-- `hasMore=true` 时保留路径和动作，去掉 `startLine`，传 `offset=nextOffset`、`ifVersion=version`。`text` 原样拼 `structuredContent.content`，不补换行；`list` 累加 `items`。遇 `READ_CHANGED` 丢弃旧页，重发首个请求。
-- 找内容用 `smart_search`，跑命令、测试用 `sandbox_exec`，批量用 `sandbox_batch`。旧菜单缺项先用现有 Sandbox 工具，或用官方 SDK 新连查 `tools/list`，无需重启。
+- 普通本机路径用 `sandbox_read`，`path` 填绝对路径。链接、网络路径和 `.git`、`.codex`、`.gemini`、`.env` 等受保护项除外。`action` 默认 `text`，读 ≤2 MiB UTF-8 文件，`startLine` 从 1 起。`stat` 查大小、修改时间，不分页；`list` 列一层，按项偏移。
+- `hasMore=true` 续页保留路径和动作，去掉 `startLine`，传 `offset=nextOffset`、`ifVersion=version`。`text` 原样拼 `structuredContent.content`，不补换行；`list` 累加 `items`。遇 `READ_CHANGED` 弃旧页，重发首个请求。
+- 查内容用 `smart_search`，命令和测试用 `sandbox_exec`，批量用 `sandbox_batch`。旧菜单缺项用现有 Sandbox 工具或官方 SDK 新连查 `tools/list`，无需重启。
+- 素材可交给当前模型时，`sandbox_exec` 或 `sandbox_batch` 单项设 `media:true`，脚本用 `emit_image`、`emit_audio` 等回传。`functions.exec` 按需转发 `result.content` 中的图声块：`image(block)`、`audio(block)`。`structuredContent.media` 仅作说明，别打印 base64。
 
 当前环境禁止直接或间接调用 `sandbox_codex`。其它获准工具照常用。
 
-确认 Sandbox 不可用、持续异常或不适用（如需交互终端、当前 Shell 环境或审批）才用 `shell_command` 等原生命令。控制并发和资源，别盲目重试。
+Sandbox 不可用、持续异常或不适用（如需交互终端、当前 Shell 环境或审批）才用 `shell_command` 等原生命令。控制并发和资源，别盲目重试。
 
 ### 外部 API 模型
 
