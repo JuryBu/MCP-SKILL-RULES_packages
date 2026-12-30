@@ -1829,9 +1829,13 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
               && !job.progressObserved && !job.deliveredExecutableToolDone ? job.upstreamResponseId : undefined,
             turnId: metadata.turn_id || `prewarm:${connectionId}`, payload: upstreamPayload, fullInput, url: upstreamUrl, headers,
             retryWithoutOutput: job.capacityRetry === true || job.networkRetry === true,
+            allowFirstOutputWait: managedRecovery && job.ordinaryTurn && !internalJob(job) && !job.capacityRetry
+              && job.networkRetry === true && job.networkRetryNumber === 1 && !job.requestMayRunExternalEffects
+              && !job.progressObserved && !job.reasoningProgressObserved && !job.deliveredExecutableToolDone,
             onPacketSending, onPreparationProgress, onUploadProgress });
           const request = client.request(upstreamUrl, { headers });
           job.request = request;
+          request.on("firstOutputWait", details => emit("native_ws_first_output_wait", { operationId: job.operationId, ...details }));
           request.on("error", error => { if (job.request === request && !job.waiting) fail(job, error); });
           request.on("interruptError", error => { if (job.request === request && !job.waiting) fail(job, error); });
           request.on("response", response => {

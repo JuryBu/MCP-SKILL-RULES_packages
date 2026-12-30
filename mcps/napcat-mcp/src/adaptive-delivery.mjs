@@ -3,6 +3,44 @@ import crypto from "node:crypto";
 const HEARTBEATS = new Set(["keepalive", "keep_alive", "heartbeat", "ping", "response.in_progress", "response.queued"]);
 const CONTENT_DELTAS = new Set(["response.output_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta"]);
 
+export function probeSilentRetry(socket, deadline, timeoutMs, eligible) {
+  const leadMs = Math.min(4000, Math.floor(timeoutMs / 5));
+  if (leadMs < 1 || typeof socket?.ping !== "function" || typeof socket.off !== "function") return null;
+  let challenge;
+  let acknowledgedAt;
+  let closed = false;
+  const onPong = data => {
+    if (!closed && challenge && Buffer.isBuffer(data) && challenge.equals(data)) {
+      acknowledgedAt = performance.now();
+      socket.off("pong", onPong);
+    }
+  };
+  const cancel = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    if (challenge) socket.off("pong", onPong);
+  };
+  const timer = setTimeout(() => {
+    if (closed || !eligible() || performance.now() >= deadline) return;
+    try {
+      challenge = crypto.randomBytes(16);
+      socket.on("pong", onPong);
+      socket.ping(challenge, error => { if (error) cancel(); });
+    } catch { cancel(); }
+  }, Math.max(1, Math.ceil(deadline - performance.now() - leadMs)));
+  timer.unref?.();
+  return {
+    cancel,
+    finish() {
+      const fresh = !closed && acknowledgedAt !== undefined && acknowledgedAt <= deadline
+        && performance.now() - acknowledgedAt <= 5000;
+      cancel();
+      return fresh && eligible() ? Math.min(60000, Math.floor(timeoutMs / 2)) : 0;
+    },
+  };
+}
+
 export function deliveryProfileKey(headers, payload, origin) {
   const account = headers?.["chatgpt-account-id"];
   const model = payload?.model;

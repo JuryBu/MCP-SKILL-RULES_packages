@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { probeSilentRetry } from "./adaptive-delivery.mjs";
 import { normalizeLocalNoticePayload } from "./local-notice-normalization.mjs";
 import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
 import { createRequire } from "node:module";
@@ -321,6 +322,17 @@ function protocolControlEvent(event) {
   return interruptedHistoryControlTypes.has(event?.type) && !eventHasOutput(event);
 }
 
+function emptyGenerationControl(event) {
+  if (!["response.created", "response.in_progress", "response.queued"].includes(event.type) && !protocolControlEvent(event)) return false;
+  for (const frame of [event, event.response]) {
+    if (!frame) continue;
+    if (frame.output != null && (!Array.isArray(frame.output) || frame.output.length)
+      || frame.item != null || frame.error != null || frame.delta != null || frame.part != null
+      || frame.arguments != null || frame.content != null || frame.refusal != null || frame.tool_calls != null) return false;
+  }
+  return true;
+}
+
 const interruptControlEventTypes = new Set(["response.interrupt.failed", "response.interrupt.accepted", "response.output_item.interrupted"]);
 const interruptControlResponseStates = new Set(["completed", "failed", "incomplete", "in_progress", "queued", "cancelled"]);
 const interruptControlModes = new Set(["discard_partial_items", "keep_partial_items"]);
@@ -624,11 +636,18 @@ export function createIncrementalResponsesTransport(options = {}) {
       operationId: job.operationId, ...decision }); } catch {}
   }
 
+  function clearPacketTimeout(job) {
+    clearTimeout(job.timer);
+    job.firstOutputProbe?.cancel();
+    job.firstOutputProbe = null;
+    job.extendedDeadline = null;
+  }
+
   function releaseJob(job) {
     if (job.released) return;
     job.released = true;
     job.fragmentCleanup?.();
-    clearTimeout(job.timer);
+    clearPacketTimeout(job);
     clearTimeout(job.compactionTimer);
     clearTimeout(job.requestTimer);
     clearTimeout(job.drainTimer);
@@ -1139,19 +1158,50 @@ export function createIncrementalResponsesTransport(options = {}) {
     };
   }
 
+  function silentAcceptedGeneration(job, packet) {
+    return job.nativeWebSocket && job.atomicUntilVisibleOutput && !job.compactionRequest && !packet.warm
+      && !job.settled && !job.draining && !job.request.destroyed && !job.signal?.aborted
+      && !job.pendingInterrupt && !packet.interruptSent && !job.record.interruptState
+      && job.record.acceptance === true && job.record.requestTransmissionState === "response_received"
+      && Boolean(packet.establishedResponseId) && packet.responseId === packet.establishedResponseId
+      && !packet.nonControlReceived && packet.lastProgressAt == null && !job.outputObserved
+      && !job.visibleOutputCommitted && !job.record.publicOutputCommitted && !job.record.hostedExecutionObserved
+      && !job.record.remoteCallObserved && !job.record.requestMayRunExternalEffects && !job.record.recoveryReconciliationRequired;
+  }
+
   function refreshPacketTimeout(session, job, packet, uploadAllowanceMs = 0, armedBy = "send") {
     if (job.compactionDeadline !== undefined && !packet.warm) return;
-    clearTimeout(job.timer);
+    clearPacketTimeout(job);
     const socket = session.socket;
     const timerArmedAt = now();
     const armedTick = performance.now();
     const delay = Math.min(2_147_483_647, uploadAllowanceMs + (packet.warm ? prewarmTimeoutMs : responseTimeoutMs),
       packet.warm ? Math.max(0, packet.hardDeadline - armedTick) : Infinity);
+    const current = () => !job.settled && session.active === job && job.packet === packet && session.socket === socket;
+    const deadline = armedTick + delay;
+    if (job.allowFirstOutputWait && !packet.warm && !job.compactionRequest && !packet.nonControlReceived
+      && packet.lastProgressAt == null && !job.firstOutputExtended) {
+      job.firstOutputProbe = probeSilentRetry(socket, deadline, responseTimeoutMs, () => current()
+        && socket.readyState === 1 && !job.fragmentCleanup && silentAcceptedGeneration(job, packet));
+    }
+    const expire = totalMs => {
+      if (!current()) return;
+      if (job.record.attempt === 1 && silentAcceptedGeneration(job, packet)) job.record.silentAcceptedTimeout = true;
+      recordTimeout(job, packet.warm ? "prewarm" : "generation", armedBy, timerArmedAt, armedTick, totalMs);
+      failConnection(session, packet.warm ? "WS_PREWARM_TIMEOUT" : "WS_TERMINAL_TIMEOUT");
+    };
     job.timer = setTimeout(() => {
-      if (!job.settled && session.active === job && job.packet === packet && session.socket === socket) {
-        recordTimeout(job, packet.warm ? "prewarm" : "generation", armedBy, timerArmedAt, armedTick, delay);
-        failConnection(session, packet.warm ? "WS_PREWARM_TIMEOUT" : "WS_TERMINAL_TIMEOUT");
-      }
+      if (!current()) return;
+      const extensionMs = job.firstOutputProbe?.finish() ?? 0;
+      job.firstOutputProbe = null;
+      const remaining = deadline + extensionMs - performance.now();
+      if (!extensionMs || remaining <= 0) return expire(delay);
+      job.firstOutputExtended = true;
+      job.extendedDeadline = deadline + extensionMs;
+      job.timer = setTimeout(() => expire(delay + extensionMs), Math.ceil(remaining));
+      job.timer.unref?.();
+      job.request.emit("firstOutputWait", { generation: session.generation, attempt: job.record.attempt,
+        originalDeadlineAt: timerArmedAt + delay, extensionMs, extendedDeadlineAt: timerArmedAt + delay + extensionMs });
     }, delay);
     job.timer.unref?.();
   }
@@ -1159,7 +1209,7 @@ export function createIncrementalResponsesTransport(options = {}) {
   function armCompactionDeadline(job, startedAt = performance.now()) {
     if (job.compactionDeadline !== undefined) return;
     job.compactionDeadline = startedAt + compactionAttemptTimeoutMs;
-    clearTimeout(job.timer);
+    clearPacketTimeout(job);
     const timerArmedAt = now();
     const armedTick = performance.now();
     const delay = Math.max(0, job.compactionDeadline - armedTick);
@@ -1388,6 +1438,7 @@ export function createIncrementalResponsesTransport(options = {}) {
   function receive(session, data) {
     const job = session.active;
     if (!job?.packet || job.settled) return;
+    const receivedAt = job.extendedDeadline != null ? performance.now() : null;
     if (expireDrain(job)) return;
     const packet = job.packet;
     const socket = session.socket;
@@ -1476,6 +1527,7 @@ export function createIncrementalResponsesTransport(options = {}) {
     if (modelEventMayRunRemoteCall(event)) job.record.remoteCallObserved = true;
     if (effect.invalidFrame) return failConnection(session, "WS_UNKNOWN_RESPONSE_EVENT");
     packet.lastFrameAt = now();
+    if (!packet.nonControlReceived && !emptyGenerationControl(event)) packet.nonControlReceived = true;
     if (effect.opaqueControl) return;
     if (responseId) packet.responseId = responseId;
     if (!packet.warm && job.compactionRequest) {
@@ -1515,6 +1567,8 @@ export function createIncrementalResponsesTransport(options = {}) {
       job.draining = false;
       return failConnection(session, "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED");
     }
+    if (job.extendedDeadline != null && receivedAt >= job.extendedDeadline && !terminalResponseEvent
+      && !job.draining && !packet.interruptSent && !job.pendingInterrupt) return;
     if (event.type.startsWith("response.")) {
       job.record.acceptance = true;
       job.record.requestTransmissionState = "response_received";
@@ -1587,7 +1641,7 @@ export function createIncrementalResponsesTransport(options = {}) {
         && event.error?.type === "invalid_request_error" && event.error.code === "previous_response_not_found"
         && errorStatusValues(event).every(value => value === undefined || [400, 404, "400", "404"].includes(value))) {
         job.anchorFullRebuildAttempted = true;
-        clearTimeout(job.timer);
+        clearPacketTimeout(job);
         job.fragmentCleanup?.();
         resetConnection(session, "cancelled_reasoning_anchor_not_found");
         job.packet = null;
@@ -1695,7 +1749,7 @@ export function createIncrementalResponsesTransport(options = {}) {
     if (packet.warm && response.output.length) return failConnection(session, "WS_INVALID_PREWARM_OUTPUT");
     if (packet.warm && byteLength(response.id) > maxPreviousResponseIdBytes) return failConnection(session, "WS_RESPONSE_ID_LIMIT");
     if (!packet.warm) session.longestGenerationMs = Math.max(session.longestGenerationMs, performance.now() - packet.startedAt);
-    clearTimeout(job.timer);
+    clearPacketTimeout(job);
     session.cancelledReasoningAnchor = !job.nativeWebSocket && !packet.warm
       && (!packet.reasoningAnchorUnsafe || acknowledgedInterrupt && !packet.interruptAnchorUnsafe)
       && packet.establishedResponseId === response.id && session.previousComplete && session.previousId
@@ -2029,6 +2083,7 @@ export function createIncrementalResponsesTransport(options = {}) {
 
   function createRequestClient({ sessionKey, turnId, operationId, payload, fullInput, recoveryResponseId, url, headers, onPreparationProgress, onPacketSending, onUploadProgress, onDrainReconciliationRequired,
     retryWithoutOutput = false, nativeWebSocket = false, atomicUntilVisibleOutput = false, allowInterruptedContextRebuild = false,
+    allowFirstOutputWait = false,
     trackOutputAtEgress = false,
     recoverCleanConnection = false, compactionRequest = false, reasoningProgressBudget } = {}) {
     let currentRecord;
@@ -2056,6 +2111,9 @@ export function createIncrementalResponsesTransport(options = {}) {
         }
         if (duplicate && record.acceptance === false) record.acceptance = "unknown";
         const job = { record, operationId, sessionKey, turnId, fullInput: Array.isArray(fullInput) ? fullInput : null, nativeWebSocket: nativeWebSocket === true,
+          allowFirstOutputWait: allowFirstOutputWait === true && retryable && retryWithoutOutput && existing?.attempt === 1
+            && existing.silentAcceptedTimeout === true && existing.reasonCode === "WS_TERMINAL_TIMEOUT"
+            && existing.retryableWithoutDelivery === true && existing.timeoutTiming?.kind === "generation",
           compactionRequest: compactionRequest === true,
           recoverCleanConnection: recoverCleanConnection === true,
           recoveryResponseId: typeof recoveryResponseId === "string" ? recoveryResponseId : null,
