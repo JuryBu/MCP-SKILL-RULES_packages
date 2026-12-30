@@ -35,8 +35,26 @@ const CONTROL_PRE_SEND_REJECTION_CODES: &[&str] = &[
     "loopback_required",
 ];
 
+const THREAD_READ_ERROR_CODES: &[&str] = &[
+    "thread_read_not_allowed",
+    "thread_read_busy",
+    "read_deadline",
+    "native_connection_unavailable",
+    "native_read_unsupported",
+    "native_read_unavailable",
+    "thread_read_failed",
+    "control_closing",
+    "unauthorized",
+    "invalid_thread_read_request",
+];
+
 #[derive(Debug, Error)]
 pub enum CodexProxyError {
+    #[error("thread_read_error (http={http_status}, code={code})")]
+    ReadRejected {
+        http_status: u16,
+        code: &'static str,
+    },
     #[error("invalid_config: {0}")]
     InvalidConfig(String),
     #[error("codex_proxy_unavailable: {0}")]
@@ -50,6 +68,16 @@ pub enum CodexProxyError {
     HttpError(u16),
     #[error("codex_control_unconfirmed: {0}")]
     Unconfirmed(String),
+}
+
+impl CodexProxyError {
+    fn from_read_error(status: u16, body: &Value) -> Self {
+        let code = body.pointer("/error/code").and_then(Value::as_str);
+        match THREAD_READ_ERROR_CODES.iter().copied().find(|name| Some(*name) == code) {
+            Some(code) => Self::ReadRejected { http_status: status, code },
+            None => Self::HttpError(status),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +207,22 @@ impl CodexProxyClient {
         body: Option<&Value>,
         host_content: bool,
     ) -> Result<Value, CodexProxyError> {
+        self.request_inner(method, path, body, host_content, false).await
+    }
+
+    pub(crate) async fn read_snapshot_summary(&self, body: &Value) -> Result<Value, CodexProxyError> {
+        self.request_inner(Method::POST, "/v1/threads/snapshot", Some(body), true, true)
+            .await
+    }
+
+    async fn request_inner(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        host_content: bool,
+        native_summary: bool,
+    ) -> Result<Value, CodexProxyError> {
         let cred = if host_content {
             self.content_read_token
                 .as_deref()
@@ -204,6 +248,9 @@ impl CodexProxyClient {
             .header(header::HOST, &host_header)
             .header(header::AUTHORIZATION, format!("Bearer {cred}"))
             .header(header::CONNECTION, "close");
+        if native_summary {
+            builder = builder.header("x-codex-snapshot-view", "native_summary");
+        }
         if body.is_some() || method == Method::POST {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
         }
@@ -259,9 +306,8 @@ impl CodexProxyClient {
         let max_bytes = if host_content { 512 * 1024 } else { 2 * 1024 * 1024 };
 
         if !(200..300).contains(&status) {
-            if !host_content
-                && method == Method::POST
-                && matches!(status, 400 | 401 | 403 | 413 | 415 | 422)
+            if host_content || (method == Method::POST
+                && matches!(status, 400 | 401 | 403 | 413 | 415 | 422))
             {
                 let mut resp_body = resp.into_body();
                 let mut raw = Vec::new();
@@ -289,6 +335,9 @@ impl CodexProxyClient {
                     }
                 }
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&raw) {
+                    if host_content {
+                        return Err(CodexProxyError::from_read_error(status, &parsed));
+                    }
                     if parsed.get("ok") == Some(&Value::Bool(false)) {
                         if let Some(code) = parsed.pointer("/error/code").and_then(Value::as_str) {
                             if CONTROL_PRE_SEND_REJECTION_CODES.contains(&code) {
@@ -325,7 +374,15 @@ impl CodexProxyClient {
                 raw.extend_from_slice(chunk);
             }
         }
-        serde_json::from_slice(&raw).map_err(|e| CodexProxyError::Unconfirmed(e.to_string()))
+        let parsed: Value = serde_json::from_slice(&raw)
+            .map_err(|err| CodexProxyError::Unconfirmed(err.to_string()))?;
+        if host_content
+            && (parsed.get("ok") == Some(&Value::Bool(false))
+                || parsed.get("error").is_some_and(|error| !error.is_null()))
+        {
+            return Err(CodexProxyError::from_read_error(status, &parsed));
+        }
+        Ok(parsed)
     }
 }
 

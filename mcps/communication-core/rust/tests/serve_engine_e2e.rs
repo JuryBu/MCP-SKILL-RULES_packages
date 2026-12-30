@@ -1047,7 +1047,14 @@ async fn cron_half_hour_and_external_event_origin_envelope_match_node_contract()
         &snap_args,
     )
     .await;
-    assert!(right_res.is_ok(), "authorized paired remote caller must succeed, got: {right_res:?}");
+    assert!(comm_core::serve::engine::auth::principal_allows_host_snapshot(
+        &snap_principal,
+        &right_remote_caller,
+        &caller,
+    ));
+    let unavailable = right_res.expect_err("no live Antigravity reader was installed in this fixture");
+    assert_eq!(unavailable.code, "host_snapshot_unavailable");
+    assert_eq!(unavailable.reason_code.as_deref(), Some("antigravity_host_offline"));
 
     let _ = fs::remove_dir_all(&root);
 }

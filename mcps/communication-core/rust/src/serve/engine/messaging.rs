@@ -3688,7 +3688,10 @@ async fn execute_single_delivery(
                         detail,
                     );
                 }
-                Err(NapcatMcpError::Unconfirmed(detail)) => {
+                Err(NapcatMcpError::Unconfirmed(detail))
+                | Err(NapcatMcpError::ToolRejected {
+                    message: detail, ..
+                }) => {
                     maybe_spawn_qq_offline_alert(engine, &detail);
                     // Fail-closed: network timeout/error after potential send MUST be Unknown, NEVER Busy!
                     return DeliveryExecOutcome::Unknown("napcat_mcp_unconfirmed".to_string(), detail);
@@ -3899,6 +3902,111 @@ async fn execute_single_delivery(
     DeliveryExecOutcome::FailedBeforeSend("unsupported".to_string(), format!("未知适配器 {adapter_id}"))
 }
 
+fn absolutize_local_path(
+    path: std::path::PathBuf,
+    cwd: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    if let Some(dir) = cwd {
+        if dir.is_absolute() {
+            return dir.join(&path);
+        }
+    }
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+pub(crate) fn resolve_windsurf_oneshot_script(
+    configured_path: Option<&str>,
+    exe_path: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Option<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    let derive_root = |script: &std::path::Path| -> Option<std::path::PathBuf> {
+        let parent = script.parent()?;
+        if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("scripts"))
+        {
+            parent.parent().map(std::path::Path::to_path_buf).or_else(|| Some(parent.to_path_buf()))
+        } else {
+            Some(parent.to_path_buf())
+        }
+    };
+
+    let exe_dir = exe_path.and_then(|p| p.parent());
+    if let Some(raw) = configured_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let direct = std::path::PathBuf::from(raw);
+        if direct.is_absolute() {
+            if direct.is_file() {
+                let root = derive_root(&direct);
+                return Some((direct, root));
+            }
+        } else {
+            if let Some(dir) = exe_dir {
+                let cand = absolutize_local_path(dir.join(&direct), cwd);
+                if cand.is_file() {
+                    let root = derive_root(&cand);
+                    return Some((cand, root));
+                }
+            }
+            if let Some(dir) = cwd {
+                let cand = absolutize_local_path(dir.join(&direct), cwd);
+                if cand.is_file() {
+                    let root = derive_root(&cand);
+                    return Some((cand, root));
+                }
+            }
+        }
+    }
+
+    if let Some(dir) = exe_dir {
+        let cand = absolutize_local_path(dir.join("scripts").join("windsurf-oneshot-deliver.mjs"), cwd);
+        if cand.is_file() {
+            let root = derive_root(&cand);
+            return Some((cand, root));
+        }
+    }
+    if let Some(dir) = cwd {
+        let cand = absolutize_local_path(dir.join("scripts").join("windsurf-oneshot-deliver.mjs"), cwd);
+        if cand.is_file() {
+            let root = derive_root(&cand);
+            return Some((cand, root));
+        }
+    }
+    None
+}
+
+fn resolve_windsurf_node_binary(
+    configured_node: Option<&str>,
+    exe_path: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> std::ffi::OsString {
+    if let Some(raw) = configured_node.map(str::trim).filter(|s| !s.is_empty()) {
+        let direct = std::path::PathBuf::from(raw);
+        if direct.is_absolute() {
+            if direct.is_file() {
+                return direct.into_os_string();
+            }
+        } else {
+            if let Some(dir) = exe_path.and_then(|p| p.parent()) {
+                let cand = absolutize_local_path(dir.join(&direct), cwd);
+                if cand.is_file() {
+                    return cand.into_os_string();
+                }
+            }
+            if let Some(dir) = cwd {
+                let cand = absolutize_local_path(dir.join(&direct), cwd);
+                if cand.is_file() {
+                    return cand.into_os_string();
+                }
+            }
+        }
+    }
+    std::ffi::OsString::from("node")
+}
+
 async fn deliver_to_windsurf_oneshot(
     engine: &CoreEngine,
     adapter_id: &str,
@@ -3906,27 +4014,19 @@ async fn deliver_to_windsurf_oneshot(
     delivery: &Value,
     target_snap: &Value,
 ) -> DeliveryExecOutcome {
-    let script_path = engine
-        .config
-        .adapters
-        .iter()
-        .find(|a| a.id == adapter_id)
-        .and_then(|a| a.extra.get("oneshot_script").and_then(Value::as_str))
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("scripts").join("windsurf-oneshot-deliver.mjs")))
-                .filter(|p| p.is_file())
-        })
-        .or_else(|| {
-            let p = std::path::PathBuf::from("scripts").join("windsurf-oneshot-deliver.mjs");
-            p.is_file().then_some(p)
-        });
-    let Some(script) = script_path else {
+    let adapter_cfg = engine.config.adapters.iter().find(|a| a.id == adapter_id);
+    let configured_script = adapter_cfg
+        .and_then(|a| a.extra.get("oneshot_script").and_then(Value::as_str));
+    let configured_node = adapter_cfg
+        .and_then(|a| a.extra.get("node_path").and_then(Value::as_str));
+    let exe_path = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let Some((script, script_root)) =
+        resolve_windsurf_oneshot_script(configured_script, exe_path.as_deref(), cwd.as_deref())
+    else {
         return DeliveryExecOutcome::FailedBeforeSend(
             "windsurf_bridge_unavailable".to_string(),
-            "本机未配置 Windsurf/Devin 按需投递桥脚本".to_string(),
+            "本机未找到可用的 Windsurf/Devin 按需投递桥脚本（scripts/windsurf-oneshot-deliver.mjs）".to_string(),
         );
     };
     let req_json = json!({
@@ -3936,12 +4036,18 @@ async fn deliver_to_windsurf_oneshot(
         "timeout_ms": engine.config.delivery_timeout_ms.clamp(5_000, 25_000),
     })
     .to_string();
-    let mut cmd = tokio::process::Command::new("node");
+    let node_bin = resolve_windsurf_node_binary(configured_node, exe_path.as_deref(), cwd.as_deref());
+    let mut cmd = tokio::process::Command::new(node_bin);
     cmd.arg(&script)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    if let Some(ref root) = script_root {
+        if root.is_dir() {
+            cmd.current_dir(root);
+        }
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -3976,11 +4082,7 @@ async fn deliver_to_windsurf_oneshot(
     if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
         return DeliveryExecOutcome::Unknown(
             "windsurf_bridge_error".to_string(),
-            parsed
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("Windsurf 按需投递失败")
-                .to_string(),
+            "Windsurf 按需投递脚本执行异常，结果未知".to_string(),
         );
     }
     let receipt = parsed.get("receipt").cloned().unwrap_or(Value::Null);
@@ -4182,5 +4284,67 @@ mod missing_target_tests {
             }),
             false
         ));
+    }
+
+    #[test]
+    fn resolves_windsurf_oneshot_script_and_package_root_safely() {
+        use super::resolve_windsurf_oneshot_script;
+        let root = std::env::temp_dir().join(format!("comm-core-ws-oneshot-{}", uuid::Uuid::new_v4()));
+        let bin_dir = root.join("bin");
+        let scripts_dir = bin_dir.join("scripts");
+        let cwd_dir = root.join("cwd");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+        let exe_path = bin_dir.join("comm-core.exe");
+        let exe_script = scripts_dir.join("windsurf-oneshot-deliver.mjs");
+        std::fs::write(&exe_script, "// test\n").unwrap();
+
+        // 1) Missing explicit configured path MUST fall back to exe_dir/scripts rather than failing later
+        let (found, pkg_root) = resolve_windsurf_oneshot_script(
+            Some(root.join("missing.mjs").to_str().unwrap()),
+            Some(&exe_path),
+            Some(&cwd_dir),
+        )
+        .expect("should fall back to exe_dir/scripts");
+        assert_eq!(found, exe_script);
+        assert_eq!(pkg_root, Some(bin_dir.clone()));
+
+        // 2) Explicit existing custom script takes precedence
+        let custom_dir = root.join("custom");
+        let custom_scripts = custom_dir.join("scripts");
+        std::fs::create_dir_all(&custom_scripts).unwrap();
+        let custom_script = custom_scripts.join("my-ws.mjs");
+        std::fs::write(&custom_script, "// custom\n").unwrap();
+        let (found2, pkg_root2) = resolve_windsurf_oneshot_script(
+            Some(custom_script.to_str().unwrap()),
+            Some(&exe_path),
+            Some(&cwd_dir),
+        )
+        .expect("explicit existing script should win");
+        assert_eq!(found2, custom_script);
+        assert_eq!(pkg_root2, Some(custom_dir));
+
+        // 3) No script anywhere returns None cleanly
+        let empty_dir = root.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(resolve_windsurf_oneshot_script(
+            Some(root.join("missing.mjs").to_str().unwrap()),
+            Some(&empty_dir.join("comm-core.exe")),
+            Some(&empty_dir),
+        )
+        .is_none());
+
+        // 4) Relative node_path resolves against exe_dir into an absolute path safe under cmd.current_dir(root)
+        let rel_node = bin_dir.join("runtime").join("node.exe");
+        std::fs::create_dir_all(rel_node.parent().unwrap()).unwrap();
+        std::fs::write(&rel_node, b"").unwrap();
+        let resolved_node = super::resolve_windsurf_node_binary(
+            Some("runtime/node.exe"),
+            Some(&exe_path),
+            Some(&cwd_dir),
+        );
+        assert_eq!(std::path::PathBuf::from(resolved_node), rel_node);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

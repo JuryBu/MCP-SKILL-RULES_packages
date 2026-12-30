@@ -37,6 +37,13 @@ pub enum NapcatMcpError {
     /// Business tool request bytes may have been sent or outcome is unconfirmed (fail-closed!).
     #[error("napcat_mcp_unconfirmed: {0}")]
     Unconfirmed(String),
+    /// Upstream NapCat MCP tool returned a structured rejection payload.
+    #[error("napcat_mcp_tool_rejected (code={code:?}, outcome_unknown={outcome_unknown}): {message}")]
+    ToolRejected {
+        code: Option<String>,
+        outcome_unknown: bool,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -275,7 +282,8 @@ impl NapcatMcpClient {
             Err(NapcatMcpError::GatewayUnavailable(e)) => {
                 return Err(NapcatMcpError::GatewayUnavailable(e))
             }
-            Err(NapcatMcpError::Unconfirmed(e)) => {
+            Err(NapcatMcpError::Unconfirmed(e))
+            | Err(NapcatMcpError::ToolRejected { message: e, .. }) => {
                 return Err(NapcatMcpError::GatewayUnavailable(format!(
                     "initialize failed: {e}"
                 )))
@@ -325,7 +333,8 @@ impl NapcatMcpClient {
                     "notifications/initialized unavailable: {e}"
                 )))
             }
-            Err(NapcatMcpError::Unconfirmed(e)) => {
+            Err(NapcatMcpError::Unconfirmed(e))
+            | Err(NapcatMcpError::ToolRejected { message: e, .. }) => {
                 return Err(NapcatMcpError::GatewayUnavailable(format!(
                     "notifications/initialized failed: {e}"
                 )))
@@ -414,20 +423,56 @@ impl NapcatMcpClient {
             }
             let result = body.get("result").cloned().unwrap_or(Value::Null);
             if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                if let Some((code, outcome_unknown, message)) =
+                    extract_napcat_tool_rejection(&result)
+                {
+                    return Err(NapcatMcpError::ToolRejected {
+                        code,
+                        outcome_unknown,
+                        message,
+                    });
+                }
                 return Err(NapcatMcpError::Unconfirmed(format!(
                     "napcat_mcp tool {name} returned isError: {result}"
                 )));
             }
             if let Some(sc) = result.get("structuredContent") {
                 if sc.is_object() {
+                    if let Some((code, outcome_unknown, message)) =
+                        extract_napcat_tool_rejection_from_obj(sc)
+                    {
+                        return Err(NapcatMcpError::ToolRejected {
+                            code,
+                            outcome_unknown,
+                            message,
+                        });
+                    }
                     return Ok(sc.clone());
                 }
             }
             if let Some(txt) = result.pointer("/content/0/text").and_then(Value::as_str) {
                 if let Ok(v) = serde_json::from_str::<Value>(txt) {
+                    if let Some((code, outcome_unknown, message)) =
+                        extract_napcat_tool_rejection_from_obj(&v)
+                    {
+                        return Err(NapcatMcpError::ToolRejected {
+                            code,
+                            outcome_unknown,
+                            message,
+                        });
+                    }
                     return Ok(v);
                 }
                 return Ok(json!({ "text": txt }));
+            }
+            if let Some((code, outcome_unknown, message)) =
+                extract_napcat_tool_rejection_from_obj(&result)
+            {
+                return Err(NapcatMcpError::ToolRejected {
+                    code,
+                    outcome_unknown,
+                    message,
+                });
             }
             return Ok(result);
         }
@@ -567,6 +612,69 @@ impl NapcatMcpClient {
         }
         self.call_tool("napcat_owner_events_read", args).await
     }
+}
+
+fn sanitize_napcat_tool_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_napcat_tool_rejection_from_obj(obj: &Value) -> Option<(Option<String>, bool, String)> {
+    let map = obj.as_object()?;
+    // Preserve healthy diagnostic payloads such as `napcat_status` (`ok: true, ready: false, error: ...`).
+    if map.get("ok").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let has_explicit_false = map.get("ok").and_then(Value::as_bool) == Some(false);
+    let has_bare_error = map
+        .get("error")
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    let code = map
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| obj.pointer("/error/code").and_then(Value::as_str))
+        .and_then(sanitize_napcat_tool_code);
+    if !has_explicit_false && !has_bare_error {
+        return None;
+    }
+    let outcome_unknown = map.get("outcomeUnknown").and_then(Value::as_bool) == Some(true)
+        || map.get("outcome_unknown").and_then(Value::as_bool) == Some(true)
+        || obj.pointer("/error/outcomeUnknown").and_then(Value::as_bool) == Some(true)
+        || obj.pointer("/error/outcome_unknown").and_then(Value::as_bool) == Some(true);
+    let message = map
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| obj.pointer("/error/message").and_then(Value::as_str))
+        .or_else(|| map.get("error").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(240).collect::<String>())
+        .unwrap_or_else(|| code.clone().unwrap_or_else(|| "tool_rejected".to_string()));
+    Some((code, outcome_unknown, message))
+}
+
+fn extract_napcat_tool_rejection(result: &Value) -> Option<(Option<String>, bool, String)> {
+    if let Some(sc) = result.get("structuredContent") {
+        if let Some(found) = extract_napcat_tool_rejection_from_obj(sc) {
+            return Some(found);
+        }
+    }
+    if let Some(txt) = result.pointer("/content/0/text").and_then(Value::as_str) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(txt) {
+            if let Some(found) = extract_napcat_tool_rejection_from_obj(&parsed) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn parse_json_or_sse(text: &str) -> Option<Value> {

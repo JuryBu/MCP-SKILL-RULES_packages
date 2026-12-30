@@ -15,12 +15,15 @@ use uuid::Uuid;
 
 use crate::serve::config::{IdentityConfig, PrincipalConfig};
 use crate::serve::engine::attachment_cleanup::cleanup_accepted_messages_blocking;
-use crate::serve::engine::auth::{default_surface_for_host, safe_utf8_prefix, sha256_hex};
+use crate::serve::engine::auth::{
+    default_surface_for_host, principal_allows_host_snapshot, safe_utf8_prefix, sha256_hex,
+};
 use crate::serve::engine::boards::{
     board_file_rel_path, cleanup_board_outbox_dir, compute_board_file_sync_targets,
     is_machine_targeted_for_file, make_board_attachment_name, parse_board_attachment_name,
     resolve_board_file_local_by_id, stage_remote_board_file_verified,
 };
+use crate::serve::engine::errors::{default_message, is_safe_reason_code, EngineError};
 use crate::serve::engine::status::{
     handle_get_status, handle_list_conversations, handle_read_recent_snapshot,
     resolve_concrete_identity_async,
@@ -267,6 +270,29 @@ async fn send_reply_frame(
     let _ = bridge.send_frame(req).await;
 }
 
+fn build_remote_error_meta(request_id: Value, err: &EngineError) -> Value {
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("code".to_string(), json!(err.code));
+    let safe_msg = if err.expose_message {
+        err.message.as_str()
+    } else {
+        default_message(&err.code)
+    };
+    err_obj.insert("message".to_string(), json!(safe_msg));
+    if let Some(rc) = err
+        .reason_code
+        .as_deref()
+        .filter(|rc| is_safe_reason_code(rc))
+    {
+        err_obj.insert("reason_code".to_string(), json!(rc));
+    }
+    json!({
+        "in_reply_to_request_id": request_id,
+        "ok": false,
+        "error": Value::Object(err_obj),
+    })
+}
+
 async fn answer_status_query(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) {
     let request_id = event
         .frame
@@ -310,11 +336,7 @@ async fn answer_status_query(engine: &Arc<CoreEngine>, event: &RelayInboundEvent
                 event,
                 "status_reply",
                 "status_reply_err",
-                json!({
-                    "in_reply_to_request_id": request_id,
-                    "ok": false,
-                    "error": { "code": err.code, "message": err.message },
-                }),
+                build_remote_error_meta(request_id, &err),
                 String::new(),
             )
             .await;
@@ -356,22 +378,145 @@ async fn answer_list_query(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) 
             )
             .await;
         }
-        Err(err) => {
+        Err(mut err) => {
+            if err.code == "forbidden" && err.reason_code.is_none() {
+                err = err.with_reason_code("host_list_not_authorized");
+            }
             send_reply_frame(
                 engine,
                 event,
                 "list_reply",
                 "list_reply_err",
-                json!({
-                    "in_reply_to_request_id": request_id,
-                    "ok": false,
-                    "error": { "code": err.code, "message": err.message },
-                }),
+                build_remote_error_meta(request_id, &err),
                 String::new(),
             )
             .await;
         }
     }
+}
+
+fn is_valid_concrete_id_segment(raw: &str, max_len: usize) -> bool {
+    !raw.is_empty()
+        && raw.len() <= max_len
+        && raw.trim() == raw
+        && raw != "*"
+        && !raw.chars().any(char::is_control)
+}
+
+fn parse_verified_remote_snapshot_caller(
+    event: &RelayInboundEvent,
+) -> Result<StoreIdentity, EngineError> {
+    let deny = |msg: &str| {
+        EngineError::forbidden(msg).with_reason_code("host_snapshot_not_authorized")
+    };
+    if !is_valid_concrete_id_segment(&event.from_machine, 128) {
+        return Err(deny("跨机快照请求来源机器标识无效"));
+    }
+    let src_str = event
+        .frame
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or_else(|| deny("跨机快照请求缺少经认证的来源字段"))?;
+    let parts: Vec<&str> = src_str.split('/').collect();
+    if parts.len() != 3 {
+        return Err(deny("跨机快照请求来源格式必须为 host/surface/conversation_id"));
+    }
+    let (src_host, src_surface, src_cid) = (parts[0], parts[1], parts[2]);
+    if !is_valid_concrete_id_segment(src_host, 64)
+        || !is_valid_concrete_id_segment(src_surface, 64)
+        || !is_valid_concrete_id_segment(src_cid, 256)
+        || matches!(src_host, "core" | "system")
+        || src_surface == "system"
+    {
+        return Err(deny("跨机快照请求来源字段无效或包含系统路由标识"));
+    }
+    let c_obj = event
+        .frame
+        .pointer("/meta/caller")
+        .and_then(Value::as_object)
+        .ok_or_else(|| deny("跨机快照请求缺少有效的 meta.caller 对象"))?;
+    let meta_machine = c_obj
+        .get("machine_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_concrete_id_segment(s, 128))
+        .ok_or_else(|| deny("跨机快照请求 meta.caller 缺少有效的 machine_id"))?;
+    let meta_host = c_obj
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_concrete_id_segment(s, 64))
+        .ok_or_else(|| deny("跨机快照请求 meta.caller 缺少有效的 host"))?;
+    let meta_surface = c_obj
+        .get("surface")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_concrete_id_segment(s, 64))
+        .ok_or_else(|| deny("跨机快照请求 meta.caller 缺少有效的 surface"))?;
+    let meta_cid = c_obj
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_concrete_id_segment(s, 256))
+        .ok_or_else(|| deny("跨机快照请求 meta.caller 缺少有效的 conversation_id"))?;
+    if meta_machine != event.from_machine
+        || meta_host != src_host
+        || meta_surface != src_surface
+        || meta_cid != src_cid
+    {
+        return Err(deny("跨机快照请求 meta.caller 与认证来源帧不一致"));
+    }
+    Ok(StoreIdentity {
+        machine_id: event.from_machine.clone(),
+        host: src_host.to_string(),
+        surface: src_surface.to_string(),
+        conversation_id: src_cid.to_string(),
+    })
+}
+
+fn parse_verified_remote_snapshot_target(
+    event: &RelayInboundEvent,
+    local_machine_id: &str,
+) -> Result<StoreIdentity, EngineError> {
+    let deny = |msg: &str| {
+        EngineError::forbidden(msg).with_reason_code("host_snapshot_not_authorized")
+    };
+    let t_obj = event
+        .frame
+        .pointer("/meta/target")
+        .and_then(Value::as_object)
+        .ok_or_else(|| deny("跨机快照请求缺少具体的四字段目标地址"))?;
+    if t_obj.contains_key("contact")
+        || t_obj.contains_key("binding_id")
+        || t_obj.contains_key("binding_generation")
+    {
+        return Err(deny("跨机快照请求不允许通过通讯录别名或绑定标识转跳"));
+    }
+    let machine_id = t_obj
+        .get("machine_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_concrete_id_segment(s, 128))
+        .ok_or_else(|| deny("跨机快照目标缺少有效的 machine_id"))?;
+    if machine_id != local_machine_id {
+        return Err(deny("跨机快照目标机器不是当前本机，已拒绝转跳"));
+    }
+    let host = t_obj
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_concrete_id_segment(s, 64))
+        .ok_or_else(|| deny("跨机快照目标缺少有效的 host"))?;
+    let surface = t_obj
+        .get("surface")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_concrete_id_segment(s, 64))
+        .ok_or_else(|| deny("跨机快照目标缺少有效的 surface"))?;
+    let conversation_id = t_obj
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_concrete_id_segment(s, 256))
+        .ok_or_else(|| deny("跨机快照目标缺少有效的 conversation_id"))?;
+    Ok(StoreIdentity {
+        machine_id: machine_id.to_string(),
+        host: host.to_string(),
+        surface: surface.to_string(),
+        conversation_id: conversation_id.to_string(),
+    })
 }
 
 async fn answer_snapshot_query(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) {
@@ -380,49 +525,57 @@ async fn answer_snapshot_query(engine: &Arc<CoreEngine>, event: &RelayInboundEve
         .pointer("/meta/request_id")
         .cloned()
         .unwrap_or(Value::Null);
-    // Remote snapshots require explicit per-conversation grant (with paired `caller` verification!).
-    // Extract the REAL remote caller from `meta.caller` or authenticated `frame.source` (bound to `event.from_machine`).
+    // Remote snapshots require explicit per-conversation / peer-policy grant with verified
+    // `(from_machine, frame.source, meta.caller)` consistency and a concrete local 4-field target.
+    // All malformed, contradictory, alias/binding-redirected, non-local, or unauthorized requests
+    // MUST fail closed BEFORE touching local host proxies, LS, or dynamic binding storage.
     let principal = build_relay_snapshot_principal(engine, &event.from_machine);
-    let caller = if let Some(c_obj) = event.frame.pointer("/meta/caller").and_then(Value::as_object) {
-        let host = c_obj
-            .get("host")
-            .and_then(Value::as_str)
-            .unwrap_or("antigravity");
-        let surface = c_obj
-            .get("surface")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| default_surface_for_host(host));
-        let cid = c_obj
-            .get("conversation_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        StoreIdentity {
-            machine_id: event.from_machine.clone(),
-            host: host.to_string(),
-            surface: surface.to_string(),
-            conversation_id: cid.to_string(),
-        }
-    } else {
-        let src_str = event.frame.get("source").and_then(Value::as_str).unwrap_or("");
-        let parts: Vec<&str> = src_str.splitn(3, '/').collect();
-        let (h, s, c) = if parts.len() == 3 {
-            (parts[0], parts[1], parts[2])
-        } else if parts.len() == 2 {
-            (parts[0], default_surface_for_host(parts[0]), parts[1])
-        } else {
-            ("", "", "")
-        };
-        StoreIdentity {
-            machine_id: event.from_machine.clone(),
-            host: h.to_string(),
-            surface: s.to_string(),
-            conversation_id: c.to_string(),
+    let caller = match parse_verified_remote_snapshot_caller(event) {
+        Ok(c) => c,
+        Err(err) => {
+            send_reply_frame(
+                engine,
+                event,
+                "snapshot_reply",
+                "snapshot_reply_err",
+                build_remote_error_meta(request_id, &err),
+                String::new(),
+            )
+            .await;
+            return;
         }
     };
-    let mut args_map = serde_json::Map::new();
-    if let Some(target) = event.frame.pointer("/meta/target") {
-        args_map.insert("target".to_string(), target.clone());
+    let target = match parse_verified_remote_snapshot_target(event, &engine.local_machine_id) {
+        Ok(t) => t,
+        Err(err) => {
+            send_reply_frame(
+                engine,
+                event,
+                "snapshot_reply",
+                "snapshot_reply_err",
+                build_remote_error_meta(request_id, &err),
+                String::new(),
+            )
+            .await;
+            return;
+        }
+    };
+    if !principal_allows_host_snapshot(&principal, &caller, &target) {
+        let err = EngineError::forbidden("远端机器未向当前跨机来源开放该对话的快照读取授权")
+            .with_reason_code("host_snapshot_not_authorized");
+        send_reply_frame(
+            engine,
+            event,
+            "snapshot_reply",
+            "snapshot_reply_err",
+            build_remote_error_meta(request_id, &err),
+            String::new(),
+        )
+        .await;
+        return;
     }
+    let mut args_map = serde_json::Map::new();
+    args_map.insert("target".to_string(), json!(target));
     if let Some(lr) = event.frame.pointer("/meta/last_rounds") {
         args_map.insert("last_rounds".to_string(), lr.clone());
     }
@@ -434,7 +587,7 @@ async fn answer_snapshot_query(engine: &Arc<CoreEngine>, event: &RelayInboundEve
                 let tgt = obj
                     .get("target")
                     .cloned()
-                    .or_else(|| event.frame.pointer("/meta/target").cloned());
+                    .or_else(|| Some(json!(target)));
                 if let Some(t_obj) = tgt.as_ref().and_then(Value::as_object) {
                     for k in ["machine_id", "host", "surface", "conversation_id"] {
                         if !obj.contains_key(k) {
@@ -467,17 +620,16 @@ async fn answer_snapshot_query(engine: &Arc<CoreEngine>, event: &RelayInboundEve
             )
             .await;
         }
-        Err(err) => {
+        Err(mut err) => {
+            if err.code == "forbidden" && err.reason_code.is_none() {
+                err = err.with_reason_code("host_snapshot_not_authorized");
+            }
             send_reply_frame(
                 engine,
                 event,
                 "snapshot_reply",
                 "snapshot_reply_err",
-                json!({
-                    "in_reply_to_request_id": request_id,
-                    "ok": false,
-                    "error": { "code": err.code, "message": err.message },
-                }),
+                build_remote_error_meta(request_id, &err),
                 String::new(),
             )
             .await;

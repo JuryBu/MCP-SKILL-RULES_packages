@@ -770,7 +770,7 @@
       "feature": null,
       "definition": {
         "name": "communication_get_status",
-        "description": "只读查询宿主在线、目标对话运行与中途投递能力；具体对话另含可取得的模型观察（区分当前配置与最近实际调用）、近期消费活跃度、尾部执行器报错状态，以及等待人工确认/权限交互状态（waiting_interaction，无等待时省略）。未知明确保留，不从旧回复或本人休息推断状态。",
+        "description": "只读查询宿主在线、目标对话运行与中途投递能力；具体对话另含可取得的模型观察（区分当前配置与最近实际调用）、近期消费活跃度、尾部执行器报错状态，以及等待人工确认/权限交互状态（waiting_interaction，无等待时省略）。未知明确保留（如 Windsurf/Devin 暂未接入在线探测时保持 null），不从旧回复或本人休息推断状态。",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -1086,7 +1086,7 @@
       "feature": null,
       "definition": {
         "name": "communication_list_conversations",
-        "description": "默认列获准对话绑定。scope=host 时指定宿主，分页列已授权的对话，单页最多50条；可选机器和入口类型。",
+        "description": "默认列获准对话绑定。scope=host 时指定宿主（当前支持 antigravity 与 codex；Windsurf/Devin 暂未接入，本机列表请用 memory-store），分页列已授权的对话，单页最多50条；可选机器和入口类型。",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -1185,7 +1185,7 @@
       "feature": null,
       "definition": {
         "name": "communication_read_recent_snapshot",
-        "description": "只读预览获准的本机或跨机 Codex、反重力或 WSF 对话，内容以宿主提供的为准。反重力每条最多 1200 个字符，看 truncated（是否截短）和 original_chars（截短前字数）。缺少标记不保证完整；同时看 preview_hint 和 coverage。核对原信用 communication_get_message；完整历史和搜索用 memory-store。",
+        "description": "只读预览获准的本机或跨机 Codex、反重力对话（Windsurf/Devin 暂未接入快照，本机原文请用 memory-store），内容以宿主提供的为准。反重力每条最多 1200 个字符，看 truncated（是否截短）和 original_chars（截短前字数）。缺少标记不保证完整；同时看 preview_hint 和 coverage。核对原信用 communication_get_message；完整历史和搜索用 memory-store。",
         "inputSchema": {
           "type": "object",
           "properties": {

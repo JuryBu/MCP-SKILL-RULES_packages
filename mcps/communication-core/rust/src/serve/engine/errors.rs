@@ -226,6 +226,182 @@ fn store_detail_message(raw: &str) -> Option<String> {
     Some(msg.to_string())
 }
 
+pub fn is_safe_reason_code(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// Map a remote machine's query error `(code, reason_code)` strictly through a local allowlist.
+/// Never exposes arbitrary remote free-form `message` text directly to callers.
+pub fn map_remote_query_error(code: &str, reason_code: Option<&str>) -> EngineError {
+    let safe_reason = reason_code.filter(|r| is_safe_reason_code(r));
+    match (code, safe_reason) {
+        ("host_snapshot_unavailable", Some(rc)) => {
+            let mapped = match rc {
+                "codex_snapshot_not_allowed" => Some((
+                    "远端机器的 Codex 本地控制代理未放行该对话的快照读取。",
+                    "跨机无法通过本机 memory-store 直接读取远端对话；请联系远端维护放开代理快照授权，或请远端协助查阅。",
+                )),
+                "codex_auth_failed" => Some((
+                    "远端机器的 Codex 本地控制代理快照令牌鉴权失败。",
+                    "请联系远端检查 Codex 控制代理连接配置与快照令牌。",
+                )),
+                "codex_read_busy" => Some((
+                    "远端机器的 Codex 本地控制代理当前读取繁忙。",
+                    "请稍等片刻后重试跨机快照查询。",
+                )),
+                "codex_read_timeout" => Some((
+                    "远端机器的 Codex 本地控制代理读取快照超时。",
+                    "请稍后缩小 last_rounds 重试，或联系远端协助查阅。",
+                )),
+                "codex_proxy_unavailable" => Some((
+                    "远端机器的 Codex 本地控制代理暂不可达或未配置快照读取能力。",
+                    "请先确认远端 Codex 宿主及控制代理是否在线。",
+                )),
+                "codex_visibility_unavailable" => Some((
+                    "远端机器的 Codex 对话当前未提供可核验的可见正文。",
+                    "跨机无法直接拉取未开放正文，请联系远端协助查看。",
+                )),
+                "codex_upstream_error" => Some((
+                    "远端机器的 Codex 本地控制代理返回异常，暂无法读取快照。",
+                    "请稍后重试或检查远端 Codex 控制代理运行状态。",
+                )),
+                "antigravity_host_offline" => Some((
+                    "远端机器的 Antigravity 宿主当前未运行或本地服务不可达。",
+                    "请先确认远端 Antigravity 桌面端是否已打开并在线。",
+                )),
+                "antigravity_conversation_not_found" => Some((
+                    "远端机器的 Antigravity 宿主中未找到该对话（可能对话 ID 有误或已删除）。",
+                    "请先用 communication_list_conversations 核对远端对话 ID。",
+                )),
+                "antigravity_rpc_failed" => Some((
+                    "远端机器读取 Antigravity 对话步骤失败或响应体积超限。",
+                    "请稍后缩小 last_rounds 重试，或联系远端协助查阅。",
+                )),
+                "host_unsupported" => Some((
+                    "远端交流核心暂不支持读取该宿主（如 Windsurf/Devin）的近期快照。",
+                    "跨机无法直接读取该宿主快照，请联系远端在本地通过 memory-store 查阅。",
+                )),
+                _ => None,
+            };
+            if let Some((msg, next)) = mapped {
+                EngineError::new("host_snapshot_unavailable", msg)
+                    .with_reason_code(rc)
+                    .with_next_step(next)
+            } else {
+                EngineError::new(
+                    "host_snapshot_unavailable",
+                    "远端机器暂无法读取目标对话近期快照。",
+                )
+                .with_next_step("请核对远端宿主运行状态与快照读取授权后再试。")
+            }
+        }
+        ("host_snapshot_unavailable", None) => EngineError::new(
+            "host_snapshot_unavailable",
+            "远端机器暂无法读取目标对话近期快照。",
+        )
+        .with_next_step("请核对远端宿主运行状态与快照读取授权后再试。"),
+        ("host_list_unavailable", Some(rc)) => {
+            let mapped = match rc {
+                "codex_list_not_allowed" => Some((
+                    "远端机器的 Codex 本地控制代理未放行对话列表读取。",
+                    "请联系远端检查 Codex 控制代理的列表读取权限配置。",
+                )),
+                "codex_auth_failed" => Some((
+                    "远端机器的 Codex 本地控制代理列表令牌鉴权失败。",
+                    "请联系远端检查 Codex 控制代理连接配置与读取令牌。",
+                )),
+                "codex_read_busy" => Some((
+                    "远端机器的 Codex 本地控制代理当前读取繁忙。",
+                    "请稍等片刻后重试跨机对话列表查询。",
+                )),
+                "codex_read_timeout" => Some((
+                    "远端机器的 Codex 本地控制代理读取对话列表超时。",
+                    "请缩小 limit 后重试，或稍后查询远端列表。",
+                )),
+                "codex_proxy_unavailable" => Some((
+                    "远端机器的 Codex 本地控制代理暂不可达或未配置读取能力。",
+                    "请先确认远端 Codex 宿主及控制代理是否在线。",
+                )),
+                "codex_upstream_error" => Some((
+                    "远端机器的 Codex 本地控制代理返回异常，暂无法读取列表。",
+                    "请稍后重试或检查远端 Codex 控制代理运行状态。",
+                )),
+                "antigravity_host_offline" => Some((
+                    "远端机器的 Antigravity 宿主当前未运行且无法读取对话目录。",
+                    "请先确认远端 Antigravity 桌面端是否已打开并在线。",
+                )),
+                "antigravity_rpc_failed" => Some((
+                    "远端机器的 Antigravity 本地服务全部查询失败，暂无法获取对话列表。",
+                    "请稍后重试或检查远端 Antigravity 服务状态。",
+                )),
+                "host_unsupported" => Some((
+                    "远端交流核心暂不支持列出该宿主（如 Windsurf/Devin）的对话列表。",
+                    "如需定位远端该宿主对话，请联系远端在本地通过 memory-store 查询。",
+                )),
+                _ => None,
+            };
+            if let Some((msg, next)) = mapped {
+                EngineError::new("host_list_unavailable", msg)
+                    .with_reason_code(rc)
+                    .with_next_step(next)
+            } else {
+                EngineError::new(
+                    "host_list_unavailable",
+                    "远端机器暂无法读取目标宿主对话列表。",
+                )
+                .with_next_step("请核对远端宿主运行状态与列表读取授权后再试。")
+            }
+        }
+        ("host_list_unavailable", None) => EngineError::new(
+            "host_list_unavailable",
+            "远端机器暂无法读取目标宿主对话列表。",
+        )
+        .with_next_step("请核对远端宿主运行状态与列表读取授权后再试。"),
+        ("forbidden", Some(rc)) => {
+            let mapped = match rc {
+                "host_snapshot_not_authorized" => {
+                    Some("远端机器未向当前跨机来源开放该对话的快照读取授权。")
+                }
+                "host_list_not_authorized" => {
+                    Some("远端机器未向当前跨机来源开放该宿主的对话列表授权。")
+                }
+                "target_not_authorized" => Some("远端机器未向当前跨机来源开放该目标的访问授权。"),
+                "relay_route_forbidden" | "relay_route_not_authorized" => {
+                    Some("远端机器未授权当前跨机中继路线访问该资源。")
+                }
+                _ => None,
+            };
+            if let Some(msg) = mapped {
+                EngineError::forbidden(msg).with_reason_code(rc)
+            } else {
+                EngineError::forbidden("远端机器拒绝了本次跨机查询授权。")
+            }
+        }
+        (
+            "forbidden"
+            | "target_not_found"
+            | "invalid_cursor"
+            | "invalid_input"
+            | "unsupported_op"
+            | "contacts_unavailable"
+            | "message_not_found"
+            | "binding_changed"
+            | "caller_mismatch"
+            | "relay_transport_busy"
+            | "relay_route_not_found"
+            | "remote_timeout"
+            | "relay_provider_error"
+            | "core_busy",
+            _,
+        ) => EngineError::new(code, default_message(code)),
+        _ => EngineError::new("remote_error", "远端查询失败").with_expose_message(false),
+    }
+}
+
 pub fn default_message(code: &str) -> &'static str {
     match code {
         "invalid_input" => "调用参数无效，请核对工具参数与大小限制",
@@ -262,6 +438,14 @@ pub fn default_message(code: &str) -> &'static str {
         "invalid_state" => "当前投递状态尚不支持该处理确认操作，请先用 get_message 核对投递状态",
         "target_not_found" => "未找到匹配的目标对话或地址需要明确 surface，请核对 host 与 conversation_id",
         "message_not_found" | "not_found" => "没有找到可访问的消息或目标",
+        "host_snapshot_unavailable" => "暂无法读取目标对话近期快照，请核对宿主运行状态与读取授权",
+        "host_list_unavailable" => "暂无法读取目标宿主对话列表，请核对宿主运行状态与读取授权",
+        "channel_download_outcome_unknown" => "渠道附件下载请求已发出，但未确认最终落盘结果",
+        "relay_transport_busy" => "跨机中继通道暂时繁忙，本次请求尚未发出，请稍后重试",
+        "relay_route_not_found" => "未找到目标机器的跨机中继路由",
+        "remote_timeout" => "跨机查询超时，未确认远端返回结果",
+        "relay_provider_error" => "跨机中继服务返回错误，请核对通道状态",
+        "core_busy" => "交流核心当前繁忙或正在热切，本次请求尚未执行，可稍后重试",
         "unsupported_op" => "当前对端还不支持这项操作",
         "server_closed" => "服务正在关闭，等待已经结束",
         "request_cancelled" => "请求已取消，已持久化的消息可继续查询原投递状态",
@@ -279,6 +463,16 @@ fn default_next_step(code: &str) -> &'static str {
         "processing_conflict" | "invalid_state" | "delivery_mismatch" => "先调用 communication_get_message 核对当前消息与投递状态。",
         "file_locked" | "file_changed" | "file_json_incomplete" => "等待文件写入完成后由下次轮询自动重读，无需重建订阅。",
         "file_too_large" => "请缩小目标 JSON 文件体积，或改用 format=\"modified\" 监听变更。",
+        "host_snapshot_unavailable" => "请核对目标宿主状态或读取权限；读取本机对话原文可改用 memory-store 的 conversation_read_original。",
+        "host_list_unavailable" => "请核对目标宿主是否运行；读取本机对话列表也可改用 memory-store 的 conversation_read_original。",
+        "channel_content_unavailable" => "请检查本机 QQ 网关或 OneBot 运行状态后再试。",
+        "channel_download_state_unavailable" => "请检查本机 QQ 网关运行状态或目标目录后再试。",
+        "channel_download_outcome_unknown" => "下载请求已发出但未确认结果，请先检查目标目录与原消息状态，勿盲目重下。",
+        "relay_transport_busy" => "等待几秒后重试。",
+        "relay_route_not_found" => "核对目标机器地址或本机跨机中继配置后再试。",
+        "remote_timeout" => "稍后重新查询目标状态。",
+        "relay_provider_error" => "请核对跨机中继通道状态后再试。",
+        "core_busy" => "等待几秒后重试，或确认本机交流核心状态。",
         _ => "核对参数与原消息状态后再决定下一步，避免盲目换键重发。",
     }
 }

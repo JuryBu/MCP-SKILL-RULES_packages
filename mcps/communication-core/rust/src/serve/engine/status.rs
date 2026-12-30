@@ -37,6 +37,13 @@ use crate::serve::store::{
     identity_key, ActivityScope, ActivityWindow, ContactTarget, StoreIdentity,
 };
 
+mod host_reads;
+
+use host_reads::{
+    codex_error, codex_threads, fetch_codex_list_with_fallback, has_reason, napcat_ready,
+    read_error, valid_ag_index, windsurf_status, LIST, SNAPSHOT,
+};
+
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -688,14 +695,14 @@ pub async fn handle_get_status(
             })
             .await;
         let host_online = probe_local_host_online(engine, host).await;
-        return Ok(json!({
+        return Ok(windsurf_status(json!({
             "machine_id": machine_id,
             "host": host,
             "surface": surface,
             "observed_at": now_iso(),
             "host_online": host_online,
             "consumption_activity": build_activity_json("host", &activity),
-        }));
+        }), host));
     }
 
     // Build synthetic target object from flattened args
@@ -739,9 +746,12 @@ pub async fn handle_get_status(
         "antigravity" => {
             observe_antigravity_status(engine, &resolved, &activity, latest_issue).await
         }
-        "codex" => observe_codex_status(engine, &resolved, &activity, latest_issue).await,
+        "codex" => {
+            let may_read_snapshot = principal_allows_host_snapshot(principal, caller, &resolved.identity);
+            observe_codex_status(engine, &resolved, &activity, latest_issue, may_read_snapshot).await
+        }
         "qq" => observe_qq_status(engine, &resolved, &activity, latest_issue).await,
-        _ => Ok(json!({
+        _ => Ok(windsurf_status(json!({
             "target": resolved.to_snapshot_json(),
             "observed_at": now_iso(),
             "source": "local_adapter_registry",
@@ -751,7 +761,7 @@ pub async fn handle_get_status(
             "can_deliver": Value::Null,
             "consumption_activity": build_activity_json("conversation", &activity),
             "latest_delivery_issue": latest_issue,
-        })),
+        }), &resolved.identity.host)),
     }
 }
 
@@ -827,7 +837,7 @@ async fn probe_local_host_online(engine: &CoreEngine, host: &str) -> Value {
                         if ag
                             .call_rpc(ep, "GetAllCascadeTrajectories", &json!({}))
                             .await
-                            .is_ok()
+                            .is_ok_and(|response| valid_ag_index(&response))
                         {
                             return Value::Bool(true);
                         }
@@ -838,12 +848,15 @@ async fn probe_local_host_online(engine: &CoreEngine, host: &str) -> Value {
             Value::Null
         }
         "codex" => {
+            let deadline = Instant::now() + Duration::from_secs(10);
             let probe_once = |client: CodexProxyClient| async move {
-                match client
-                    .request_json(Method::POST, "/v1/threads/list", Some(&json!({ "limit": 1 })), true)
-                    .await
+                match codex_probe_request(
+                    &client, "/v1/threads/list", &json!({ "limit": 1 }),
+                    deadline, host_reads::CODEX_LIST_MS,
+                )
+                .await
                 {
-                    Ok(_) => true,
+                    Ok(response) => codex_threads(&response).is_some(),
                     Err(ref err) => codex_error_proves_proxy_online(err),
                 }
             };
@@ -864,7 +877,7 @@ async fn probe_local_host_online(engine: &CoreEngine, host: &str) -> Value {
         }
         "qq" => {
             if let Some(client) = engine.napcat_mcp_clients.values().next() {
-                return Value::Bool(client.status().await.is_ok());
+                return Value::Bool(client.status().await.is_ok_and(|status| napcat_ready(&status)));
             }
             if let Some(client) = engine.onebot_clients.values().next() {
                 return Value::Bool(client.get_login_info().await.is_ok());
@@ -882,8 +895,8 @@ async fn observe_antigravity_status(
     latest_issue: Option<Value>,
 ) -> Result<Value, EngineError> {
     let mut host_online = false;
-    let mut exists = false;
-    let mut running = false;
+    let mut exists = None;
+    let mut running = None;
     let mut raw_status = "unknown".to_string();
     let mut execution_failure: Option<Value> = None;
     let mut waiting_interaction = None;
@@ -903,6 +916,9 @@ async fn observe_antigravity_status(
             }
             for ep in &endpoints {
                 if let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await {
+                    if !valid_ag_index(&all) {
+                        continue;
+                    }
                     host_online = true;
                     if first_live_ep.is_none() {
                         first_live_ep = Some(ep.clone());
@@ -920,11 +936,15 @@ async fn observe_antigravity_status(
                         {
                             continue;
                         }
-                        exists = true;
+                        exists = Some(true);
                         waiting_interaction = extract_waiting_interaction(summary);
                         let st = summary.get("status").and_then(Value::as_str).unwrap_or("IDLE");
                         raw_status = st.to_string();
-                        running = matches!(st, "RUNNING" | "CASCADE_RUN_STATUS_RUNNING" | "running");
+                        running = match st {
+                            "RUNNING" | "CASCADE_RUN_STATUS_RUNNING" | "running" => Some(true),
+                            "IDLE" | "CASCADE_RUN_STATUS_IDLE" | "idle" => Some(false),
+                            _ => None,
+                        };
                         let term_reason = summary
                             .get("latestExecutorTerminationReason")
                             .and_then(Value::as_str);
@@ -978,7 +998,7 @@ async fn observe_antigravity_status(
 
         // Cold/unloaded persisted conversation fallback (`CASCADE_RUN_STATUS_NOT_LOADED`):
         // Read `conversation_summaries.db` read-only (~1.5ms) without loading large trajectories into LS RAM!
-        if !exists {
+        if exists.is_none() {
             let ag_bg = Arc::clone(ag);
             let cid_bg = resolved.identity.conversation_id.clone();
             let (lookup, has_disk_file) = tokio::task::spawn_blocking(move || {
@@ -992,33 +1012,27 @@ async fn observe_antigravity_status(
 
             match lookup {
                 CatalogLookupResult::Found(_cat) => {
-                    exists = true;
-                    running = false;
+                    exists = Some(true);
+                    running = host_online.then_some(false);
                     raw_status = "CASCADE_RUN_STATUS_NOT_LOADED".to_string();
                     model_obs["last_invocation"] = json!({
                         "model": "unknown",
                         "source": "antigravity_catalog_not_loaded"
                     });
                 }
-                CatalogLookupResult::ExcludedOrDeleted => {}
-                CatalogLookupResult::NotFoundInCatalog => {
-                    // Only probe LS if a brand-new physical `.db`/`.pb` exists on disk not yet flushed to summaries
-                    if has_disk_file {
-                        if let Some(ref ep) = first_live_ep {
-                            if probe_ls_persisted_steps_exist(ag, ep, &resolved.identity.conversation_id).await {
-                                exists = true;
-                                running = false;
-                                raw_status = "CASCADE_RUN_STATUS_NOT_LOADED".to_string();
-                            }
-                        }
-                    }
+                CatalogLookupResult::ExcludedOrDeleted => {
+                    exists = Some(false);
+                    running = Some(false);
                 }
-                CatalogLookupResult::CatalogUnavailable => {
-                    // Graceful fallback when `conversation_summaries.db` is absent (e.g. isolated Mock LS tests)
+                CatalogLookupResult::NotFoundInCatalog if !has_disk_file => {
+                    exists = host_online.then_some(false);
+                    running = exists;
+                }
+                CatalogLookupResult::NotFoundInCatalog | CatalogLookupResult::CatalogUnavailable => {
                     if let Some(ref ep) = first_live_ep {
-                        if probe_ls_persisted_steps_exist(ag, ep, &resolved.identity.conversation_id).await {
-                            exists = true;
-                            running = false;
+                        exists = probe_ls_persisted_steps_exist(ag, ep, &resolved.identity.conversation_id).await;
+                        running = exists.map(|_| false);
+                        if exists == Some(true) {
                             raw_status = "CASCADE_RUN_STATUS_NOT_LOADED".to_string();
                         }
                     }
@@ -1034,7 +1048,7 @@ async fn observe_antigravity_status(
         "host_online": host_online,
         "conversation_exists": exists,
         "conversation_running": running,
-        "can_deliver": host_online && exists,
+        "can_deliver": if host_online { exists } else { Some(false) },
         "raw_status": raw_status,
         "model_observation": model_obs,
         "delivery_modes": {
@@ -1063,7 +1077,7 @@ async fn probe_ls_persisted_steps_exist(
     ag: &crate::serve::hosts::antigravity::AntigravityLsClient,
     ep: &ResolvedLsEndpoint,
     cid: &str,
-) -> bool {
+) -> Option<bool> {
     match ag
         .call_rpc(
             ep,
@@ -1073,20 +1087,16 @@ async fn probe_ls_persisted_steps_exist(
         .await
     {
         Ok(resp) => {
-            let Some(steps) = resp.get("steps").and_then(Value::as_array) else {
-                return false;
-            };
-            if steps.is_empty() {
-                return false;
-            }
-            steps.iter().all(|step| {
-                step.pointer("/metadata/sourceTrajectoryStepInfo/cascadeId")
-                    .and_then(Value::as_str)
-                    .map_or(true, |s| s == cid)
-            })
+            let steps = resp.get("steps").and_then(Value::as_array)?;
+            let verified = !steps.is_empty() && steps.iter().all(|step| {
+                step.is_object() && step.pointer("/metadata/sourceTrajectoryStepInfo/cascadeId")
+                    .is_none_or(|source| source.as_str() == Some(cid))
+            });
+            verified.then_some(true)
         }
-        Err(AntigravityLsError::ResponseTooLarge) => true,
-        Err(_) => false,
+        Err(AntigravityLsError::ResponseTooLarge) => Some(true),
+        Err(AntigravityLsError::InvalidResponse(detail)) if detail == "http status 404" => Some(false),
+        Err(_) => None,
     }
 }
 
@@ -1096,22 +1106,36 @@ async fn probe_ls_persisted_steps_exist(
 /// must still trigger credential/endpoint hot-reload.
 fn codex_error_proves_proxy_online(err: &CodexProxyError) -> bool {
     match err {
-        CodexProxyError::HttpError(status) => matches!(status, 403 | 429 | 502 | 503 | 504),
-        CodexProxyError::PreSendRejection { http_status, .. } => {
-            matches!(http_status, 403 | 429 | 502 | 503 | 504)
+        CodexProxyError::ReadRejected {
+            http_status: status,
+            code,
+            ..
+        } => {
+            !matches!(status, 401 | 404 | 405)
+                && !((200..300).contains(status) && *code == "unauthorized")
+        }
+        CodexProxyError::HttpError(status)
+        | CodexProxyError::PreSendRejection { http_status: status, .. } => {
+            !matches!(status, 401 | 404 | 405)
         }
         _ => false,
     }
 }
 
-/// Errors that indicate endpoint/auth mismatch or unreachable proxy so probing should
-/// short-circuit immediately and let the caller hot-reload config instead of retrying.
 fn codex_error_requires_short_circuit(err: &CodexProxyError) -> bool {
     match err {
         CodexProxyError::ProxyUnavailable(_) | CodexProxyError::InvalidConfig(_) => true,
-        CodexProxyError::HttpError(status) => matches!(status, 401 | 404 | 405),
-        CodexProxyError::PreSendRejection { http_status, .. } => {
-            matches!(http_status, 401 | 404 | 405)
+        CodexProxyError::ReadRejected {
+            http_status: status,
+            code,
+            ..
+        } => {
+            matches!(status, 401 | 404 | 405)
+                || ((200..300).contains(status) && *code == "unauthorized")
+        }
+        CodexProxyError::HttpError(status)
+        | CodexProxyError::PreSendRejection { http_status: status, .. } => {
+            matches!(status, 401 | 404 | 405)
         }
         CodexProxyError::Unconfirmed(msg) => msg == "host_content_unavailable",
     }
@@ -1119,11 +1143,11 @@ fn codex_error_requires_short_circuit(err: &CodexProxyError) -> bool {
 
 fn codex_list_error_is_retryable_small_page(err: &CodexProxyError) -> bool {
     match err {
-        CodexProxyError::HttpError(status) => matches!(status, 429 | 502 | 503 | 504),
-        CodexProxyError::PreSendRejection { http_status, .. } => {
-            matches!(http_status, 429 | 502 | 503 | 504)
+        CodexProxyError::HttpError(status)
+        | CodexProxyError::ReadRejected { http_status: status, .. } => {
+            matches!(status, 429 | 502 | 503 | 504)
         }
-        CodexProxyError::Unconfirmed(msg) => msg != "host_content_unavailable",
+        CodexProxyError::Unconfirmed(msg) => matches!(msg.as_str(), "timeout" | "body timeout" | "codex_response_too_large"),
         _ => false,
     }
 }
@@ -1139,23 +1163,6 @@ fn map_codex_running_state(st: &str) -> Value {
         "idle" | "completed" | "notLoaded" | "not_loaded" | "interrupted" => Value::Bool(false),
         _ => Value::Null,
     }
-}
-
-fn extract_codex_thread_match(resp: &Value, thread_id: &str) -> Option<(bool, Value, Value, Value)> {
-    let threads = resp.get("threads").and_then(Value::as_array)?;
-    let found = threads
-        .iter()
-        .find(|t| t.get("thread_id").and_then(Value::as_str) == Some(thread_id))?;
-    let st = found
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    Some((
-        true,
-        Value::Bool(true),
-        map_codex_running_state(st),
-        Value::String(st.to_string()),
-    ))
 }
 
 async fn codex_probe_request(
@@ -1185,184 +1192,129 @@ async fn codex_probe_request(
     }
 }
 
+struct CodexProbe {
+    online: bool,
+    exists: Value,
+    running: Value,
+    raw: Value,
+    error: Option<EngineError>,
+}
+
+impl CodexProbe {
+    fn found(status: &str) -> Self {
+        Self {
+            online: true,
+            exists: json!(true),
+            running: map_codex_running_state(status),
+            raw: json!(status),
+            error: None,
+        }
+    }
+
+    fn unknown(online: bool, error: EngineError) -> Self {
+        Self {
+            online,
+            exists: Value::Null,
+            running: Value::Null,
+            raw: json!("unknown"),
+            error: Some(error),
+        }
+    }
+}
+
 async fn probe_codex_thread(
     client: &CodexProxyClient,
     thread_id: &str,
-) -> (bool, Value, Value, Value) {
-    // Cap total probe latency within 10s so cross-machine 12s status queries never starve,
-    // while giving page-1 list (4.8s) enough room to receive the proxy's 4s read_deadline
-    // response and still leaving dedicated budget for snapshot (2.8s) + limit=1 liveness (2.4s).
-    let overall_deadline = Instant::now() + Duration::from_millis(10_000);
-
-    // 1) Prefer `/v1/threads/list` (live Codex Proxy grants 200 on list while `/v1/threads/snapshot`
-    //    may return 403 unless explicit snapshot permission is configured). Paginate up to 5 pages.
+    may_read_snapshot: bool,
+    overall_deadline: Instant,
+) -> CodexProbe {
+    let incomplete = |reason| CodexProbe::unknown(true, read_error(LIST, reason, "codex"));
+    let mut legacy = false;
     let mut cursor: Option<String> = None;
-    let mut host_reachable = false;
-    let mut list_exhausted = false;
-    let mut saw_partial = false;
-    for page_idx in 0..5 {
-        let mut req = json!({ "limit": 20 });
-        if let Some(ref c) = cursor {
-            req["cursor"] = json!(c);
+    for page in 0..=5 {
+        let mut request = if legacy {
+            json!({ "limit": 20 })
+        } else {
+            json!({ "limit": 1, "thread_id": thread_id })
+        };
+        if let Some(ref next) = cursor {
+            request["cursor"] = json!(next);
         }
-        let step_cap = if page_idx == 0 { 4_800 } else { 2_000 };
-        let resp = match codex_probe_request(
-            client,
-            "/v1/threads/list",
-            &req,
-            overall_deadline,
-            step_cap,
-        )
-        .await
-        {
-            Ok(resp) => resp,
+        let budget = if cursor.is_none() { host_reads::CODEX_LIST_MS } else { 2_000 };
+        let response = match codex_probe_request(
+            client, "/v1/threads/list", &request, overall_deadline, budget,
+        ).await {
+            Ok(response) => response,
+            Err(CodexProxyError::ReadRejected {
+                http_status: 400, code: "invalid_thread_read_request",
+            }) if page == 0 => {
+                legacy = true;
+                continue;
+            }
             Err(err) => {
-                if !host_reachable && codex_error_requires_short_circuit(&err) {
-                    return (
-                        false,
-                        Value::Null,
-                        Value::Null,
-                        Value::String("unknown".to_string()),
-                    );
-                }
-                if codex_error_proves_proxy_online(&err) {
-                    host_reachable = true;
-                }
-                break;
+                let online = legacy || cursor.is_some() || codex_error_proves_proxy_online(&err);
+                return CodexProbe::unknown(online, codex_error(LIST, err));
             }
         };
-        host_reachable = true;
-        if let Some(matched) = extract_codex_thread_match(&resp, thread_id) {
-            return matched;
+        let Some(rows) = codex_threads(&response) else {
+            return incomplete("codex_upstream_error");
+        };
+        let next = response.get("next_cursor").and_then(Value::as_str).filter(|next| !next.is_empty());
+        if !legacy && (rows.len() > 1 || next.is_some()) {
+            return incomplete("codex_upstream_error");
         }
-        if codex_list_is_partial(&resp) {
-            // Proxy hit `read_deadline` / partial scan: NEVER treat missing `next_cursor` as
-            // exhaustive `not_found`; break immediately to single-thread snapshot fallback.
-            saw_partial = true;
+        if let Some(row) = rows.iter().find(|item| {
+            item.get("thread_id").or_else(|| item.get("conversation_id")).and_then(Value::as_str) == Some(thread_id)
+        }) {
+            return CodexProbe::found(row.get("status").and_then(Value::as_str).unwrap_or("unknown"));
+        }
+        if !legacy && !rows.is_empty() {
+            return incomplete("codex_upstream_error");
+        }
+        if has_reason(&response, "read_deadline") {
+            return incomplete("codex_read_timeout");
+        }
+        if has_reason(&response, "thread_read_busy") {
+            return incomplete("codex_read_busy");
+        }
+        if has_reason(&response, "thread_read_not_allowed") {
+            return incomplete("codex_list_not_allowed");
+        }
+        if !legacy || codex_list_is_partial(&response) {
             break;
         }
-        match resp
-            .get("next_cursor")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            Some(next) => cursor = Some(next.to_string()),
-            None => {
-                list_exhausted = true;
-                break;
-            }
-        }
+        let Some(next) = next.filter(|next| Some(*next) != cursor.as_deref()) else {
+            break;
+        };
+        cursor = Some(next.to_string());
     }
 
-    if list_exhausted && !saw_partial {
-        return (
+    if !may_read_snapshot {
+        return CodexProbe::unknown(
             true,
-            Value::Bool(false),
-            Value::Bool(false),
-            Value::String("not_found".to_string()),
+            EngineError::new(LIST, "列表未能确认对话状态。")
+                .with_reason_code("codex_status_unknown")
+                .with_next_step("未取得状态证据，当前权限不含快照，未另读正文。请核对目标或稍后再查。"),
         );
     }
-
-    // 2) Fallback to `/v1/threads/snapshot` (e.g. older threads beyond 100, partial list timeout,
-    //    or authorized snapshot proxy).
-    let body = json!({
-        "thread_id": thread_id,
-        "last_rounds": 1,
-    });
-    match codex_probe_request(
-        client,
-        "/v1/threads/snapshot",
-        &body,
-        overall_deadline,
-        2_800,
-    )
-    .await
-    {
-        Ok(resp) => {
-            let id_matches = resp.get("thread_id").and_then(Value::as_str) == Some(thread_id);
-            let turns = resp.get("turns").and_then(Value::as_array);
-            let has_turns = turns.is_some_and(|a| !a.is_empty());
-            let is_partial = codex_list_is_partial(&resp);
-            // `codex-thread-read.mjs` echoes `thread_id` with `turns: []` and
-            // `coverage.partial: true` on `read_deadline` / `native_read_unavailable` (including
-            // non-existent threads). Never fabricate `exists=true` or `exists=false` from that shell.
-            if !id_matches || (is_partial && !has_turns) {
-                return (
-                    true,
-                    Value::Null,
-                    Value::Null,
-                    Value::String("unknown".to_string()),
-                );
-            }
-            let mut raw_status = Value::String("unknown".to_string());
-            let mut running = Value::Null;
-            if let Some(last_turn) = turns.and_then(|a| a.last()) {
-                let st = last_turn
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                raw_status = Value::String(st.to_string());
-                running = map_codex_running_state(st);
-            } else if let Some(st) = resp.get("status").and_then(Value::as_str) {
-                raw_status = Value::String(st.to_string());
-                running = map_codex_running_state(st);
-            }
-            return (true, Value::Bool(true), running, raw_status);
-        }
-        Err(err) => {
-            if !host_reachable && codex_error_requires_short_circuit(&err) {
-                return (
-                    false,
-                    Value::Null,
-                    Value::Null,
-                    Value::String("unknown".to_string()),
-                );
-            }
-            if codex_error_proves_proxy_online(&err) {
-                host_reachable = true;
-            }
-        }
+    let body = json!({"thread_id": thread_id, "last_rounds": 1});
+    let response = match codex_probe_request(
+        client, "/v1/threads/snapshot", &body, overall_deadline, 2_800,
+    ).await {
+        Ok(response) => response,
+        Err(err) => return CodexProbe::unknown(true, codex_error(SNAPSHOT, err)),
+    };
+    if response.get("thread_id").and_then(Value::as_str) != Some(thread_id) {
+        return incomplete("codex_upstream_error");
     }
-
-    // 3) Lightweight liveness fallback (`limit=1`) when larger list & snapshot both timed out
-    //    without returning HTTP headers, avoiding false `host_online=false` on a healthy proxy.
-    if !host_reachable {
-        match codex_probe_request(
-            client,
-            "/v1/threads/list",
-            &json!({ "limit": 1 }),
-            overall_deadline,
-            2_400,
-        )
-        .await
-        {
-            Ok(resp) => {
-                if let Some(matched) = extract_codex_thread_match(&resp, thread_id) {
-                    return matched;
-                }
-                host_reachable = true;
-            }
-            Err(err) if codex_error_proves_proxy_online(&err) => {
-                host_reachable = true;
-            }
-            Err(_) => {}
-        }
+    let Some(turns) = response.get("turns").and_then(Value::as_array) else {
+        return incomplete("codex_upstream_error");
+    };
+    if turns.iter().any(|turn| !turn.is_object()) || (turns.is_empty() && codex_list_is_partial(&response)) {
+        return CodexProbe::unknown(true, read_error(SNAPSHOT, host_reads::incomplete_reason(&response), "codex"));
     }
-
-    if host_reachable {
-        return (
-            true,
-            Value::Null,
-            Value::Null,
-            Value::String("unknown".to_string()),
-        );
-    }
-    (
-        false,
-        Value::Null,
-        Value::Null,
-        Value::String("unknown".to_string()),
-    )
+    let status = turns.last().unwrap_or(&response).get("status").and_then(Value::as_str).unwrap_or("unknown");
+    CodexProbe::found(status)
 }
 
 async fn observe_codex_status(
@@ -1370,38 +1322,37 @@ async fn observe_codex_status(
     resolved: &ResolvedTarget,
     activity: &crate::serve::store::ConsumptionActivity,
     latest_issue: Option<Value>,
+    may_read_snapshot: bool,
 ) -> Result<Value, EngineError> {
-    let model_obs = Value::Null;
-
+    let overall_deadline = Instant::now() + Duration::from_secs(10);
     let cached = engine.get_codex_client(&resolved.adapter_id);
-    let (mut host_online, mut exists, mut running, mut raw_status) =
-        if let Some(ref client) = cached {
-            probe_codex_thread(client, &resolved.identity.conversation_id).await
-        } else {
-            (
-                false,
-                Value::Null,
-                Value::Null,
-                Value::String("unknown".to_string()),
+    let mut probe = match cached.as_deref() {
+        Some(client) => {
+            probe_codex_thread(
+                client,
+                &resolved.identity.conversation_id,
+                may_read_snapshot,
+                overall_deadline,
             )
-        };
-    if !host_online {
+            .await
+        }
+        None => CodexProbe::unknown(false, read_error(LIST, "codex_proxy_unavailable", "codex")),
+    };
+    if !probe.online {
         if let Some(fresh_client) =
             engine.reload_codex_client_if_changed(Some(&resolved.adapter_id), cached.as_deref())
         {
-            (host_online, exists, running, raw_status) =
-                probe_codex_thread(&fresh_client, &resolved.identity.conversation_id).await;
+            probe = probe_codex_thread(
+                &fresh_client,
+                &resolved.identity.conversation_id,
+                may_read_snapshot,
+                overall_deadline,
+            )
+            .await;
         }
     }
-
-    let can_deliver = if !host_online {
-        Value::Bool(false)
-    } else {
-        match exists.as_bool() {
-            Some(b) => Value::Bool(b),
-            None => Value::Null,
-        }
-    };
+    let CodexProbe { online: host_online, exists, running, raw: raw_status, error } = probe;
+    let can_deliver = if host_online { exists.clone() } else { json!(false) };
     let mut payload = json!({
         "target": resolved.to_snapshot_json(),
         "observed_at": now_iso(),
@@ -1417,8 +1368,13 @@ async fn observe_codex_status(
         },
         "consumption_activity": build_activity_json("conversation", activity),
     });
-    if !model_obs.is_null() {
-        payload["model_observation"] = model_obs;
+    if let Some(problem) = error {
+        if let Some(ref rc) = problem.reason_code {
+            payload["reason_code"] = json!(rc);
+        }
+        if let Some(ref ns) = problem.next_step {
+            payload["next_step"] = json!(ns);
+        }
     }
     if let Some(issue) = latest_issue {
         payload["latest_delivery_issue"] = issue;
@@ -1440,7 +1396,7 @@ async fn observe_qq_status(
             false
         }
     } else if let Some(client) = engine.napcat_mcp_clients.get(&resolved.adapter_id) {
-        client.status().await.is_ok()
+        client.status().await.is_ok_and(|status| napcat_ready(&status))
     } else if let Some(client) = engine.onebot_clients.get(&resolved.adapter_id) {
         client.get_login_info().await.is_ok()
     } else {
@@ -1556,7 +1512,10 @@ pub async fn handle_list_conversations(
     let cursor = args.get("cursor").and_then(Value::as_str);
 
     if !principal_allows_host_list(principal, machine_id, host, surface) {
-        return Err(EngineError::forbidden("当前连接未获读取该宿主对话列表的授权"));
+        return Err(
+            EngineError::forbidden("当前连接未获读取该宿主对话列表的授权")
+                .with_reason_code("host_list_not_authorized"),
+        );
     }
 
     if machine_id != engine.local_machine_id {
@@ -1581,6 +1540,9 @@ pub async fn handle_list_conversations(
 
             let mut merged: HashMap<String, AgListItem> = HashMap::new();
             let mut has_catalog = false;
+            let mut attempted = false;
+            let mut live_complete = false;
+            let mut have_index = false;
 
             if let Some(ref ag) = engine.ag_client {
                 let ag_bg = Arc::clone(ag);
@@ -1614,10 +1576,14 @@ pub async fn handle_list_conversations(
                     if endpoints.is_empty() {
                         continue;
                     }
-                    let mut responded = false;
+                    attempted = true;
+                    let mut responding = 0usize;
                     for ep in &endpoints {
                         if let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await {
-                            responded = true;
+                            if !valid_ag_index(&all) {
+                                continue;
+                            }
+                            responding += 1;
                             if let Some(map) = all.get("trajectorySummaries").and_then(Value::as_object) {
                                 for (cid, sum) in map {
                                     if !is_root_live_summary_for_listing(cid, sum) {
@@ -1682,10 +1648,16 @@ pub async fn handle_list_conversations(
                             }
                         }
                     }
-                    if responded {
+                    if responding > 0 {
+                        have_index = true;
+                        live_complete = responding == endpoints.len();
                         break;
                     }
                 }
+            }
+            if !has_catalog && !have_index {
+                let reason = if attempted { "antigravity_rpc_failed" } else { "antigravity_host_offline" };
+                return Err(read_error(LIST, reason, host));
             }
 
             let mut ordered: Vec<AgListItem> = merged
@@ -1750,7 +1722,7 @@ pub async fn handle_list_conversations(
                     "updated_at": item.updated_at,
                 }));
             }
-            partial_opt = Some(!has_catalog);
+            partial_opt = Some(!has_catalog || !live_complete);
             coverage_source_opt = Some(if has_catalog {
                 "desktop_catalog"
             } else {
@@ -1758,55 +1730,54 @@ pub async fn handle_list_conversations(
             });
         }
         "codex" => {
-            let (resp_opt, codex_degraded) = fetch_codex_list_with_fallback(
+            let (result, codex_degraded) = fetch_codex_list_with_fallback(
                 engine.first_codex_client(),
                 |prev| engine.reload_codex_client_if_changed(None, prev),
                 limit,
                 cursor,
             )
             .await;
-            if let Some(resp) = resp_opt {
-                let resp_partial = codex_list_is_partial(&resp);
-                if resp_partial || codex_degraded {
-                    partial_opt = Some(true);
-                    coverage_source_opt = Some("codex_proxy_partial");
+            let resp = result.map_err(|err| codex_error(LIST, err))?;
+            let rows = host_reads::list_rows(&resp)?;
+            if codex_list_is_partial(&resp) || codex_degraded || rows.len() > limit {
+                partial_opt = Some(true);
+                coverage_source_opt = Some("codex_proxy_partial");
+            }
+            if let Some(next) = resp.get("next_cursor").and_then(Value::as_str).filter(|next| !next.is_empty()) {
+                if Some(next) == cursor {
+                    return Err(read_error(LIST, "codex_upstream_error", host));
                 }
-                next_cursor = resp.get("next_cursor").cloned().unwrap_or(Value::Null);
-                if let Some(arr) = resp
-                    .get("threads")
-                    .or_else(|| resp.get("conversations"))
-                    .and_then(Value::as_array)
-                {
-                    for item in arr {
-                        let cid = item
-                            .get("thread_id")
-                            .or_else(|| item.get("conversation_id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-                        if let Some(ref q) = query {
-                            if !cid.to_lowercase().contains(q) && !title.to_lowercase().contains(q) {
-                                continue;
-                            }
-                        }
-                        items.push(json!({
-                            "machine_id": machine_id,
-                            "host": "codex",
-                            "surface": surface,
-                            "conversation_id": cid,
-                            "title": title,
-                            "workspace": item.get("workspace").cloned().unwrap_or(Value::Null),
-                            "status": item.get("status").cloned().unwrap_or(Value::Null),
-                            "updated_at": item.get("updated_at").cloned().unwrap_or(Value::Null),
-                        }));
+                next_cursor = json!(next);
+            }
+            for item in rows {
+                let cid = item
+                    .get("thread_id")
+                    .or_else(|| item.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+                if let Some(ref q) = query {
+                    let workspace = item.get("workspace").and_then(Value::as_str).unwrap_or("");
+                    if !cid.to_lowercase().contains(q)
+                        && !title.to_lowercase().contains(q)
+                        && !workspace.to_lowercase().contains(q)
+                    {
+                        continue;
                     }
                 }
-            } else if codex_degraded {
-                partial_opt = Some(true);
-                coverage_source_opt = Some("codex_proxy_degraded");
+                items.push(json!({
+                    "machine_id": machine_id,
+                    "host": "codex",
+                    "surface": surface,
+                    "conversation_id": cid,
+                    "title": title,
+                    "workspace": item.get("workspace").cloned().unwrap_or(Value::Null),
+                    "status": item.get("status").cloned().unwrap_or(Value::Null),
+                    "updated_at": item.get("updated_at").cloned().unwrap_or(Value::Null),
+                }));
             }
         }
-        _ => {}
+        _ => return Err(read_error(LIST, "host_unsupported", host)),
     }
 
     items.truncate(limit);
@@ -1828,125 +1799,6 @@ pub async fn handle_list_conversations(
         out["coverage_source"] = Value::String(cs.to_string());
     }
     Ok(out)
-}
-
-async fn fetch_codex_list_with_fallback<F>(
-    initial_client: Option<Arc<CodexProxyClient>>,
-    mut reload_client: F,
-    limit: usize,
-    cursor: Option<&str>,
-) -> (Option<Value>, bool)
-where
-    F: FnMut(Option<&CodexProxyClient>) -> Option<Arc<CodexProxyClient>>,
-{
-    let mut req_body = json!({ "limit": limit });
-    if let Some(cur) = cursor {
-        req_body["cursor"] = json!(cur);
-    }
-    let mut resp_opt: Option<Value> = None;
-    let mut codex_degraded = false;
-    let mut small_page_retryable = false;
-    let mut did_reload = false;
-    let mut active_client = initial_client;
-
-    if let Some(ref client) = active_client {
-        match client
-            .request_json(Method::POST, "/v1/threads/list", Some(&req_body), true)
-            .await
-        {
-            Ok(resp) => resp_opt = Some(resp),
-            Err(ref err) if codex_list_error_is_retryable_small_page(err) => {
-                codex_degraded = true;
-                small_page_retryable = true;
-            }
-            Err(ref err) if codex_error_proves_proxy_online(err) => {
-                codex_degraded = true;
-            }
-            Err(_) => {}
-        }
-    }
-
-    if resp_opt.is_none() && !codex_degraded {
-        if let Some(fresh) = reload_client(active_client.as_deref()) {
-            did_reload = true;
-            match fresh
-                .request_json(Method::POST, "/v1/threads/list", Some(&req_body), true)
-                .await
-            {
-                Ok(resp) => {
-                    resp_opt = Some(resp);
-                    active_client = Some(fresh);
-                }
-                Err(ref err) if codex_list_error_is_retryable_small_page(err) => {
-                    codex_degraded = true;
-                    small_page_retryable = true;
-                    active_client = Some(fresh);
-                }
-                Err(ref err) if codex_error_proves_proxy_online(err) => {
-                    codex_degraded = true;
-                    active_client = Some(fresh);
-                }
-                Err(_) => active_client = Some(fresh),
-            }
-        }
-    }
-
-    // When the first page returned an empty partial page or hit proxy busy/read_deadline/timeout
-    // on a large SQLite store, retry once with a smaller page (`limit<=5`) so callers still get
-    // the freshest conversations with `partial: true`. Never shrink-retry on 401/403/404/refused.
-    let empty_partial = resp_opt.as_ref().is_some_and(|r| {
-        codex_list_is_partial(r)
-            && r.get("threads")
-                .or_else(|| r.get("conversations"))
-                .and_then(Value::as_array)
-                .is_none_or(|a| a.is_empty())
-    });
-    let needs_small_retry = cursor.is_none()
-        && limit > 5
-        && (empty_partial || (resp_opt.is_none() && small_page_retryable));
-    if needs_small_retry {
-        if let Some(ref client) = active_client {
-            let small_req = json!({ "limit": limit.min(5) });
-            match client
-                .request_json(Method::POST, "/v1/threads/list", Some(&small_req), true)
-                .await
-            {
-                Ok(small_resp) => {
-                    resp_opt = Some(small_resp);
-                    codex_degraded = true;
-                }
-                Err(ref err)
-                    if codex_list_error_is_retryable_small_page(err)
-                        || codex_error_proves_proxy_online(err) =>
-                {
-                    codex_degraded = true;
-                }
-                Err(ref err) if codex_error_requires_short_circuit(err) && !did_reload => {
-                    if let Some(fresh) = reload_client(Some(client.as_ref())) {
-                        match fresh
-                            .request_json(Method::POST, "/v1/threads/list", Some(&small_req), true)
-                            .await
-                        {
-                            Ok(small_resp) => {
-                                resp_opt = Some(small_resp);
-                                codex_degraded = true;
-                            }
-                            Err(ref e2)
-                                if codex_list_error_is_retryable_small_page(e2)
-                                    || codex_error_proves_proxy_online(e2) =>
-                            {
-                                codex_degraded = true;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-    }
-
-    (resp_opt, codex_degraded)
 }
 
 #[derive(Debug, Clone)]
@@ -2048,7 +1900,10 @@ pub async fn handle_read_recent_snapshot(
         });
     let resolved = resolve_target_inner_async(engine, principal, caller, &raw_target, Some(caller)).await?;
     if !principal_allows_host_snapshot(principal, caller, &resolved.identity) {
-        return Err(EngineError::forbidden("当前连接未获读取该对话近期快照的授权"));
+        return Err(
+            EngineError::forbidden("当前连接未获读取该对话近期快照的授权")
+                .with_reason_code("host_snapshot_not_authorized"),
+        );
     }
     let last_rounds = if let Some(rounds) = args.get("last_rounds").and_then(Value::as_u64) {
         rounds.clamp(1, 5) as usize
@@ -2066,127 +1921,39 @@ pub async fn handle_read_recent_snapshot(
             let reply = bridge
                 .query_remote_snapshot(&resolved.identity.machine_id, caller, &resolved.identity, last_rounds)
                 .await?;
+            host_reads::validate_remote_snapshot(&reply, &resolved.identity)?;
             return Ok(with_preview_hint(reply, &resolved.identity.host));
         }
         return Err(relay_unavailable_error(engine));
     }
 
-    let mut messages = Vec::new();
-    if resolved.identity.host == "antigravity" {
-        if let Some(ref ag) = engine.ag_client {
-            let mut found_in_live = false;
-            let mut first_live_ep: Option<ResolvedLsEndpoint> = None;
-            'discover: for force_refresh in [false, true] {
-                let Ok(endpoints) = ag.discover_async(force_refresh).await else {
-                    continue;
-                };
-                if endpoints.is_empty() {
-                    continue;
-                }
-                for ep in &endpoints {
-                    if let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await {
-                        if first_live_ep.is_none() {
-                            first_live_ep = Some(ep.clone());
-                        }
-                        if let Some(sum) = all
-                            .get("trajectorySummaries")
-                            .and_then(|v| v.get(&resolved.identity.conversation_id))
-                        {
-                            found_in_live = true;
-                            let step_count = sum.get("stepCount").and_then(Value::as_u64).unwrap_or(0);
-                            let start = step_count.saturating_sub(64);
-                            if let Ok(resp) = ag
-                                .call_rpc(
-                                    ep,
-                                    "GetCascadeTrajectorySteps",
-                                    &json!({
-                                        "cascadeId": resolved.identity.conversation_id,
-                                        "stepOffset": start,
-                                    }),
-                                )
-                                .await
-                            {
-                                extract_snapshot_messages_from_steps(&resp, &mut messages);
-                            }
-                            break 'discover;
-                        }
-                    }
-                }
-                if first_live_ep.is_some() {
-                    break 'discover;
-                }
-            }
-
-            // Cold/unloaded snapshot fallback via verified catalog `step_count`
-            if !found_in_live {
-                if let Some(ref ep) = first_live_ep {
-                    let ag_bg = Arc::clone(ag);
-                    let cid_bg = resolved.identity.conversation_id.clone();
-                    let lookup = tokio::task::spawn_blocking(move || {
-                        ag_bg.lookup_catalog_conversation(&cid_bg)
-                    })
-                    .await
-                    .unwrap_or(CatalogLookupResult::CatalogUnavailable);
-                    if let CatalogLookupResult::Found(cat) = lookup {
-                        let start = cat.step_count.saturating_sub(64);
-                        if let Ok(resp) = ag
-                            .call_rpc(
-                                ep,
-                                "GetCascadeTrajectorySteps",
-                                &json!({
-                                    "cascadeId": resolved.identity.conversation_id,
-                                    "stepOffset": start,
-                                }),
-                            )
-                            .await
-                        {
-                            extract_snapshot_messages_from_steps(&resp, &mut messages);
-                        }
-                    }
-                }
-            }
+    let host = resolved.identity.host.as_str();
+    let thread_id = &resolved.identity.conversation_id;
+    let (mut messages, window_empty) = match host {
+        "antigravity" => host_reads::antigravity_snapshot(engine, thread_id).await?,
+        "codex" => {
+            let response = host_reads::codex_snapshot(engine, &resolved.adapter_id, thread_id, last_rounds).await?;
+            return Ok(with_preview_hint(response, host));
         }
-    } else if resolved.identity.host == "codex" {
-        let body = json!({
-            "thread_id": resolved.identity.conversation_id,
-            "last_rounds": last_rounds,
-        });
-        let cached = engine.get_codex_client(&resolved.adapter_id);
-        if let Some(ref client) = cached {
-            if let Ok(resp) = client
-                .request_json(Method::POST, "/v1/threads/snapshot", Some(&body), true)
-                .await
-            {
-                return Ok(with_preview_hint(resp, "codex"));
-            }
-        }
-        if let Some(fresh) =
-            engine.reload_codex_client_if_changed(Some(&resolved.adapter_id), cached.as_deref())
-        {
-            if let Ok(resp) = fresh
-                .request_json(Method::POST, "/v1/threads/snapshot", Some(&body), true)
-                .await
-            {
-                return Ok(with_preview_hint(resp, "codex"));
-            }
-        }
-        return Err(EngineError::new(
-            "host_snapshot_unavailable",
-            "无法从 Codex 本地控制代理读取该对话近期快照（可能未授予快照读取令牌或服务不可达）",
-        ));
-    }
+        _ => return Err(read_error(SNAPSHOT, "host_unsupported", host)),
+    };
 
     if messages.len() > max_messages {
         let drop_n = messages.len() - max_messages;
         messages.drain(0..drop_n);
     }
 
-    Ok(with_preview_hint(json!({
+    let mut result = json!({
         "target": resolved.to_snapshot_json(),
         "observed_at": now_iso(),
         "last_rounds": last_rounds,
         "messages": messages,
-    }), &resolved.identity.host))
+    });
+    if window_empty {
+        result["partial"] = json!(true);
+        result["preview_hint"] = json!("最近的步骤中没有可展示的对话正文，不代表对话为空。获准查阅原文时，请在目标机用 memory-store 的 conversation_read_original 核对。");
+    }
+    Ok(with_preview_hint(result, host))
 }
 
 const SNAPSHOT_PREVIEW_CHARS: usize = 1200;
@@ -2202,8 +1969,49 @@ fn snapshot_item(role: &str, text: &str) -> Value {
 }
 
 fn with_preview_hint(mut reply: Value, host: &str) -> Value {
-    if !reply.is_object() || reply.get("preview_hint").is_some() {
+    if !reply.is_object() || (host != "codex" && reply.get("preview_hint").is_some()) {
         return reply;
+    }
+    let mut hint = String::new();
+    if host == "codex" {
+        let mut any_text = false;
+        let mut summary = false;
+        let mut hidden = false;
+        let aggregate_summary = has_reason(&reply, "native_display_summary");
+        let visibility_gap = has_reason(&reply, "visibility_unavailable");
+        for key in ["turns", "rounds"] {
+            if let Some(turns) = reply.get_mut(key).and_then(Value::as_array_mut) {
+                for turn in turns {
+                    if turn.get("body_visibility").is_some_and(|value| value == "unavailable") {
+                        hidden = true;
+                        if let Some(obj) = turn.as_object_mut() {
+                            if obj.contains_key("messages") {
+                                obj.insert("messages".to_string(), json!([]));
+                            }
+                        }
+                        continue;
+                    }
+                    let has_text = turn.get("messages").and_then(Value::as_array).is_some_and(|items| {
+                        items.iter().any(|item| item.get("text").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty()))
+                    });
+                    any_text |= has_text;
+                    summary |= has_text && (aggregate_summary || turn.get("body_visibility").is_some_and(|value| value == "native_summary"));
+                }
+            }
+        }
+        if summary {
+            hint.push_str("含 Codex 保存的跨重启摘要（每轮开头和终答），可能不含中途插话。");
+            reply["partial"] = json!(true);
+        }
+        if hidden || visibility_gap {
+            reply["partial"] = json!(true);
+            if any_text {
+                hint.push_str("有些轮次或消息的正文不可见。");
+            } else {
+                hint.push_str("本次仅取得轮次信息，正文不可用，不代表对话为空。");
+                reply["reason_code"] = json!("codex_visibility_unavailable");
+            }
+        }
     }
     let messages = reply
         .get("messages")
@@ -2239,13 +2047,52 @@ fn with_preview_hint(mut reply: Value, host: &str) -> Value {
         })
     {
         "来源未标明长消息是否截断，预览可能不完整。"
-    } else {
+    } else if hint.is_empty() {
         return reply;
+    } else {
+        ""
     };
     reply["preview_hint"] = json!(format!(
-        "{reason}已知原消息 ID 时用 communication_get_message 核对原信；完整对话用 memory-store 的 conversation_read_original。"
+        "{hint}{reason}已知原消息 ID 时用 communication_get_message 核对原信；获准查阅完整对话时，请在目标机用 memory-store 的 conversation_read_original。"
     ));
     reply
+}
+
+#[test]
+fn remote_snapshot_checks_the_returned_conversation_and_accepts_legacy_identifiers() {
+    let target = StoreIdentity {
+        machine_id: "peer".into(), host: "codex".into(), surface: "desktop".into(),
+        conversation_id: "22222222-2222-4222-8222-222222222222".into(),
+    };
+    let legacy = json!({"machine_id":"peer","conversation_id":target.conversation_id,"messages":[]});
+    assert!(host_reads::validate_remote_snapshot(&legacy, &target).is_ok());
+    let reply = json!({"target":target,"thread_id":target.conversation_id,"turns":[]});
+    assert!(host_reads::validate_remote_snapshot(&reply, &target).is_ok());
+    for key in ["machine_id", "host", "surface", "conversation_id", "thread_id"] {
+        for nested in [true, false] {
+            let mut mismatch = reply.clone();
+            let scope = if nested { &mut mismatch["target"] } else { &mut mismatch };
+            scope[key] = json!("wrong");
+            assert!(host_reads::validate_remote_snapshot(&mismatch, &target).is_err());
+        }
+    }
+    for malformed in [
+        json!({}),
+        json!({"rounds":[]}),
+        json!({"target":target,"turns":null}),
+        json!({"target":target,"rounds":[{"thread_id":"different"}]}),
+        json!({"machine_id":"peer","target":{"conversation_id":target.conversation_id},"turns":[]}),
+    ] {
+        assert!(host_reads::validate_remote_snapshot(&malformed, &target).is_err());
+    }
+}
+
+#[test]
+fn codex_probe_deadlines_report_a_timeout() {
+    for detail in ["probe_step_timeout", "probe_budget_exhausted"] {
+        let error = codex_error(LIST, CodexProxyError::Unconfirmed(detail.to_owned()));
+        assert_eq!(error.reason_code.as_deref(), Some("codex_read_timeout"));
+    }
 }
 
 #[test]
@@ -2448,7 +2295,7 @@ mod plan20_tests {
                 json!({
                     "threads": [],
                     "next_cursor": null,
-                    "coverage": { "partial": true, "reasons": ["read_deadline"] }
+                    "coverage": { "partial": true, "reasons": ["result_limited"] }
                 }),
             ),
             "/v1/threads/snapshot" => {
@@ -2465,8 +2312,13 @@ mod plan20_tests {
             3000,
         )
         .unwrap();
-        let (online, exists, running, raw) =
-            probe_codex_thread(&client, "synthetic-thread-live").await;
+        let CodexProbe { online, exists, running, raw, .. } = probe_codex_thread(
+            &client,
+            "synthetic-thread-live",
+            true,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await;
         assert!(online, "partial list response proves host is online");
         assert!(exists.is_null(), "partial list must NOT fabricate exists=false");
         assert!(running.is_null());
@@ -2485,7 +2337,7 @@ mod plan20_tests {
                 json!({
                     "threads": [],
                     "next_cursor": null,
-                    "coverage": { "partial": true, "reasons": ["read_deadline"] }
+                    "coverage": { "partial": true, "reasons": ["result_limited"] }
                 }),
             ),
             "/v1/threads/snapshot" => (
@@ -2506,8 +2358,13 @@ mod plan20_tests {
             3000,
         )
         .unwrap();
-        let (online, exists, running, raw) =
-            probe_codex_thread(&client_echo, "synthetic-thread-missing").await;
+        let CodexProbe { online, exists, running, raw, .. } = probe_codex_thread(
+            &client_echo,
+            "synthetic-thread-missing",
+            true,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await;
         assert!(online);
         assert!(
             exists.is_null(),
@@ -2520,7 +2377,9 @@ mod plan20_tests {
         // When snapshot has concrete turns (even with partial=true), exists=true and status maps
         // consistently (`unknown` -> running=null, `inProgress` -> running=true).
         let (port_real, srv_real) = spawn_mock_codex(|path, _body| match path.as_str() {
-            "/v1/threads/list" => (504, json!({ "error": { "code": "read_deadline" } })),
+            "/v1/threads/list" => (200, json!({
+                "threads": [], "coverage": { "partial": true, "reasons": ["result_limited"] }
+            })),
             "/v1/threads/snapshot" => (
                 200,
                 json!({
@@ -2539,8 +2398,14 @@ mod plan20_tests {
             3000,
         )
         .unwrap();
-        let (online2, exists2, running2, raw2) =
-            probe_codex_thread(&client_real, "synthetic-thread-live").await;
+        let CodexProbe { online: online2, exists: exists2, running: running2, raw: raw2, .. } =
+            probe_codex_thread(
+                &client_real,
+                "synthetic-thread-live",
+                true,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await;
         assert!(online2);
         assert_eq!(exists2, json!(true));
         assert!(running2.is_null(), "unknown turn status must map to running=null");
@@ -2563,8 +2428,13 @@ mod plan20_tests {
             3000,
         )
         .unwrap();
-        let (online, exists, _, raw) =
-            probe_codex_thread(&client_504, "synthetic-thread-live").await;
+        let CodexProbe { online, exists, raw, .. } = probe_codex_thread(
+            &client_504,
+            "synthetic-thread-live",
+            true,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await;
         assert!(online, "HTTP 504/429 from proxy must NOT report host_online=false");
         assert!(exists.is_null());
         assert_eq!(raw, json!("unknown"));
@@ -2587,8 +2457,13 @@ mod plan20_tests {
                 3000,
             )
             .unwrap();
-            let (online_err, _, _, _) =
-                probe_codex_thread(&client_err, "synthetic-thread-live").await;
+            let CodexProbe { online: online_err, .. } = probe_codex_thread(
+                &client_err,
+                "synthetic-thread-live",
+                true,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await;
             assert!(
                 !online_err,
                 "HTTP {code} must return host_online=false to trigger reload"
@@ -2639,7 +2514,6 @@ mod plan20_tests {
         assert_eq!(*seen_limits.lock().unwrap(), vec![20, 5]);
         srv_recover.abort();
 
-        // Double 504 -> still marks degraded so caller sees `partial: true, coverage_source: codex_proxy_degraded`.
         let (port_fail, srv_fail) =
             spawn_mock_codex(|_, _| (504, json!({ "error": { "code": "read_deadline" } }))).await;
         let client_fail = Arc::new(
@@ -2653,8 +2527,8 @@ mod plan20_tests {
         );
         let (resp2, degraded2) =
             fetch_codex_list_with_fallback(Some(client_fail), |_| None, 20, None).await;
-        assert!(resp2.is_none());
-        assert!(degraded2, "double 504 must keep degraded=true for partial output");
+        assert!(matches!(resp2, Err(CodexProxyError::ReadRejected { http_status: 504, code: "read_deadline" })));
+        assert!(degraded2, "double 504 must preserve the failed small-page attempt");
         srv_fail.abort();
     }
 

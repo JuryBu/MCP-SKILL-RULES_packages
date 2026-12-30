@@ -495,12 +495,25 @@ fn business_guide(code: &str) -> Option<(&'static str, &'static str)> {
         "file_changed" => ("读取事件文件时内容被改写，已保留原读取位置。", "稍等下次轮询自动重读。"),
         "message_not_recipient" => ("当前对话不是该消息的接收方，无法提交处理确认。", CHECK_CALLER),
         "channel_not_enabled" => ("本机尚未启用该外部消息渠道。", CHECK_ORIGINAL),
-        "channel_content_unavailable" => ("暂无法读取该渠道窗口内容，请检查网关状态。", CHECK_ORIGINAL),
+        "channel_content_unavailable" => (
+            "暂无法读取该渠道窗口内容，请检查网关状态。",
+            "请检查本机 QQ 网关或 OneBot 运行状态后再试。",
+        ),
         "invalid_attachment_ref" => ("附件引用无效或已过期，请先重新读取窗口消息获取新引用。", CHECK_INPUT),
-        "channel_download_state_unavailable" => ("本机渠道附件下载入口尚未就绪。", CHECK_ORIGINAL),
+        "channel_download_state_unavailable" => (
+            "本机渠道附件下载入口暂不可用。",
+            "请检查本机 QQ 网关运行状态或目标目录后再试。",
+        ),
         "relay_transport_busy" => ("跨机中继通道暂时繁忙，本次请求尚未发出，请稍后重试。", "等待几秒后重试。"),
         "relay_route_not_found" => ("未找到目标机器的跨机中继路由。", CHECK_INPUT),
-        "host_snapshot_unavailable" => ("暂无法读取目标对话近期快照，请检查宿主是否运行。", CHECK_ORIGINAL),
+        "host_snapshot_unavailable" => (
+            "暂无法读取目标对话近期快照，请核对宿主运行状态与读取授权。",
+            "请核对目标宿主状态或读取权限；读取本机对话原文可改用 memory-store 的 conversation_read_original。",
+        ),
+        "host_list_unavailable" => (
+            "暂无法读取目标宿主对话列表，请核对宿主运行状态与读取授权。",
+            "请核对目标宿主是否运行；读取本机对话列表也可改用 memory-store 的 conversation_read_original。",
+        ),
         "remote_timeout" => ("跨机查询超时，未确认远端返回结果。", "稍后重新查询目标状态。"),
         "relay_provider_error" => ("跨机中继服务返回错误，请核对通道状态。", CHECK_ORIGINAL),
         "unsupported_op" => ("当前目标或事件来源不支持此操作。", CHECK_INPUT),
@@ -1492,5 +1505,69 @@ mod tests {
             assert_eq!(out["structuredContent"]["ok"], false);
             assert_eq!(out["structuredContent"]["error"]["code"], code);
         }
+
+        // 5) Host snapshot / list structured reason_code errors project as soft business Markdown,
+        //    while download outcome_unknown MUST stay hard `isError: true`.
+        for (code, reason_code, msg, next) in [
+            (
+                "host_snapshot_unavailable",
+                "codex_snapshot_not_allowed",
+                "Codex 本地控制代理未放行该对话快照读取",
+                "读取本机对话原文可改用 memory-store 的 conversation_read_original。",
+            ),
+            (
+                "host_list_unavailable",
+                "host_unsupported",
+                "当前交流核心暂不支持列出 Windsurf/Devin 对话列表",
+                "读取本机 Windsurf 对话列表请改用 memory-store（dataChain=\"windsurf\"）。",
+            ),
+            (
+                "host_list_unavailable",
+                "antigravity_rpc_failed",
+                "Antigravity 本地服务全部查询失败，暂无法获取对话列表",
+                "请检查 Antigravity 服务状态后重试。",
+            ),
+        ] {
+            let err_payload = json!({
+                "isError": true,
+                "structuredContent": {
+                    "error": {
+                        "code": code,
+                        "reason_code": reason_code,
+                        "message": msg,
+                        "expose_message": true,
+                        "next_step": next
+                    }
+                },
+                "content": []
+            });
+            let out = project(err_payload, Some(&caller()));
+            assert_eq!(out["isError"], false, "expected soft markdown for {code}:{reason_code}");
+            assert_eq!(out["structuredContent"]["ok"], false);
+            let txt = out["content"][0]["text"].as_str().unwrap();
+            assert!(txt.contains(&format!("{code}:{reason_code}")));
+            assert!(txt.contains(msg));
+            assert!(txt.contains(next));
+        }
+
+        let unknown_dl = json!({
+            "isError": true,
+            "structuredContent": {
+                "error": {
+                    "code": "channel_download_outcome_unknown",
+                    "reason_code": "upstream_unconfirmed",
+                    "message": "附件下载请求已发往本机 QQ 网关，但超时或断流导致结果未确认",
+                    "expose_message": true,
+                    "details": { "outcome_unknown": true },
+                    "next_step": "请先检查 destination_dir 与原消息状态，勿盲目自动重下。"
+                }
+            },
+            "content": []
+        });
+        let projected_dl = project(unknown_dl, Some(&caller()));
+        assert_eq!(
+            projected_dl["isError"], true,
+            "outcome_unknown download failure must stay hard isError: true"
+        );
     }
 }

@@ -4,6 +4,8 @@
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 
+use crate::serve::channels::napcat_mcp::NapcatMcpError;
+use crate::serve::channels::onebot::OneBotError;
 use crate::serve::config::{PrincipalConfig, TargetConfig};
 use crate::serve::engine::auth::sha256_hex;
 use crate::serve::engine::errors::EngineError;
@@ -57,6 +59,208 @@ fn resolve_channel_binding<'a>(
     Ok((target, binding_id))
 }
 
+fn map_channel_read_napcat_error(err: NapcatMcpError) -> EngineError {
+    match err {
+        NapcatMcpError::GatewayUnavailable(_) => EngineError::new(
+            "channel_content_unavailable",
+            "本机 QQ 网关暂不可达或未启动，无法读取最近消息",
+        )
+        .with_reason_code("gateway_unavailable")
+        .with_next_step("请检查本机 QQ 网关服务运行状态后再试。"),
+        NapcatMcpError::InvalidConfig(_) => EngineError::new(
+            "channel_content_unavailable",
+            "本机 QQ 网关连接配置无效，无法读取最近消息",
+        )
+        .with_reason_code("invalid_config")
+        .with_next_step("请核对本机 QQ 网关配置后再试。"),
+        NapcatMcpError::ToolRejected {
+            code,
+            outcome_unknown,
+            ..
+        } => {
+            if outcome_unknown {
+                return EngineError::new(
+                    "channel_content_unavailable",
+                    "本机 QQ 网关读取窗口消息超时或响应未确认",
+                )
+                .with_reason_code("upstream_unconfirmed")
+                .with_next_step("请稍后重试并检查本机 QQ 网关状态。");
+            }
+            match code.as_deref() {
+                Some("HISTORY_CURSOR_UNVERIFIED") => EngineError::new(
+                    "invalid_cursor",
+                    "当前 QQ 窗口历史游标未获支持或无效，请省略 cursor 读取最近消息",
+                )
+                .with_next_step("省略 cursor 参数重新调用 communication_read_channel_messages。"),
+                Some("INVALID_ARGUMENT") => EngineError::invalid_input(
+                    "读取 QQ 窗口消息参数未通过网关校验，请核对窗口标识与条数范围",
+                ),
+                _ => EngineError::new(
+                    "channel_content_unavailable",
+                    "本机 QQ 网关拒绝了窗口消息读取请求，请核对获准目标与登录状态",
+                )
+                .with_reason_code("upstream_rejected")
+                .with_next_step("请核对获准窗口配置与 QQ 登录状态后再试。"),
+            }
+        }
+        NapcatMcpError::Unconfirmed(_) => EngineError::new(
+            "channel_content_unavailable",
+            "读取 QQ 窗口最近消息超时或连接中断，未取得完整响应",
+        )
+        .with_reason_code("upstream_unconfirmed")
+        .with_next_step("请稍后重试或检查本机 QQ 网关运行状态。"),
+    }
+}
+
+fn map_channel_read_onebot_error(err: OneBotError) -> EngineError {
+    match err {
+        OneBotError::Unavailable(_) => EngineError::new(
+            "channel_content_unavailable",
+            "本机 OneBot 接口暂不可达或未启动，无法读取最近消息",
+        )
+        .with_reason_code("gateway_unavailable")
+        .with_next_step("请检查本机 OneBot / NapCat 服务状态后再试。"),
+        OneBotError::InvalidConfig(_) => EngineError::new(
+            "channel_content_unavailable",
+            "本机 OneBot 连接配置无效，无法读取最近消息",
+        )
+        .with_reason_code("invalid_config")
+        .with_next_step("请核对本机 OneBot 连接配置后再试。"),
+        OneBotError::ApiError { .. } => EngineError::new(
+            "channel_content_unavailable",
+            "本机 OneBot 接口拒绝了消息历史查询，请核对窗口与登录状态",
+        )
+        .with_reason_code("upstream_rejected")
+        .with_next_step("请核对 QQ 登录状态及目标窗口后再试。"),
+        OneBotError::Transport(_) | OneBotError::InvalidResponse(_) => EngineError::new(
+            "channel_content_unavailable",
+            "读取本机 OneBot 窗口消息超时或响应异常",
+        )
+        .with_reason_code("upstream_unconfirmed")
+        .with_next_step("请稍后重试或检查本机 OneBot 运行状态。"),
+    }
+}
+
+fn map_channel_download_napcat_error(err: NapcatMcpError) -> EngineError {
+    match err {
+        NapcatMcpError::GatewayUnavailable(_) => EngineError::new(
+            "channel_download_state_unavailable",
+            "本机 QQ 网关暂不可达或未启动，本次附件下载尚未发出",
+        )
+        .with_reason_code("gateway_unavailable")
+        .with_next_step("请检查本机 QQ 网关服务运行状态后再试。"),
+        NapcatMcpError::InvalidConfig(_) => EngineError::new(
+            "channel_download_state_unavailable",
+            "本机 QQ 网关连接配置无效，本次附件下载尚未发出",
+        )
+        .with_reason_code("invalid_config")
+        .with_next_step("请核对本机 QQ 网关配置后再试。"),
+        NapcatMcpError::ToolRejected {
+            code,
+            outcome_unknown,
+            ..
+        } => {
+            if outcome_unknown
+                || matches!(
+                    code.as_deref(),
+                    Some(
+                        "FILE_DOWNLOAD_TIMEOUT"
+                            | "CONFIGURED_OPERATION_TIMEOUT"
+                            | "CONFIGURED_OPERATION_CANCELLED"
+                            | "FILE_PUBLICATION_UNKNOWN"
+                    )
+                )
+            {
+                return EngineError::new(
+                    "channel_download_outcome_unknown",
+                    "本机 QQ 网关附件下载已开始但未确认最终落盘结果",
+                )
+                .with_reason_code("upstream_unconfirmed")
+                .with_details(json!({ "outcome_unknown": true }))
+                .with_next_step(
+                    "请先检查 destination_dir 与原消息状态，确认未落盘后再决定下一步，勿盲目自动重下。",
+                );
+            }
+            match code.as_deref() {
+                Some(
+                    "INVALID_ATTACHMENT_REF"
+                    | "ATTACHMENT_REF_MISMATCH"
+                    | "MESSAGE_TARGET_MISMATCH"
+                    | "MESSAGE_TARGET_UNVERIFIED"
+                    | "MESSAGE_ID_MISMATCH",
+                ) => EngineError::new(
+                    "invalid_attachment_ref",
+                    "附件引用无效、已过期或与原窗口消息不匹配，请先重新读取窗口消息获取新引用",
+                ),
+                Some("DOWNLOAD_TARGET_EXISTS") => EngineError::invalid_input(
+                    "目标目录已存在同名文件，已保留原文件拒绝覆盖，请改传新的 name 或目录",
+                )
+                .with_reason_code("download_target_exists"),
+                Some("FILE_TOO_LARGE") => EngineError::invalid_input(
+                    "目标附件超过本机 QQ 网关允许的单文件下载大小上限",
+                )
+                .with_reason_code("file_too_large"),
+                Some("DOWNLOAD_DIRECTORY_NOT_ABSOLUTE" | "INVALID_FILE_NAME" | "INVALID_ARGUMENT") => {
+                    EngineError::invalid_input(
+                        "下载参数未通过本机 QQ 网关校验，请核对 destination_dir、name 与目标窗口",
+                    )
+                }
+                Some("FILE_SIZE_MISMATCH") => EngineError::new(
+                    "channel_download_state_unavailable",
+                    "下载文件字节数与原附件不一致，网关已中止写入",
+                )
+                .with_reason_code("upstream_rejected")
+                .with_next_step("请核对原消息附件状态后再决定是否重新读取窗口消息。"),
+                _ => EngineError::new(
+                    "channel_download_state_unavailable",
+                    "本机 QQ 网关拒绝了附件下载请求，请核对目标窗口、登录状态与目的目录",
+                )
+                .with_reason_code("upstream_rejected")
+                .with_next_step("请检查目标目录与本机 QQ 网关登录状态后再试。"),
+            }
+        }
+        NapcatMcpError::Unconfirmed(_) => EngineError::new(
+            "channel_download_outcome_unknown",
+            "附件下载请求已发往本机 QQ 网关，但超时或断流导致结果未确认",
+        )
+        .with_reason_code("upstream_unconfirmed")
+        .with_details(json!({ "outcome_unknown": true }))
+        .with_next_step(
+            "请先检查 destination_dir 与原消息状态，确认未落盘后再决定下一步，勿盲目自动重下。",
+        ),
+    }
+}
+
+fn map_channel_download_onebot_error(err: OneBotError) -> EngineError {
+    match err {
+        OneBotError::Unavailable(_) => EngineError::new(
+            "channel_download_state_unavailable",
+            "本机 OneBot 接口暂不可达或未启动，本次附件下载尚未发出",
+        )
+        .with_reason_code("gateway_unavailable")
+        .with_next_step("请检查本机 OneBot / NapCat 服务状态后再试。"),
+        OneBotError::InvalidConfig(_) => EngineError::new(
+            "channel_download_state_unavailable",
+            "本机 OneBot 连接配置无效，本次附件下载尚未发出",
+        )
+        .with_reason_code("invalid_config")
+        .with_next_step("请核对本机 OneBot 连接配置后再试。"),
+        OneBotError::ApiError { .. } => EngineError::new(
+            "channel_download_state_unavailable",
+            "本机 OneBot 接口拒绝了附件获取请求，请核对附件引用与登录状态",
+        )
+        .with_reason_code("upstream_rejected")
+        .with_next_step("请先核对原消息附件引用与本机 OneBot 状态后再试。"),
+        OneBotError::Transport(_) | OneBotError::InvalidResponse(_) => EngineError::new(
+            "channel_download_outcome_unknown",
+            "附件下载请求已发往本机 OneBot，但超时或响应异常导致结果未确认",
+        )
+        .with_reason_code("upstream_unconfirmed")
+        .with_details(json!({ "outcome_unknown": true }))
+        .with_next_step("请先检查目标目录与原消息状态，勿盲目自动重下。"),
+    }
+}
+
 pub async fn handle_read_channel_messages(
     engine: &CoreEngine,
     principal: &PrincipalConfig,
@@ -82,32 +286,37 @@ pub async fn handle_read_channel_messages(
         let data = mcp_client
             .read_configured_recent(&target.conversation_id, count, cursor)
             .await
-            .map_err(|e| EngineError::new("channel_content_unavailable", e.to_string()))?;
-        let messages = data.get("messages").cloned().unwrap_or(data);
+            .map_err(map_channel_read_napcat_error)?;
+        let Some(arr) = data.get("messages").and_then(Value::as_array) else {
+            return Err(EngineError::new(
+                "channel_content_unavailable",
+                "本机 QQ 网关返回的窗口消息格式异常（缺少有效 messages 数组）",
+            )
+            .with_reason_code("upstream_unconfirmed")
+            .with_next_step("请稍后重试并检查本机 QQ 网关状态。"));
+        };
         // Register issued attachment_refs into short-lived in-memory ledger scoped to principal+caller
-        if let Some(arr) = messages.as_array() {
-            for msg in arr {
-                let msg_id = msg
-                    .get("messageId")
-                    .or_else(|| msg.get("message_id"))
-                    .or_else(|| msg.get("id"))
-                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
-                    .unwrap_or_default();
-                if msg_id.is_empty() {
-                    continue;
-                }
-                if let Some(atts) = msg.get("attachments").and_then(Value::as_array) {
-                    for att in atts {
-                        if let Some(aref) = att.get("attachment_ref").and_then(Value::as_str) {
-                            engine.register_channel_attachment_ref(
-                                aref.to_string(),
-                                binding_id.clone(),
-                                target.conversation_id.clone(),
-                                msg_id.clone(),
-                                principal.id.clone(),
-                                caller_key.clone(),
-                            );
-                        }
+        for msg in arr {
+            let msg_id = msg
+                .get("messageId")
+                .or_else(|| msg.get("message_id"))
+                .or_else(|| msg.get("id"))
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .unwrap_or_default();
+            if msg_id.is_empty() {
+                continue;
+            }
+            if let Some(atts) = msg.get("attachments").and_then(Value::as_array) {
+                for att in atts {
+                    if let Some(aref) = att.get("attachment_ref").and_then(Value::as_str) {
+                        engine.register_channel_attachment_ref(
+                            aref.to_string(),
+                            binding_id.clone(),
+                            target.conversation_id.clone(),
+                            msg_id.clone(),
+                            principal.id.clone(),
+                            caller_key.clone(),
+                        );
                     }
                 }
             }
@@ -117,7 +326,7 @@ pub async fn handle_read_channel_messages(
             "channel": "qq",
             "window_type": target.surface,
             "observed_at": now_iso(),
-            "messages": messages,
+            "messages": Value::Array(arr.clone()),
         }));
     }
 
@@ -129,6 +338,14 @@ pub async fn handle_read_channel_messages(
         ));
     };
 
+    if cursor.is_some_and(|c| !c.trim().is_empty()) {
+        return Err(EngineError::new(
+            "invalid_cursor",
+            "当前 OneBot 直连暂不支持按 cursor 翻页，请省略 cursor 读取最近消息",
+        )
+        .with_next_step("省略 cursor 参数重新调用 communication_read_channel_messages。"));
+    }
+
     if target.surface == "group" {
         let group_id = target
             .conversation_id
@@ -137,13 +354,21 @@ pub async fn handle_read_channel_messages(
         let data = client
             .get_group_msg_history(group_id, None, count)
             .await
-            .map_err(|e| EngineError::new("channel_content_unavailable", e.to_string()))?;
+            .map_err(map_channel_read_onebot_error)?;
+        let Some(messages) = data.get("messages").filter(|v| v.is_array()).cloned() else {
+            return Err(EngineError::new(
+                "channel_content_unavailable",
+                "本机 OneBot 返回的群消息历史格式异常（缺少有效 messages 数组）",
+            )
+            .with_reason_code("upstream_unconfirmed")
+            .with_next_step("请稍后重试并检查本机 OneBot 运行状态。"));
+        };
         return Ok(json!({
             "binding_id": binding_id,
             "channel": "qq",
             "window_type": "group",
             "observed_at": now_iso(),
-            "messages": data.get("messages").cloned().unwrap_or(data),
+            "messages": messages,
         }));
     }
 
@@ -153,13 +378,21 @@ pub async fn handle_read_channel_messages(
             json!({ "user_id": target.conversation_id, "count": count }),
         )
         .await
-        .map_err(|e| EngineError::new("channel_content_unavailable", e.to_string()))?;
+        .map_err(map_channel_read_onebot_error)?;
+    let Some(messages) = data.get("messages").filter(|v| v.is_array()).cloned() else {
+        return Err(EngineError::new(
+            "channel_content_unavailable",
+            "本机 OneBot 返回的私聊消息历史格式异常（缺少有效 messages 数组）",
+        )
+        .with_reason_code("upstream_unconfirmed")
+        .with_next_step("请稍后重试并检查本机 OneBot 运行状态。"));
+    };
     Ok(json!({
         "binding_id": binding_id,
         "channel": "qq",
         "window_type": "private",
         "observed_at": now_iso(),
-        "messages": data.get("messages").cloned().unwrap_or(data),
+        "messages": messages,
     }))
 }
 
@@ -244,10 +477,26 @@ pub async fn handle_download_attachment(
                 name,
             )
             .await
-            .map_err(|_| {
-                EngineError::new("invalid_attachment_ref", "经本机 QQ 网关下载附件失败，请先重新读取窗口消息获取新引用")
-                    .with_expose_message(false)
-            })?;
+            .map_err(map_channel_download_napcat_error)?;
+        let confirmed_downloaded = data.get("downloaded").and_then(Value::as_bool) == Some(true)
+            && data.get("outcomeUnknown").and_then(Value::as_bool) != Some(true)
+            && data.get("outcome_unknown").and_then(Value::as_bool) != Some(true)
+            && data
+                .get("filePath")
+                .or_else(|| data.get("file_path"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if !confirmed_downloaded {
+            return Err(EngineError::new(
+                "channel_download_outcome_unknown",
+                "本机 QQ 网关下载回执未明确确认落盘完成（缺少 downloaded:true 或文件路径）",
+            )
+            .with_reason_code("upstream_unconfirmed")
+            .with_details(json!({ "outcome_unknown": true }))
+            .with_next_step(
+                "请先检查 destination_dir 与原消息状态，确认未落盘后再决定下一步，勿盲目自动重下。",
+            ));
+        }
         return Ok(json!({
             "binding_id": binding_id,
             "attachment_ref": attachment_ref,
@@ -267,10 +516,22 @@ pub async fn handle_download_attachment(
     let data = client
         .call_action("get_file", json!({ "file_id": attachment_ref }))
         .await
-        .map_err(|_| {
-            EngineError::new("invalid_attachment_ref", "经本机 OneBot 下载附件失败，请核对附件引用")
-                .with_expose_message(false)
-        })?;
+        .map_err(map_channel_download_onebot_error)?;
+    let valid_onebot_file = data.is_object()
+        && ["file", "url", "base64"].iter().any(|k| {
+            data.get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+    if !valid_onebot_file {
+        return Err(EngineError::new(
+            "channel_download_outcome_unknown",
+            "本机 OneBot 附件回执格式异常，未确认下载结果",
+        )
+        .with_reason_code("upstream_unconfirmed")
+        .with_details(json!({ "outcome_unknown": true }))
+        .with_next_step("请先检查目标目录与原消息状态，勿盲目自动重下。"));
+    }
 
     Ok(json!({
         "binding_id": binding_id,

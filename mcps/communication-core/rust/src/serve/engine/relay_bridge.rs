@@ -35,7 +35,7 @@ use crate::serve::engine::boards::{
     is_safe_board_file_id, is_symlink_or_reparse, make_board_attachment_name,
     resolve_board_file_disk_path, sanitize_board_file_name, MAX_BOARD_FILE_BYTES,
 };
-use crate::serve::engine::errors::EngineError;
+use crate::serve::engine::errors::{map_remote_query_error, EngineError};
 use crate::serve::engine::inbound_relay::ingest_relay_inbound_event;
 use crate::serve::engine::{CoreEngine, RelayBridge, RelayPeerInboundPolicy};
 use crate::serve::relay::lan_direct::{LanDirectMesh, LanDirectOptions};
@@ -313,15 +313,125 @@ impl RelayBackend for OneBotRelayBackend {
     }
 }
 
+/// Pending cross-machine RPC waiter bound to the exact peer machine and expected reply op.
+pub struct PendingRpcWaiter {
+    pub expected_machine: String,
+    pub expected_reply_op: &'static str,
+    pub tx: oneshot::Sender<Result<Value, EngineError>>,
+}
+
+pub fn expected_reply_op_for(op: &str) -> Option<&'static str> {
+    match op {
+        "status_query" => Some("status_reply"),
+        "list_query" => Some("list_reply"),
+        "snapshot_query" => Some("snapshot_reply"),
+        _ => None,
+    }
+}
+
+/// Resolve an in-flight cross-machine RPC waiter ONLY when both `from_machine` and `op` match
+/// what the original outbound request expected. Mismatched replies leave the waiter untouched so
+/// an unrelated peer or wrong reply op can never consume or poison a pending query.
+pub fn resolve_pending_rpc_reply(
+    pending: &Mutex<HashMap<String, PendingRpcWaiter>>,
+    req_id: &str,
+    from_machine: &str,
+    op: &str,
+    frame: &Value,
+) -> bool {
+    let tx = pending.lock().ok().and_then(|mut map| {
+        let matched = map
+            .get(req_id)
+            .is_some_and(|w| w.expected_machine == from_machine && w.expected_reply_op == op);
+        if matched {
+            map.remove(req_id).map(|w| w.tx)
+        } else {
+            None
+        }
+    });
+    if let Some(tx) = tx {
+        let _ = tx.send(decode_remote_rpc_reply(op, frame));
+        true
+    } else {
+        false
+    }
+}
+
 /// M5 implementation of `RelayBridge` backed by Codex M4's `FallbackRelayTransport`.
 pub struct M4RelayBridge {
     transport: Arc<FallbackRelayTransport>,
     local_machine_id: String,
     peer_machines: Vec<String>,
     board_storage_roots: Vec<PathBuf>,
-    pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, EngineError>>>>>,
+    pending_rpc: Arc<Mutex<HashMap<String, PendingRpcWaiter>>>,
     last_board_push_at: Arc<Mutex<BoardPushCooldownMap>>,
     shutdown: CancellationToken,
+}
+
+/// Decode a cross-machine RPC reply (`status_reply` / `list_reply` / `snapshot_reply`),
+/// preserving compatibility with legacy `data` / `meta.status` / `meta.reply` shapes while
+/// rejecting malformed JSON bodies, empty/non-object payloads, and bare `error` objects
+/// (even when `ok: false` was omitted).
+pub fn decode_remote_rpc_reply(op: &str, frame: &Value) -> Result<Value, EngineError> {
+    let meta_ok = frame.pointer("/meta/ok").and_then(Value::as_bool);
+    let meta_err_val = frame
+        .pointer("/meta/error")
+        .filter(|v| !v.is_null() && v.as_bool() != Some(false));
+    if meta_ok == Some(false) || meta_err_val.is_some() {
+        let meta_err = meta_err_val.and_then(Value::as_object);
+        let code = meta_err
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("remote_error");
+        let reason_code = meta_err
+            .and_then(|e| e.get("reason_code"))
+            .and_then(Value::as_str);
+        return Err(map_remote_query_error(code, reason_code));
+    }
+
+    let parsed = match frame.get("body").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(raw) {
+            Ok(val) if val.is_object() => val,
+            _ => {
+                return Err(
+                    EngineError::new("remote_error", "远端查询响应格式无效")
+                        .with_expose_message(false),
+                );
+            }
+        },
+        _ => frame
+            .get("data")
+            .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| frame.pointer("/meta/status").filter(|v| v.is_object()).cloned())
+            .or_else(|| frame.pointer("/meta/reply").filter(|v| v.is_object()).cloned())
+            .ok_or_else(|| {
+                EngineError::new("remote_error", "远端查询未返回有效数据")
+                    .with_expose_message(false)
+            })?,
+    };
+
+    let body_err_val = parsed
+        .get("error")
+        .filter(|v| !v.is_null() && v.as_bool() != Some(false));
+    if parsed.get("ok").and_then(Value::as_bool) == Some(false) || body_err_val.is_some() {
+        let body_err = body_err_val.and_then(Value::as_object);
+        let code = body_err
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("remote_error");
+        let reason_code = body_err
+            .and_then(|e| e.get("reason_code"))
+            .and_then(Value::as_str);
+        return Err(map_remote_query_error(code, reason_code));
+    }
+
+    if op == "status_reply" {
+        if let Some(status_obj) = parsed.get("status").filter(|v| v.is_object()) {
+            return Ok(status_obj.clone());
+        }
+    }
+    Ok(parsed)
 }
 
 impl M4RelayBridge {
@@ -441,7 +551,8 @@ impl M4RelayBridge {
     }
 
     async fn handle_inbound_with_ack(&self, engine: &Arc<CoreEngine>, mut event: RelayInboundEvent) {
-        // 1) Resolve pending RPC replies directly (supports Node's `meta.in_reply_to_request_id`!)
+        // 1) Resolve pending RPC replies directly (supports Node's `meta.in_reply_to_request_id`!),
+        //    verifying BOTH sender machine and reply op before removing the waiter.
         if matches!(
             event.op.as_str(),
             "status_reply" | "list_reply" | "snapshot_reply"
@@ -453,57 +564,13 @@ impl M4RelayBridge {
                 .or_else(|| event.frame.get("in_reply_to"))
                 .and_then(Value::as_str)
             {
-                let tx = self
-                    .pending_rpc
-                    .lock()
-                    .ok()
-                    .and_then(|mut m| m.remove(req_id));
-                if let Some(tx) = tx {
-                    let meta_ok = event.frame.pointer("/meta/ok").and_then(Value::as_bool);
-                    if meta_ok == Some(false) {
-                        let code = event
-                            .frame
-                            .pointer("/meta/error/code")
-                            .and_then(Value::as_str)
-                            .unwrap_or("remote_error");
-                        let msg = event
-                            .frame
-                            .pointer("/meta/error/message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("远端查询失败");
-                        let _ = tx.send(Err(EngineError::new(code, msg).with_expose_message(false)));
-                    } else {
-                        let parsed = event
-                            .frame
-                            .get("body")
-                            .and_then(Value::as_str)
-                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                            .or_else(|| event.frame.get("data").cloned())
-                            .or_else(|| event.frame.pointer("/meta/status").cloned())
-                            .or_else(|| event.frame.pointer("/meta/reply").cloned())
-                            .unwrap_or_else(|| event.frame.clone());
-                        if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
-                            let code = parsed
-                                .pointer("/error/code")
-                                .and_then(Value::as_str)
-                                .unwrap_or("remote_error");
-                            let msg = parsed
-                                .pointer("/error/message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("远端查询返回失败");
-                            let _ = tx.send(Err(EngineError::new(code, msg).with_expose_message(false)));
-                        } else if event.op == "status_reply" {
-                            let unwrapped = parsed
-                                .get("status")
-                                .filter(|v| v.is_object())
-                                .cloned()
-                                .unwrap_or(parsed);
-                            let _ = tx.send(Ok(unwrapped));
-                        } else {
-                            let _ = tx.send(Ok(parsed));
-                        }
-                    }
-                }
+                let _ = resolve_pending_rpc_reply(
+                    &self.pending_rpc,
+                    req_id,
+                    &event.from_machine,
+                    &event.op,
+                    &event.frame,
+                );
             }
             let _ = self.transport.acknowledge(&event).await;
             return;
@@ -665,10 +732,20 @@ impl M4RelayBridge {
         meta: Value,
         source_override: Option<String>,
     ) -> Result<Value, EngineError> {
+        let Some(expected_reply_op) = expected_reply_op_for(op) else {
+            return Err(EngineError::new("unsupported_op", "不支持的跨机查询操作"));
+        };
         let req_id = format!("rpc-{}", Uuid::new_v4());
         let (tx, rx) = oneshot::channel();
         if let Ok(mut map) = self.pending_rpc.lock() {
-            map.insert(req_id.clone(), tx);
+            map.insert(
+                req_id.clone(),
+                PendingRpcWaiter {
+                    expected_machine: target_machine.to_string(),
+                    expected_reply_op,
+                    tx,
+                },
+            );
         }
         let mut full_meta = meta;
         if let Some(obj) = full_meta.as_object_mut() {
