@@ -7,7 +7,7 @@ import { createIncrementalResponsesTransport } from "../src/incremental-response
 async function fixture(context, { first = "accepted", allow = true, grantUpload = 0, pingFailure } = {}) {
   context.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 500000 });
   context.mock.method(performance, "now", () => Date.now());
-  const sockets = [], waits = [], errors = [], probes = [];
+  const sockets = [], waits = [], errors = [], probes = [], received = [];
   const advance = async ms => { context.mock.timers.tick(ms); await flush(); };
   const transport = createIncrementalResponsesTransport({ createWebSocket() {
     const socket = new EventEmitter();
@@ -39,7 +39,10 @@ async function fixture(context, { first = "accepted", allow = true, grantUpload 
     }).request(url, { signal: controller.signal });
     request.on("error", error => errors.push(error.code));
     request.on("firstOutputWait", fields => waits.push(fields));
-    request.on("response", response => { response.on("error", error => errors.push(error.code)); response.resume(); });
+    request.on("response", response => {
+      response.on("error", error => errors.push(error.code));
+      response.on("data", bytes => received.push(bytes.toString()));
+    });
     request.end("fixture");
     for (let tries = 0; tries < 10 && (sockets.length === before || !sockets.at(-1).sent); tries++) await flush();
     assert.equal(sockets.length, before + 1);
@@ -66,7 +69,7 @@ async function fixture(context, { first = "accepted", allow = true, grantUpload 
   assert.equal(operation().reasonCode, "WS_TERMINAL_TIMEOUT");
   assert.equal(probes.length, 0);
   const cancel = await start(2);
-  return { advance, start, created, done, placeholder, emit, pingReply, cancel, operation, waits, probes, errors, sockets };
+  return { advance, start, created, done, placeholder, emit, pingReply, cancel, operation, waits, probes, errors, sockets, received };
 }
 
 test("only the confirmed second attempt can get one bounded extension; control pings cannot refresh it", async context => {
@@ -186,6 +189,41 @@ for (const outcome of ["complete", "quota", "remote"]) {
     if (outcome === "quota") assert.equal(state.operation().reasonCode, "WS_UPSTREAM_ERROR");
     if (outcome === "remote") assert.equal(state.operation().requiresReconciliation, true);
   });
+}
+
+for (const kind of ["message", "custom_tool_call", "function_call"]) {
+  for (const split of [false, true]) {
+    test("preserve the complete " + kind + " at expiry, placeholder before deadline: " + split, async context => {
+      const state = await fixture(context);
+      state.created("resp_2");
+      await state.advance(116000);
+      state.pingReply();
+      await state.advance(4000);
+      await state.advance(59999);
+      const text = kind === "message" ? "完整的一段文字" : kind === "custom_tool_call" ? "probe()" : '{"fixture":true}';
+      const field = kind === "message" ? "text" : kind === "custom_tool_call" ? "input" : "arguments";
+      const channel = kind === "message" ? "output_text" : kind + "_" + field;
+      const base = { type: kind, id: "item" };
+      const initial = kind === "message" ? { content: [] } : { name: "probe", call_id: "call", [field]: "" };
+      const end = kind === "message" ? { content: [{ type: "output_text", text }] } : { ...initial, [field]: text };
+      const item = { ...base, ...end, status: "completed" };
+      const added = { type: "response.output_item.added", item: { ...base, ...initial, status: "in_progress" }, output_index: 0 };
+      const delta = { type: "response." + channel + ".delta", output_index: 0, item_id: "item", delta: text };
+      const done = { type: "response." + channel + ".done", output_index: 0, item_id: "item", [field]: text };
+      const finished = { type: "response.output_item.done", item, output_index: 0 };
+      const terminal = { type: "response.completed", response: { id: "resp_2", status: "completed", output: [item] } };
+      if (split) state.emit(added);
+      context.mock.timers.setTime(Date.now() + 2);
+      if (!split) state.emit(added);
+      for (const frame of [delta, done, finished, terminal]) state.emit(frame);
+      await state.advance(0);
+      const events = state.received.join("").split("\n").filter(line => line.startsWith("data: "))
+        .map(line => JSON.parse(line.slice(6))).filter(frame => frame.type !== "response.created");
+      assert.deepEqual(events, [added, delta, done, finished, terminal]);
+      assert.equal(state.operation().state, "completed");
+      assert.equal(state.waits.length, 1);
+    });
+  }
 }
 
 test("a real delta near the new deadline restores the normal idle timer", async context => {

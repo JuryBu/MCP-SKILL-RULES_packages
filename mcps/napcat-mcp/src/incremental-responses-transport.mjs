@@ -1567,8 +1567,6 @@ export function createIncrementalResponsesTransport(options = {}) {
       job.draining = false;
       return failConnection(session, "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED");
     }
-    if (job.extendedDeadline != null && receivedAt >= job.extendedDeadline && !terminalResponseEvent
-      && !job.draining && !packet.interruptSent && !job.pendingInterrupt) return;
     if (event.type.startsWith("response.")) {
       job.record.acceptance = true;
       job.record.requestTransmissionState = "response_received";
@@ -1584,7 +1582,8 @@ export function createIncrementalResponsesTransport(options = {}) {
       job.record.interruptDiagnostics.lastProgressAt = new Date().toISOString();
       job.record.interruptDiagnostics.progressFrames += 1;
     }
-    if (!packet.warm && (isBusinessProgress(event) || completedReasoningProgress || isReadOnlyModelToolProgress(event))) {
+    if (!packet.warm && (job.extendedDeadline == null || receivedAt < job.extendedDeadline)
+      && (isBusinessProgress(event) || completedReasoningProgress || isReadOnlyModelToolProgress(event))) {
       packet.lastProgressAt = packet.lastFrameAt;
       refreshPacketTimeout(session, job, packet, 0, "progress");
     }
