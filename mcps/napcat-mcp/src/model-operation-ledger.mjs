@@ -259,6 +259,22 @@ function createClientContinuation(inputProof, deliveredItems, fullInput, respons
   return validClientContinuation(witness) ? witness : null;
 }
 
+function isTextSteer(message) {
+  return message?.type === "message" && message.role === "user"
+    && validEnvelope(message, ["type", "role", "content", "id", "metadata", "internal_chat_message_metadata_passthrough"])
+    && Array.isArray(message.content) && message.content.length > 0
+    && message.content.every(part => part?.type === "input_text" && typeof part.text === "string"
+      && part.text.trim() && Object.keys(part).length === 2);
+}
+
+function interruptedToolContinuation(binding, entry, payload) {
+  if (!binding || binding.entry !== entry || !Array.isArray(payload?.input) || payload.previous_response_id != null
+    || !isTextSteer(payload.input.at(-1))) return null;
+  const witness = binding.witness;
+  return canContinue({ phase: "unresolved", clientContinuation: witness }, { ...payload, input: payload.input.slice(0, -1) })
+    ? witness : null;
+}
+
 function toolOutputsMatch(witness, input, start) {
   if (input.length - start < witness.toolCount || input.length - start > witness.toolCount + 1) return false;
   const verifier = toolResultVerifier(witness);
@@ -407,11 +423,23 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
   const completed = new Map();
   const checkpointFor = hash => entries.get(hash)?.toolCheckpoint ?? completed.get(hash);
   const reservations = new WeakMap();
+  const interruptedToolInputs = new WeakMap();
   let dirtyFromReadPrune = false;
   const compactionTickets = new WeakMap();
   const requestGeneration = Symbol("model-operation-request-generation");
   const presentedSafetyNotices = new WeakMap();
   const presentedToolNotices = new WeakMap();
+  const interruptedNotices = new WeakMap();
+  const followsInterruptedNotice = (entry, payload, scope) => {
+    const notice = interruptedNotices.get(entry?.[requestGeneration]);
+    const proof = entry?.reconciliationProof;
+    if (!notice || !entry.requiresReconciliation || !proof || typeof scope !== "string"
+      || !scope.startsWith(notice.connectionId + ":") || payload?.previous_response_id !== notice.responseId
+      || typeof payload.model !== "string" || operationHash(payload.model) !== proof.modelHash
+      || !Array.isArray(payload.input) || !isTextSteer(payload.input.at(-1))) return false;
+    return toolOutputsMatch({ inputProof: { completedTools: proof.tools }, toolCount: proof.tools.length },
+      payload.input.slice(0, -1), 0);
+  };
   const confirmedNotice = Object.freeze({ presented: true });
   const matchingToolNotice = (entry, payload) => {
     if (!entry?.requiresReconciliation) return null;
@@ -561,11 +589,12 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       };
       const previous = entries.get(hash);
       try {
-        if (previous && !previous.receiptOnly && !canContinue(previous, payload)) {
+        const steered = interruptedToolContinuation(interruptedToolInputs.get(payload), previous, payload);
+        if (previous && !previous.receiptOnly && !steered && !canContinue(previous, payload)) {
           const error = Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED" });
           const notice = presentedSafetyNotices.get(previous[requestGeneration]);
           const priorToolNotice = matchingToolNotice(previous, payload);
-          if (priorToolNotice === confirmedNotice) {
+          if (priorToolNotice === confirmedNotice || followsInterruptedNotice(previous, payload, replayNoticeScope)) {
             Object.defineProperty(error, PRESENTED_TOOL_NOTICE, { value: true });
           } else if (priorToolNotice) {
             Object.defineProperty(error, UNCONFIRMED_TOOL_NOTICE, { value: priorToolNotice });
@@ -587,7 +616,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
           throw Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED",
             [CONSUMED_CONTINUATION]: Boolean(continuation && previous.receiptOnly) });
         }
-        const previousProof = continuationProof(previous);
+        const previousProof = steered?.inputProof ?? continuationProof(previous);
         if (continuation && previousProof) {
           continuation.completedTools = [...previousProof.completedTools, ...previousProof.tools];
           if (previousProof.compaction) continuation.compaction = clone(previousProof.compaction);
@@ -598,9 +627,9 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
           continuation.completedTools = clone(checkpoint.tools);
           if (checkpoint.compaction) continuation.compaction = clone(checkpoint.compaction);
         }
-        if (previous?.clientContinuation?.toolCount || previous?.toolCheckpoint) reservations.set(generation, previous);
+        if (steered || previous?.clientContinuation?.toolCount || previous?.toolCheckpoint) reservations.set(generation, previous);
         entries.set(hash, { [requestGeneration]: generation, phase: "submitting", acceptance: "unknown", reason: "request_submitting", updatedAt: currentNow,
-          ...withConsumedInput(previous, continuation),
+          ...withConsumedInput(steered ? { ...previous, clientContinuation: steered } : previous, continuation),
           threadHash: operationHash(key.split("\u0000")[0]), ...(continuation ? { continuation } : {}) });
         save();
       } catch (error) {
@@ -619,6 +648,20 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         }
       };
       if (reservations.has(generation)) presentation.noteGenerationStarted = () => { generation.priorGenerationStarted = true; };
+      presentation.interruptedNotice = (connectionId, responseId) => {
+        const entry = entries.get(hash);
+        if (entry?.[requestGeneration] === generation && entry.requiresReconciliation && connectionId && responseId) {
+          interruptedNotices.set(generation, { connectionId, responseId });
+        }
+      };
+      presentation.interruptedTool = ({ items, fullInput, responseId }) => {
+        const entry = entries.get(hash);
+        if (entry?.[requestGeneration] !== generation || !entry.requiresReconciliation
+          || !entry.reconciliationProof?.tools?.length) return null;
+        const witness = createClientContinuation(entry.reconciliationProof, items, fullInput, responseId);
+        if (!witness?.toolCount) return null;
+        return payload => interruptedToolInputs.set(payload, { entry, witness });
+      };
       presentation.toolNotice = ({ items, fullInput, responseId, requestEffects, noticeItem, nativeNotice }) => {
         const entry = entries.get(hash);
         if (entry?.[requestGeneration] !== generation || !entry.requiresReconciliation || !entry.reconciliationProof) return;

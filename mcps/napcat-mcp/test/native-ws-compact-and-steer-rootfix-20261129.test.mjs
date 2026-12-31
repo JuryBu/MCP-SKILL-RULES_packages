@@ -147,6 +147,133 @@ async function startWsProxyFixture(context, {
   return { proxy, transport, status, upstream, upstreamCalls, upstreamInterrupts, events, ledgerSnapshots, connectNative, postHttp };
 }
 
+for (const scenario of [
+  { toolType: "function_call", full: true },
+  { toolType: "custom_tool_call" },
+  { toolType: "function_call" },
+  { toolType: "custom_tool_call", restart: true },
+  { toolType: "function_call", complete: true },
+  { toolType: "custom_tool_call", complete: true },
+  { toolType: "function_call", complete: true, reject: "mismatched result" },
+  { toolType: "function_call", complete: true, reject: "result alone" },
+  { toolType: "function_call", complete: true, reject: "missing result" },
+  { toolType: "function_call", complete: true, reject: "duplicate result" },
+  { toolType: "function_call", complete: true, reject: "non-user suffix" },
+  { toolType: "function_call", complete: true, reject: "stored successor" },
+  { toolType: "function_call", complete: true, reject: "other connection" },
+  { toolType: "custom_tool_call", refusal: true },
+  { toolType: "function_call", complete: true, accessError: true },
+]) {
+  const { toolType, complete, full, restart, refusal, accessError, reject } = scenario;
+  const fault = refusal ? "explicit refusal" : accessError ? "access error" : restart ? 1012 : 1006;
+  const expectation = reject ? "blocks " + reject : refusal || accessError ? "keeps one stop" : "continues without replay";
+  test(`native steer after ${complete ? "complete" : "partial"} ${toolType} and ${fault} (${full ? "full" : "incremental"}) ${expectation}`, async context => {
+    const metadata = { thread_id: "partial-steer-thread", turn_id: "partial-steer-turn", request_kind: "turn" };
+    const responseId = "resp_partial_steer";
+    const reasoning = { type: "reasoning", id: "rs_steer", summary: [], encrypted_content: "fixture", status: "completed" };
+    const message = { type: "message", id: "msg_steer", role: "assistant", phase: "commentary", status: "completed",
+      content: [{ type: "output_text", text: "existing progress" }] };
+    const custom = toolType === "custom_tool_call";
+    const tool = { type: toolType, id: "call_item", call_id: "call_steer", name: "fixture", status: "completed",
+      [custom ? "input" : "arguments"]: "a".repeat(746) };
+    const resultItem = { type: toolType + "_output", call_id: tool.call_id, output: "ran once" };
+    const initial = userMsg("first message");
+    const correction = userMsg("change course now");
+    const state = await startWsProxyFixture(context, {
+      onUpstreamMessage({ socket, isInterrupt, callIndex }) {
+        if (isInterrupt && (refusal || accessError)) return sendJson(socket, { type: "error", error: refusal
+          ? { type: "invalid_request_error", code: "invalid_request_error", message: "Request blocked." }
+          : { type: "service_unavailable_error", message: "Unable to verify model access right now. Please retry." } });
+        if (isInterrupt) return restart ? socket.close(1012) : socket.terminate();
+        const id = callIndex ? "resp_followup" : responseId;
+        sendJson(socket, { type: "response.created", response: { id, status: "in_progress", output: [] } });
+        if (callIndex) {
+          sendJson(socket, { type: "response.completed", response: { id, status: "completed",
+            output: [{ ...message, phase: "final_answer", id: "msg_followup", content: [{ type: "output_text", text: "changed course" }] }] } });
+          return;
+        }
+        sendJson(socket, { type: "response.output_item.added", output_index: 0, item: { ...reasoning, status: "in_progress" } });
+        sendJson(socket, { type: "response.output_item.done", output_index: 0, item: reasoning });
+        sendJson(socket, { type: "response.output_item.added", output_index: 1, item: { ...message, status: "in_progress", content: [] } });
+        sendJson(socket, { type: "response.output_text.delta", output_index: 1, content_index: 0, item_id: message.id, delta: message.content[0].text });
+        sendJson(socket, { type: "response.output_item.done", output_index: 1, item: message });
+        sendJson(socket, { type: "response.output_item.added", output_index: 2, item: { type: toolType, id: "call_item",
+          call_id: "call_steer", name: "fixture", status: "in_progress", [custom ? "input" : "arguments"]: "" } });
+        sendJson(socket, { type: custom ? "response.custom_tool_call_input.delta" : "response.function_call_arguments.delta",
+          output_index: 2, item_id: "call_item", delta: "a".repeat(746) });
+        if (complete) sendJson(socket, { type: "response.output_item.done", output_index: 2, item: tool });
+      },
+    });
+    const client = await state.connectNative(metadata);
+    const common = { type: "response.create", model: "fixture-model", store: false,
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } };
+    sendJson(client.socket, { ...common, input: [initial] });
+    await until(() => client.received.some(event => event.item?.id === message.id && event.type === "response.output_item.done"));
+    if (complete) await until(() => client.received.some(event => event.item?.id === tool.id && event.type === "response.output_item.done"));
+    else await pause(40);
+    sendJson(client.socket, { type: "response.interrupt", response_id: responseId, mode: "discard_partial_items" });
+    const terminal = event => ["response.incomplete", "response.completed", "response.failed", "error"].includes(event.type);
+    await until(() => client.received.some(terminal) || client.closeInfo);
+    const result = client.received.find(terminal);
+    const operationId = state.events.find(event => event.type === "native_ws_interrupt" && event.accepted)?.operationId;
+    assert.equal(state.upstreamInterrupts.length, 1);
+    assert.equal(state.upstreamCalls.length, 1);
+    const additions = complete ? [resultItem, correction] : [correction];
+    if (refusal || accessError) {
+      assert.equal(result.type, "response.completed");
+      sendJson(client.socket, { ...common, previous_response_id: responseId, input: additions });
+      await until(() => client.received.filter(terminal).length === 2 || client.closeInfo);
+      const notices = client.received.filter(event => event.type === "response.output_item.done" && event.item.id.startsWith("msg_proxy_"));
+      assert.equal(notices.length, 1);
+      assert.match(notices[0].item.content[0].text, refusal ? /上游拦截/ : /核验模型访问权限/);
+      assert.equal(state.upstreamCalls.length, 1);
+      assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
+      return;
+    }
+    assert.equal(result?.type, "response.incomplete");
+    assert.equal(result.response.incomplete_details.reason, "interrupted");
+    const expected = complete ? [reasoning, message, tool] : [reasoning, message];
+    assert.deepEqual(result.response.output.map(item => item.id), expected.map(item => item.id));
+    assert.equal(state.proxy.status().operationLedger.protectedOperations, Number(Boolean(complete)));
+    assert.equal(client.received.filter(event => event.type === "response.output_item.done" && event.item?.id === tool.id).length, Number(Boolean(complete)));
+    if (!complete) assert.equal(client.received.some(event => event.item?.id === tool.id || event.item_id === tool.id), false);
+    assert.equal(state.transport.getOperation(operationId)?.canRetry, false);
+    if (complete) {
+      const pending = state.ledgerSnapshots.at(-1).entries[0][1];
+      assert.equal(pending.requiresReconciliation, true);
+      assert.equal(pending.clientContinuation, undefined);
+      assert.equal(pending.reconciliationProof.tools.length, 1);
+    }
+    if (reject) {
+      const peer = reject === "other connection" ? await state.connectNative(metadata) : client;
+      const packet = { ...common, previous_response_id: responseId, input: additions };
+      if (reject === "mismatched result") packet.input[0] = { ...resultItem, call_id: "unrelated" };
+      if (reject === "missing result") packet.input.shift();
+      if (reject === "duplicate result") packet.input.unshift(resultItem);
+      if (reject === "result alone") packet.input.pop();
+      if (reject === "non-user suffix") packet.input[1] = { ...correction, role: "developer" };
+      if (reject === "stored successor") packet.store = true;
+      sendJson(peer.socket, packet);
+      await until(() => peer.received.filter(terminal).length === (peer === client ? 2 : 1) || peer.closeInfo);
+      assert.equal(state.upstreamCalls.length, 1);
+      assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
+      return;
+    }
+    sendJson(client.socket, full ? { ...common, input: [initial, ...expected, ...additions] }
+      : { ...common, previous_response_id: responseId, input: additions });
+    await until(() => client.received.filter(terminal).length === 2 || client.closeInfo);
+    assert.equal(state.upstreamCalls.length, 2);
+    assert.equal(state.upstreamCalls[1].packet.previous_response_id ?? null, null);
+    assert.deepEqual(state.upstreamCalls[1].packet.input.at(-1), correction);
+    if (!full) assert.equal(state.upstreamCalls[1].packet.input[1].status, undefined);
+    assert.deepEqual(state.upstreamCalls[1].packet.input.map(item => item.id ?? item.type),
+      [initial, ...expected, ...additions].map(item => item.id ?? item.type));
+    assert.equal(client.received.filter(terminal)[1]?.response.id, "resp_followup");
+    assert.equal(JSON.stringify(client.received).includes("msg_proxy_"), false);
+    assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
+  });
+}
+
 test("Case 1a (managedRecovery=true): native WS compaction close 1012 after output_item.added(compaction) silently reconnects on same peer without locking ledger", async context => {
   const metadata = { thread_id: "compact-1012-managed-thread", turn_id: "compact-1012-turn", request_kind: "compaction" };
   const payload = {
