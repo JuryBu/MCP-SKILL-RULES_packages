@@ -53,7 +53,7 @@ description: >-
 
 | 状态 / 错误 | 真实含义与处置 |
 |---|---|
-| `admission_timeout` | 命令未启动，内存/并发排队超时；查 `blockedBy` 按 `retryAfterMs` 最多重试 1 次，仍受阻就拆小或改后台，别绕 `run_command` 跑重命令（仅内存极度稀缺防卡死重要进度时作受控 fallback） |
+| `admission_timeout` | 命令未启动，内存/并发排队超时；查 `blockedBy` 按 `retryAfterMs` 最多重试 1 次，仍受阻就拆小或改后台；反复查 `sandbox_status` 或同类探针没有新变化时不循环死等，先查一次谁在占资源再调整负载或换办法（`run_command` 仅内存极紧受控兜底） |
 | `execution_timeout` / `caller_deadline_exceeded` / `broker_backend_timeout` | 命令可能已执行；先核副作用、产物与进程清理，再调高 `timeout`、拆小或改 `sandbox_launch`，不盲重发 |
 | 宿主 `timed out after 3m0s` | 反重力 `call_mcp_tool` 默认 `180s` 同步 RPC 上限（传 `timeout=0` 仍会被掐断）；查清无残留后改用 `sandbox_launch` |
 | `commandStarted=false` | 路径或参数越界等调用侧问题，修正后重试，不绕 Sandbox |
