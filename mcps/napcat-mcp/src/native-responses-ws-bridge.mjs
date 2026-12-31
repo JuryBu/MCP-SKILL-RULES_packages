@@ -11,7 +11,7 @@ import { registerRootSourcePayload, rootSourcePayload, isRootInputProjection, re
   combineRootInputs, projectRootSourcePayload, composeRootSourceBody } from "./source-root-admission.mjs";
 import { classifyModelFailure, isKnownIncompleteResponse, modelRecoveryAction } from "./model-failure-policy.mjs";
 import { bindRetryHistory, completedRetryHistory, CONSUMED_CONTINUATION,
-  PRESENTED_SAFETY_REPLAY, PRESENTED_TOOL_NOTICE } from "./model-operation-ledger.mjs";
+  PRESENTED_SAFETY_REPLAY, PRESENTED_TOOL_NOTICE, UNCONFIRMED_TOOL_NOTICE } from "./model-operation-ledger.mjs";
 import { allowsLocalToolHandoff, deliveredClientContinuationItem } from "./source-input-proof.mjs";
 import { evaluateStopOrReconciliationBoundary, isClientExecutableModelToolItem, isDirtyModelConnectionFault,
   modelEventMayRunRemoteCall, modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
@@ -154,6 +154,7 @@ function nativeWsCapacityFailure(error) {
 }
 
 const upstreamSafetyNotice = "上游安全策略拒绝了本次请求，本轮已停止自动重试，已有信息已保留。";
+const incompleteNativeNotice = "本次模型响应未完成，已有信息已保留，请继续。";
 
 function nativeFailureNotice(error) {
   if (error?.code === "MODEL_OPERATION_REPLAY_BLOCKED" && error[CONSUMED_CONTINUATION] === true) {
@@ -176,10 +177,21 @@ function nativeFailureNotice(error) {
     }
     return "上游拒绝了本次请求，本轮已停止自动重试。";
   }
-  return "本次模型响应未完成，已有信息已保留，请继续。";
+  return incompleteNativeNotice;
 }
 
 const unresolvedNativeNotice = "上游是否完成仍待核实，已保留已有信息和操作记录，未自动重发。";
+
+function protectedToolNotice(text, diagnostics) {
+  if (text !== incompleteNativeNotice) return text;
+  if (diagnostics.rawUpstreamType === "service_unavailable_error" && !diagnostics.rawUpstreamCode
+    && !diagnostics.httpStatus && diagnostics.failureReasonCode === "unknown_failure"
+    && diagnostics.rawUpstreamMessage === "Unable to verify model access right now. Please retry.") {
+    return "上游暂时无法核验模型访问权限。工具调用已发出，结果仍待核实，本轮已暂停，未自动重发。";
+  }
+  return unresolvedNativeNotice;
+}
+
 function deliveredToolHistory(job) {
   if (!job.ordinaryTurn || !job.createdDelivered || !job.publicResponseId || !job.delivery?.items.length
     || !job.deliveredExecutableToolDone || job.unrecordedExecutableTool || !job.recordedNativeTools.size
@@ -1440,11 +1452,17 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         const persistenceError = job.settlementFailed ? job.outcome.error
           : release(job, { kind: "failed", event, ...(error ? { error } : {}), confirmedUpstreamTerminal });
         const pending = job.outcome?.requiresReconciliation === true;
-        const noticeText = pending && !event ? unresolvedNativeNotice : text;
+        const protectedResult = error?.code === "MODEL_OPERATION_REPLAY_BLOCKED" && startFailureCanFinishTurn(job, error);
+        const unconfirmed = protectedResult ? error[UNCONFIRMED_TOOL_NOTICE] : null;
+        const noticeText = pending && !event ? unresolvedNativeNotice
+          : pending && job.deliveredExecutableToolDone ? protectedToolNotice(text, diagnostics) : unconfirmed?.text ?? text;
         const notice = persistenceError ? `${noticeText}\n本次请求的结束状态保存失败，请核对已有输出后再继续。` : noticeText;
-        const omitNotice = !persistenceError && error?.[PRESENTED_TOOL_NOTICE] === true && error?.code === "MODEL_OPERATION_REPLAY_BLOCKED"
-          && startFailureCanFinishTurn(job, error);
-        const outgoingEvents = job.recovery.finish(notice, event, { omitNotice }).split(/\r?\n\r?\n/u).filter(Boolean).map(frame => JSON.parse(
+        const omitNotice = !persistenceError && protectedResult
+          && (error[PRESENTED_TOOL_NOTICE] === true || unconfirmed?.connectionId === connectionId);
+        let noticeItem;
+        const outgoingEvents = job.recovery.finish(notice, event, {
+          omitNotice, onNotice(item) { noticeItem = item; },
+        }).split(/\r?\n\r?\n/u).filter(Boolean).map(frame => JSON.parse(
           frame.split(/\r?\n/u).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n")));
         for (const outgoing of outgoingEvents) {
           if (typeof outgoing.item?.id === "string" && Number.isSafeInteger(outgoing.output_index)) {
@@ -1474,7 +1492,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         const recordPresentation = job.context?.recordSafetyNoticePresentation;
         const safetyPolicy = event && notice === upstreamSafetyNotice && typeof recordPresentation === "function"
           ? classifyModelFailure({ source: "sse", message: event }) : null;
-        const toolNotice = pending && !persistenceError && notice === unresolvedNativeNotice ? deliveredToolHistory(job) : null;
+        const toolNotice = pending && !persistenceError && noticeItem ? deliveredToolHistory(job) : null;
         const trackSafety = diagnostics.failureSource === "sse" && diagnostics.requestTransmissionState === "response_received"
           && safetyPolicy?.category === "safety" && safetyPolicy.retryable === false;
         let framesRemaining = outgoingEvents.length;
@@ -1488,9 +1506,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             if (sendFailure) presentationFailed = true;
             if (--framesRemaining === 0 && !presentationFailed && !peerClosed) {
               if (trackSafety) recordPresentation(safetyPolicy.reasonCode);
-              if (toolNotice) recordPresentation.toolNotice({ ...toolNotice,
-                noticeItem: completed.response.output.find(item => item.type === "message"
-                  && item.id?.startsWith("msg_proxy_") && item.content?.[0]?.text === notice) });
+              if (toolNotice) recordPresentation.toolNotice({ ...toolNotice, noticeItem, nativeNotice: { connectionId, text: notice } });
             }
           });
         }

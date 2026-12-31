@@ -119,13 +119,12 @@ for (const [name, frames, options] of [
   ["policy refusal", [added(), delta()], { end: "refusal" }],
   ["orphan parameter", [delta()]],
   ["overflow", [added(), delta("x".repeat(1100000))]],
-  ["tool already done", [added(), delta(complete.arguments), done()]],
   ["late persistence error", [added(), delta()], { failSave: true }],
 ]) test("no provisional handoff on " + name, async context => {
   const result = await run(context, frames, options);
   assert.equal(result.continuation, false);
   if (options?.failSave) assert.ok(result.storageFailures > 0);
-  assert.equal(result.sequenceAtTool.length, name === "tool already done" ? 1 : 0);
+  assert.equal(result.sequenceAtTool.length, 0);
 });
 
 test("progress passes a pending tool without publishing its parameters or breaking sequence numbers", async context => {
@@ -145,8 +144,17 @@ test("successful delivery keeps tool frames in sequence and executes exactly onc
   assert.equal(result.outgoing.at(-1).response.status, "completed");
 });
 
-for (const correct of [true, false]) test("post-stop tool output is never resent; repeated notice scoped to the delivered call: " + correct, async context => {
+test("an eligible completed call survives a reset via handoff, not a protected stop notice", async context => {
   const result = await run(context, [added(), delta(complete.arguments), done()]);
+  assert.equal(result.continuation, false);
+  assert.equal(result.sequenceAtTool.length, 1);
+  assert.equal(result.activity.filter(event => event.type === "native_ws_tool_handoff").length, 1);
+  assert.ok(!result.outgoing.some(frame => frame.item?.id?.startsWith("msg_proxy_")));
+  assert.deepEqual(result.outgoing.at(-1).response.output, [assistant, complete]);
+});
+
+for (const correct of [true, false]) test("protected stored response blocks replay; repeated notice scoped to the delivered call: " + correct, async context => {
+  const result = await run(context, [added(), delta(complete.arguments), done()], { request: { store: true } });
   const before = result.outgoing.length;
   assert.ok(result.outgoing.some(frame => frame.delta?.includes("仍待核实")));
   result.client.send(JSON.stringify({ ...payload, previous_response_id: "response-1",

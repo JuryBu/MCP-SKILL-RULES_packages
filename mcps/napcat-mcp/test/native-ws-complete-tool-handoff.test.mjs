@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import http from "node:http";
+import { createRequire } from "node:module";
 import test from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 import { createCodexModelStreamProxy } from "../src/codex-model-stream-proxy.mjs";
@@ -61,6 +62,7 @@ function publishItem(send, item, outputIndex, beforeDone) {
 
 async function startFixture(context, initialItems, {
   partial = false, relay = false, hidden = false, operationState, replies, sourcePort, createWebSocket, onSending,
+  maxBufferedRequestBytes = sourcePort ? 1024 * 1024 : undefined,
 } = {}) {
   const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   const incoming = [], interrupts = [], peers = [], activity = [];
@@ -127,7 +129,7 @@ async function startFixture(context, initialItems, {
   const origin = "127.0.0.1:" + upstream.address().port;
   proxy = createCodexModelStreamProxy({
     host: "127.0.0.1", port: 0, upstreamOrigin: sourcePort ? "http://127.0.0.1:" + sourcePort : "http://" + origin,
-    ...(sourcePort ? { maxBufferedRequestBytes: 1024 * 1024 } : {}),
+    maxBufferedRequestBytes,
     incrementalTransport: transport, incrementalUpstreamUrl: "ws://" + origin + "/v1/responses",
     nativeWebSocketEnabled: true, managedRecovery: true, managedRetryBaseMs: 10, operationState,
     ...(onSending ? { maxNetworkRetries: 1 } : {}),
@@ -147,7 +149,7 @@ async function startFixture(context, initialItems, {
     port = outer.address().port;
   }
   return {
-    incoming, interrupts, activity, snapshot: () => saved,
+    incoming, interrupts, activity, snapshot: () => saved, httpOrigin: "http://127.0.0.1:" + address.port,
     async connect() {
       const socket = new WebSocket("ws://127.0.0.1:" + port + "/v1/responses");
       peers.push(socket);
@@ -593,6 +595,193 @@ test("WS -> HTTP -> WS recovery after worker restart retains both tool receipts"
   assert.equal(await client.wait(() => client.closeCode, "second WS handoff"), 1000);
 });
 
+const unavailableAfterTool = { type: "error", error: { type: "service_unavailable_error",
+  message: "Unable to verify model access right now. Please retry." } };
+
+async function failAfterLocalCall(context, failure, options = {}, items = [customCall]) {
+  const request = { ...original, ...options };
+  const calls = items.filter(item => item.call_id);
+  const replies = [{ output: [functionCall] }, { output: [reasoning, ...items], cut: true },
+    { output: [nextCall] }, { output: [answer] }];
+  const fixture = await startFixture(context, [], { replies, relay: true, maxBufferedRequestBytes: 16 * 1024 });
+  const peer = await fixture.connect();
+  peer.send(request);
+  const initial = await peer.terminal();
+  const priorResult = toolResult(functionCall);
+  const offset = peer.frames.length;
+  peer.send({ ...request, previous_response_id: initial.response.id, input: [priorResult] });
+  await peer.wait(() => peer.frames.find(frame => frame.type === "response.output_item.done" && frame.item?.id === calls.at(-1).id),
+    "completed local tool before service error");
+  assert.deepEqual(fixture.incoming.at(-1).packet.input, [priorResult]);
+  assert.equal(fixture.snapshot().entries[0][1].continuation.tools.length, calls.length);
+  fixture.incoming.at(-1).socket.send(JSON.stringify(failure));
+  const stop = await peer.terminal(offset);
+  assert.equal(fixture.incoming.length, 2, "no repeat of the generating request");
+  assert.equal(stop.type, "response.completed");
+  const delivered = peer.frames.filter(frame => frame.type === "response.output_item.done").map(frame => frame.item);
+  assert.deepEqual(delivered.filter(item => item.call_id), [functionCall, ...calls]);
+  const history = [...request.input, functionCall, priorResult, reasoning, ...items];
+  return { fixture, request, peer, stop, history, delivered };
+}
+
+for (const [label, failure, options, expected] of [
+  ["model verification unavailable", unavailableAfterTool, {}, "暂时无法核验模型访问权限"],
+  ["temporary server error", { type: "error", status: 503, error: { type: "service_unavailable" } }, {}, "待核实"],
+  ["capacity", { type: "error", error: { code: "server_is_overloaded" } }, {}, "满载"],
+  ["unknown", { type: "error", error: { type: "unclassified", message: "unknown" } }, {}, "待核实"],
+  ["explicit refusal", { type: "error", error: { type: "invalid_request_error", message: "Request blocked." } }, {}, "拦截"],
+  ["quota", { type: "error", error: { code: "usage_limit_reached" } }, {}, "额度"],
+  ["safety", { type: "error", error: { code: "safety_violation" } }, {}, "安全"],
+  ["denied access", { ...unavailableAfterTool, error: { ...unavailableAfterTool.error, code: "permission_denied" } }, {}, "认证"],
+  ["stored request", unavailableAfterTool, { store: true }, "待核实"],
+]) test("a late tool result after a protected upstream error shows only one notice: " + label,
+  { timeout: 10000 }, async context => {
+    const { fixture, request, peer, stop, history, delivered } = await failAfterLocalCall(context, failure, options);
+    const notices = delivered.filter(item => item.id?.startsWith("msg_proxy_"));
+    assert.equal(notices.length, 1);
+    const before = fixture.snapshot();
+    assert.equal(before.entries[0][1].requiresReconciliation, true);
+    const output = toolResult(customCall);
+    const offset = peer.frames.length;
+    peer.send({ ...request, previous_response_id: stop.response.id, input: [output, timeReminder] });
+    const follow = await peer.terminal(offset);
+    assert.deepEqual(follow.response.output, [], "the protected handback must not give a second answer");
+    assert.ok(!peer.frames.slice(offset).some(frame => frame.type === "response.output_text.delta"));
+    assert.ok(notices[0].content[0].text.includes(expected), notices[0].content[0].text);
+    const rebuilt = await fixture.connect();
+    rebuilt.send({ ...request, input: [...history, notices[0], output, timeReminder] });
+    assert.deepEqual((await rebuilt.terminal()).response.output, []);
+    const reconnected = await fixture.connect();
+    reconnected.send({ ...request, previous_response_id: stop.response.id, input: [output, timeReminder] });
+    const repeated = await reconnected.terminal();
+    assert.deepEqual(repeated.response.output.map(item => item.content[0].text), [notices[0].content[0].text]);
+    assert.ok(!JSON.stringify(before).includes(notices[0].content[0].text));
+    const unrelated = await fixture.connect();
+    unrelated.send({ ...request, input: [...history, notices[0], toolResult(nextCall)] });
+    assert.ok((await unrelated.terminal()).response.output.some(item => item.id?.startsWith("msg_proxy_")));
+    assert.deepEqual(fixture.snapshot(), before);
+    assert.equal(fixture.incoming.length, 2);
+  });
+
+test("a rebuilt result binds the actual emitted notice, not earlier identical text", { timeout: 10000 }, async context => {
+  const prior = { ...message, id: "msg_proxy_prior", phase: "commentary",
+    content: [{ type: "output_text", text: "上游拒绝了本次请求，本轮已停止自动重试。" }] };
+  const failure = { type: "error", error: { type: "invalid_request_error", message: "invalid request" } };
+  const { fixture, history, delivered } = await failAfterLocalCall(context, failure, {}, [prior, customCall]);
+  const emitted = delivered.at(-1);
+  assert.notEqual(prior.id, emitted.id);
+  assert.equal(prior.content[0].text, emitted.content[0].text);
+  const retry = await fixture.connect();
+  retry.send({ ...original, input: [...history, emitted, toolResult(customCall)] });
+  assert.deepEqual((await retry.terminal()).response.output, []);
+  assert.equal(fixture.incoming.length, 2);
+});
+
+test("a protected result is not silent if the first notice could not be confirmed", { timeout: 10000 }, async context => {
+  const { WebSocket: BridgeSocket } = createRequire(import.meta.resolve("../src/native-responses-ws-bridge.mjs"))("ws");
+  const send = BridgeSocket.prototype.send;
+  let failed = false;
+  context.mock.method(BridgeSocket.prototype, "send", function (data, ...args) {
+    if (!failed && typeof data === "string" && data.includes("msg_proxy_") && typeof args.at(-1) === "function"
+      && JSON.parse(data).type === "response.output_item.done") {
+      failed = true;
+      const callback = args.pop();
+      return send.call(this, data, ...args, () => callback(new Error("notice send not confirmed")));
+    }
+    return send.call(this, data, ...args);
+  });
+  const { fixture, peer, stop } = await failAfterLocalCall(context, unavailableAfterTool);
+  assert.ok(failed);
+  const offset = peer.frames.length;
+  peer.send({ ...original, previous_response_id: stop.response.id, input: [toolResult(customCall)] });
+  assert.ok((await peer.terminal(offset)).response.output.some(item => item.id?.startsWith("msg_proxy_")));
+  assert.equal(fixture.incoming.length, 2);
+  assert.equal(fixture.snapshot().entries[0][1].requiresReconciliation, true);
+});
+
+for (const interruption of ["service error", "stored request disconnected"]) test(
+  "losing the last relay hop before any notice leaves the original stop visible on a rebuilt result: " + interruption,
+  { timeout: 10000 }, async context => {
+    const fixture = await startFixture(context, [reasoning, customCall], { relay: true });
+    const peer = await fixture.connect();
+    const request = { ...original, store: interruption === "stored request disconnected" };
+    peer.send(request);
+    await peer.wait(() => peer.frames.find(frame => frame.type === "response.in_progress"), "local tool delivered");
+    const { WebSocket: BridgeSocket } = createRequire(import.meta.resolve("../src/native-responses-ws-bridge.mjs"))("ws");
+    const send = BridgeSocket.prototype.send;
+    const relayPort = peer.socket._socket.remotePort;
+    let dropped = false;
+    context.mock.method(BridgeSocket.prototype, "send", function (data, ...args) {
+      if (!dropped && this._socket?.localPort === relayPort && data.toString().includes("msg_proxy_")) {
+        dropped = true;
+        this.terminate();
+        return;
+      }
+      return send.call(this, data, ...args);
+    });
+    if (request.store) fixture.incoming[0].socket.terminate();
+    else fixture.incoming[0].socket.send(JSON.stringify(unavailableAfterTool));
+    await peer.wait(() => peer.closeCode, "connection closed before the first notice");
+    assert.ok(dropped);
+    assert.ok(!peer.frames.some(frame => frame.item?.id?.startsWith("msg_proxy_")));
+    const before = fixture.snapshot();
+    assert.equal(before.entries[0][1].requiresReconciliation, true);
+    const client = await fixture.connect();
+    client.send({ ...request, input: [...request.input, reasoning, customCall, toolResult(customCall)] });
+    const reply = await client.terminal();
+    assert.equal(reply.response.output.length, 1);
+    assert.match(reply.response.output[0].content[0].text, request.store ? /仍待核实/u : /暂时无法核验模型访问权限/u);
+    assert.equal(fixture.incoming.length, 1);
+    assert.deepEqual(fixture.snapshot(), before);
+  });
+
+test("a protected tool notice binds its response and the entire result set, not a new turn",
+  { timeout: 10000 }, async context => {
+    const { fixture, peer, stop } = await failAfterLocalCall(context, unavailableAfterTool, {}, [customCall, nextCall]);
+    const input = [toolResult(nextCall), toolResult(customCall)];
+    const exact = { ...original, previous_response_id: stop.response.id, input };
+    for (const other of [{ ...exact, previous_response_id: "resp_unrelated" }, { ...exact, input: input.slice(1) },
+      { ...exact, model: "other-fixture" }, { ...exact, input: [input[0], input[0]] }]) {
+      const client = await fixture.connect();
+      client.send(other);
+      const reply = await client.terminal();
+      assert.ok(reply.type === "error" || reply.response.output.some(item => item.id?.startsWith("msg_proxy_")));
+    }
+    const offset = peer.frames.length;
+    peer.send(exact);
+    assert.deepEqual((await peer.terminal(offset)).response.output, []);
+    assert.equal(fixture.incoming.length, 2);
+    const fresh = await fixture.connect();
+    fresh.send({ ...original, client_metadata: { "x-codex-turn-metadata": JSON.stringify({ ...metadata, turn_id: "fresh-turn" }) } });
+    assert.deepEqual((await fresh.terminal()).response.output, [nextCall]);
+    assert.equal(fixture.incoming.length, 3);
+  });
+
+test("disk-backed HTTP confirms a prior WS notice from history but a cold worker retains only the protection",
+  { timeout: 10000 }, async context => {
+    const { fixture, history, delivered } = await failAfterLocalCall(context, unavailableAfterTool);
+    const output = { ...toolResult(customCall), output: "tool result ".repeat(8192) };
+    const input = [...history, delivered.at(-1), output, timeReminder];
+    const protectedState = fixture.snapshot();
+    const post = async items => (await fetch(fixture.httpOrigin + "/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify(metadata) },
+      body: JSON.stringify({ model: original.model, stream: true, store: false, input: items }), signal: AbortSignal.timeout(4000),
+    })).text();
+    const body = await post(input);
+    assert.ok(fixture.activity.some(event => event.type === "request_body_source_ready"));
+    assert.match(body, /response\.completed/u);
+    assert.doesNotMatch(body, /msg_proxy_|response\.output_text\.delta/u);
+    const missing = await post([...history, output, timeReminder]);
+    assert.match(missing, /未重复提交/u);
+    assert.equal(fixture.incoming.length, 2);
+    assert.deepEqual(fixture.snapshot(), protectedState);
+    const restored = await startFixture(context, [], { operationState: protectedState });
+    const client = await restored.connect();
+    client.send({ ...original, input });
+    assert.ok((await client.terminal()).response.output.some(item => item.id?.startsWith("msg_proxy_")));
+    assert.equal(restored.incoming.length, 0);
+  });
+
 for (const samePeer of [true, false]) test("one protected notice with clock, same peer=" + samePeer,
   { timeout: 10000 }, async context => {
     const initial = [reasoning, message, functionCall];
@@ -603,11 +792,14 @@ for (const samePeer of [true, false]) test("one protected notice with clock, sam
     fixture.incoming[0].socket.terminate();
     const stop = await first.terminal();
     assert.ok(first.frames.some(frame => frame.delta?.includes("仍待核实")));
+    const history = first.frames.filter(frame => frame.type === "response.output_item.done").map(frame => frame.item);
+    assert.deepEqual(history.slice(0, -1), initial);
+    assert.match(history.at(-1).content[0].text, /仍待核实/u);
     const output = toolResult(functionCall);
     const second = samePeer ? first : await fixture.connect();
     const offset = second.frames.length;
     second.send(samePeer ? { ...original, store: true, previous_response_id: stop.response.id, input: [output, timeReminder] }
-      : { ...original, store: true, input: [...original.input, ...initial, output, timeReminder] });
+      : { ...original, store: true, input: [...original.input, ...history, output, timeReminder] });
     await second.terminal(offset);
     assert.equal(fixture.incoming.length, 1);
     assert.equal(fixture.snapshot().entries[0][1].requiresReconciliation, true);

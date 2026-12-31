@@ -8,6 +8,7 @@ import { evaluateStopOrReconciliationBoundary, requestMayRunExternalEffects } fr
 export const PRESENTED_SAFETY_REPLAY = Symbol("presented-safety-replay");
 export const CONSUMED_CONTINUATION = Symbol("consumed-continuation");
 export const PRESENTED_TOOL_NOTICE = Symbol("presented-tool-notice");
+export const UNCONFIRMED_TOOL_NOTICE = Symbol("unconfirmed-tool-notice");
 
 const validReason = value => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/u.test(value);
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -411,14 +412,19 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
   const requestGeneration = Symbol("model-operation-request-generation");
   const presentedSafetyNotices = new WeakMap();
   const presentedToolNotices = new WeakMap();
-  const alreadyPresented = (entry, payload) => {
+  const confirmedNotice = Object.freeze({ presented: true });
+  const matchingToolNotice = (entry, payload) => {
+    if (!entry?.requiresReconciliation) return null;
     const notices = presentedToolNotices.get(entry?.[requestGeneration]);
-    return Boolean(entry?.requiresReconciliation && notices?.some(notice =>
-      (notice.externalEffects || !externalEffects(payload)) && (matchesContinuation(notice, payload)
-        || typeof payload?.previous_response_id === "string" && Array.isArray(payload.input)
-          && typeof payload.model === "string" && operationHash(payload.model) === notice.clientContinuation.inputProof.modelHash
-          && operationHash("response:" + payload.previous_response_id) === notice.clientContinuation.responseHash
-          && toolOutputsMatch(notice.clientContinuation, payload.input, 0))));
+    for (const notice of notices ?? []) {
+      if (!notice.externalEffects && externalEffects(payload)) continue;
+      if (matchesContinuation(notice, payload)) return notice.withoutNotice ?? confirmedNotice;
+      if (typeof payload?.previous_response_id === "string" && Array.isArray(payload.input)
+        && typeof payload.model === "string" && operationHash(payload.model) === notice.clientContinuation.inputProof.modelHash
+        && operationHash("response:" + payload.previous_response_id) === notice.clientContinuation.responseHash
+        && toolOutputsMatch(notice.clientContinuation, payload.input, 0)) return notice.incremental ?? confirmedNotice;
+    }
+    return null;
   };
   const snapshot = () => ({ schemaVersion: 1, entries: [...entries].map(([key, entry]) => [key, clone(entry)]) });
   const pruneExpired = (persist = false) => {
@@ -526,7 +532,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       return canContinue(entries.get(operationHash(key)), payload);
     },
     hasPresentedToolNotice(key, payload) {
-      return alreadyPresented(entries.get(operationHash(key)), payload);
+      return matchingToolNotice(entries.get(operationHash(key)), payload) === confirmedNotice;
     },
     async prepareSource(key, payload, turnKey = null) {
       const source = sourceInputProof(payload);
@@ -558,8 +564,11 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         if (previous && !previous.receiptOnly && !canContinue(previous, payload)) {
           const error = Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED" });
           const notice = presentedSafetyNotices.get(previous[requestGeneration]);
-          if (alreadyPresented(previous, payload)) {
+          const priorToolNotice = matchingToolNotice(previous, payload);
+          if (priorToolNotice === confirmedNotice) {
             Object.defineProperty(error, PRESENTED_TOOL_NOTICE, { value: true });
+          } else if (priorToolNotice) {
+            Object.defineProperty(error, UNCONFIRMED_TOOL_NOTICE, { value: priorToolNotice });
           }
           if (notice && previous.phase === "unresolved" && previous.reason === notice.reason
             && notice.scope === replayNoticeScope) {
@@ -610,14 +619,23 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         }
       };
       if (reservations.has(generation)) presentation.noteGenerationStarted = () => { generation.priorGenerationStarted = true; };
-      presentation.toolNotice = ({ items, fullInput, responseId, requestEffects, noticeItem }) => {
+      presentation.toolNotice = ({ items, fullInput, responseId, requestEffects, noticeItem, nativeNotice }) => {
         const entry = entries.get(hash);
         if (entry?.[requestGeneration] !== generation || !entry.requiresReconciliation || !entry.reconciliationProof) return;
         const proof = entry.reconciliationProof;
         if (!proof.tools.length) return;
         const variants = noticeItem ? [items, [...items, noticeItem]] : [items];
-        const notices = variants.map(output => createClientContinuation(proof, output, fullInput, responseId))
-          .filter(Boolean).map(clientContinuation => ({ phase: "unresolved", clientContinuation, externalEffects: requestEffects === true }));
+        const notices = [];
+        for (const output of variants) {
+          const clientContinuation = createClientContinuation(proof, output, fullInput, responseId);
+          if (!clientContinuation) continue;
+          const notice = { phase: "unresolved", clientContinuation, externalEffects: requestEffects === true };
+          if (nativeNotice) {
+            notice.incremental = nativeNotice;
+            if (output === items) notice.withoutNotice = { text: nativeNotice.text };
+          }
+          notices.push(notice);
+        }
         if (notices.length) presentedToolNotices.set(generation, notices);
       };
       return presentation;
