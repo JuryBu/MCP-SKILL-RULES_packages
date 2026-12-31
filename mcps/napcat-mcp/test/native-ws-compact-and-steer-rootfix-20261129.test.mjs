@@ -25,6 +25,9 @@ const interruptFailure = (response_id, extra = {}) => ({ type: "response.interru
 
 async function startWsProxyFixture(context, {
   onUpstreamMessage,
+  onHttpRequest,
+  durable = true,
+  maxBufferedRequestBytes,
   nativeWebSocketEnabled = true,
   managedRecovery = true,
   managedRetryBaseMs = 20,
@@ -60,7 +63,12 @@ async function startWsProxyFixture(context, {
   });
 
   const wsUrl = `ws://127.0.0.1:${upstream.address().port}/v1/responses`;
-  const httpOrigin = `http://127.0.0.1:${upstream.address().port}`;
+  const httpServer = onHttpRequest ? http.createServer(onHttpRequest) : null;
+  if (httpServer) {
+    httpServer.listen(0, "127.0.0.1");
+    await once(httpServer, "listening");
+  }
+  const httpOrigin = `http://127.0.0.1:${(httpServer ?? upstream).address().port}`;
   const transport = createIncrementalResponsesTransport({
     maxMessageBytes: transportPacketLimit,
     responseTimeoutMs: transportResponseTimeoutMs,
@@ -73,6 +81,7 @@ async function startWsProxyFixture(context, {
     port: 0,
     upstreamOrigin: httpOrigin,
     internalMemoryStatePath: null,
+    maxBufferedRequestBytes,
     incrementalTransport: transport,
     incrementalUpstreamUrl: wsUrl,
     nativeWebSocketEnabled,
@@ -83,7 +92,7 @@ async function startWsProxyFixture(context, {
     firstProgressTimeoutMs: 5000,
     progressIdleTimeoutMs: 5000,
     onEvent: event => events.push(event),
-    onOperationStateChange: state => ledgerSnapshots.push(structuredClone(state)),
+    onOperationStateChange: durable ? state => ledgerSnapshots.push(structuredClone(state)) : undefined,
   });
   const status = await proxy.start();
 
@@ -134,6 +143,10 @@ async function startWsProxyFixture(context, {
   context.after(async () => {
     for (const socket of clients) socket.terminate();
     await proxy.stop();
+    if (httpServer) {
+      httpServer.closeAllConnections();
+      await new Promise(resolve => httpServer.close(resolve));
+    }
     for (const socket of upstream.clients) socket.terminate();
     await new Promise(resolve => upstream.close(resolve));
     assert.equal(transport.status().active, 0, "transport active leak");
@@ -146,6 +159,16 @@ async function startWsProxyFixture(context, {
 
   return { proxy, transport, status, upstream, upstreamCalls, upstreamInterrupts, events, ledgerSnapshots, connectNative, postHttp };
 }
+
+const steerImage = { type: "input_image", image_url: "data:image/png;base64,AAAA", detail: "high" };
+const imageMessage = { type: "message", role: "user", content: [steerImage] };
+const sourceImageMessage = { ...imageMessage, content: [
+  { ...steerImage, image_url: "data:image/png;base64," + "A".repeat(1100000) },
+] };
+const annotatedMessage = { type: "message", role: "user", content: [
+  { type: "input_text", text: "check this", metadata: { source: "upload" } }, steerImage,
+  { type: "input_text", text: "and preserve order" },
+] };
 
 for (const scenario of [
   { toolType: "function_call", full: true },
@@ -161,13 +184,36 @@ for (const scenario of [
   { toolType: "function_call", complete: true, reject: "non-user suffix" },
   { toolType: "function_call", complete: true, reject: "stored successor" },
   { toolType: "function_call", complete: true, reject: "other connection" },
+  { toolType: "custom_tool_call", complete: true, steer: [imageMessage], label: "image alone" },
+  { toolType: "function_call", complete: true, steer: [annotatedMessage], label: "mixed content" },
+  { toolType: "function_call", complete: true, steer: [userMsg("first"), userMsg("second")], label: "queued users" },
+  { toolType: "function_call", complete: true, steer: [imageMessage, annotatedMessage], label: "queued images" },
+  { toolType: "function_call", complete: true, reject: "empty image" },
+  { toolType: "function_call", complete: true, reject: "hidden call" },
+  { toolType: "function_call", complete: true, reject: "foreign role in queue" },
+  { toolType: "function_call", complete: true, reject: "malformed metadata" },
+  { toolType: "function_call", complete: true, reject: "invalid image detail" },
+  { toolType: "function_call", complete: true, reject: "unexpected argument" },
+  { toolType: "custom_tool_call", refusal: true, steer: [imageMessage], label: "image refusal" },
+  { toolType: "function_call", complete: true, accessError: true, steer: [annotatedMessage, imageMessage], label: "mixed access error" },
+  { toolType: "custom_tool_call", refusal: true, queued: true, label: "queued after refusal" },
+  { toolType: "function_call", complete: true, accessError: true, queued: true, label: "queued after access error" },
+  { toolType: "function_call", complete: true, source: true, label: "streamed image after tool" },
+  { toolType: "custom_tool_call", complete: true, source: true, label: "streamed queue", steer: [userMsg("first"), sourceImageMessage] },
+  { toolType: "function_call", complete: true, source: true, reject: "mismatched result", label: "streamed wrong tool" },
+  { toolType: "function_call", complete: true, source: true, reject: "missing result", label: "streamed missing tool" },
+  { toolType: "function_call", complete: true, source: true, reject: "stored successor", label: "streamed store" },
+  { toolType: "function_call", complete: true, source: true, reject: "foreign role in queue", label: "streamed foreign role" },
+  { toolType: "function_call", complete: true, source: true, reject: "other connection", label: "streamed other connection" },
+  { toolType: "custom_tool_call", refusal: true, source: true, label: "streamed image after refusal" },
+  { toolType: "function_call", complete: true, accessError: true, source: true, label: "streamed image after access error" },
   { toolType: "custom_tool_call", refusal: true },
   { toolType: "function_call", complete: true, accessError: true },
 ]) {
-  const { toolType, complete, full, restart, refusal, accessError, reject } = scenario;
+  const { toolType, complete, full, restart, refusal, accessError, reject, queued, label } = scenario;
   const fault = refusal ? "explicit refusal" : accessError ? "access error" : restart ? 1012 : 1006;
   const expectation = reject ? "blocks " + reject : refusal || accessError ? "keeps one stop" : "continues without replay";
-  test(`native steer after ${complete ? "complete" : "partial"} ${toolType} and ${fault} (${full ? "full" : "incremental"}) ${expectation}`, async context => {
+  test(`native steer after ${complete ? "complete" : "partial"} ${toolType} and ${fault} (${full ? "full" : "incremental"}) ${expectation}${label ? " - " + label : ""}`, async context => {
     const metadata = { thread_id: "partial-steer-thread", turn_id: "partial-steer-turn", request_kind: "turn" };
     const responseId = "resp_partial_steer";
     const reasoning = { type: "reasoning", id: "rs_steer", summary: [], encrypted_content: "fixture", status: "completed" };
@@ -179,11 +225,24 @@ for (const scenario of [
     const resultItem = { type: toolType + "_output", call_id: tool.call_id, output: "ran once" };
     const initial = userMsg("first message");
     const correction = userMsg("change course now");
+    const steer = scenario.steer ?? [scenario.source ? sourceImageMessage : correction];
+    const httpCalls = [];
+    const sendFailure = socket => sendJson(socket, { type: "error", error: refusal
+      ? { type: "invalid_request_error", code: "invalid_request_error", message: "Request blocked." }
+      : { type: "service_unavailable_error", message: "Unable to verify model access right now. Please retry." } });
     const state = await startWsProxyFixture(context, {
+      maxBufferedRequestBytes: scenario.source ? 65536 : undefined,
+      onHttpRequest: scenario.source ? async (request, response) => {
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        httpCalls.push(JSON.parse(Buffer.concat(chunks)));
+        const id = "resp_followup";
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.write("data: " + JSON.stringify({ type: "response.created", response: { id, status: "in_progress", output: [] } }) + "\n\n");
+        response.end("data: " + JSON.stringify({ type: "response.completed", response: { id, status: "completed", output: [] } }) + "\n\n");
+      } : undefined,
       onUpstreamMessage({ socket, isInterrupt, callIndex }) {
-        if (isInterrupt && (refusal || accessError)) return sendJson(socket, { type: "error", error: refusal
-          ? { type: "invalid_request_error", code: "invalid_request_error", message: "Request blocked." }
-          : { type: "service_unavailable_error", message: "Unable to verify model access right now. Please retry." } });
+        if (isInterrupt && (refusal || accessError)) return sendFailure(socket);
         if (isInterrupt) return restart ? socket.close(1012) : socket.terminate();
         const id = callIndex ? "resp_followup" : responseId;
         sendJson(socket, { type: "response.created", response: { id, status: "in_progress", output: [] } });
@@ -211,20 +270,24 @@ for (const scenario of [
     await until(() => client.received.some(event => event.item?.id === message.id && event.type === "response.output_item.done"));
     if (complete) await until(() => client.received.some(event => event.item?.id === tool.id && event.type === "response.output_item.done"));
     else await pause(40);
-    sendJson(client.socket, { type: "response.interrupt", response_id: responseId, mode: "discard_partial_items" });
+    if (queued) sendFailure(state.upstreamCalls[0].socket);
+    else sendJson(client.socket, { type: "response.interrupt", response_id: responseId, mode: "discard_partial_items" });
     const terminal = event => ["response.incomplete", "response.completed", "response.failed", "error"].includes(event.type);
     await until(() => client.received.some(terminal) || client.closeInfo);
     const result = client.received.find(terminal);
     const operationId = state.events.find(event => event.type === "native_ws_interrupt" && event.accepted)?.operationId;
-    assert.equal(state.upstreamInterrupts.length, 1);
+    assert.equal(state.upstreamInterrupts.length, queued ? 0 : 1);
     assert.equal(state.upstreamCalls.length, 1);
-    const additions = complete ? [resultItem, correction] : [correction];
+    const additions = complete ? [resultItem, ...steer] : steer;
     if (refusal || accessError) {
       assert.equal(result.type, "response.completed");
       sendJson(client.socket, { ...common, previous_response_id: responseId, input: additions });
       await until(() => client.received.filter(terminal).length === 2 || client.closeInfo);
       const notices = client.received.filter(event => event.type === "response.output_item.done" && event.item.id.startsWith("msg_proxy_"));
       assert.equal(notices.length, 1);
+      assert.equal(client.received.filter(terminal)[1]?.type, "response.completed");
+      assert.deepEqual(client.received.filter(terminal)[1].response.output, []);
+      assert.equal(httpCalls.length, 0);
       assert.match(notices[0].item.content[0].text, refusal ? /上游拦截/ : /核验模型访问权限/);
       assert.equal(state.upstreamCalls.length, 1);
       assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
@@ -252,24 +315,285 @@ for (const scenario of [
       if (reject === "duplicate result") packet.input.unshift(resultItem);
       if (reject === "result alone") packet.input.pop();
       if (reject === "non-user suffix") packet.input[1] = { ...correction, role: "developer" };
+      if (reject === "empty image") packet.input[1] = { ...correction, content: [{ ...steerImage, image_url: " " }] };
+      if (reject === "hidden call") packet.input[1] = { ...correction, content: [steerImage, tool] };
+      if (reject === "foreign role in queue") packet.input.splice(1, 0, { ...correction, role: "assistant" });
+      if (reject === "malformed metadata") packet.input[1] = { ...correction, content: [{ ...steerImage, metadata: [] }] };
+      if (reject === "invalid image detail") packet.input[1] = { ...correction, content: [{ ...steerImage, detail: 10 }] };
+      if (reject === "unexpected argument") packet.input[1] = { ...correction, content: [{ ...steerImage, arguments: "{}" }] };
       if (reject === "stored successor") packet.store = true;
       sendJson(peer.socket, packet);
       await until(() => peer.received.filter(terminal).length === (peer === client ? 2 : 1) || peer.closeInfo);
       assert.equal(state.upstreamCalls.length, 1);
+      assert.equal(httpCalls.length, 0);
       assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
       return;
     }
     sendJson(client.socket, full ? { ...common, input: [initial, ...expected, ...additions] }
       : { ...common, previous_response_id: responseId, input: additions });
     await until(() => client.received.filter(terminal).length === 2 || client.closeInfo);
-    assert.equal(state.upstreamCalls.length, 2);
-    assert.equal(state.upstreamCalls[1].packet.previous_response_id ?? null, null);
-    assert.deepEqual(state.upstreamCalls[1].packet.input.at(-1), correction);
-    if (!full) assert.equal(state.upstreamCalls[1].packet.input[1].status, undefined);
-    assert.deepEqual(state.upstreamCalls[1].packet.input.map(item => item.id ?? item.type),
+    assert.equal(state.upstreamCalls.length + httpCalls.length, 2);
+    const followup = scenario.source ? httpCalls[0] : state.upstreamCalls[1].packet;
+    assert.equal(followup.previous_response_id ?? null, null);
+    assert.deepEqual(followup.input.slice(-additions.length), additions);
+    if (!full) assert.equal(followup.input[1].status, undefined);
+    assert.deepEqual(followup.input.map(item => item.id ?? item.type),
       [initial, ...expected, ...additions].map(item => item.id ?? item.type));
     assert.equal(client.received.filter(terminal)[1]?.response.id, "resp_followup");
     assert.equal(JSON.stringify(client.received).includes("msg_proxy_"), false);
+    assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
+  });
+}
+
+for (const variant of ["same", "changed arguments", "new call", "new turn"]) {
+  test(`native tool id across completed responses: ${variant}`, async context => {
+    const metadata = { thread_id: "repeat-thread", turn_id: "first-turn", request_kind: "turn" };
+    const common = { type: "response.create", model: "fixture", stream: true, store: false,
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } };
+    const items = [0, 1].map(index => ({ type: "function_call", name: "fixture", id: "function-" + index,
+      call_id: variant === "new call" && index ? "new-id" : "same-id",
+      arguments: variant === "changed arguments" && index ? '{"value":1}' : "{}", status: "completed" }));
+    const state = await startWsProxyFixture(context, {
+      onUpstreamMessage({ socket, callIndex }) {
+        const item = items[callIndex];
+        if (!item) return socket.terminate();
+        const id = "response-" + callIndex;
+        sendJson(socket, { type: "response.created", response: { id, status: "in_progress", output: [] } });
+        sendJson(socket, { type: "response.output_item.done", response_id: id, output_index: 0, item });
+        sendJson(socket, { type: "response.completed", response: { id, status: "completed", output: [item] } });
+      },
+    });
+    const client = await state.connectNative(metadata);
+    const terminal = event => event.type === "response.completed" || event.type === "response.failed" || event.type === "error";
+    sendJson(client.socket, { ...common, input: [userMsg("begin")] });
+    await until(() => client.received.some(terminal));
+    if (variant === "new turn") common.client_metadata["x-codex-turn-metadata"] = JSON.stringify({ ...metadata, turn_id: "second-turn" });
+    sendJson(client.socket, { ...common, previous_response_id: "response-0",
+      input: [{ type: "function_call_output", call_id: "same-id", output: "one execution" }] });
+    await until(() => client.closeInfo || client.received.filter(terminal).length === 2);
+    const calls = client.received.filter(event => event.type === "response.output_item.done" && event.item.call_id);
+    const repeated = !variant.startsWith("new");
+    assert.deepEqual(calls.map(event => event.item), repeated ? items.slice(0, 1) : items);
+    assert.equal(client.received.some(event => event.response?.output?.some(item => item.id === "function-1")), !repeated);
+    if (repeated) {
+      const notices = client.received.filter(event => event.type === "response.output_item.done" && event.item.id.startsWith("msg_proxy_"));
+      assert.equal(notices.length, 1);
+      assert.match(notices[0].item.content[0].text, /相同编号的工具调用/);
+    }
+    assert.equal(state.upstreamCalls.length, 2);
+  });
+}
+
+for (const variant of ["reset", "eof", "two tools", "after text", "refusal", "access check", "partial arguments",
+  "dynamic known", "dynamic unknown", "dynamic unsupported", "dynamic changed", "dynamic new turn",
+  "dynamic streamed", "dynamic streamed unsupported", "dynamic duplicate",
+  "trailing bytes", "bad id", "wrong arguments", "undeclared", "external effects", "owner interrupt", "undurable"]) {
+  test(`native HTTP buffered handoff: ${variant}`, async context => {
+    const metadata = { thread_id: "held-thread", turn_id: "held-turn", request_kind: "turn" };
+    const common = { type: "response.create", store: variant === "external effects", model: "fixture", stream: true,
+      tools: [{ type: "function", name: "fixture" }, { type: "custom", name: "fixtureCustom" }],
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } };
+    const initial = userMsg("a".repeat(24000));
+    const dynamic = variant.startsWith("dynamic");
+    const prior = { type: "function_call", id: "fc_prior", call_id: "call_prior", name: "fixture",
+      status: "completed", arguments: "{}" };
+    const priorResult = { type: "function_call_output", call_id: prior.call_id, output:
+      (variant.endsWith("unsupported") ? "unsupported call: fixture" : "ok") + " ".repeat(variant.includes("streamed") ? 1100000 : 24000) };
+    const embedded = { type: "additional_tools", role: "developer",
+      tools: [{ type: "namespace", name: "functions", tools: [{ type: "custom", name: "exec" }] }] };
+    const intro = [embedded, userMsg("start")];
+    if (dynamic) delete common.tools;
+    const tools = [{ type: "function_call", id: "fc_one", call_id: "call_one", name: variant === "undeclared" ? "unknown" : "fixture",
+      arguments: "{}", status: "completed" }];
+    if (variant === "two tools") tools.push({ type: "custom_tool_call", id: "ct_two", call_id: "call_two", name: "fixtureCustom",
+      input: "local", status: "completed" });
+    const text = { type: "message", id: "msg_before", role: "assistant", status: "completed", phase: "commentary",
+      content: [{ type: "output_text", text: "before tool" }] };
+    const history = variant === "after text" ? [text] : [];
+    const calls = [];
+    const state = await startWsProxyFixture(context, {
+      durable: variant !== "undurable",
+      maxBufferedRequestBytes: variant.includes("streamed") ? 65536 : undefined,
+      transportPacketLimit: 16384,
+      onUpstreamMessage({ socket, callIndex }) {
+        if (!dynamic || callIndex) return;
+        const id = "resp_prior";
+        sendJson(socket, { type: "response.created", response: { id, status: "in_progress", output: [] } });
+        sendJson(socket, { type: "response.output_item.done", response_id: id, output_index: 0, item: prior });
+        sendJson(socket, { type: "response.completed", response: { id, status: "completed", output: [prior] } });
+      },
+      async onHttpRequest(request, response) {
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        calls.push(JSON.parse(Buffer.concat(chunks)));
+        const id = "resp_held_" + calls.length;
+        const send = event => response.write("data: " + JSON.stringify({ ...event, response_id: id }) + "\n\n");
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+        if (calls.length > 1) {
+          send({ type: "response.completed", response: { id, status: "completed", output: [] } });
+          response.end();
+          return;
+        }
+        if (history.length) send({ type: "response.output_item.done", output_index: 0, item: text });
+        for (const [offset, tool] of tools.entries()) {
+          const output_index = offset + history.length;
+          const custom = tool.type === "custom_tool_call";
+          send({ type: "response.output_item.added", output_index,
+            item: { ...tool, status: "in_progress", [custom ? "input" : "arguments"]: "" } });
+          send({ type: custom ? "response.custom_tool_call_input.delta" : "response.function_call_arguments.delta",
+            item_id: tool.id, output_index, delta: custom ? tool.input : variant === "wrong arguments" ? "[]" : "{" });
+          if (variant !== "partial arguments") send({ type: "response.output_item.done", output_index,
+            item: variant === "bad id" ? { ...tool, call_id: "wrong" } : tool });
+        }
+        if (variant === "owner interrupt") return;
+        if (variant === "refusal" || variant === "access check") {
+          send({ type: "error", error: variant === "refusal"
+            ? { type: "invalid_request_error", code: "invalid_request_error", message: "Request blocked." }
+            : { type: "service_unavailable_error", message: "Unable to verify model access right now. Please retry." } });
+          response.end();
+          return;
+        }
+        if (variant === "trailing bytes") response.write("data: {");
+        if (variant === "eof") response.end();
+        else setTimeout(() => response.destroy(), 30);
+      },
+    });
+    const client = await state.connectNative(metadata);
+    const terminal = event => ["response.completed", "response.incomplete", "response.failed", "error"].includes(event.type);
+    const hasPrior = dynamic && variant !== "dynamic unknown";
+    if (hasPrior) {
+      sendJson(client.socket, { ...common, input: intro });
+      await until(() => client.received.some(terminal));
+      assert.equal(client.received.filter(event => event.type === "response.output_item.done" && event.item.id === prior.id).length, 1);
+      client.received.length = 0;
+      if (variant === "dynamic changed") tools[0].name = "different";
+      if (variant === "dynamic duplicate") tools[0].call_id = prior.call_id;
+      if (variant === "dynamic new turn") common.client_metadata["x-codex-turn-metadata"] = JSON.stringify({ ...metadata, turn_id: "new-turn" });
+      sendJson(client.socket, { ...common, previous_response_id: "resp_prior", input: [priorResult] });
+    } else sendJson(client.socket, { ...common, input: dynamic ? [embedded, initial] : [initial] });
+    if (variant === "owner interrupt") {
+      await until(() => client.received.some(event => event.type === "response.function_call_arguments.delta"));
+      sendJson(client.socket, { type: "response.interrupt", response_id: "resp_held_1", mode: "discard_partial_items" });
+    }
+    await until(() => client.closeInfo || client.received.some(terminal));
+    const delivered = client.received.filter(event => event.type === "response.output_item.done" && event.item.call_id);
+    const notices = client.received.filter(event => event.type === "response.output_item.done" && event.item.id.startsWith("msg_proxy_"));
+    assert.equal(calls.length, 1);
+    assert.equal(state.upstreamCalls.length, Number(hasPrior));
+    if (!["reset", "eof", "two tools", "after text", "dynamic known", "dynamic streamed"].includes(variant)) {
+      assert.equal(delivered.length, 0);
+      assert.equal(client.received.some(event => event.response?.output?.some(item => item.call_id)), false);
+      assert.equal(state.events.some(event => event.type === "native_ws_tool_handoff"), false);
+      if (variant === "owner interrupt") assert.equal(client.received.find(terminal)?.type, "response.incomplete");
+      if (variant === "dynamic duplicate") assert.match(notices[0].item.content[0].text, /相同编号的工具调用/);
+      if (["dynamic unknown", "dynamic changed", "dynamic new turn", "dynamic unsupported", "dynamic streamed unsupported", "undeclared"].includes(variant)) {
+        assert.equal(notices.length, 1);
+        const message = notices[0].item.content[0].text;
+        assert.match(message, /暂存的工具调用未交付/);
+        assert.doesNotMatch(message, /请继续|已执行|调用已发出/);
+      }
+      if (variant === "refusal" || variant === "access check") {
+        assert.equal(notices.length, 1);
+        const body = notices[0].item.content[0].text;
+        assert.match(body, variant === "refusal" ? /上游拦截/ : /核验模型访问权限/);
+        assert.doesNotMatch(body, /请继续|调用已发出|Request blocked|Please retry/);
+      }
+      return;
+    }
+    assert.deepEqual(delivered.map(event => event.item), tools);
+    assert.deepEqual(client.received.find(terminal)?.response?.output, [...history, ...tools]);
+    assert.equal(notices.length, 0);
+    assert.equal(state.ledgerSnapshots.at(-1).entries[0][1].clientContinuation.toolCount, tools.length);
+    await until(() => client.closeInfo);
+    assert.equal(client.closeInfo.code, 1000);
+    const results = tools.map(tool => ({ type: tool.type + "_output", call_id: tool.call_id, output: "once" }));
+    const peer = await state.connectNative(metadata);
+    const prefix = hasPrior ? [...intro, prior, priorResult] : [initial];
+    const continuation = { ...common, input: [...prefix, ...history, ...tools, ...results] };
+    sendJson(peer.socket, continuation);
+    await until(() => peer.received.some(terminal));
+    assert.equal(peer.received.find(terminal).response.id, "resp_held_2");
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1].input, continuation.input);
+    sendJson(peer.socket, continuation);
+    await until(() => peer.closeInfo || peer.received.filter(terminal).length === 2);
+    assert.equal(calls.length, 2);
+  });
+}
+
+for (const variant of ["completed text", "open text", "buffered tool", "partial tool", "large image after buffered tool", "large original with buffered tool"]) {
+  test(`native HTTP steer preserves completed history: ${variant}`, async context => {
+    const metadata = { thread_id: "http-steer", turn_id: "http-steer-turn", request_kind: "turn" };
+    const common = { type: "response.create", model: "fixture-model", store: false, stream: true,
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } };
+    const buffered = variant.includes("buffered tool");
+    const source = variant.startsWith("large");
+    const first = userMsg("x".repeat(variant.startsWith("large original") ? 1100000 : 26000));
+    const steer = variant.startsWith("large image") ? sourceImageMessage : annotatedMessage;
+    const reasoning = { type: "reasoning", id: "rs_http", status: "completed", summary: [], encrypted_content: "opaque" };
+    const message = { type: "message", id: "msg_http", role: "assistant", status: "completed", phase: "commentary",
+      content: [{ type: "output_text", text: "known text" }] };
+    const tool = { type: "function_call", id: "http_item", call_id: "http_tool", name: "fixture", arguments: "{}", status: "completed" };
+    const input = [steer];
+    const calls = [];
+    const state = await startWsProxyFixture(context, {
+      transportPacketLimit: 16384,
+      maxBufferedRequestBytes: source ? 65536 : undefined,
+      async onHttpRequest(request, response) {
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        calls.push(JSON.parse(Buffer.concat(chunks)));
+        const id = "resp_http_" + calls.length;
+        const send = event => response.write("data: " + JSON.stringify({ ...event, response_id: id }) + "\n\n");
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+        if (calls.length > 1) {
+          send({ type: "response.completed", response: { id, status: "completed", output: [] } });
+          response.end();
+          return;
+        }
+        send({ type: "response.output_item.added", output_index: 0, item: { ...reasoning, status: "in_progress" } });
+        send({ type: "response.output_item.done", output_index: 0, item: reasoning });
+        send({ type: "response.output_item.added", output_index: 1, item: { ...message, status: "in_progress", content: [] } });
+        send({ type: "response.output_text.delta", output_index: 1, content_index: 0, item_id: message.id, delta: message.content[0].text });
+        if (variant === "open text") return;
+        send({ type: "response.output_item.done", output_index: 1, item: message });
+        if (variant === "completed text") return;
+        send({ type: "response.output_item.added", output_index: 2, item: { ...tool, status: "in_progress", arguments: "" } });
+        send({ type: "response.function_call_arguments.delta", output_index: 2, item_id: tool.id, delta: "{" });
+        if (buffered) send({ type: "response.output_item.done", output_index: 2, item: tool });
+      },
+    });
+    const client = await state.connectNative(metadata);
+    const terminal = event => ["response.completed", "response.incomplete", "response.failed", "error"].includes(event.type);
+    sendJson(client.socket, { ...common, input: [first] });
+    await until(() => client.closeInfo || client.received.some(event => terminal(event) || (variant.includes("tool")
+      ? event.type === "response.function_call_arguments.delta" : variant === "open text"
+        ? event.type === "response.output_text.delta" : event.type === "response.output_item.done" && event.item.id === message.id)), 6000, "first HTTP output");
+    assert.equal(calls.length, 1);
+    const id = client.received.find(event => event.type === "response.created")?.response.id;
+    assert.ok(id);
+    sendJson(client.socket, { type: "response.interrupt", response_id: id, mode: "discard_partial_items" });
+    await until(() => client.closeInfo || client.received.some(terminal));
+    const interrupted = client.received.find(terminal);
+    assert.equal(interrupted?.type, "response.incomplete");
+    sendJson(client.socket, { ...common, previous_response_id: id, input });
+    await until(() => client.closeInfo || client.received.filter(terminal).length > 1, 6000, "HTTP follow-up");
+    assert.deepEqual({ calls: calls.length, history: interrupted.response.output.map(item => item.id),
+      toolDeliveries: client.received.filter(event => event.type === "response.output_item.done" && event.item.id === tool.id).length,
+      end: client.received.filter(terminal).at(-1)?.response?.id },
+    { calls: 2, history: [reasoning.id, message.id],
+      toolDeliveries: 0, end: "resp_http_2" }, JSON.stringify(state.events.filter(event => event.type.includes("native_"))
+      .map(event => [event.type, event.code, event.reason, event.failureReasonCode, event.outcome])));
+    const history = calls[1].input;
+    assert.equal(history[1].id, reasoning.id);
+    assert.equal(history[1].encrypted_content, reasoning.encrypted_content);
+    assert.equal(history[1].status, undefined);
+    assert.equal(history[2].content[0].text, "known text");
+    assert.equal(history.filter(item => item.type === tool.type).length, 0);
+    assert.deepEqual(history.slice(-input.length), input);
+    assert.equal(state.upstreamCalls.length, 0);
     assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
   });
 }

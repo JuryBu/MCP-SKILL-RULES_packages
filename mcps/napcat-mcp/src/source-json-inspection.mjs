@@ -8,7 +8,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { RequestInspectionError } from "./request-body-inspector.mjs";
-import { isContinuationClock, resultFields } from "./source-input-proof.mjs";
+import { isContinuationClock, resultFields, steerFields } from "./source-input-proof.mjs";
 
 const WINDOW = 32 * 1024;
 const PREFIX_UNITS = 64;
@@ -527,6 +527,15 @@ export class JsonDocument {
     for (const chunk of decodedStringChunks(this.source, node)) if (chunk.length) return true;
     return false;
   }
+  stringPrefix(node, limit) {
+    if (node?.type !== "string" || !Number.isSafeInteger(limit) || limit < 1 || limit > WINDOW) return null;
+    let prefix = "";
+    for (const chunk of decodedStringChunks(this.source, node)) {
+      prefix += chunk.slice(0, limit - prefix.length);
+      if (prefix.length === limit) break;
+    }
+    return prefix;
+  }
   async readStringUtf8Bounded(target, maxBytes, { signal = this.signal } = {}) {
     const node = this.getNode(target);
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Bounded string limit must be a nonnegative safe integer");
@@ -906,17 +915,55 @@ export class JsonDocument {
       idHash: id?.type === "string" ? await this.canonicalHash(id) : null,
     } };
   }
+  async userSteer(node) {
+    const envelope = (item, fields) => item.type === "object" && fields.filter(field => this.field(item, field)).length === item.count
+      && ["metadata", "internal_chat_message_metadata_passthrough"].every(field =>
+        [undefined, "object", "null"].includes(this.field(item, field)?.type));
+    if (!envelope(node, steerFields.message) || this.smallField(node, "type") !== "message"
+      || this.smallField(node, "role") !== "user" || ![undefined, "string"].includes(this.field(node, "id")?.type)) return false;
+    const content = this.field(node, "content");
+    if (content?.type !== "array") return false;
+    const nonblank = async value => {
+      for (const chunk of decodedStringChunks(this.source, value)) {
+        abort(this.signal);
+        if (/\S/u.test(chunk)) return true;
+        await yieldTurn();
+      }
+      return false;
+    };
+    let nonempty = false;
+    for await (const part of this.children(content)) {
+      if (part.type !== "object") return false;
+      const type = this.smallField(part, "type");
+      if (type === "input_text" && envelope(part, steerFields.text)) {
+        const text = this.field(part, "text");
+        if (text?.type !== "string") return false;
+        nonempty ||= await nonblank(text);
+      } else if (type === "input_image" && envelope(part, steerFields.image)) {
+        const url = this.field(part, "image_url");
+        const detail = this.field(part, "detail");
+        if (url?.type !== "string" || !await nonblank(url)
+          || detail && detail.type !== "null" && !steerFields.details.includes(this.smallField(part, "detail"))) return false;
+        nonempty = true;
+      } else return false;
+    }
+    return nonempty;
+  }
   async *inputRecords(options = {}) {
     if (options.clientContinuation) {
       const anchor = this.getNode(["previous_response_id"]);
       if (anchor && anchor.type !== "null") return;
     }
+    const project = async (node, record) => {
+      if (options.userSteer && record.isUser) return { ...record, userSteer: await this.userSteer(node) };
+      return options.clientContinuation ? this.clientContinuationRecord(node, record) : record;
+    };
     for await (const node of this.inputItems(options)) {
       const cached = this.readInputRecord.get(node.id);
       if (cached) {
         this.source.readRangeSync(0, 0);
         const record = JSON.parse(cached.record);
-        yield options.clientContinuation ? await this.clientContinuationRecord(node, record) : record;
+        yield project(node, record);
         continue;
       }
       const type = node.type === "object" ? this.smallField(node, "type") : null;
@@ -968,7 +1015,7 @@ export class JsonDocument {
         record.isAssistantText = valid && nonempty;
       }
       this.writeInputRecord.run(node.id, JSON.stringify(record));
-      yield options.clientContinuation ? await this.clientContinuationRecord(node, record) : record;
+      yield project(node, record);
     }
   }
   async *compactionChunks(node) {

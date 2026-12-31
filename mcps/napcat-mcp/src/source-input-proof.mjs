@@ -64,17 +64,23 @@ export function deliveredClientContinuationProof(item) {
 }
 
 export const resultFields = ["type", "call_id", "output", "id", "metadata", "internal_chat_message_metadata_passthrough"];
-const clockFields = ["type", "role", "content", "id", "metadata", "internal_chat_message_metadata_passthrough"];
+const decorations = ["metadata", "internal_chat_message_metadata_passthrough"];
+export const steerFields = {
+  message: ["type", "role", "content", "id", ...decorations],
+  text: ["type", "text", ...decorations],
+  image: ["type", "image_url", "detail", ...decorations],
+  details: ["auto", "low", "high", "original"],
+};
 
 export function validEnvelope(item, fields = resultFields) {
   return item && Object.keys(item).every(field => fields.includes(field)) && (item.id === undefined || typeof item.id === "string")
-    && ["metadata", "internal_chat_message_metadata_passthrough"].every(field => item[field] == null
+    && decorations.every(field => item[field] == null
       || typeof item[field] === "object" && !Array.isArray(item[field]));
 }
 
 export function isContinuationClock(item) {
   if (item?.type !== "message" || item.role !== "developer" || !Array.isArray(item.content) || item.content.length !== 1
-    || !validEnvelope(item, clockFields)) return false;
+    || !validEnvelope(item, steerFields.message)) return false;
   const meta = item.internal_chat_message_metadata_passthrough?.content_item_metadata;
   if (meta !== undefined && (!Array.isArray(meta) || meta.length !== 1 || meta[0]?.provenance?.type !== "tool"
     || meta[0].provenance.namespace !== "clock")) return false;
@@ -212,24 +218,31 @@ export async function createSourceInputProof({ model, previousResponseId, inputI
     return hasText;
   }
 
-  async function checkClientContinuation(witness, comparison) {
-    const { items } = witness;
-    const baseLength = comparison.inputLength + items.length + (witness.toolCount ?? 0);
-    if (inputIsIncremental || previousResponseId != null
-      || length !== baseLength && !(witness.toolCount && length === baseLength + 1)) return false;
-    const prefixHash = await inputHash(0, comparison.inputLength, 2);
-    if (prefixHash !== comparison.inputHash && (!comparison.clientHash || prefixHash !== comparison.clientHash)) return false;
-    const verifier = witness.toolCount ? toolResultVerifier(witness) : null;
+  async function checkSuffix(witness, start, requireSteer) {
+    const verifier = witness.toolCount || requireSteer ? toolResultVerifier(witness) : null;
     let offset = 0;
-    for await (const record of records({ start: comparison.inputLength, clientContinuation: true })) {
+    let sawSteer = false;
+    for await (const record of records({ start, clientContinuation: witness.items.length > 0, userSteer: requireSteer })) {
       abortIfNeeded(signal);
-      if (record.index !== comparison.inputLength + offset) return false;
-      const expected = items[offset];
-      if (!expected ? !verifier?.accept(record) : expected.tool
-        ? expected.hash !== record.hashV2 : !matchesClientContinuationItem(expected, record.clientContinuation)) return false;
+      if (record.index !== start + offset) return false;
+      const expected = witness.items[offset];
+      if (expected) {
+        if (expected.tool ? expected.hash !== record.hashV2
+          : !matchesClientContinuationItem(expected, record.clientContinuation)) return false;
+      } else if (requireSteer && record.userSteer === true) sawSteer = true;
+      else if (sawSteer || !verifier?.accept(record)) return false;
       offset += 1;
     }
-    return offset === length - comparison.inputLength && (!verifier || verifier.complete());
+    return offset === length - start && (!requireSteer || sawSteer) && (!verifier || verifier.complete());
+  }
+
+  async function checkClientContinuation(witness, comparison, requireSteer = false) {
+    const baseLength = comparison.inputLength + witness.items.length + (witness.toolCount ?? 0);
+    if (inputIsIncremental || previousResponseId != null || (requireSteer ? length <= baseLength
+      : length !== baseLength && !(witness.toolCount && length === baseLength + 1))) return false;
+    const prefixHash = await inputHash(0, comparison.inputLength, 2);
+    if (prefixHash !== comparison.inputHash && (!comparison.clientHash || prefixHash !== comparison.clientHash)) return false;
+    return checkSuffix(witness, comparison.inputLength, requireSteer);
   }
 
   async function checkContinuation(entry, valid) {
@@ -303,6 +316,17 @@ export async function createSourceInputProof({ model, previousResponseId, inputI
       if (checkpoint && !preparedCheckpoints.has(checkpoint)) preparedCheckpoints.set(checkpoint, await checkCheckpoint(checkpoint));
     },
     canContinue(entry) { return preparedEntries.get(entry) === true; },
+    async verifiesToolSteer(witness) {
+      if (!witness?.toolCount || !continuation || witness.inputProof.modelHash !== modelHash) return false;
+      for (const comparison of continuationPrefixes(witness)) {
+        if (await checkClientContinuation(witness, comparison, true)) return true;
+      }
+      return false;
+    },
+    async followsPendingNotice(proof, responseId) {
+      if (!inputIsIncremental || !previousResponseId || previousResponseId !== responseId || proof?.modelHash !== modelHash) return false;
+      return checkSuffix({ items: [], inputProof: { completedTools: proof.tools }, toolCount: proof.tools.length }, 0, true);
+    },
     checkpointAccepts(checkpoint) { return preparedCheckpoints.get(checkpoint) === true; },
     async extendsClaim(previous) {
       const previousProof = previous?.sourceProof;

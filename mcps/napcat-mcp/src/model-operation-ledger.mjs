@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
+import { clientReasoningProjection, normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
 import { allowsLocalToolHandoff, clientContinuationItem, continuationPrefixes, deliveredClientContinuationProof, digestList,
-  isContinuationClock, matchesClientContinuationItem, sourceInputProof, toolResultVerifier, validEnvelope } from "./source-input-proof.mjs";
+  isContinuationClock, matchesClientContinuationItem, sourceInputProof, steerFields, toolResultVerifier, validEnvelope } from "./source-input-proof.mjs";
 import { evaluateStopOrReconciliationBoundary, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 
 export const PRESENTED_SAFETY_REPLAY = Symbol("presented-safety-replay");
@@ -140,9 +140,7 @@ function validContinuation(value) {
 const retryReasoning = new WeakMap();
 
 function clientReasoningHash(item) {
-  const projected = { ...item, encrypted_content: item.encrypted_content ?? null };
-  delete projected.status;
-  return itemHash(projected);
+  return itemHash(clientReasoningProjection(item));
 }
 
 export function completedRetryHistory(input, earlier, output) {
@@ -259,19 +257,38 @@ function createClientContinuation(inputProof, deliveredItems, fullInput, respons
   return validClientContinuation(witness) ? witness : null;
 }
 
-function isTextSteer(message) {
-  return message?.type === "message" && message.role === "user"
-    && validEnvelope(message, ["type", "role", "content", "id", "metadata", "internal_chat_message_metadata_passthrough"])
-    && Array.isArray(message.content) && message.content.length > 0
-    && message.content.every(part => part?.type === "input_text" && typeof part.text === "string"
-      && part.text.trim() && Object.keys(part).length === 2);
+function isUserSteer(message) {
+  if (message?.type !== "message" || message.role !== "user" || !Array.isArray(message.content)
+    || !validEnvelope(message, steerFields.message)) return false;
+  let nonempty = false;
+  for (const part of message.content) {
+    if (part?.type === "input_text" && typeof part.text === "string"
+      && validEnvelope(part, steerFields.text)) {
+      nonempty ||= /\S/u.test(part.text);
+    } else if (part?.type === "input_image" && typeof part.image_url === "string" && /\S/u.test(part.image_url)
+      && (part.detail == null || steerFields.details.includes(part.detail))
+      && validEnvelope(part, steerFields.image)) {
+      nonempty = true;
+    } else return false;
+  }
+  return nonempty;
+}
+
+function withoutUserSteer(input) {
+  if (!Array.isArray(input)) return null;
+  let start = input.length;
+  while (start && isUserSteer(input[start - 1])) start--;
+  return start < input.length ? input.slice(0, start) : null;
 }
 
 function interruptedToolContinuation(binding, entry, payload) {
-  if (!binding || binding.entry !== entry || !Array.isArray(payload?.input) || payload.previous_response_id != null
-    || !isTextSteer(payload.input.at(-1))) return null;
+  if (!binding || binding.entry !== entry || payload.previous_response_id != null) return null;
+  const source = sourceInputProof(payload);
+  if (source) return binding.verifiedSource === source && allowsLocalToolHandoff(payload) ? binding.witness : null;
+  const input = withoutUserSteer(payload.input);
+  if (!input) return null;
   const witness = binding.witness;
-  return canContinue({ phase: "unresolved", clientContinuation: witness }, { ...payload, input: payload.input.slice(0, -1) })
+  return canContinue({ phase: "unresolved", clientContinuation: witness }, { ...payload, input })
     ? witness : null;
 }
 
@@ -421,6 +438,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
   const entries = new Map();
   const pending = hash => entries.has(hash) && !entries.get(hash).receiptOnly;
   const completed = new Map();
+  const issuedToolIds = new Map();
   const checkpointFor = hash => entries.get(hash)?.toolCheckpoint ?? completed.get(hash);
   const reservations = new WeakMap();
   const interruptedToolInputs = new WeakMap();
@@ -429,16 +447,17 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
   const requestGeneration = Symbol("model-operation-request-generation");
   const presentedSafetyNotices = new WeakMap();
   const presentedToolNotices = new WeakMap();
-  const interruptedNotices = new WeakMap();
-  const followsInterruptedNotice = (entry, payload, scope) => {
-    const notice = interruptedNotices.get(entry?.[requestGeneration]);
+  const presentedPendingNotices = new WeakMap();
+  const verifiedNoticeInputs = new WeakMap();
+  const followsPendingNotice = (entry, payload, scope) => {
+    const notice = presentedPendingNotices.get(entry?.[requestGeneration]);
     const proof = entry?.reconciliationProof;
     if (!notice || !entry.requiresReconciliation || !proof || typeof scope !== "string"
       || !scope.startsWith(notice.connectionId + ":") || payload?.previous_response_id !== notice.responseId
-      || typeof payload.model !== "string" || operationHash(payload.model) !== proof.modelHash
-      || !Array.isArray(payload.input) || !isTextSteer(payload.input.at(-1))) return false;
-    return toolOutputsMatch({ inputProof: { completedTools: proof.tools }, toolCount: proof.tools.length },
-      payload.input.slice(0, -1), 0);
+      || typeof payload.model !== "string" || operationHash(payload.model) !== proof.modelHash) return false;
+    if (sourceInputProof(payload)) return verifiedNoticeInputs.get(payload) === notice;
+    const input = withoutUserSteer(payload.input);
+    return input !== null && toolOutputsMatch({ inputProof: { completedTools: proof.tools }, toolCount: proof.tools.length }, input, 0);
   };
   const confirmedNotice = Object.freeze({ presented: true });
   const matchingToolNotice = (entry, payload) => {
@@ -568,6 +587,15 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       const hash = operationHash(key);
       const entry = entries.get(hash);
       await source.prepare({ entry, checkpoint: checkpointFor(hash), entryValid: validContinuation(continuationProof(entry)) });
+      const binding = interruptedToolInputs.get(payload);
+      if (binding && binding.entry === entry && allowsLocalToolHandoff(payload) && await source.verifiesToolSteer(binding.witness)) {
+        binding.verifiedSource = source;
+      }
+      const pendingNotice = presentedPendingNotices.get(entry?.[requestGeneration]);
+      if (pendingNotice && entry.requiresReconciliation && entry.reconciliationProof
+        && await source.followsPendingNotice(entry.reconciliationProof, pendingNotice.responseId)) {
+        verifiedNoticeInputs.set(payload, pendingNotice);
+      }
       for (const notice of presentedToolNotices.get(entry?.[requestGeneration]) ?? []) {
         await source.prepare({ entry: notice, entryValid: true });
       }
@@ -594,7 +622,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
           const error = Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED" });
           const notice = presentedSafetyNotices.get(previous[requestGeneration]);
           const priorToolNotice = matchingToolNotice(previous, payload);
-          if (priorToolNotice === confirmedNotice || followsInterruptedNotice(previous, payload, replayNoticeScope)) {
+          if (priorToolNotice === confirmedNotice || followsPendingNotice(previous, payload, replayNoticeScope)) {
             Object.defineProperty(error, PRESENTED_TOOL_NOTICE, { value: true });
           } else if (priorToolNotice) {
             Object.defineProperty(error, UNCONFIRMED_TOOL_NOTICE, { value: priorToolNotice });
@@ -648,10 +676,10 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         }
       };
       if (reservations.has(generation)) presentation.noteGenerationStarted = () => { generation.priorGenerationStarted = true; };
-      presentation.interruptedNotice = (connectionId, responseId) => {
+      presentation.pendingNotice = (connectionId, responseId) => {
         const entry = entries.get(hash);
         if (entry?.[requestGeneration] === generation && entry.requiresReconciliation && connectionId && responseId) {
-          interruptedNotices.set(generation, { connectionId, responseId });
+          presentedPendingNotices.set(generation, { connectionId, responseId });
         }
       };
       presentation.interruptedTool = ({ items, fullInput, responseId }) => {
@@ -733,7 +761,8 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       }
       const receipt = toolReceipt(item);
       if (!previous?.continuation || !receipt) return false;
-      if (previous.continuation.completedTools.some(value => value.callIdHash === receipt.callIdHash)
+      const issued = issuedToolIds.get(hash) ?? new Set();
+      if (issued.has(receipt.callIdHash) || previous.continuation.completedTools.some(value => value.callIdHash === receipt.callIdHash)
         || previous.continuation.tools.some(value => value.callIdHash === receipt.callIdHash)) {
         throw Object.assign(new Error("MODEL_TOOL_REPLAY_BLOCKED"), { code: "MODEL_TOOL_REPLAY_BLOCKED", httpStatus: 409 });
       }
@@ -745,6 +774,11 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       entries.set(hash, { ...previous, continuation: { ...previous.continuation,
         tools: [...previous.continuation.tools, receipt] }, updatedAt: now() });
       try { save(); } catch (error) { entries.set(hash, previous); throw error; }
+      issued.add(receipt.callIdHash);
+      if (issued.size > maxContinuationTools) issued.delete(issued.values().next().value);
+      issuedToolIds.delete(hash);
+      issuedToolIds.set(hash, issued);
+      if (issuedToolIds.size > maxEntries) issuedToolIds.delete(issuedToolIds.keys().next().value);
       return true;
     },
     settle(key, outcome) {

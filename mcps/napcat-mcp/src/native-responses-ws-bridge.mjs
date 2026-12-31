@@ -12,7 +12,8 @@ import { registerRootSourcePayload, rootSourcePayload, isRootInputProjection, re
 import { classifyModelFailure, isKnownIncompleteResponse, modelRecoveryAction } from "./model-failure-policy.mjs";
 import { bindRetryHistory, completedRetryHistory, CONSUMED_CONTINUATION,
   PRESENTED_SAFETY_REPLAY, PRESENTED_TOOL_NOTICE, UNCONFIRMED_TOOL_NOTICE } from "./model-operation-ledger.mjs";
-import { allowsLocalToolHandoff, deliveredClientContinuationItem } from "./source-input-proof.mjs";
+import { allowsLocalToolHandoff, deliveredClientContinuationItem, sourceInputProof, validEnvelope } from "./source-input-proof.mjs";
+import { clientReasoningProjection } from "./model-input-comparison.mjs";
 import { evaluateStopOrReconciliationBoundary, isClientExecutableModelToolItem, isDirtyModelConnectionFault,
   modelEventMayRunRemoteCall, modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 import { createStreamRecovery, waitForRecoveryAction } from "./codex-stream-recovery.mjs";
@@ -206,6 +207,74 @@ function deliveredToolHistory(job) {
   }
   return tools === job.recordedNativeTools.size ? { items, fullInput: job.fullInput, responseId: job.publicResponseId,
     requestEffects: job.requestMayRunExternalEffects } : null;
+}
+
+function localFunctionEvidence(job, output) {
+  if (!job.ordinaryTurn || !job.context?.durableToolReceipts || !job.onlyLocalTools || job.sawNonLocalSideEffect
+    || job.requestMayRunExternalEffects || job.unrecordedExecutableTool || job.compactionObserved) return null;
+  const pending = new Map();
+  for (const item of output) {
+    if (item?.type !== "function_call" || item.namespace || typeof item.name !== "string" || item.name.length > 256) continue;
+    const fingerprint = job.recordedNativeTools.get(item.id);
+    if (fingerprint && fingerprint === recordedNativeToolFingerprint(item)) pending.set(item.call_id, item.name);
+  }
+  return { turn: job.metadata.turn_id, model: job.model, pending, known: job.knownFunctions };
+}
+
+function knownLocalFunctions(anchor, metadata, payload, document) {
+  const evidence = anchor?.functionEvidence;
+  if (!evidence || anchor.id !== payload.previous_response_id || evidence.turn !== metadata.turn_id
+    || evidence.model !== payload.model) return null;
+  if (!evidence.pending.size) return evidence.known;
+  const known = new Set(evidence.known);
+  const matched = new Set();
+  const accept = (callId, prefix) => {
+    if (matched.has(callId) || !prefix?.trim() || /^\s*unsupported call\b/iu.test(prefix)) return false;
+    matched.add(callId);
+    if (known.size < 1024) known.add(evidence.pending.get(callId));
+    return true;
+  };
+  const result = () => matched.size === evidence.pending.size ? known : evidence.known;
+  if (document) return (async () => {
+    for await (const record of document.inputRecords()) {
+      if (record.outputReceipt?.type !== "function_call_output") continue;
+      const node = document.getNode(["input", record.index]);
+      const callId = document.smallField(node, "call_id");
+      if (!evidence.pending.has(callId)) continue;
+      if (!record.outputReceipt.valid || !accept(callId, document.stringPrefix(document.field(node, "output"), 256))) return evidence.known;
+    }
+    return result();
+  })();
+  if (!Array.isArray(payload.input)) return evidence.known;
+  for (const item of payload.input) {
+    if (item?.type !== "function_call_output" || !evidence.pending.has(item.call_id)) continue;
+    if (!validEnvelope(item) || typeof item.output !== "string" || !accept(item.call_id, item.output.slice(0, 256))) return evidence.known;
+  }
+  return result();
+}
+
+function bufferedHttpToolHistory(job) {
+  const receipt = job.httpOutcome?.bufferedHandoff;
+  const delivery = job.delivery;
+  if (!receipt || !job.httpFallback || !job.ordinaryTurn || !job.createdDelivered || !job.publicResponseId
+    || receipt.responseId !== job.upstreamResponseId || !job.fullInput || !job.onlyLocalTools
+    || !delivery || delivery.restricted || job.deliveredExecutableToolDone || job.unrecordedExecutableTool
+    || job.recordedNativeTools.size || job.compactionObserved || job.sawNonLocalSideEffect
+    || job.requestMayRunExternalEffects || job.httpRequestMayRunExternalEffects || job.interruptResponseId
+    || job.cancelled || job.startCallbackFailed || job.progressBudgetExceeded || job.nativeFailedTerminal
+    || job.nativeIncompleteTerminal || job.httpOutcome.upstreamFailureEvent || job.httpOutcome.failure
+    || receipt.preceding.length !== delivery.items.length || delivery.items.some((item, index) =>
+      item.id !== receipt.preceding[index] || !["message", "reasoning"].includes(item.type))) return null;
+  const open = new Map(delivery.open);
+  for (const { index, item } of receipt.buffered) {
+    const pending = open.get(index);
+    if (delivery.done.has(index) || !recordedNativeToolFingerprint(item)
+      || pending && (item.type !== pending.type || item.id !== pending.id || item.call_id !== pending.callId)) return null;
+    open.delete(index);
+  }
+  if (open.size || [...job.pendingLocalToolItems].some(index => !delivery.open.has(index))) return null;
+  return { responseId: job.publicResponseId, fullInput: job.fullInput, buffered: receipt.buffered,
+    items: [...delivery.items, ...receipt.buffered.map(tool => tool.item)] };
 }
 
 function canReturnToolHistory(job, operation, error, interrupted = false) {
@@ -884,6 +953,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
       let active = null;
       let threadId = null;
       let anchor = null;
+      let pendingNotice = null;
       const setAnchor = next => {
         const previous = anchor;
         anchor = next ? { ...next, input: isRootInputProjection(next.input) ? retainRootInput(next.input) : next.input } : null;
@@ -1133,26 +1203,34 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         } catch { return job.nativeReconciliationEvidence ?? null; }
       };
       const finishLocalInterrupt = (job, targetResponseId, disconnect = null) => {
-        const deliveredAll = [...job.deliveredItems];
+        const http = job.httpFallback;
         const handoff = disconnect?.handoff;
         const completeHistory = job.delivery && !job.delivery.restricted && !job.delivery.open.size
           && (!job.deliveredExecutableToolDone || handoff);
-        const output = completeHistory ? job.delivery.items : deliveredAll.filter(([, item]) => item?.type === "message"
-          || item?.type === "reasoning" && item.status === "completed")
+        const delivered = new Map(job.deliveredItems);
+        if (!completeHistory && job.delivery) {
+          let position = 0;
+          for (const index of job.delivery.done) {
+            const item = job.delivery.items[position++];
+            if (item?.type === "reasoning" && !delivered.has(index)) delivered.set(index, item);
+          }
+        }
+        const output = completeHistory ? job.delivery.items : [...delivered].filter(([, item]) => item?.type === "message"
+          || item?.type === "reasoning" && (item.status === "completed" || item.status === undefined))
           .sort(([left], [right]) => left - right).map(([, item]) => {
             const copy = structuredClone(item);
             if (copy.type === "message" && copy.status !== "completed") copy.status = "incomplete";
             return copy;
           });
-        const droppedItems = !completeHistory && (output.length < deliveredAll.length || job.deliveredExecutableToolDone
-          || job.protocolProgress.completedReasoningItems > 0);
+        const droppedItems = !completeHistory && (output.length < delivered.size || job.deliveredExecutableToolDone
+          || job.protocolProgress.completedReasoningItems > output.filter(item => item.type === "reasoning").length);
         const event = { type: "response.incomplete", sequence_number: ++job.clientSequence,
           response: { id: job.publicResponseId, status: "incomplete", incomplete_details: { reason: "interrupted" }, output } };
         job.terminal = true;
         job.interruptResponseId = targetResponseId;
         const settlementError = release(job, handoff
           ? { kind: "failed", error: disconnect.error, requiresReconciliation: true, reconciliationAcceptance: "accepted" }
-          : { kind: "interrupted", event, localDiscard: Boolean(disconnect) });
+          : { kind: "interrupted", event, localDiscard: Boolean(disconnect || http), ...(http ? { userRequested: true } : {}) });
         job.request?.destroy();
         job.request = null;
         let bindSteer;
@@ -1162,11 +1240,16 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             return finishNotice(job, null, unresolvedNativeNotice, job.fullInput, "native_ws_terminal_notice", {}, disconnect.error);
           }
         }
-        emit("native_ws_interrupt", { operationId: job.operationId, accepted: !settlementError,
+        const invalid = droppedItems || !handoff && job.outcome?.requiresReconciliation === true;
+        if (http) emit("native_http_interrupted", { operationId: job.operationId, responseId: job.publicResponseId,
+          reason: "user_interrupt", userRequested: true, settlementState: settlementError ? "unknown" : "settled",
+          ...(invalid || settlementError ? { anchorInvalidated: true } : {}) });
+        else emit("native_ws_interrupt", { operationId: job.operationId, accepted: !settlementError,
           reason: settlementError ? "settlement_failed" : disconnect ? "disconnected_interrupted" : "waiting_interrupted", targetResponseId });
         if (settlementError) { invalidateResponseIds(job.publicResponseId, job.upstreamResponseId); setAnchor(null); closeFailedPeer(peer, settlementError); return; }
-        if (droppedItems) invalidateResponseIds(job.publicResponseId, job.upstreamResponseId);
-        setAnchor(!droppedItems && job.fullInput ? { id: job.publicResponseId, input: job.fullInput, output, local: true,
+        if (invalid) invalidateResponseIds(job.publicResponseId, job.upstreamResponseId);
+        setAnchor(!invalid && job.fullInput ? { id: job.publicResponseId, input: job.fullInput,
+          output: output.map(clientReasoningProjection), local: true, functionEvidence: localFunctionEvidence(job, output),
           bindSteer, interruptedToolTurn: bindSteer ? job.metadata.turn_id : null, interrupted: true,
           retryHistory: completedRetryHistory(job.fullInput, null, output) } : null);
         if (peer.readyState === webSocketOpen) {
@@ -1230,12 +1313,22 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           return;
         }
         const handoff = managedRecovery && job.context?.durableToolReceipts && !internalJob(job) && !isClosing?.() && peer.readyState === webSocketOpen
-          && !isPermanentStructureRejection(failureDiagnostics) && canReturnToolHistory(job, failureOperation, error)
-          && deliveredToolHistory(job);
+          && !isPermanentStructureRejection(failureDiagnostics) && (bufferedHttpToolHistory(job)
+            || canReturnToolHistory(job, failureOperation, error) && deliveredToolHistory(job));
         if (handoff) {
           job.terminal = true;
+          if (handoff.buffered) {
+            try {
+              for (const { item } of handoff.buffered) {
+                if (onToolDone({ context: job.context, item }) !== true) throw new Error("Unconfirmed buffered tool");
+              }
+            } catch (recordError) {
+              release(job, { kind: "failed", error: recordError, requiresReconciliation: true, reconciliationAcceptance: "accepted" });
+              return finishNotice(job, null, unresolvedNativeNotice, job.fullInput, "native_ws_terminal_notice", {}, recordError);
+            }
+          }
           const { requiresReconciliation } = evaluateStopOrReconciliationBoundary({
-            executableToolDelivered: job.deliveredExecutableToolDone });
+            executableToolDelivered: job.deliveredExecutableToolDone || Boolean(handoff.buffered) });
           const persistenceError = release(job, { kind: "failed", error, requiresReconciliation,
             reconciliationAcceptance: "accepted", toolHandoff: handoff });
           invalidateResponseIds(job.publicResponseId, job.upstreamResponseId);
@@ -1244,7 +1337,12 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             finishNotice(job, null, unresolvedNativeNotice, job.fullInput, "native_ws_terminal_notice", {}, error);
           } else if (peer.readyState === webSocketOpen) {
             retryGate.clear(job.metadata);
-            emit("native_ws_tool_handoff", { operationId: job.operationId, tools: job.recordedNativeTools.size, replayed: false });
+            for (const { index, item } of handoff.buffered ?? []) {
+              peer.send(JSON.stringify({ type: "response.output_item.done", response_id: handoff.responseId,
+                sequence_number: ++job.lastPublishedSequence, output_index: index, item }),
+              sendError => { if (sendError) peer.terminate(); });
+            }
+            emit("native_ws_tool_handoff", { operationId: job.operationId, tools: handoff.buffered?.length ?? job.recordedNativeTools.size, replayed: false });
             peer.send(JSON.stringify({ type: "response.completed", sequence_number: job.lastPublishedSequence + 1,
               response: { id: handoff.responseId, status: "completed", output: handoff.items } }),
             sendError => { if (sendError) peer.terminate(); });
@@ -1293,7 +1391,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         const prewarmHttpFallback = failureOperation?.prewarmOnlyDisconnected === true && failureOperation.prewarmHttpFallback === true
           && failureOperation.httpFallbackEligible === true && !job.requestMayRunExternalEffects && !job.createdDelivered
           && !job.reasoningProgressObserved && job.deliveredItems.size === 0 && !job.sawNonLocalSideEffect;
-        const unsentLargePayload = error?.code === "payload_too_large" && failureOperation?.acceptance === false
+        const unsentLargePayload = ["payload_too_large", "unsupported_image_prewarm"].includes(error?.code) && failureOperation?.acceptance === false
           && failureOperation.requestTransmissionState === "not_sent";
         const dirtyConnection = (failureOperation?.cleanConnectionRetry === true || job.httpFallback && failureOperation?.canRetry === true)
           && isDirtyModelConnectionFault(error?.code);
@@ -1519,7 +1617,19 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         const pending = job.outcome?.requiresReconciliation === true;
         const protectedResult = error?.code === "MODEL_OPERATION_REPLAY_BLOCKED" && startFailureCanFinishTurn(job, error);
         const unconfirmed = protectedResult ? error[UNCONFIRMED_TOOL_NOTICE] : null;
-        const noticeText = pending && !event ? unresolvedNativeNotice
+        const heldWithoutDelivery = job.httpOutcome?.holdingToolDone && !job.httpOutcome.deliveredExecutableToolDone
+          && !job.deliveredExecutableToolDone;
+        const heldEvent = heldWithoutDelivery ? job.httpOutcome.upstreamFailureEvent : null;
+        const heldFailure = heldEvent?.error ?? heldEvent?.response?.error;
+        const heldAccessFailure = heldFailure?.type === "service_unavailable_error" && !heldFailure.code
+          && heldFailure.message === "Unable to verify model access right now. Please retry.";
+        const noticeText = error?.code === "MODEL_TOOL_REPLAY_BLOCKED"
+          ? "本轮已收到过相同编号的工具调用，重复调用已拦下，未再次交付。"
+          : heldAccessFailure && text === incompleteNativeNotice
+          ? "上游暂时无法核验模型访问权限。暂存的工具调用未交付，本轮已暂停，未自动重发。"
+          : heldWithoutDelivery && text === incompleteNativeNotice
+          ? "这次响应没有正常结束，暂存的工具调用未交付给客户端。本轮已暂停，未自动重发。"
+          : pending && !event ? unresolvedNativeNotice
           : pending && job.deliveredExecutableToolDone ? protectedToolNotice(text, diagnostics) : unconfirmed?.text ?? text;
         const notice = persistenceError ? `${noticeText}\n本次请求的结束状态保存失败，请核对已有输出后再继续。` : noticeText;
         const omitNotice = !persistenceError && protectedResult
@@ -1558,8 +1668,8 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         const safetyPolicy = event && notice === upstreamSafetyNotice && typeof recordPresentation === "function"
           ? classifyModelFailure({ source: "sse", message: event }) : null;
         const toolNotice = pending && !persistenceError && noticeItem ? deliveredToolHistory(job) : null;
-        const trackInterrupt = pending && !persistenceError && noticeItem && job.interruptResponseId
-          && job.interruptResponseId === completed.response.id && typeof recordPresentation?.interruptedNotice === "function";
+        const trackPending = pending && !persistenceError && noticeItem && job.ordinaryTurn
+          && completed.response.id && typeof recordPresentation?.pendingNotice === "function";
         const trackSafety = diagnostics.failureSource === "sse" && diagnostics.requestTransmissionState === "response_received"
           && safetyPolicy?.category === "safety" && safetyPolicy.retryable === false;
         let framesRemaining = outgoingEvents.length;
@@ -1568,11 +1678,14 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           if (peer.readyState !== webSocketOpen) break;
           clientKeepalive.note();
           const frame = JSON.stringify(outgoing);
-          if (!trackSafety && !toolNotice && !trackInterrupt) peer.send(frame);
+          if (!trackSafety && !toolNotice && !trackPending) peer.send(frame);
           else peer.send(frame, sendFailure => {
             if (sendFailure) presentationFailed = true;
             if (--framesRemaining === 0 && !presentationFailed && !peerClosed) {
-              if (trackInterrupt) recordPresentation.interruptedNotice(connectionId, completed.response.id);
+              if (trackPending) {
+                recordPresentation.pendingNotice(connectionId, completed.response.id);
+                pendingNotice = { responseId: completed.response.id, turnId: job.metadata.turn_id };
+              }
               if (trackSafety) recordPresentation(safetyPolicy.reasonCode);
               if (toolNotice) recordPresentation.toolNotice({ ...toolNotice, noticeItem, nativeNotice: { connectionId, text: notice } });
             }
@@ -1616,6 +1729,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           const unrelatedControl = ordinaryNative && !matchesActive;
           if (waitingNative && matchesActive && payload.mode === "discard_partial_items") {
             const job = active;
+            job.interruptResponseId = targetResponseId;
             if (pendingReconciliation(job, false, true)) {
               finishNotice(job, null, unresolvedNativeNotice, job.fullInput, "native_ws_terminal_notice");
               job.request?.destroy();
@@ -1686,11 +1800,23 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           const rawIncomingPayload = payload;
           const rawIncomingPrepared = prepared;
           const rawIncomingSourceDocument = sourceDocument;
-          const localAnchor = anchor?.local === true && anchor.id === payload.previous_response_id;
+          job.model = payload.model;
+          if (threadId && metadata.thread_id === threadId) {
+            const known = knownLocalFunctions(anchor, metadata, payload, sourceDocument);
+            if (known instanceof Promise) {
+              job.bodyPreparation = known;
+              job.knownFunctions = await known;
+              if (job.released || peerClosed) return;
+            } else job.knownFunctions = known;
+          }
+          const followingNotice = pendingNotice && payload.previous_response_id === pendingNotice.responseId
+            && metadata.turn_id === pendingNotice.turnId && metadata.thread_id === threadId
+            && job.generating && !job.internalRequest && !job.compacting;
+          const localAnchor = !followingNotice && anchor?.local === true && anchor.id === payload.previous_response_id;
           job.localAnchorUsed = localAnchor;
           const sourceAnchor = Boolean(anchor && typeof payload.previous_response_id === "string"
             && anchor.id === payload.previous_response_id && isRootInputProjection(anchor.input));
-          if (sourceAnchor || sourceDocument && payload.previous_response_id && anchor?.id === payload.previous_response_id) {
+          if (!followingNotice && (sourceAnchor || sourceDocument && payload.previous_response_id && anchor?.id === payload.previous_response_id)) {
             job.bodyPreparation = (async () => {
             if (!prepareBodySource) throw sourcePathError("ROOT_SOURCE_HISTORY_REQUIRES_HTTP");
             if (!sourceDocument) {
@@ -1732,7 +1858,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           const sourcePreviousPresent = Boolean(sourcePreviousNode ? sourcePreviousNode.type !== "null"
             : payload.previous_response_id !== undefined && payload.previous_response_id !== null);
           if (job.httpFallback && (!executeHttpAttempt || !job.generating
-            || job.compacting && metadata.request_kind !== "compaction" || sourcePreviousPresent)) {
+            || job.compacting && metadata.request_kind !== "compaction" || sourcePreviousPresent && !followingNotice)) {
             if (job.internalRequest) throw sourcePathError("INTERNAL_MEMORY_DESCRIPTOR_INVALID");
             const error = sourcePathError(sourcePreviousPresent ? "WS_NATIVE_PREVIOUS_RESPONSE_MISMATCH" : "payload_too_large");
             error.httpStatus = sourcePreviousPresent ? 400 : 413;
@@ -1743,19 +1869,17 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           const headers = cleanHeaders(handshake.headers);
           headers["x-codex-turn-metadata"] = nativeResponseMetadataHeader(metadata);
           headers["openai-beta"] = "responses_websockets=2026-02-06";
-          const fullInput = sourceDocument ? rootSourcePayload(payload).input : !payload.previous_response_id ? payload.input : anchor?.id === payload.previous_response_id
+          const fullInput = followingNotice ? null : sourceDocument ? rootSourcePayload(payload).input : !payload.previous_response_id ? payload.input : anchor?.id === payload.previous_response_id
             ? [...anchor.input, ...anchor.output, ...payload.input] : null;
           if (localAnchor && anchor.interrupted && !sourceDocument) {
             for (let index = 0; index < fullInput.length - payload.input.length; index++) {
               const item = fullInput[index];
               if (item?.type !== "reasoning" || item.status !== "completed") continue;
-              const projected = { ...item, encrypted_content: item.encrypted_content ?? null };
-              delete projected.status;
-              fullInput[index] = projected;
+              fullInput[index] = clientReasoningProjection(item);
             }
           }
           job.fullInput = fullInput;
-          if (!sourceDocument && payload.previous_response_id && anchor?.id === payload.previous_response_id) {
+          if (!followingNotice && !sourceDocument && payload.previous_response_id && anchor?.id === payload.previous_response_id) {
             bindRetryHistory(fullInput, anchor.retryHistory);
           }
           job.onlyLocalTools = allowsLocalToolHandoff(payload);
@@ -1767,14 +1891,16 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             && typeof metadata.thread_id === "string" && metadata.thread_id.length > 0
             && typeof metadata.turn_id === "string" && metadata.turn_id.length > 0
             && (!threadId || threadId === metadata.thread_id);
-          const replayPayload = sourceDocument ? payload : fullInput ? { ...payload, input: fullInput } : null;
+          const replayPayload = followingNotice ? null : sourceDocument ? payload : fullInput ? { ...payload, input: fullInput } : null;
           if (replayPayload) delete replayPayload.previous_response_id;
           if (localAnchor && anchor.interruptedToolTurn && anchor.interruptedToolTurn === metadata.turn_id
-            && job.ordinaryTurn && !sourceDocument && payload.input.length > 1) {
+            && job.ordinaryTurn && (sourceDocument ? sourceInputProof(payload)?.length : payload.input.length) > 1) {
             anchor.bindSteer(replayPayload);
           }
           const replayNoticeScope = job.ordinaryTurn && !prepared?.sourceBased && Buffer.isBuffer(data)
-            ? `${connectionId}:${crypto.createHash("sha256").update(data).digest("hex")}` : undefined;
+            ? `${connectionId}:${crypto.createHash("sha256").update(data).digest("hex")}`
+            : job.ordinaryTurn && followingNotice && sourceDocument?.source.sha256
+              ? `${connectionId}:${sourceDocument.source.sha256}` : undefined;
           const requestPath = String(handshake.url ?? "").split("?")[0];
           const startPayload = job.internalRequest ? rawIncomingPayload : localAnchor && replayPayload ? replayPayload : payload;
           const internalMemorySourceDocument = job.internalRequest ? rawIncomingSourceDocument : null;
@@ -1795,7 +1921,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           }
           if (!job.context?.internalMemoryPrewarm) threadId = binding;
           if (job.released) { settle(job); return; }
-          if (typeof payload.previous_response_id === "string" && invalidatedResponseIds.has(payload.previous_response_id)) {
+          if (followingNotice || typeof payload.previous_response_id === "string" && invalidatedResponseIds.has(payload.previous_response_id)) {
             const error = Object.assign(new Error("Previous response anchor was invalidated on this connection"), {
               code: "WS_NATIVE_PREVIOUS_RESPONSE_MISMATCH", httpStatus: 400,
               requestAccepted: false, operationAcceptance: "not_sent", requestTransmissionState: "not_sent",
@@ -1836,25 +1962,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
               job.interruptResponseId = job.publicResponseId;
               queueMicrotask(() => {
                 if (job.released) return;
-                const output = [...job.deliveredItems].sort(([left], [right]) => left - right).map(([, item]) => {
-                  const retained = structuredClone(item);
-                  if (retained.type === "message" && retained.status !== "completed") retained.status = "incomplete";
-                  return retained;
-                });
-                const event = { type: "response.incomplete", sequence_number: ++job.clientSequence,
-                  response: { id: job.publicResponseId, status: "incomplete", incomplete_details: { reason: "interrupted" }, output } };
-                job.terminal = true;
-                const error = release(job, { kind: "interrupted", event, userRequested: true });
-                job.request?.destroy();
-                const invalidateHttpInterruptAnchor = Boolean(error || job.outcome?.requiresReconciliation
-                  || job.deliveredExecutableToolDone || job.localAnchorUsed);
-                emit("native_http_interrupted", { operationId: job.operationId, responseId: job.publicResponseId,
-                  reason: "user_interrupt", userRequested: true, settlementState: error ? "unknown" : "settled",
-                  ...(invalidateHttpInterruptAnchor ? { anchorInvalidated: true } : {}) });
-                if (error) { invalidateResponseIds(job.publicResponseId, job.upstreamResponseId); setAnchor(null); closeFailedPeer(peer, error); return; }
-                if (invalidateHttpInterruptAnchor) invalidateResponseIds(job.publicResponseId, job.upstreamResponseId);
-                setAnchor(!invalidateHttpInterruptAnchor && job.fullInput ? { id: job.publicResponseId, input: job.fullInput, output, local: true } : null);
-                if (peer.readyState === webSocketOpen) { clientKeepalive.note(); peer.send(JSON.stringify(event)); }
+                finishLocalInterrupt(job, job.publicResponseId);
               });
               return { ok: true, code: "interrupt_queued" };
             };
@@ -1870,6 +1978,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
               job.httpAttemptNumber = (job.httpAttemptNumber ?? 0) + 1;
               job.httpAttempt = Promise.resolve().then(() => executeHttpAttempt({ context: job.context, operationId: job.operationId,
                 metadata, payload: replayPayload, prepared: job.prepared, headers, requestPath, signal: job.abort.signal,
+                knownFunctions: job.knownFunctions,
                 downstream: response, isTerminal: () => job.released && job.outcome?.kind === "completed", attemptNumber: job.httpAttemptNumber,
                 observeDirectHttpTransmission: read => {
                   if (!job.released && job.request === request) job.readHttpTransmissionState = read;
@@ -2112,6 +2221,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                         && typeof item.call_id === "string" && !outputCallIds.has(item.call_id));
                     if (missingDeliveredTool) invalidateResponseIds(event.response.id, job.publicResponseId, job.upstreamResponseId);
                     setAnchor(missingDeliveredTool ? null : { id: event.response.id, upstreamId: job.upstreamResponseId, input: fullInput, output: event.response.output,
+                      functionEvidence: localFunctionEvidence(job, event.response.output),
                       retryHistory: managedRecovery && job.ordinaryTurn && !sourceDocument
                         ? completedRetryHistory(fullInput, job.earlierDoneCount ? job.delivery?.items.slice(0, job.earlierDoneCount) : null,
                           event.response.output) : undefined,

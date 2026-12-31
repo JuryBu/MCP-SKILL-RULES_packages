@@ -1,3 +1,11 @@
+export function clientReasoningProjection(item) {
+  if (item?.type !== "reasoning" || item.status !== undefined && item.status !== "completed") return item;
+  if (item.status === undefined && item.encrypted_content !== undefined) return item;
+  const projected = { ...item, encrypted_content: item.encrypted_content ?? null };
+  delete projected.status;
+  return projected;
+}
+
 export function normalizeInputItemMetadataForComparison(item, { version = 2 } = {}) {
   if (!item || typeof item !== "object" || Array.isArray(item)) return item;
   const comparable = { ...item };

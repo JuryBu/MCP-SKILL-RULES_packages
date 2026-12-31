@@ -382,11 +382,12 @@ function httpToolHandoffDeclarations(request) {
   return { declarations, embedded: !payload.tools && embedded.length === 1 };
 }
 
-function createHttpToolHandoff({ declarations, embedded }, maxBytes) {
+function createHttpToolHandoff({ declarations, embedded }, maxBytes, deferTools = false, knownFunctions = null) {
   const items = new Map();
   const ids = new Set();
   const callIds = new Set();
   const delivered = [];
+  const buffered = [];
   let valid = true;
   let responseId;
   let pendingBytes = 0;
@@ -400,7 +401,7 @@ function createHttpToolHandoff({ declarations, embedded }, maxBytes) {
   const payloadMatches = item => typeof item.name === "string" && item.name.length > 0 && (declarations.some(tool =>
     tool.type === (item.type === "function_call" ? "function" : "custom")
     && tool.name === item.name && (tool.namespace ?? "") === (item.namespace ?? ""))
-    || embedded && item.type === "function_call" && !item.namespace && declarations.some(tool =>
+    || embedded && item.type === "function_call" && !item.namespace && (!deferTools || knownFunctions?.has(item.name)) && declarations.some(tool =>
       tool.namespace === "functions" && tool.name === "exec" && tool.type === "custom"));
   const validText = part => part?.type === "output_text" && typeof part.text === "string";
   const validItem = (item, done) => {
@@ -484,6 +485,10 @@ function createHttpToolHandoff({ declarations, embedded }, maxBytes) {
           bound.done = true;
           unfinished -= 1;
         }
+        if (deferTools && done && localTool(item)) {
+          if (item.status !== "completed") return disable();
+          buffered.push({ index, item });
+        }
         return;
       }
       if (!bound || bound.done || event.item_id !== bound.id || item != null) return disable();
@@ -507,12 +512,12 @@ function createHttpToolHandoff({ declarations, embedded }, maxBytes) {
       disable();
     },
     canPublish(event) {
-      return valid && !!responseId && localTool(event.item) && (!unfinished
+      return !deferTools && valid && !!responseId && localTool(event.item) && (!unfinished
         || [...items.values()].every(item => item.done || localTool(item)));
     },
     published() { return valid && deliveredTools ? { items: delivered, responseId } : null; },
     canHold(event) {
-      if (!valid || !responseId || !unfinished || !delivered.some(item => item.type === "message" || localTool(item))) return false;
+      if (deferTools || !valid || !responseId || !unfinished || !delivered.some(item => item.type === "message" || localTool(item))) return false;
       const bound = items.get(event?.output_index);
       return bound && !bound.done && localTool(bound)
         && (event.type === "response.output_item.added"
@@ -525,6 +530,11 @@ function createHttpToolHandoff({ declarations, embedded }, maxBytes) {
         deliveredTools += 1;
       }
       delivered.push(event.item);
+    },
+    bufferedReceipt() {
+      if (!deferTools || !valid || !responseId || pendingBytes !== 0 || unfinished || !buffered.length || deliveredTools
+        || delivered.length + buffered.length !== items.size) return null;
+      return { responseId, preceding: delivered.map(item => item.id), buffered };
     },
     receipt(hidden) {
       if (!valid || !responseId || pendingBytes !== 0 || delivered.length + unfinished !== items.size
@@ -982,14 +992,19 @@ function executeTurnAttempt(options) {
          && !waitingForDrain && !deliveredResponseCreated && !visibleOutputWritten && !sawExecutableToolDone
          && !sawCompaction && !sawNonLocalSideEffect && !directHttpDeliveryUnresolved
          && policy.acceptance === "accepted" && policy.category === "temporary" && policy.retryable;
-      const handoff = httpToolHandoff && (handoffToolPublished || hiddenTools.size) && directHttp && advertisedResponsesSse && upstreamStatusCode === 200
+      const cleanToolDisconnect = httpToolHandoff && directHttp && advertisedResponsesSse && upstreamStatusCode === 200
         && outcome.kind === "retryable_failure" && (outcome.reason === "STREAM_ENDED_WITHOUT_COMPLETION" && upstreamEnded
           || outcome.reason === "ECONNRESET" && outcome.origin === "upstream_transport")
         && policy.acceptance === "accepted" && policy.category === "temporary"
         && !localRejection && !terminalFailure && !upstreamFailure && !sawCompaction && !sawNonLocalSideEffect
         && !requestState.cancelled && !downstream.destroyed && !downstream.writableEnded && !waitingForDrain
-        && !holdingToolDone && deliveredResponseCreated && (deliveredExecutableToolDone || !sawExecutableToolDone)
+        && deliveredResponseCreated;
+      const handoff = cleanToolDisconnect && (handoffToolPublished || hiddenTools.size)
+        && !holdingToolDone && (deliveredExecutableToolDone || !sawExecutableToolDone)
         ? httpToolHandoff.receipt(hiddenTools) : null;
+      const bufferedHandoff = cleanToolDisconnect && holdingToolDone && !deliveredExecutableToolDone
+        && !sawCompleted && !upstream.recoveryReconciliationRequired && !options.requestEffectsPossible
+        ? httpToolHandoff.bufferedReceipt() : null;
        resolve({ ...outcome, phase, endCause, policy, httpStatus: upstreamStatusCode,
          ...(!upstreamClient && upstreamResponse && !terminalFailure && QUIET_HTTP_REJECTION_STATUSES.has(upstreamStatusCode)
            ? { observedHttpRejectionStatus: upstreamStatusCode } : {}),
@@ -1001,7 +1016,7 @@ function executeTurnAttempt(options) {
         transportReconciliationRequired: upstream.recoveryReconciliationRequired === true || directHttpDeliveryUnresolved,
         transportAcceptance: rawAcceptance,
         failureDiagnostics: diagnostics,
-        httpToolHandoff: handoff, handoffToolPublished,
+        httpToolHandoff: handoff, handoffToolPublished, bufferedHandoff,
          stagedLocalToolReset,
          observedLocalToolForStaging: Boolean(localToolStaging && (sawLocalTool || localToolStaging.stagedTool)),
         elapsedMs: Date.now() - startedAt, uploadAllowanceMs, firstProgressDelayMs: waitBudget?.firstProgressDelayMs() ?? null,
@@ -1341,7 +1356,7 @@ function executeTurnAttempt(options) {
       if (options.httpHandoffDeclarations && statusCode === 200 && /^text\/event-stream(?:\s*;|\s*$)/u.test(contentType)
         && (!response.headers["content-encoding"] || response.headers["content-encoding"] === "identity")) {
         httpToolHandoff = createHttpToolHandoff(options.httpHandoffDeclarations,
-          Math.min(maxBufferedResponseBytes, HTTP_LOCAL_TOOL_STAGING_BYTES));
+          Math.min(maxBufferedResponseBytes, HTTP_LOCAL_TOOL_STAGING_BYTES), options.deferNativeToolHandoff, options.knownFunctions);
       }
       onEvent({
         type: "upstream_response_started",
@@ -3590,7 +3605,7 @@ export function createCodexModelStreamProxy(options = {}) {
         try { return { ...await preparation, lease }; }
         finally { bodyPreparations.delete(preparation); }
       },
-      async executeHttpAttempt({ context, operationId, metadata, requestPath, payload, prepared, headers, signal, downstream, isTerminal,
+      async executeHttpAttempt({ context, operationId, metadata, requestPath, payload, prepared, headers, signal, downstream, isTerminal, knownFunctions,
         attemptNumber, observeDirectHttpTransmission }) {
         const isInternalMemoryHttp = Boolean(context?.internalMemory);
         const pathname = String(requestPath ?? "").split("?")[0];
@@ -3673,14 +3688,18 @@ export function createCodexModelStreamProxy(options = {}) {
           nativeEvent({ type: "native_http_attempt_started", operationId, attemptNumber, bytes,
             ...(isInternalMemoryHttp ? { internalMemory: true } : {}) });
           if (attemptNumber > 1) counters.retrySignals += 1;
+          const requestEffectsPossible = requestMayRunExternalEffects(payload, {
+            sourceDocument: prepared?.sourceBased ? prepared.inspected.sourceDocument : undefined,
+          });
+          const ordinary = managedRecovery && !compactionRequest && !isInternalMemoryHttp && !hasRequestCompactionTrigger(payload);
           const outcome = await executeTurnAttempt({ requestBody, downstream, headers: httpHeaders, method: "POST",
-            requestEffectsPossible: requestMayRunExternalEffects(payload, {
-              sourceDocument: prepared?.sourceBased ? prepared.inspected.sourceDocument : undefined,
-            }),
+            requestEffectsPossible, deferNativeToolHandoff: true, knownFunctions,
+            httpHandoffDeclarations: ordinary && !requestEffectsPossible && context.durableToolReceipts
+              ? httpToolHandoffDeclarations(payload) : null,
             beforeUpstreamRequest: flushRecoveryPending, observeDirectHttpTransmission,
             targetUrl: new URL(pathname, upstreamOrigin), firstProgressTimeoutMs, progressIdleTimeoutMs,
             reasoningProgressIdleTimeoutMs, toolInputProgressIdleTimeoutMs: progressIdleTimeoutMs,
-            compactionAttemptTimeoutMs, compactionRequest, preserveUpstreamFailure: compactionRequest,
+            compactionAttemptTimeoutMs, compactionRequest, preserveUpstreamFailure: compactionRequest || ordinary,
             toolPreparationGraceMs, bufferedToolIdentityHashes, bufferedToolPreparationGraceMs,
             adaptiveRegistry, adaptiveKey: null, adaptiveWaitLimitMs, consecutiveWaitLimitMs,
             priorWaitState: compactionRequest || isInternalMemoryHttp ? undefined : context.nativeHttpWaitState,
