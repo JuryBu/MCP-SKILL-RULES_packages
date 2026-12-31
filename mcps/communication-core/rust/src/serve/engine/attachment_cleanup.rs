@@ -1036,7 +1036,8 @@ pub fn cleanup_accepted_messages_blocking(engine: &CoreEngine, accepted_message_
     }
 
     // 1) Fast read-only probe under store lock: collect candidate specs whose entire group is accepted
-    let mut candidate_specs: Vec<(AttachmentCleanupSpec, bool)> = Vec::new();
+    //    or has any recalled member (tuple: `(spec, any_recalled, group_mismatch)`).
+    let mut candidate_specs: Vec<(AttachmentCleanupSpec, bool, bool)> = Vec::new();
     let mut seen_groups: HashSet<String> = HashSet::new();
 
     {
@@ -1068,19 +1069,32 @@ pub fn cleanup_accepted_messages_blocking(engine: &CoreEngine, accepted_message_
             // Require EVERY message in the send group to have reached `accepted` AND carry the
             // exact same `group_id`, `group_message_ids`, and file fingerprint snapshot so mixed-
             // version retries can NEVER delete a newer file version that an earlier member never saw.
+            // If any member was explicitly recalled (`failed_before_send` / `message_recalled`),
+            // retain the shared files and converge the group cleanup record immediately.
+            // P2-4: Scan ALL group members without early-break on non-accepted so a later
+            // `message_recalled` member is ALWAYS detected even when an earlier member is still
+            // `prepared`, and keep `any_recalled` semantically distinct from `group_mismatch`!
             let mut all_accepted = true;
+            let mut any_recalled = false;
             let mut group_mismatch = false;
             for gmid in &spec.group_message_ids {
-                let is_acc = store
-                    .get_delivery_for_message(gmid)
-                    .ok()
-                    .flatten()
-                    .and_then(|d| d.get("status").and_then(Value::as_str).map(str::to_string))
-                    .as_deref()
-                    == Some("accepted");
-                if !is_acc {
+                let del_opt = store.get_delivery_for_message(gmid).ok().flatten();
+                let st = del_opt
+                    .as_ref()
+                    .and_then(|d| d.get("status").and_then(Value::as_str));
+                if st == Some("failed_before_send")
+                    && del_opt
+                        .as_ref()
+                        .and_then(|d| d.pointer("/error/code").and_then(Value::as_str))
+                        == Some("message_recalled")
+                {
+                    any_recalled = true;
                     all_accepted = false;
-                    break;
+                    continue;
+                }
+                if st != Some("accepted") {
+                    all_accepted = false;
+                    continue;
                 }
                 let member_spec = store
                     .get_message(gmid)
@@ -1092,13 +1106,15 @@ pub fn cleanup_accepted_messages_blocking(engine: &CoreEngine, accepted_message_
                     group_mismatch = true;
                 }
             }
-            if all_accepted {
-                candidate_specs.push((spec, group_mismatch));
+            if any_recalled {
+                candidate_specs.push((spec, true, false));
+            } else if all_accepted {
+                candidate_specs.push((spec, false, group_mismatch));
             }
         }
     }
 
-    for (spec, group_mismatch) in candidate_specs {
+    for (spec, any_recalled, group_mismatch) in candidate_specs {
         let Some(_group_guard) = try_acquire_group_guard(&spec.group_id) else {
             continue;
         };
@@ -1143,18 +1159,23 @@ pub fn cleanup_accepted_messages_blocking(engine: &CoreEngine, accepted_message_
             continue;
         }
 
-        if group_mismatch {
+        if any_recalled || group_mismatch {
+            let file_status = if any_recalled {
+                "skipped_member_recalled"
+            } else {
+                "skipped_group_mismatch"
+            };
             let file_results: Vec<Value> = spec
                 .files
                 .iter()
                 .map(|fspec| {
                     json!({
                         "file_name": fspec.file_name,
-                        "status": "skipped_group_mismatch",
+                        "status": file_status,
                     })
                 })
                 .collect();
-            let result_record = json!({
+            let mut result_record = json!({
                 "status": "completed",
                 "group_id": spec.group_id,
                 "cleaned_at": now_iso(),
@@ -1164,6 +1185,10 @@ pub fn cleanup_accepted_messages_blocking(engine: &CoreEngine, accepted_message_
                 "failed_count": 0,
                 "files": file_results,
             });
+            if any_recalled {
+                result_record["decision"] = json!("retain");
+                result_record["reason"] = json!("member_recalled");
+            }
             let updated_mids = {
                 let mut store = engine.lock_store();
                 store

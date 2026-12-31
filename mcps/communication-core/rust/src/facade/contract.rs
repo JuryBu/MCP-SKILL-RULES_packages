@@ -65,7 +65,7 @@ impl Catalog {
             }
             entries.push(Entry {
                 definition: definition.clone(),
-                echo_caller: !feature.is_null(),
+                echo_caller: !feature.is_null() || name == "communication_manage_pending",
             });
         }
         Ok(Self {
@@ -471,6 +471,27 @@ fn business_guide(code: &str) -> Option<(&'static str, &'static str)> {
             CHECK_ORIGINAL,
         ),
         "invalid_state" => ("原对象的当前状态不允许这项操作。", CHECK_ORIGINAL),
+        "binding_changed" => ("目标绑定已变更，请先核对最新绑定信息。", CHECK_ORIGINAL),
+        "delivery_in_flight" => (
+            "消息正在投递途中，暂不可编辑或撤回。",
+            "稍后调用 communication_get_message 核对消息是否已送达或回到待发队列。",
+        ),
+        "revision_conflict" => (
+            "消息版本已变化，与期望的 edit_revision 不一致。",
+            "先调用 communication_manage_pending(action=\"list\") 或 communication_get_message 核对最新 edit_revision 后再试。",
+        ),
+        "control_id_conflict" => (
+            "相同 control_id 已被不同参数或操作占用，拒绝重复执行。",
+            "请更换新的 control_id，或严格保持原参数重试。",
+        ),
+        "remote_not_staged" => (
+            "远端收件机队列中未找到对应待发消息，可能已投递、已撤回或尚未到达。",
+            "请先调用 communication_get_message 核对原消息状态。",
+        ),
+        "control_route_unavailable" => (
+            "跨机消息控制通道（云中转/局域网）暂不可用，且禁止降级走 QQ 控制。",
+            "请等待云中转恢复后重试，或核对跨机中继通道状态。",
+        ),
         "invalid_reply" => ("引用回复目标无效（仅可强回复发给当前对话的原入站消息；回复猫猫连线或软引用请改用 reference_message_id）。", CHECK_INPUT),
         "reply_not_found" => ("未找到 in_reply_to 指定的原消息。", CHECK_INPUT),
         "delivery_mismatch" => ("处理确认的 delivery_id 与原投递记录不一致。", CHECK_ORIGINAL),
@@ -698,13 +719,16 @@ fn business_failure_text(result: &Map<String, Value>) -> Option<(String, String)
         return None;
     }
     let details = &error["details"];
-    if [state, error, details].iter().any(|fields| {
-        fields["request_sent"].as_bool() == Some(true)
-            || fields["outcome_unknown"].as_bool() == Some(true)
-            || fields["outcomeUnknown"].as_bool() == Some(true)
-            || fields["status"].as_str() == Some("unknown")
-            || fields["outcome"].as_str() == Some("unknown")
-    }) || state.get("reason_code").is_some()
+    if code == "control_outcome_unknown"
+        || [state, error, details].iter().any(|fields| {
+            fields["request_sent"].as_bool() == Some(true)
+                || fields["outcome_unknown"].as_bool() == Some(true)
+                || fields["outcomeUnknown"].as_bool() == Some(true)
+                || fields["status"].as_str() == Some("unknown")
+                || fields["outcome"].as_str() == Some("unknown")
+                || fields["outcome"].as_str() == Some("control_outcome_unknown")
+        })
+        || state.get("reason_code").is_some()
         || details.get("reason_code").is_some()
     {
         return None;

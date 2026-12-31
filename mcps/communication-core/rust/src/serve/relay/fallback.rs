@@ -406,6 +406,16 @@ impl FallbackRelayTransport {
         cancel: &CancellationToken,
     ) -> RelayResult<RelaySendResult> {
         self.check_open(cancel)?;
+        if matches!(request.op.as_str(), "message_control" | "message_control_reply") {
+            return Err(self.exhausted(
+                RelayError::new(
+                    "control_route_unavailable",
+                    "cross-machine message_control requires cloud/LAN relay and cannot use QQ fallback",
+                )
+                .before_send(),
+                cloud_code,
+            ));
+        }
         let service = self.fallback.as_ref().ok_or_else(|| {
             self.exhausted(
                 RelayError::new("NO_FALLBACK_TRANSPORT", "QQ fallback is not configured")

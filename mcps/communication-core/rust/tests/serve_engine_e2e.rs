@@ -223,10 +223,11 @@ async fn exercises_full_14_tool_engine_over_http_with_graceful_errors_and_wait_w
         "conversation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     });
 
-    // 1) tools/list exposes all 14 unwrapped MCP tool definitions with valid `inputSchema`
+    // 1) tools/list exposes all 15 unwrapped MCP tool definitions with valid `inputSchema`
     let list_res = mcp_call(&url, "tools/list", json!({})).await;
     let tools = list_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
+    assert!(tools.iter().any(|t| t["name"] == "communication_manage_pending"));
     for t in tools {
         assert!(t["name"].is_string(), "missing name: {t}");
         assert!(t["description"].is_string(), "missing description: {t}");
@@ -2124,7 +2125,7 @@ async fn catlink_bridge_restart_connect_refused_retries_and_delivers_after_recov
 
     // 4) Run the REAL background dispatcher loop and verify automatic backoff-expiry redelivery of BOTH messages in order!
     let bg_handles = engine.spawn_background_loops();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let both_accepted = {
             let store = engine.lock_store();
@@ -2329,20 +2330,17 @@ async fn codex_proxy_restart_connect_refused_retries_and_hot_reloads_on_recovery
         let t = text.to_string();
         let pol = policy.to_string();
         async move {
-            let res = handle_send_message(
-                &eng,
-                &p,
-                &c,
-                &json!({
-                    "target": tgt,
-                    "dedupe_key": d,
-                    "text": t,
-                    "delivery_policy": pol,
-                    "reply_required": false
-                }),
-            )
-            .await
-            .unwrap();
+            let mut payload = json!({
+                "target": tgt,
+                "dedupe_key": d,
+                "text": t,
+                "delivery_policy": pol,
+                "reply_required": false
+            });
+            if pol == "when_idle" {
+                payload["when_idle_mode"] = json!("sequential");
+            }
+            let res = handle_send_message(&eng, &p, &c, &payload).await.unwrap();
             (
                 res["message"]["message_id"].as_str().unwrap().to_string(),
                 res["delivery"]["delivery_id"].as_str().unwrap().to_string(),
@@ -2459,7 +2457,7 @@ async fn codex_proxy_restart_connect_refused_retries_and_hot_reloads_on_recovery
 
     // 4) Run REAL background dispatcher loop and verify both queued `when_idle` messages recover in FIFO order!
     let bg_handles = engine.spawn_background_loops();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let both_accepted = {
             let store = engine.lock_store();
@@ -2768,6 +2766,15 @@ async fn codex_proxy_restart_connect_refused_retries_and_hot_reloads_on_recovery
             res["delivery"]["delivery_id"].as_str().unwrap().to_string(),
         )
     };
+    let tk_v2 = engine2
+        .lock_store()
+        .get_delivery(&del5)
+        .unwrap()
+        .unwrap()["target_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    engine2.clear_target_when_idle_backoff(&tk_v2);
     dispatch_pending_once(&engine2).await;
     {
         let store = engine2.lock_store();

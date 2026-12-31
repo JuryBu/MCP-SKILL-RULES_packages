@@ -33,6 +33,8 @@ pub const ALLOWED_RELAY_OPS: &[&str] = &[
     "board_ack",
     "file_notice",
     "file_ack",
+    "message_control",
+    "message_control_reply",
 ];
 
 const TWO_SEGMENT_DEFAULT_SURFACE_HOSTS: &[&str] = &["antigravity", "codex", "windsurf"];

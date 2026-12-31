@@ -454,6 +454,7 @@ async fn codex_busy_retry_persists_receipt_and_resends_with_retry_flag_including
     }
 
     // Hop 1: strict check sees `kind="transport"` -> MUST omit retry_failed_before_send -> receives cached busy -> upgrades DB evidence to `kind="receipt"`!
+    engine.clear_target_when_idle_backoff(&target_key);
     dispatch_pending_once(&engine).await;
     {
         let bodies = post_bodies.lock().unwrap();
@@ -694,6 +695,7 @@ async fn codex_confirmed_busy_retry_rejects_all_incomplete_or_mismatched_evidenc
             store.update_delivery(&did, &patch).unwrap();
         }
         let before_len = received_bodies.lock().unwrap().len();
+        engine.clear_target_when_idle_backoff(&tk);
         dispatch_pending_once(&engine).await;
         let bodies = received_bodies.lock().unwrap();
         assert_eq!(bodies.len(), before_len + 1, "case {label} should have sent 1 POST");

@@ -8,15 +8,20 @@ pub mod auth;
 pub mod board_notifier;
 pub mod boards;
 pub mod channels;
+pub mod codex_batch;
 pub mod codex_delivery;
 pub mod contacts;
+pub mod delivery_policy;
+pub mod dispatch_plan;
 pub mod errors;
 pub mod event_matcher;
 pub mod events;
 pub mod inbound_relay;
 pub mod local_file_provider;
 pub mod messaging;
+pub mod pending_control;
 pub mod relay_bridge;
+pub mod relay_control;
 pub mod reply_forwarder;
 pub mod reply_overdue;
 pub mod status;
@@ -79,6 +84,21 @@ pub trait RelayBridge: Send + Sync + 'static {
         target: &StoreIdentity,
         max_turns: usize,
     ) -> BoxFuture<'static, Result<Value, EngineError>>;
+
+    fn send_remote_message_control(
+        &self,
+        _target_machine: &str,
+        _caller: &StoreIdentity,
+        _meta: Value,
+        _body_patch: Value,
+    ) -> BoxFuture<'static, Result<Value, EngineError>> {
+        Box::pin(async {
+            Err(EngineError::new(
+                "unsupported_op",
+                "当前跨机中继实现不支持远程待发消息控制",
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +186,7 @@ pub struct CoreEngine {
     webhook_retries: Mutex<events::WebhookRetries>,
     attachment_path_state: Mutex<HashMap<String, AttachmentPathState>>,
     attachment_path_notify: Arc<Notify>,
+    target_recall_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
     disabled_events_drained: AtomicBool,
     event_tx: broadcast::Sender<String>,
     dispatch_notify: Arc<Notify>,
@@ -488,6 +509,7 @@ impl CoreEngine {
             webhook_retries: Mutex::default(),
             attachment_path_state: Mutex::new(HashMap::new()),
             attachment_path_notify: Arc::new(Notify::new()),
+            target_recall_locks: Mutex::new(HashMap::new()),
             disabled_events_drained: AtomicBool::new(false),
             event_tx,
             dispatch_notify: Arc::new(Notify::new()),
@@ -948,6 +970,54 @@ impl CoreEngine {
         if let Ok(mut map) = self.target_when_idle_backoff.lock() {
             map.remove(target_key);
         }
+    }
+
+    /// Cross-tick post-accept cooldown gate for `when_idle` (Codex counterexample #1):
+    /// after a `when_idle` pack/message is accepted by the host, hold subsequent `when_idle`
+    /// dispatches to the same target for 2 seconds so delayed host busy-state visibility across
+    /// the 250ms dispatcher fallback tick never fires a second wake back-to-back, while NEVER
+    /// blocking urgent `next_model_boundary` sends (such as stop instructions).
+    pub fn record_target_when_idle_post_accept_cooldown(&self, target_key: &str) -> Duration {
+        let delay = Duration::from_secs(2);
+        if let Ok(mut map) = self.target_when_idle_backoff.lock() {
+            if map.len() > 2048 {
+                let now = Instant::now();
+                map.retain(|_, (_, until)| *until > now);
+            }
+            map.insert(target_key.to_string(), (0, Instant::now() + delay));
+        }
+        delay
+    }
+
+    pub fn snapshot_backed_off_deliveries(&self) -> HashSet<String> {
+        let now = Instant::now();
+        if let Ok(map) = self.delivery_retry_after.lock() {
+            map.iter()
+                .filter_map(|(k, (_, _, until))| (*until > now).then(|| k.clone()))
+                .collect()
+        } else {
+            HashSet::new()
+        }
+    }
+
+    /// Per-`(source_key, control_id)` single-flight async mutex so concurrent target-recall calls
+    /// with the same `control_id` serialize cleanly around SQLite freeze/replay without races.
+    pub fn acquire_target_recall_lock(
+        &self,
+        source_key: &str,
+        control_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let key = (source_key.to_string(), control_id.to_string());
+        if let Ok(mut map) = self.target_recall_locks.lock() {
+            if map.len() >= 1024 {
+                map.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
+            return Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            );
+        }
+        Arc::new(tokio::sync::Mutex::new(()))
     }
 
     pub fn take_dispatch_scan_cursor(&self) -> Option<String> {
@@ -1544,6 +1614,12 @@ async fn dispatch_tool(
         }
         "communication_get_message" => {
             let res = messaging::handle_get_message(engine, &caller, &arguments).await?;
+            Ok(ok_output(res))
+        }
+        "communication_manage_pending" => {
+            let res =
+                pending_control::handle_manage_pending(engine, &principal, &caller, &arguments)
+                    .await?;
             Ok(ok_output(res))
         }
         "communication_wait" => {

@@ -771,7 +771,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enforces_auth_host_origin_and_serves_14_tools_and_calls() {
+    async fn enforces_auth_host_origin_and_serves_15_tools_and_calls() {
         let cred = PrincipalCredential::from_plain("authorized-antigravity-host", "token_test_123456").unwrap();
         let server = RunningMcpHttpServer::bind(0, vec![cred], Arc::new(EchoHandler))
             .await
@@ -791,7 +791,7 @@ mod tests {
         let r_unauth = client.request(unauth_req).await.unwrap();
         assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // 2) Authorized tools/list returns all 14 tools
+        // 2) Authorized tools/list returns all 15 tools
         let list_req = Request::builder()
             .method(Method::POST)
             .uri(&server.url)
@@ -803,7 +803,9 @@ mod tests {
         assert_eq!(r_list.status(), StatusCode::OK);
         let list_bytes = r_list.into_body().collect().await.unwrap().to_bytes();
         let list_val: Value = serde_json::from_slice(&list_bytes).unwrap();
-        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 14);
+        let all_tools = list_val["result"]["tools"].as_array().unwrap();
+        assert_eq!(all_tools.len(), 15);
+        assert!(all_tools.iter().any(|t| t["name"] == "communication_manage_pending"));
 
         // 3) Authorized tools/call preserves shared_facade header
         let call_req = Request::builder()
@@ -873,8 +875,9 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let val: Value = serde_json::from_slice(&bytes).unwrap();
         let tools = val["result"]["tools"].as_array().unwrap();
-        // 11 core tools + communication_board = 12
-        assert_eq!(tools.len(), 12);
+        // 12 core tools (including communication_manage_pending) + communication_board = 13
+        assert_eq!(tools.len(), 13);
+        assert!(tools.iter().any(|t| t["name"] == "communication_manage_pending"));
         assert!(tools.iter().any(|t| t["name"] == "communication_board"));
         assert!(!tools.iter().any(|t| t["name"] == "communication_contacts"));
         assert!(!tools.iter().any(|t| t["name"] == "communication_events"));

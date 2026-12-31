@@ -325,6 +325,7 @@ pub fn expected_reply_op_for(op: &str) -> Option<&'static str> {
         "status_query" => Some("status_reply"),
         "list_query" => Some("list_reply"),
         "snapshot_query" => Some("snapshot_reply"),
+        "message_control" => Some("message_control_reply"),
         _ => None,
     }
 }
@@ -387,6 +388,46 @@ pub fn decode_remote_rpc_reply(op: &str, frame: &Value) -> Result<Value, EngineE
             .and_then(|e| e.get("reason_code"))
             .and_then(Value::as_str);
         return Err(map_remote_query_error(code, reason_code));
+    }
+
+    if op == "message_control_reply" {
+        if meta_ok != Some(true) {
+            return Err(
+                EngineError::new("remote_error", "远端控制回执缺少明确的成功确认")
+                    .with_expose_message(false),
+            );
+        }
+        // Prefer strongly-typed JSON body (with full canonical snapshot on edit), else fall back
+        // strictly to `meta` (for recall replies whose body is empty).
+        let base = match frame.get("body").and_then(Value::as_str) {
+            Some(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(raw) {
+                Ok(val) if val.is_object() => val,
+                _ => {
+                    return Err(
+                        EngineError::new("remote_error", "远端控制回执载荷格式无效")
+                            .with_expose_message(false),
+                    );
+                }
+            },
+            _ => frame
+                .get("meta")
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| {
+                    EngineError::new("remote_error", "远端控制回执缺少元数据")
+                        .with_expose_message(false)
+                })?,
+        };
+        if base.get("ok").and_then(Value::as_bool) != Some(true)
+            || base.get("action").and_then(Value::as_str).is_none()
+            || base.get("authoritative_revision").and_then(Value::as_i64).is_none()
+        {
+            return Err(
+                EngineError::new("remote_error", "远端控制回执缺少必填确认字段")
+                    .with_expose_message(false),
+            );
+        }
+        return Ok(base);
     }
 
     let parsed = match frame.get("body").and_then(Value::as_str) {
@@ -555,8 +596,18 @@ impl M4RelayBridge {
         //    verifying BOTH sender machine and reply op before removing the waiter.
         if matches!(
             event.op.as_str(),
-            "status_reply" | "list_reply" | "snapshot_reply"
+            "status_reply" | "list_reply" | "snapshot_reply" | "message_control_reply"
         ) {
+            // P0-4: Control replies MUST arrive ONLY via trusted `cloud` or `lan` transport;
+            // drop degraded/QQ fallback frames WITHOUT consuming any pending waiter!
+            if event.op == "message_control_reply"
+                && !crate::serve::engine::relay_control::is_trusted_control_transport(
+                    &event.transport_mode,
+                )
+            {
+                let _ = self.transport.acknowledge(&event).await;
+                return;
+            }
             if let Some(req_id) = event
                 .frame
                 .pointer("/meta/in_reply_to_request_id")
@@ -732,6 +783,19 @@ impl M4RelayBridge {
         meta: Value,
         source_override: Option<String>,
     ) -> Result<Value, EngineError> {
+        self.rpc_query_with_body(target_machine, op, meta, String::new(), source_override, None)
+            .await
+    }
+
+    async fn rpc_query_with_body(
+        &self,
+        target_machine: &str,
+        op: &str,
+        meta: Value,
+        body: String,
+        source_override: Option<String>,
+        dedupe_override: Option<String>,
+    ) -> Result<Value, EngineError> {
         let Some(expected_reply_op) = expected_reply_op_for(op) else {
             return Err(EngineError::new("unsupported_op", "不支持的跨机查询操作"));
         };
@@ -754,17 +818,27 @@ impl M4RelayBridge {
         let req = RelaySendRequest {
             target_machine: target_machine.to_string(),
             op: op.to_string(),
-            dedupe_key: req_id.clone(),
+            dedupe_key: dedupe_override.unwrap_or_else(|| req_id.clone()),
             source: source_override.unwrap_or_else(|| format!("core/system/{}", self.local_machine_id)),
             recipients: vec![json!("core/system/dispatcher")],
             in_reply_to: None,
-            body: String::new(),
+            body,
             meta: full_meta,
             attachments: Vec::new(),
         };
         if let Err(e) = self.transport.send(&req, &self.shutdown).await {
             if let Ok(mut map) = self.pending_rpc.lock() {
                 map.remove(&req_id);
+            }
+            if e.code == "control_route_unavailable" {
+                return Err(EngineError::new("control_route_unavailable", e.message));
+            }
+            if op == "message_control" && !e.known_unsent() {
+                return Err(EngineError::new(
+                    "control_outcome_unknown",
+                    format!("跨机控制请求已发出但传输结果未知（切勿假定已生效或未生效）: {}", e.message),
+                )
+                .with_details(json!({ "outcome_unknown": true, "request_sent": true })));
             }
             return Err(EngineError::new("relay_provider_error", e.message));
         }
@@ -773,6 +847,13 @@ impl M4RelayBridge {
             _ => {
                 if let Ok(mut map) = self.pending_rpc.lock() {
                     map.remove(&req_id);
+                }
+                if op == "message_control" {
+                    return Err(EngineError::new(
+                        "control_outcome_unknown",
+                        "跨机待发控制等待远端确认超时，当前结果未知（未假定成功，请稍后查询原消息或复用同一 control_id 重试）",
+                    )
+                    .with_details(json!({ "outcome_unknown": true, "request_sent": true })));
                 }
                 Err(EngineError::new("remote_timeout", "远端机器在等待窗口内未返回"))
             }
@@ -2113,6 +2194,40 @@ impl RelayBridge for M4RelayBridge {
             };
             helper
                 .rpc_query(&tm, "snapshot_query", meta, Some(caller_source))
+                .await
+        })
+    }
+
+    fn send_remote_message_control(
+        &self,
+        target_machine: &str,
+        caller: &StoreIdentity,
+        meta: Value,
+        body_patch: Value,
+    ) -> BoxFuture<'static, Result<Value, EngineError>> {
+        let transport = Arc::clone(&self.transport);
+        let pending_rpc = Arc::clone(&self.pending_rpc);
+        let local_machine = self.local_machine_id.clone();
+        let shutdown = self.shutdown.clone();
+        let tm = target_machine.to_string();
+        let caller_source = format!("{}/{}/{}", caller.host, caller.surface, caller.conversation_id);
+        let mut full_meta = meta;
+        if let Some(obj) = full_meta.as_object_mut() {
+            obj.entry("caller".to_string()).or_insert_with(|| json!(caller));
+        }
+        let body = serde_json::to_string(&body_patch).unwrap_or_else(|_| "{}".to_string());
+        Box::pin(async move {
+            let helper = M4RelayBridge {
+                transport,
+                local_machine_id: local_machine,
+                peer_machines: Vec::new(),
+                board_storage_roots: Vec::new(),
+                pending_rpc,
+                last_board_push_at: Arc::new(Mutex::new(HashMap::new())),
+                shutdown,
+            };
+            helper
+                .rpc_query_with_body(&tm, "message_control", full_meta, body, Some(caller_source), None)
                 .await
         })
     }

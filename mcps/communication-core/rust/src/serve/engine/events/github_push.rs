@@ -62,6 +62,9 @@ pub(super) fn check_duplicate(
             != options
                 .delivery_policy
                 .unwrap_or(EventDeliveryPolicy::NextModelBoundary)
+        || (existing.delivery_policy == EventDeliveryPolicy::WhenIdle
+            && existing.when_idle_mode.as_deref().unwrap_or("together")
+                != options.when_idle_mode.as_deref().unwrap_or("together"))
     {
         return Err(EngineError::new(
             "dedupe_conflict",

@@ -317,7 +317,7 @@ fn real_subprocess_serve_and_facade_roundtrip_with_cold_snapshot_and_graceful_sh
     assert!(init["result"]["capabilities"].is_object());
 
     let list = rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
 
     let caller_a = json!({
         "machine_id": "development",

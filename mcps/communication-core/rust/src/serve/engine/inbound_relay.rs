@@ -235,6 +235,10 @@ pub async fn ingest_relay_inbound_event(engine: &Arc<CoreEngine>, event: RelayIn
                 .run_blocking_serialized(move || ingest_cloud_webhook(&eng, &event))
                 .await
         }
+        "message_control" => {
+            crate::serve::engine::relay_control::answer_remote_message_control(engine, &event).await;
+            true
+        }
         other => {
             eprintln!(
                 "{}",
@@ -245,7 +249,7 @@ pub async fn ingest_relay_inbound_event(engine: &Arc<CoreEngine>, event: RelayIn
     }
 }
 
-async fn send_reply_frame(
+pub(crate) async fn send_reply_frame(
     engine: &Arc<CoreEngine>,
     event: &RelayInboundEvent,
     op: &str,
@@ -270,7 +274,7 @@ async fn send_reply_frame(
     let _ = bridge.send_frame(req).await;
 }
 
-fn build_remote_error_meta(request_id: Value, err: &EngineError) -> Value {
+pub(crate) fn build_remote_error_meta(request_id: Value, err: &EngineError) -> Value {
     let mut err_obj = serde_json::Map::new();
     err_obj.insert("code".to_string(), json!(err.code));
     let safe_msg = if err.expose_message {
@@ -403,7 +407,7 @@ fn is_valid_concrete_id_segment(raw: &str, max_len: usize) -> bool {
         && !raw.chars().any(char::is_control)
 }
 
-fn parse_verified_remote_snapshot_caller(
+pub(crate) fn parse_verified_remote_snapshot_caller(
     event: &RelayInboundEvent,
 ) -> Result<StoreIdentity, EngineError> {
     let deny = |msg: &str| {
@@ -2285,7 +2289,27 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
     let delivery_policy = meta
         .get("delivery_policy")
         .and_then(Value::as_str)
+        .filter(|p| matches!(*p, "next_model_boundary" | "when_idle"))
         .unwrap_or("next_model_boundary");
+    let when_idle_mode = if delivery_policy == "when_idle" {
+        Some(crate::serve::engine::delivery_policy::idle_mode_from_relay_meta(&meta))
+    } else {
+        None
+    };
+    let effective_expires_at: Value = match meta.get("expires_at") {
+        Some(Value::Null) if delivery_policy == "when_idle" => Value::Null,
+        Some(Value::String(s)) => match chrono::DateTime::parse_from_rfc3339(s.trim()) {
+            Ok(dt) => json!(dt.to_utc().to_rfc3339_opts(SecondsFormat::Millis, true)),
+            Err(_) => json!(
+                (Utc::now() + chrono::Duration::hours(24))
+                    .to_rfc3339_opts(SecondsFormat::Millis, true)
+            ),
+        },
+        _ => json!(
+            (Utc::now() + chrono::Duration::hours(24))
+                .to_rfc3339_opts(SecondsFormat::Millis, true)
+        ),
+    };
     let reply_required = meta
         .get("reply_required")
         .and_then(Value::as_bool)
@@ -2378,10 +2402,11 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
     }
 
     let mut full_body = body.to_string();
+    let mut attachment_suffix = String::new();
     if !event.attachments.is_empty() {
-        full_body.push_str("\n\n【跨机附件（已安全落盘）】");
+        attachment_suffix.push_str("\n\n【跨机附件（已安全落盘）】");
         for (idx, att) in event.attachments.iter().enumerate() {
-            full_body.push_str(&format!(
+            attachment_suffix.push_str(&format!(
                 "\n- {}. {}（{} B，SHA256: {}…）\n  路径：{}",
                 idx + 1,
                 att.original_name,
@@ -2390,6 +2415,7 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
                 att.local_path.to_string_lossy()
             ));
         }
+        full_body.push_str(&attachment_suffix);
     }
 
     let principal = build_relay_message_principal(engine, &event.from_machine);
@@ -2439,10 +2465,17 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
                 .as_bytes(),
         );
 
+        // P1-I: Preserve non-agent/human relay classification conservatively: NEVER let an
+        // untrusted claim self-elevate to privileged `human_message`, yet NEVER downgrade a
+        // non-agent protected origin into ordinary controllable/packable `agent_message`!
+        let inbound_origin_kind = match meta.get("origin_kind").and_then(Value::as_str) {
+            None | Some("agent_message") => "agent_message",
+            Some(_) => "protected_relay_origin",
+        };
         let mut env_obj = json!({
             "caller": remote_caller,
             "origin": {
-                "kind": "agent_message",
+                "kind": inbound_origin_kind,
                 "channel": "remote_relay",
                 "source_ref": event.relay_id,
             },
@@ -2452,15 +2485,18 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
             "attachment_refs": [],
             "delivery_policy": delivery_policy,
             "reply_required": reply_required,
-            "expires_at": (Utc::now() + chrono::Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true),
+            "expires_at": effective_expires_at,
             "in_reply_to": mapped_in_reply_to,
             "reference_message_id": meta.get("reference_message_id").and_then(Value::as_str),
             "origin_receipt_binding": Value::Null,
         });
+        if let Some(m) = when_idle_mode {
+            env_obj["when_idle_mode"] = json!(m.as_str());
+        }
         if let Some(vis) = member_visibility {
             env_obj["message_visibility"] = json!(vis);
         }
-        let message_rec = json!({
+        let mut message_rec = json!({
             "message_id": local_message_id,
             "source_key": source_key,
             "target_key": resolved.target_key,
@@ -2474,6 +2510,9 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
             "created_at": created_at,
             "delivery_status": "prepared",
         });
+        if !attachment_suffix.is_empty() {
+            message_rec["relay_attachment_suffix"] = json!(attachment_suffix);
+        }
 
         let delivery_rec = json!({
             "delivery_id": local_delivery_id,
@@ -2499,28 +2538,24 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
         let origin_mid_w = origin_msg_id.clone();
         let resolved_tk_w = resolved.target_key.clone();
         let local_mid_w = local_message_id.clone();
+        let ack_route = RelayAckRoute {
+            local_message_id: local_mid_w.clone(),
+            origin_relay_id: ev_relay_id,
+            origin_message_id: origin_mid_w.clone(),
+            from_machine: ev_from_machine,
+            reply_relay_key: r_key,
+            reply_group_id: r_group,
+            reply_route_generation: r_gen,
+            target_key: resolved_tk_w.clone(),
+        };
         let (staged_id, persisted_ok, receipt_opt) = engine
-            .with_store(move |store| match store.stage_message(&message_rec, &delivery_rec) {
-                Ok(staged) if !staged.duplicate => {
-                    let mid = staged.message["message_id"]
-                        .as_str()
-                        .unwrap_or(&local_mid_w)
-                        .to_string();
-                    if store
-                        .bind_relay_inbound(&RelayAckRoute {
-                            local_message_id: mid.clone(),
-                            origin_relay_id: ev_relay_id,
-                            origin_message_id: origin_mid_w.clone(),
-                            from_machine: ev_from_machine,
-                            reply_relay_key: r_key,
-                            reply_group_id: r_group,
-                            reply_route_generation: r_gen,
-                            target_key: resolved_tk_w.clone(),
-                        })
-                        .is_err()
-                    {
-                        (None, false, None)
-                    } else {
+            .with_store(move |store| {
+                match store.stage_inbound_message_with_route(&message_rec, &delivery_rec, &ack_route) {
+                    Ok(staged) if !staged.duplicate => {
+                        let mid = staged.message["message_id"]
+                            .as_str()
+                            .unwrap_or(&local_mid_w)
+                            .to_string();
                         // Honest delivery_ack: only staged locally ("prepared"), NOT false-green "accepted"!
                         let rcpt = json!({
                             "local_message_id": mid,
@@ -2530,23 +2565,28 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
                         });
                         (Some(mid), true, Some(rcpt))
                     }
+                    Ok(staged) => {
+                        let rcpt = staged.message["message_id"].as_str().map(|mid| {
+                            let cur_st = staged.message["delivery_status"]
+                                .as_str()
+                                .unwrap_or("prepared");
+                            let ack_st = match cur_st {
+                                "accepted" => "accepted",
+                                "failed_before_send" => "failed_before_send",
+                                "expired" => "expired",
+                                _ => "prepared",
+                            };
+                            json!({
+                                "local_message_id": mid,
+                                "origin_message_id": origin_mid_w,
+                                "target_key": resolved_tk_w,
+                                "delivery_status": ack_st,
+                            })
+                        });
+                        (None, true, rcpt)
+                    }
+                    Err(_) => (None, false, None),
                 }
-                Ok(staged) => {
-                    let rcpt = staged.message["message_id"].as_str().map(|mid| {
-                        let cur_st = staged.message["delivery_status"]
-                            .as_str()
-                            .unwrap_or("prepared");
-                        let ack_st = if cur_st == "accepted" { "accepted" } else { "prepared" };
-                        json!({
-                            "local_message_id": mid,
-                            "origin_message_id": origin_mid_w,
-                            "target_key": resolved_tk_w,
-                            "delivery_status": ack_st,
-                        })
-                    });
-                    (None, true, rcpt)
-                }
-                Err(_) => (None, false, None),
             })
             .await;
         if !persisted_ok {
@@ -2789,13 +2829,20 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) -> Vec<St
             };
             let row_did = row.get("delivery_id").and_then(Value::as_str).map(str::to_string);
             let row_tk = row.get("target_key").and_then(Value::as_str).map(str::to_string);
+            let row_err_code = row.get("error_code").and_then(Value::as_str);
             let mid = row
                 .get("origin_message_id")
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| row_tk.as_deref().and_then(|tk| disp_members.get(tk).cloned()));
             if let Some(mid) = mid {
-                if matches!(st, "accepted" | "failed_before_send" | "unknown") {
+                if st == "failed_before_send" {
+                    if let Some(ec) = row_err_code {
+                        updates.push((mid, format!("rejected:{ec}"), row_did, row_tk));
+                    } else {
+                        updates.push((mid, st.to_string(), row_did, row_tk));
+                    }
+                } else if matches!(st, "accepted" | "expired" | "unknown") {
                     updates.push((mid, st.to_string(), row_did, row_tk));
                 }
             }
@@ -2806,7 +2853,7 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) -> Vec<St
             .and_then(Value::as_str),
         meta.get("delivery_status").and_then(Value::as_str),
     ) {
-        if matches!(st, "accepted" | "failed_before_send" | "unknown") {
+        if matches!(st, "accepted" | "failed_before_send" | "expired" | "unknown") {
             updates.push((
                 orig.to_string(),
                 st.to_string(),
@@ -2842,9 +2889,14 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) -> Vec<St
                 (raw_st.as_str(), None)
             };
             let prev_status = del["status"].as_str().unwrap_or("");
+            let prev_err_code = del.pointer("/error/code").and_then(Value::as_str);
             let prev_attempt = del["attempt_count"].as_i64().unwrap_or(0);
+            // P1-G: Confirmed `message_recalled` is an absorbing tombstone on the origin machine;
+            // late or out-of-order `delivery_ack` frames MUST NOT overwrite it!
+            let already_recalled =
+                prev_status == "failed_before_send" && prev_err_code == Some("message_recalled");
             if let Some(did) = del["delivery_id"].as_str() {
-                if prev_status != "accepted" && prev_status != final_st {
+                if !already_recalled && prev_status != "accepted" && prev_status != final_st {
                     let mut patch = json!({
                         "status": final_st,
                         "updated_at": now_iso(),
@@ -2958,6 +3010,16 @@ fn ingest_processing_ack(engine: &CoreEngine, event: &RelayInboundEvent) -> Vec<
                 return Vec::new();
             }
         } else {
+            return Vec::new();
+        }
+
+        // P1-G: Confirmed `message_recalled` is strictly absorbing — never allow a late
+        // `processing_ack` to mutate processing state or revive a recalled delivery!
+        let already_recalled = del_opt.as_ref().is_some_and(|d| {
+            d.get("status").and_then(Value::as_str) == Some("failed_before_send")
+                && d.pointer("/error/code").and_then(Value::as_str) == Some("message_recalled")
+        });
+        if already_recalled {
             return Vec::new();
         }
 

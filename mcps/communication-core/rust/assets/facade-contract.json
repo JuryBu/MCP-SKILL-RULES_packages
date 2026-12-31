@@ -2,7 +2,7 @@
   "version": 1,
   "server_name": "communication-core-broker-facade",
   "server_version": "0.1.0",
-  "instructions": "每次填写真实 caller 的 host 与稳定 conversation_id。唯一匹配登记时可省 machine_id、surface；有多个匹配须补齐。已登记的宿主统一入口无需逐个登记CID；broker未提供可信宿主CID，门面按登记选连接，未鉴别实际宿主来源。目标按端和对话ID寻址，也可用原绑定或已启用的联系人。普通代理发送可省 origin，本人来源需要原授权。发送默认next_model_boundary，能中途插入就插入；仅明确延后时用when_idle。Codex新消息默认hidden，可用message_visibility=visible。QQ来信回原QQ。等待投递或回复与确认处理分开，实际处理后才ACK。结果未知时查原请求ID，保持原dedupe_key，不自动重发。门面只连接原核心，不启动服务。已启用通讯录或交流板的本机入口按传入 caller 操作个人通讯录与交流板，回执原样回显传入对话，不扩大原有跨端授权。QQ 最近内容无需绑定或启用采集；下载使用本调用者在对应窗口取得的 attachment_ref，结果未知先核原请求与目录。普通发送可省 dedupe_key 与 expires_at（同分钟去重、24h 过期）；ack_processing 可只填 caller、message_id、processing，附可选进度 note；合法 in_reply_to 回信可确认原信。",
+  "instructions": "每次填写真实 caller 的 host 与稳定 conversation_id。唯一匹配登记时可省 machine_id、surface；有多个匹配须补齐。已登记的宿主统一入口无需逐个登记CID；broker未提供可信宿主CID，门面按登记选连接，未鉴别实际宿主来源。目标按端和对话ID寻址，也可用原绑定或已启用的联系人。普通代理发送可省 origin，本人来源需要原授权。发送默认next_model_boundary，能中途插入就插入；仅明确延后时用when_idle（默认 when_idle_mode=\"together\" 在对端变空闲时自动合并打包一轮送入，需逐条轮次送达传 \"sequential\"）。尚未发出的待发消息（含已入收件机队列的跨机待发消息）可用 communication_manage_pending 查看(list)、修改正文/策略/模式/有效期或提速为 next_model_boundary(edit)、单条/批量/按目标快照撤回(recall)。Codex新消息默认hidden，可用message_visibility=visible。QQ来信回原QQ。等待投递或回复与确认处理分开，实际处理后才ACK。结果未知时查原请求ID，保持原dedupe_key，不自动重发。门面只连接原核心，不启动服务。已启用通讯录或交流板的本机入口按传入 caller 操作个人通讯录与交流板，回执原样回显传入对话，不扩大原有跨端授权。QQ 最近内容无需绑定或启用采集；下载使用本调用者在对应窗口取得的 attachment_ref，结果未知先核原请求与目录。普通发送可省 dedupe_key 与 expires_at（同分钟去重、24h 过期）；ack_processing 可只填 caller、message_id、processing，附可选进度 note；合法 in_reply_to 回信可确认原信。",
   "tools": [
     {
       "name": "communication_send_message",
@@ -196,7 +196,15 @@
                 "when_idle"
               ],
               "default": "next_model_boundary",
-              "description": "默认能中途插入就插入，原工具继续；仅明确要求延后或宿主确实只支持空闲时用when_idle"
+              "description": "默认能中途插入就插入，原工具继续；仅明确要求延后或宿主确实只支持空闲时用 when_idle（搭配 when_idle_mode，默认 together 空闲合并打包一轮送入，需逐条轮次送达传 sequential）。"
+            },
+            "when_idle_mode": {
+              "type": "string",
+              "enum": [
+                "together",
+                "sequential"
+              ],
+              "description": "可选，仅当 delivery_policy=\"when_idle\" 时允许传入：together（默认，目标一变空闲将同信任级的积压消息合并打包为一轮送入，防反复唤醒省额度）或 sequential（严格按轮次逐条送入，每条之间留空闲间隔）。"
             },
             "message_visibility": {
               "type": "string",
@@ -521,7 +529,15 @@
                 "when_idle"
               ],
               "default": "next_model_boundary",
-              "description": "默认能中途插入就插入，原工具继续；仅明确要求延后或宿主确实只支持空闲时用when_idle"
+              "description": "默认能中途插入就插入，原工具继续；仅明确要求延后或宿主确实只支持空闲时用 when_idle（搭配 when_idle_mode，默认 together 空闲合并打包一轮送入，需逐条轮次送达传 sequential）。"
+            },
+            "when_idle_mode": {
+              "type": "string",
+              "enum": [
+                "together",
+                "sequential"
+              ],
+              "description": "可选，仅当 delivery_policy=\"when_idle\" 时允许传入：together（默认，目标一变空闲将同信任级的积压消息合并打包为一轮送入，防反复唤醒省额度）或 sequential（严格按轮次逐条送入，每条之间留空闲间隔）。"
             },
             "message_visibility": {
               "type": "string",
@@ -2410,6 +2426,14 @@
                 "when_idle"
               ]
             },
+            "when_idle_mode": {
+              "type": "string",
+              "enum": [
+                "together",
+                "sequential"
+              ],
+              "description": "可选，仅当 delivery_policy=\"when_idle\" 时允许传入：together（默认，空闲合并打包一轮送入）或 sequential（按轮次逐条送入）。"
+            },
             "coalesce_ms": {
               "type": "integer",
               "minimum": 0,
@@ -2540,6 +2564,270 @@
           "destructiveHint": true,
           "idempotentHint": false,
           "openWorldHint": true
+        }
+      }
+    },
+    {
+      "name": "communication_manage_pending",
+      "feature": null,
+      "definition": {
+        "name": "communication_manage_pending",
+        "description": "管理当前发件对话 caller 尚未发出的待发消息（含本地排队及已中转入收件机队列的跨机待发消息）：list 查看待发列表（可按 target/delivery_policy/when_idle_mode 筛选）；edit 修改正文、delivery_policy、when_idle_mode 或 expires_at（将 when_idle 改为 next_model_boundary 会立刻清退避唤醒）；recall 按单条 message_id、显式批量 message_ids/items 或按目标快照 target（配 control_id 首次冻结命中清单防重试误撤新信）安全撤回。严禁编辑或撤回他人、人类来信、系统提醒或正在投递途中的消息。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "list",
+                "edit",
+                "recall"
+              ],
+              "description": "list 查看待发列表；edit 编辑待发消息或提速投递策略；recall 撤回待发消息。"
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "machine_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "host": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "surface": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "conversation_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "binding_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "binding_generation": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "machine_id",
+                    "host",
+                    "conversation_id",
+                    "binding_id",
+                    "binding_generation"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "machine_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "host": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "surface": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "conversation_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "host",
+                    "conversation_id"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "contact": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "contact"
+                  ],
+                  "additionalProperties": false
+                }
+              ],
+              "description": "可选过滤目标（list）或按目标快照撤回的收件对象（recall）。"
+            },
+            "message_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "message_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "minItems": 1,
+              "maxItems": 64
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "message_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": [
+                  "message_id"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 64
+            },
+            "expected_revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "可选乐观锁版本号（与 list/get_message 返回的 edit_revision 比对，防并发误改）。"
+            },
+            "control_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "可选幂等控制键；按目标撤回传 control_id 会在 SQLite 首次原子冻结命中清单（耐重启），重试原样重放绝不误撤新消息；省略 control_id 时按当次时刻重扫，不具幂等性。"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 262144
+            },
+            "delivery_policy": {
+              "type": "string",
+              "enum": [
+                "next_model_boundary",
+                "when_idle",
+                "all"
+              ],
+              "description": "edit/list 支持 next_model_boundary 或 when_idle；recall(target) 默认 when_idle，可显式传 all 撤回全部待发策略。"
+            },
+            "when_idle_mode": {
+              "type": "string",
+              "enum": [
+                "together",
+                "sequential"
+              ]
+            },
+            "expires_at": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "created_before": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "仅 recall(target) 可选：RFC3339 截止时间，只撤回不晚于该时间创建的待发消息。"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 280
+            },
+            "include_remote_pending": {
+              "type": "boolean",
+              "default": true
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "cursor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "required": [
+            "caller",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
         }
       }
     }

@@ -123,6 +123,8 @@ pub struct EventSubscriptionOptions {
     pub match_filter: Option<Value>,
     pub notify_mode: Option<EventNotifyMode>,
     pub delivery_policy: Option<EventDeliveryPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_idle_mode: Option<String>,
     pub coalesce_ms: Option<i64>,
     pub digest_interval_ms: Option<i64>,
     pub misfire_policy: Option<EventMisfirePolicy>,
@@ -192,6 +194,8 @@ pub struct EventSubscription {
     pub targets: Vec<EventTarget>,
     pub notify_mode: EventNotifyMode,
     pub delivery_policy: EventDeliveryPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_idle_mode: Option<String>,
     pub coalesce_ms: i64,
     pub digest_interval_ms: i64,
     pub misfire_policy: EventMisfirePolicy,
@@ -250,6 +254,7 @@ struct ResolvedOptions {
     match_json: String,
     notify_mode: EventNotifyMode,
     delivery_policy: EventDeliveryPolicy,
+    when_idle_mode: Option<String>,
     coalesce_ms: i64,
     digest_interval_ms: i64,
     misfire_policy: EventMisfirePolicy,
@@ -278,6 +283,25 @@ impl ResolvedOptions {
             .delivery_policy
             .or(prior.map(|row| row.delivery_policy))
             .unwrap_or(EventDeliveryPolicy::NextModelBoundary);
+        let when_idle_mode = if policy == EventDeliveryPolicy::WhenIdle {
+            match options.when_idle_mode.as_deref() {
+                Some("sequential") => Some("sequential".to_string()),
+                Some("together") => Some("together".to_string()),
+                Some(_) => return Err(StoreError::Invalid("when_idle_mode")),
+                None => {
+                    if prior.is_some_and(|row| row.delivery_policy == EventDeliveryPolicy::WhenIdle) {
+                        prior.and_then(|row| row.when_idle_mode.clone()).or_else(|| Some("together".to_string()))
+                    } else {
+                        Some("together".to_string())
+                    }
+                }
+            }
+        } else {
+            if options.when_idle_mode.is_some() {
+                return Err(StoreError::Invalid("when_idle_mode"));
+            }
+            None
+        };
         let ttl = match options.ttl_ms {
             Some(ttl) => ttl,
             None => match prior.filter(|row| row.delivery_policy == policy) {
@@ -294,6 +318,7 @@ impl ResolvedOptions {
                 .or(prior.map(|row| row.notify_mode))
                 .unwrap_or(EventNotifyMode::Instant),
             delivery_policy: policy,
+            when_idle_mode,
             coalesce_ms: in_range(
                 options
                     .coalesce_ms
@@ -398,7 +423,10 @@ impl CoreStore {
                 return Ok(EventSubscriptionCreateResult { subscription: existing, duplicate: true });
             }
             let options = ResolvedOptions::resolve(&input.options, None, input.provider)?;
-            let targets = event_targets_json(&input.targets)?;
+            let targets = event_targets_json_with_idle_mode(
+                &input.targets,
+                options.when_idle_mode.as_deref(),
+            )?;
             let cap = in_range(input.max_subscriptions_per_owner.unwrap_or(64), 1, 64, "max_subscriptions_per_owner")?;
             let count: i64 = conn.query_row("SELECT count(*) FROM event_subscriptions WHERE owner_key=?", [&owner_key], |row| row.get(0))?;
             if count >= cap {
@@ -561,7 +589,18 @@ impl CoreStore {
                     }
                 }
             }
-            let targets = patch.targets.as_deref().map(event_targets_json).transpose()?;
+            let targets_slice = patch.targets.as_deref().unwrap_or(&current.targets);
+            let targets = if patch.targets.is_some()
+                || configuration.when_idle_mode != current.when_idle_mode
+                || configuration.delivery_policy != current.delivery_policy
+            {
+                Some(event_targets_json_with_idle_mode(
+                    targets_slice,
+                    configuration.when_idle_mode.as_deref(),
+                )?)
+            } else {
+                None
+            };
             // Preserve sealed polling (`INTAKE_EXHAUSTED_NEXT_POLL_MS`) when resuming a subscription
             // whose intake is already exhausted so only remaining queued deliveries drain without
             // restarting new event ingestion.
@@ -735,6 +774,27 @@ impl CoreStore {
 }
 
 fn subscription_row(row: &Row<'_>) -> rusqlite::Result<EventSubscription> {
+    let raw_targets: Vec<Value> = json_column(row, "targets_json")?;
+    let delivery_policy: EventDeliveryPolicy = row.get("delivery_policy")?;
+    let when_idle_mode = if delivery_policy == EventDeliveryPolicy::WhenIdle {
+        let mode = raw_targets
+            .first()
+            .and_then(|v| v.get("_cc_idle_mode_v1"))
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "together" | "sequential"))
+            .unwrap_or("together");
+        Some(mode.to_string())
+    } else {
+        None
+    };
+    let targets: Vec<EventTarget> = serde_json::from_value(Value::Array(raw_targets)).map_err(|error| {
+        let column = row.as_ref().column_index("targets_json").unwrap_or(0);
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })?;
     Ok(EventSubscription {
         subscription_id: row.get("subscription_id")?,
         owner_key: row.get("owner_key")?,
@@ -748,9 +808,10 @@ fn subscription_row(row: &Row<'_>) -> rusqlite::Result<EventSubscription> {
         source_key: row.get("source_key")?,
         match_filter: json_column(row, "match_json")?,
         match_state: json_column(row, "match_state_json")?,
-        targets: json_column(row, "targets_json")?,
+        targets,
         notify_mode: row.get("notify_mode")?,
-        delivery_policy: row.get("delivery_policy")?,
+        delivery_policy,
+        when_idle_mode,
         coalesce_ms: row.get("coalesce_ms")?,
         digest_interval_ms: row.get("digest_interval_ms")?,
         misfire_policy: row.get("misfire_policy")?,
@@ -858,16 +919,19 @@ fn delete_unused_poll_state(conn: &Connection, source_key: &str) -> StoreResult<
     )? == 1)
 }
 
-fn event_targets_json(targets: &[EventTarget]) -> StoreResult<String> {
+fn event_targets_json_with_idle_mode(
+    targets: &[EventTarget],
+    when_idle_mode: Option<&str>,
+) -> StoreResult<String> {
     if !(1..=16).contains(&targets.len()) {
         return Err(StoreError::Invalid("event target count"));
     }
-    let mut unique = Vec::with_capacity(targets.len());
+    let mut unique: Vec<Value> = Vec::with_capacity(targets.len());
     let mut keys = HashSet::new();
     for target in targets {
         let key = target.key()?;
         if keys.insert(key) {
-            unique.push(match target {
+            let clean = match target {
                 EventTarget::Conversation { .. } => target.clone(),
                 EventTarget::Board { board } => EventTarget::Board {
                     board: EventBoardTarget {
@@ -875,7 +939,14 @@ fn event_targets_json(targets: &[EventTarget]) -> StoreResult<String> {
                         board_id: js_trim(&board.board_id).into(),
                     },
                 },
-            });
+            };
+            let mut val = serde_json::to_value(clean)?;
+            if when_idle_mode == Some("sequential") {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("_cc_idle_mode_v1".to_string(), json!("sequential"));
+                }
+            }
+            unique.push(val);
         }
     }
     encode(&unique, MAX_JSON_BYTES, "targets")
@@ -1104,6 +1175,8 @@ fn safe_event_error<'code>(error: Option<&'code str>, fallback: &'code str) -> &
             | "file_json_incomplete"
             | "file_too_large"
             | "file_changed"
+            | "message_recalled"
+            | "subscription_unsubscribed"
             | "expired"),
         ) => code,
         _ => fallback,
@@ -1631,9 +1704,10 @@ fn insert_event(
               window_ms,next_retry_at,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,'coalescing',?,?,?,?,?)",
         )?;
         for target in targets {
-            let stamped_target_json = stamp_target_json_principal(
+            let stamped_target_json = stamp_target_json_metadata(
                 &target.json,
                 subscription.owner_principal_id.as_deref(),
+                subscription.when_idle_mode.as_deref(),
             )?;
             require_one(
                 statement.execute(params![
@@ -1738,6 +1812,8 @@ pub struct EventDeliveryDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enqueued_principal_id: Option<Option<String>>,
     pub delivery_policy: EventDeliveryPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_idle_mode: Option<String>,
     pub status: EventDeliveryStatus,
     pub window_ms: i64,
     pub next_retry_at: i64,
@@ -1803,13 +1879,19 @@ struct DeliveryRow {
     details: EventDeliveryDetails,
 }
 
-fn stamp_target_json_principal(
+fn stamp_target_json_metadata(
     target_json: &str,
     principal_id: Option<&str>,
+    when_idle_mode: Option<&str>,
 ) -> StoreResult<String> {
     let mut val: Value = serde_json::from_str(target_json)?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("_enqueued_principal_id".to_string(), json!(principal_id));
+        if when_idle_mode == Some("sequential") {
+            obj.insert("_cc_idle_mode_v1".to_string(), json!("sequential"));
+        } else {
+            obj.remove("_cc_idle_mode_v1");
+        }
     }
     encode(&val, MAX_JSON_BYTES, "event delivery target")
 }
@@ -1853,6 +1935,18 @@ fn delivery_row(row: &Row<'_>) -> rusqlite::Result<DeliveryRow> {
         .as_object()
         .and_then(|obj| obj.get("_enqueued_principal_id"))
         .map(|val| val.as_str().map(str::to_owned));
+    let delivery_policy: EventDeliveryPolicy = row.get("delivery_policy")?;
+    let when_idle_mode = if delivery_policy == EventDeliveryPolicy::WhenIdle {
+        let mode = raw_target
+            .as_object()
+            .and_then(|obj| obj.get("_cc_idle_mode_v1"))
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "together" | "sequential"))
+            .unwrap_or("together");
+        Some(mode.to_string())
+    } else {
+        None
+    };
     let target: EventTarget = serde_json::from_value(raw_target).map_err(|error| {
         let column = row.as_ref().column_index("target_json").unwrap_or(0);
         rusqlite::Error::FromSqlConversionFailure(
@@ -1871,7 +1965,8 @@ fn delivery_row(row: &Row<'_>) -> rusqlite::Result<DeliveryRow> {
             target_key: row.get("target_key")?,
             target,
             enqueued_principal_id,
-            delivery_policy: row.get("delivery_policy")?,
+            delivery_policy,
+            when_idle_mode,
             status: row.get("status")?,
             window_ms: row.get("window_ms")?,
             next_retry_at: row.get("next_retry_at")?,
@@ -2066,6 +2161,7 @@ fn same_delivery_group(row: &DeliveryRow, anchor: &DeliveryRow) -> bool {
         && row.details.target_key == anchor.details.target_key
         && row.details.enqueued_principal_id == anchor.details.enqueued_principal_id
         && row.details.delivery_policy == anchor.details.delivery_policy
+        && row.details.when_idle_mode == anchor.details.when_idle_mode
         && row.details.expires_at.is_none() == anchor.details.expires_at.is_none()
         && row.batch_key == anchor.batch_key
 }
@@ -2087,10 +2183,15 @@ fn delivery_group(
     // Partition unbatched rows by `_enqueued_principal_id` BEFORE `ORDER BY rowid LIMIT ?` so
     // same-window, same-target deliveries enqueued under different principals coalesce into
     // separate authoritative batches without tripping `same_delivery_group` or starving later rows.
+    let anchor_idle_mode = data
+        .when_idle_mode
+        .as_deref()
+        .unwrap_or("together");
     match &data.enqueued_principal_id {
         None => {
             let mut statement = conn.prepare_cached(
                 "SELECT * FROM event_deliveries WHERE subscription_id=? AND target_key=? AND delivery_policy=?
+                  AND COALESCE(json_extract(target_json, '$._cc_idle_mode_v1'), 'together') = ?
                   AND batch_key IS NULL AND status IN ('pending','coalescing') AND window_ms=? AND created_at<=?
                   AND ((? IS NULL AND expires_at IS NULL) OR (? IS NOT NULL AND expires_at IS NOT NULL))
                   AND json_type(target_json, '$._enqueued_principal_id') IS NULL
@@ -2102,6 +2203,7 @@ fn delivery_group(
                     data.subscription_id,
                     data.target_key,
                     data.delivery_policy,
+                    anchor_idle_mode,
                     data.window_ms,
                     cutoff,
                     data.expires_at,
@@ -2114,6 +2216,7 @@ fn delivery_group(
         Some(None) => {
             let mut statement = conn.prepare_cached(
                 "SELECT * FROM event_deliveries WHERE subscription_id=? AND target_key=? AND delivery_policy=?
+                  AND COALESCE(json_extract(target_json, '$._cc_idle_mode_v1'), 'together') = ?
                   AND batch_key IS NULL AND status IN ('pending','coalescing') AND window_ms=? AND created_at<=?
                   AND ((? IS NULL AND expires_at IS NULL) OR (? IS NOT NULL AND expires_at IS NOT NULL))
                   AND json_type(target_json, '$._enqueued_principal_id') IS NOT NULL
@@ -2126,6 +2229,7 @@ fn delivery_group(
                     data.subscription_id,
                     data.target_key,
                     data.delivery_policy,
+                    anchor_idle_mode,
                     data.window_ms,
                     cutoff,
                     data.expires_at,
@@ -2138,6 +2242,7 @@ fn delivery_group(
         Some(Some(pid)) => {
             let mut statement = conn.prepare_cached(
                 "SELECT * FROM event_deliveries WHERE subscription_id=? AND target_key=? AND delivery_policy=?
+                  AND COALESCE(json_extract(target_json, '$._cc_idle_mode_v1'), 'together') = ?
                   AND batch_key IS NULL AND status IN ('pending','coalescing') AND window_ms=? AND created_at<=?
                   AND ((? IS NULL AND expires_at IS NULL) OR (? IS NOT NULL AND expires_at IS NOT NULL))
                   AND json_type(target_json, '$._enqueued_principal_id') = 'text'
@@ -2150,6 +2255,7 @@ fn delivery_group(
                     data.subscription_id,
                     data.target_key,
                     data.delivery_policy,
+                    anchor_idle_mode,
                     data.window_ms,
                     cutoff,
                     data.expires_at,

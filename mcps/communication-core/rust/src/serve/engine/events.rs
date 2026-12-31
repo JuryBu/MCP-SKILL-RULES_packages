@@ -592,11 +592,29 @@ fn parse_options(args: &Value) -> Result<EventSubscriptionOptions, EngineError> 
         Some("silent") => Some(EventNotifyMode::Silent),
         _ => return Err(EngineError::invalid_input("notify_mode 无效")),
     };
-    let delivery_policy = match args.get("delivery_policy").and_then(Value::as_str) {
+    let delivery_policy = match args.get("delivery_policy") {
         None => None,
-        Some("next_model_boundary") => Some(EventDeliveryPolicy::NextModelBoundary),
-        Some("when_idle") => Some(EventDeliveryPolicy::WhenIdle),
-        _ => return Err(EngineError::invalid_input("delivery_policy 无效")),
+        Some(Value::String(s)) if s == "next_model_boundary" => {
+            Some(EventDeliveryPolicy::NextModelBoundary)
+        }
+        Some(Value::String(s)) if s == "when_idle" => Some(EventDeliveryPolicy::WhenIdle),
+        Some(_) => return Err(EngineError::invalid_input("delivery_policy 无效")),
+    };
+    let when_idle_mode = match args.get("when_idle_mode") {
+        None => None,
+        Some(Value::String(s)) if matches!(s.as_str(), "together" | "sequential") => {
+            if delivery_policy == Some(EventDeliveryPolicy::NextModelBoundary) {
+                return Err(EngineError::invalid_input(
+                    "when_idle_mode 仅在 delivery_policy=\"when_idle\" 时允许传入",
+                ));
+            }
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(EngineError::invalid_input(
+                "when_idle_mode 仅支持 together 或 sequential",
+            ))
+        }
     };
     let misfire_policy = match args.get("misfire_policy").and_then(Value::as_str) {
         None => None,
@@ -633,6 +651,7 @@ fn parse_options(args: &Value) -> Result<EventSubscriptionOptions, EngineError> 
         match_filter,
         notify_mode,
         delivery_policy,
+        when_idle_mode,
         coalesce_ms: args.get("coalesce_ms").and_then(Value::as_i64),
         digest_interval_ms: args.get("digest_interval_ms").and_then(Value::as_i64),
         misfire_policy,
@@ -1148,6 +1167,7 @@ pub fn handle_events_tool(
                         "targets": sub.targets,
                         "notify_mode": sub.notify_mode,
                         "delivery_policy": sub.delivery_policy,
+                        "when_idle_mode": sub.when_idle_mode,
                         "misfire_policy": sub.misfire_policy,
                         "ttl_ms": sub.ttl_ms,
                         "status": sub.status,
@@ -2838,7 +2858,7 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                                 .unwrap_or(Value::Null),
                             None => Value::Null,
                         };
-                        let send_args = json!({
+                        let mut send_args = json!({
                             "caller": event_caller,
                             "target": {
                                 "machine_id": identity.machine_id,
@@ -2860,6 +2880,11 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                             "reply_required": false,
                             "text": rendered,
                         });
+                        if first.delivery.delivery_policy == EventDeliveryPolicy::WhenIdle {
+                            if let Some(ref mode) = first.delivery.when_idle_mode {
+                                send_args["when_idle_mode"] = json!(mode);
+                            }
+                        }
                         let mut ev_rx = engine.subscribe_message_events();
                         let guard_principal = first
                             .delivery

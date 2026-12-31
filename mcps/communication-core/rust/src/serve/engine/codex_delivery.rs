@@ -262,6 +262,92 @@ pub fn confirmed_codex_busy_retry(
     confirmed_codex_busy_retry_with_binding(engine, message, delivery, None)
 }
 
+fn confirmed_codex_busy_retry_with_binding_and_wire(
+    engine: &CoreEngine,
+    message: &Value,
+    delivery: &Value,
+    live_dynamic_binding: Option<&Value>,
+    expected_wire_delivery_id: Option<&str>,
+) -> bool {
+    if !confirmed_codex_busy_retry_with_binding(engine, message, delivery, live_dynamic_binding) {
+        return false;
+    }
+    if let Some(expected_wire) = expected_wire_delivery_id {
+        return delivery
+            .pointer("/evidence/wire_delivery_id")
+            .and_then(Value::as_str)
+            == Some(expected_wire);
+    }
+    true
+}
+
+/// P1-F: Shared full busy-retry verification (operation, target_key, receipt, request_sent=false,
+/// AND static/dynamic binding rotation checks) for both pack members and versioned edited singletons.
+pub(crate) async fn check_confirmed_codex_busy_retry_for_wire_async(
+    engine: &CoreEngine,
+    message: &Value,
+    delivery: &Value,
+    expected_wire_delivery_id: &str,
+) -> bool {
+    if !confirmed_codex_busy_retry_with_binding_and_wire(
+        engine,
+        message,
+        delivery,
+        None,
+        Some(expected_wire_delivery_id),
+    ) {
+        return false;
+    }
+    let target_key = delivery
+        .get("target_key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let snap_binding_id = delivery
+        .pointer("/target_snapshot/binding_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (by_id, by_ident) = engine
+        .with_store(move |store| {
+            let b1 = if snap_binding_id.is_empty() {
+                None
+            } else {
+                store.get_binding(&snap_binding_id).ok().flatten()
+            };
+            let b2 = if target_key.is_empty() {
+                None
+            } else {
+                store.find_binding_by_identity(&target_key).ok().flatten()
+            };
+            (b1, b2)
+        })
+        .await;
+    if let Some(ref rec) = by_id {
+        if !confirmed_codex_busy_retry_with_binding_and_wire(
+            engine,
+            message,
+            delivery,
+            Some(rec),
+            Some(expected_wire_delivery_id),
+        ) {
+            return false;
+        }
+    }
+    if let Some(ref rec) = by_ident {
+        if !confirmed_codex_busy_retry_with_binding_and_wire(
+            engine,
+            message,
+            delivery,
+            Some(rec),
+            Some(expected_wire_delivery_id),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 async fn check_confirmed_codex_busy_retry_async(
     engine: &CoreEngine,
     message: &Value,
@@ -1097,6 +1183,7 @@ pub async fn reconcile_unknown_codex_deliveries_once(engine: &Arc<CoreEngine>) -
     let mut resolved_count = 0usize;
     let mut queried_this_pass = 0usize;
     let mut unavailable_adapters: HashSet<String> = HashSet::new();
+    let mut seen_wire_ids: HashSet<(String, String)> = HashSet::new();
     let mut hit_pass_cap = false;
 
     loop {
@@ -1172,9 +1259,14 @@ pub async fn reconcile_unknown_codex_deliveries_once(engine: &Arc<CoreEngine>) -
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
 
-            let within_age = delivery
-                .get("created_at")
-                .and_then(Value::as_str)
+            // P1-K: Compute age from `updated_at` (when delivery entered `unknown`) rather than
+            // `created_at` (long-queued idle messages shouldn't immediately look >48h old), and
+            // treat explicit `expires_at: null` (never-expiring `when_idle`) as `still_unexpired`!
+            let age_anchor = delivery
+                .get("updated_at")
+                .or_else(|| delivery.get("created_at"))
+                .and_then(Value::as_str);
+            let within_age = age_anchor
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .is_some_and(|dt| now_utc.signed_duration_since(dt.to_utc()) <= max_age);
 
@@ -1190,15 +1282,55 @@ pub async fn reconcile_unknown_codex_deliveries_once(engine: &Arc<CoreEngine>) -
             };
 
             if !within_age {
-                let still_unexpired = message
-                    .pointer("/envelope/expires_at")
-                    .and_then(Value::as_str)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .is_some_and(|dt| dt.to_utc() > now_utc);
+                let exp_val = message.pointer("/envelope/expires_at");
+                let still_unexpired = match exp_val {
+                    Some(Value::Null) => true,
+                    Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+                        .ok()
+                        .is_some_and(|dt| dt.to_utc() > now_utc),
+                    _ => false,
+                };
                 if !still_unexpired {
                     engine.mark_codex_query_skipped_expired(&delivery_id);
                     continue;
                 }
+            }
+
+            // Plan 22: if this unknown delivery was sent under a pack or versioned edited-singleton
+            // `cc_dispatch_v1.wire_delivery_id`, reconcile the entire wire group with ONE GET call.
+            if let Some(wire_did) = delivery
+                .pointer("/cc_dispatch_v1/wire_delivery_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let dedupe_pair = (adapter_id.to_string(), wire_did.to_string());
+                if !seen_wire_ids.insert(dedupe_pair) {
+                    continue;
+                }
+                let target_key = delivery
+                    .get("target_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                queried_this_pass += 1;
+                match crate::serve::engine::codex_batch::reconcile_codex_wire_unknown_group(
+                    engine,
+                    adapter_id,
+                    target_key,
+                    wire_did,
+                    &message,
+                    &delivery,
+                )
+                .await
+                {
+                    Ok(n) => {
+                        resolved_count += n;
+                    }
+                    Err(true) => {
+                        unavailable_adapters.insert(adapter_id.to_string());
+                    }
+                    Err(false) => {}
+                }
+                continue;
             }
 
             let Ok(ctx) =

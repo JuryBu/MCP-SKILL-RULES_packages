@@ -160,6 +160,11 @@ fn map_store_code(raw: &str) -> &str {
         "invalid_reply" => "invalid_reply",
         "reply_not_found" => "reply_not_found",
         "delivery_mismatch" => "delivery_mismatch",
+        "delivery_in_flight" => "delivery_in_flight",
+        "revision_conflict" => "revision_conflict",
+        "control_id_conflict" => "control_id_conflict",
+        "remote_not_staged" => "remote_not_staged",
+        "control_route_unavailable" => "control_route_unavailable",
         "processing_conflict" => "processing_conflict",
         "invalid_state" => "invalid_state",
         "binding_changed" => "binding_changed",
@@ -403,7 +408,13 @@ pub fn map_remote_query_error(code: &str, reason_code: Option<&str>) -> EngineEr
             | "relay_route_not_found"
             | "remote_timeout"
             | "relay_provider_error"
-            | "core_busy",
+            | "core_busy"
+            | "invalid_state"
+            | "delivery_in_flight"
+            | "revision_conflict"
+            | "control_id_conflict"
+            | "remote_not_staged"
+            | "control_route_unavailable",
             _,
         ) => EngineError::new(code, default_message(code)),
         _ => EngineError::new("remote_error", "远端查询失败").with_expose_message(false),
@@ -442,6 +453,11 @@ pub fn default_message(code: &str) -> &'static str {
         "invalid_reply" => "in_reply_to 只能填写当前对话作为接收方收到的有效入站 message_id（不可填自己发出的消息，且 target 须对应原发送方）；普通发送可省略 in_reply_to",
         "reply_not_found" => "未找到 in_reply_to 指定的原消息，请核对入站 message_id",
         "delivery_mismatch" => "处理确认的 delivery_id 与当前接收对话的原投递记录不一致，请先用 get_message 核对",
+        "delivery_in_flight" => "消息正在投递途中，暂不可编辑或撤回，请稍后查询原消息状态",
+        "revision_conflict" => "待发消息版本已变更，与 expected_revision 不一致，请先重新读取最新状态",
+        "control_id_conflict" => "相同 control_id 已用于不同操作或参数，请更换新的 control_id 或保持原请求参数重试",
+        "remote_not_staged" => "远端机器尚未查到该跨机消息的入站排队记录（可能仍在传输途中或不存在）",
+        "control_route_unavailable" => "当前跨机线路不满足安全认证要求或体积超限，暂不可执行远程待发控制",
         "processing_conflict" => "该消息已完成终态处理确认，不可逆转修改为其它状态",
         "invalid_state" => "当前投递状态尚不支持该处理确认操作，请先用 get_message 核对投递状态",
         "target_not_found" => "未找到匹配的目标对话或地址需要明确 surface，请核对 host 与 conversation_id",
@@ -468,7 +484,11 @@ fn default_next_step(code: &str) -> &'static str {
         "target_not_found" | "binding_changed" => "请先用 communication_resolve_target 或 communication_contacts 核对目标地址。",
         "contact_group_not_direct_target" => "请先用 communication_contacts(action=\"list\", group=\"...\") 展开选择具体对话。",
         "forbidden" => "核对 caller 身份与目标授权范围后再试。",
-        "processing_conflict" | "invalid_state" | "delivery_mismatch" => "先调用 communication_get_message 核对当前消息与投递状态。",
+        "processing_conflict" | "invalid_state" | "delivery_mismatch" | "delivery_in_flight" => "先调用 communication_get_message 核对当前消息与投递状态。",
+        "revision_conflict" => "先用 communication_manage_pending(action=\"list\") 或 communication_get_message 核对最新 edit_revision 后再试。",
+        "control_id_conflict" => "保留原请求参数重试，或更换新的 control_id 发起新控制操作。",
+        "remote_not_staged" => "稍等片刻后用相同 control_id 重试，或查原消息状态确认是否已送达。",
+        "control_route_unavailable" => "请确认跨机云中继或直连通道可用后再试，勿通过非认证降级线路改写消息。",
         "file_locked" | "file_changed" | "file_json_incomplete" => "等待文件写入完成后由下次轮询自动重读，无需重建订阅。",
         "file_too_large" => "请缩小目标 JSON 文件体积，或改用 format=\"modified\" 监听变更。",
         "host_snapshot_unavailable" => "请核对目标宿主状态或读取权限；读取本机对话原文可改用 memory-store 的 conversation_read_original。",

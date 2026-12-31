@@ -1532,9 +1532,13 @@ async fn ordinary_when_idle_and_plain_messages_and_forged_args_remain_unaffected
     );
 
     // Both ordinary unflagged event delivery and plain message MUST deliver once target is idle!
+    // (Under Plan 22, different origin kinds do not pack together and each `when_idle` accept arms
+    // the 2s cross-tick cooldown guard, so clear cooldown between the two separate idle turns.)
     mock.set_behavior(PostBehavior::Accepted);
     engine.clear_delivery_backoff(&ord_did);
     engine.clear_delivery_backoff(&plain_did);
+    engine.clear_target_when_idle_backoff(&target_key);
+    dispatch_pending_once(&engine).await;
     engine.clear_target_when_idle_backoff(&target_key);
     dispatch_pending_once(&engine).await;
 

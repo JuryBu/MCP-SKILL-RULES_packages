@@ -157,6 +157,78 @@ impl CoreStore {
         })
     }
 
+    /// Atomically stage a cross-machine inbound message + delivery AND bind its `relay_inbound_map`
+    /// row inside a single outer SQLite transaction, eliminating crash windows where a duplicate
+    /// replay succeeds without its inbound route mapping.
+    pub fn stage_inbound_message_with_route(
+        &mut self,
+        message: &Value,
+        delivery: &Value,
+        route: &RelayAckRoute,
+    ) -> StoreResult<super::StoredDelivery> {
+        self.transaction(|store| {
+            let staged = store.stage_message(message, delivery)?;
+            let local_mid = staged.message["message_id"]
+                .as_str()
+                .ok_or(StoreError::Conflict("delivery_mismatch"))?
+                .to_string();
+            let mut bound_route = route.clone();
+            bound_route.local_message_id = local_mid;
+            store.bind_relay_inbound(&bound_route)?;
+            Ok(staged)
+        })
+    }
+
+    /// Locate the unique `RelayAckRoute` on the recipient machine matching `(from_machine,
+    /// origin_relay_id, origin_message_id, target_key)` (with optional `hint_local_message_id`
+    /// fast path that still re-verifies all four fields).
+    pub fn find_relay_inbound_by_origin(
+        &self,
+        from_machine: &str,
+        origin_relay_id: Option<&str>,
+        origin_message_id: &str,
+        target_key: &str,
+        hint_local_message_id: Option<&str>,
+    ) -> StoreResult<Option<RelayAckRoute>> {
+        let matches_route = |r: &RelayAckRoute| -> bool {
+            r.from_machine == from_machine
+                && r.origin_message_id == origin_message_id
+                && r.target_key == target_key
+                && origin_relay_id.is_none_or(|rid| r.origin_relay_id == rid)
+        };
+        if let Some(hint) = hint_local_message_id.filter(|s| !s.is_empty()) {
+            if let Some(route) = self.relay_inbound_route(hint)? {
+                if matches_route(&route) {
+                    return Ok(Some(route));
+                }
+            }
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT route_json FROM relay_inbound_map
+             WHERE json_extract(route_json, '$.from_machine') = ?
+               AND json_extract(route_json, '$.origin_message_id') = ?
+               AND json_extract(route_json, '$.target_key') = ?
+             LIMIT 2",
+        )?;
+        let mut rows = stmt.query(params![from_machine, origin_message_id, target_key])?;
+        let mut matched: Vec<RelayAckRoute> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            if let Ok(route) = serde_json::from_str::<RelayAckRoute>(&raw) {
+                if matches_route(&route) {
+                    matched.push(route);
+                }
+            }
+        }
+        if matched.len() == 1 {
+            Ok(matched.into_iter().next())
+        } else if matched.len() > 1 {
+            Err(StoreError::Conflict("delivery_mismatch"))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn stage_relay_processing(
         &mut self,
         local_message_id: &str,

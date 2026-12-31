@@ -29,6 +29,7 @@ const DELIVERY_PATCH_FIELDS: &[&str] = &[
     "error",
     "last_error",
     "evidence",
+    "cc_dispatch_v1",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -925,6 +926,11 @@ impl CoreStore {
         if delivery["status"] == "prepared" && delivery["evidence"]["outcome"] == "busy" {
             return Ok(None);
         }
+        if delivery["status"] == "failed_before_send"
+            && delivery.pointer("/error/code").and_then(Value::as_str) == Some("message_recalled")
+        {
+            return Ok(None);
+        }
         let error = delivery.get("error").filter(|error| !error.is_null());
         if error.is_none()
             && !matches!(
@@ -1226,7 +1232,7 @@ pub fn decode_message_cursor(cursor: Option<&str>, message_id: &str) -> StoreRes
     integer_field(&record, "sequence", 0).map_err(|_| invalid)
 }
 
-fn validate_message(record: &Value) -> StoreResult<()> {
+pub(super) fn validate_message(record: &Value) -> StoreResult<()> {
     for field in [
         "message_id",
         "source_key",
@@ -1259,7 +1265,7 @@ fn validate_message(record: &Value) -> StoreResult<()> {
     Ok(())
 }
 
-fn extract_active_unsubscribe_guard(message: &Value) -> Option<(String, String)> {
+pub(super) fn extract_active_unsubscribe_guard(message: &Value) -> Option<(String, String)> {
     let guard = message.get("event_subscription_guard")?.as_object()?;
     if guard
         .get("cancel_pending_on_unsubscribe")
@@ -1279,7 +1285,7 @@ fn extract_active_unsubscribe_guard(message: &Value) -> Option<(String, String)>
     Some((sub_id.to_string(), owner_key.to_string()))
 }
 
-fn subscription_instance_exists(
+pub(super) fn subscription_instance_exists(
     conn: &rusqlite::Connection,
     subscription_id: &str,
     owner_key: &str,
@@ -1295,7 +1301,7 @@ fn subscription_instance_exists(
     Ok(exists)
 }
 
-fn unsubscribed_cancel_patch(
+pub(super) fn unsubscribed_cancel_patch(
     updated_at: &str,
     default_operation: &str,
     preserved_evidence: Option<&Value>,
@@ -1337,7 +1343,7 @@ fn unsubscribed_cancel_patch(
     })
 }
 
-fn validate_delivery(record: &Value) -> StoreResult<()> {
+pub(super) fn validate_delivery(record: &Value) -> StoreResult<()> {
     for field in [
         "delivery_id",
         "message_id",

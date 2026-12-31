@@ -27,14 +27,25 @@ use crate::serve::engine::auth::{
     open_validated_regular_file, principal_allows_origin_kind, safe_utf8_prefix, sha256_hex,
     ResolvedTarget,
 };
+use crate::serve::engine::codex_batch::{
+    execute_codex_edited_singleton_delivery, execute_codex_pack_delivery,
+};
 use crate::serve::engine::codex_delivery;
+use crate::serve::engine::delivery_policy::{
+    compute_creation_payload_hash, intent_from_envelope, parse_delivery_intent, IdleMode,
+};
+use crate::serve::engine::dispatch_plan::{
+    derive_codex_edited_singleton_wire_ids, derive_codex_pack_wire_identity,
+    render_merged_pack_text, PackCandidate,
+};
 use crate::serve::engine::errors::{send_status_hint, EngineError};
 use crate::serve::engine::status::resolve_target_for_caller_async;
 use crate::serve::engine::CoreEngine;
 use crate::serve::relay::{RelayAttachmentRef, RelaySendRequest};
 use crate::serve::store::{
-    encode_message_cursor, identity_key, ClaimDeliveryOutcome, EventSubscription, ProcessingAck,
-    RelayAckRoute, StoreIdentity, WaitFor,
+    encode_message_cursor, identity_key, sanitize_delivery_for_client, ClaimedDispatchMember,
+    EventSubscription, MessageEvent, ProcessingAck, RelayAckRoute, StoreError, StoreIdentity,
+    WaitFor,
 };
 
 const DEFAULT_EXPIRES_MS: i64 = 24 * 60 * 60 * 1000;
@@ -246,7 +257,7 @@ fn format_host_delivery_text(
     lines.join("\n")
 }
 
-fn sanitize_message_for_client(mut message: Value) -> Value {
+fn sanitize_message_for_client_with_role(mut message: Value, is_sender: bool) -> Value {
     if let Some(obj) = message.as_object_mut() {
         obj.remove("event_authority");
         if let Some(raw_cleanup) = obj.get("attachment_cleanup").and_then(Value::as_object) {
@@ -266,8 +277,35 @@ fn sanitize_message_for_client(mut message: Value) -> Value {
                 }),
             );
         }
+        // P1-J: Strip cross-recipient group IDs and source-host canonical paths from
+        // `attachment_cleanup_result` when projecting to a recipient (`!is_sender`).
+        if !is_sender {
+            if let Some(res) = obj.get("attachment_cleanup_result").and_then(Value::as_object) {
+                let mut clean = serde_json::Map::new();
+                for k in ["status", "decision", "reason", "deleted_count", "skipped_count", "failed_count", "cleaned_at"] {
+                    if let Some(v) = res.get(k) {
+                        clean.insert(k.to_string(), v.clone());
+                    }
+                }
+                obj.insert("attachment_cleanup_result".to_string(), Value::Object(clean));
+            }
+        }
     }
     message
+}
+
+fn sanitize_message_for_client(message: Value) -> Value {
+    sanitize_message_for_client_with_role(message, true)
+}
+
+fn sanitize_events_for_role(events: Vec<MessageEvent>, is_sender: bool) -> Vec<MessageEvent> {
+    if is_sender {
+        return events;
+    }
+    events
+        .into_iter()
+        .filter(|ev| ev.kind != crate::serve::store::CONTROL_RECEIPT_EVENT_KIND)
+        .collect()
 }
 
 fn project_message_preview(message: Value, verbose_receipt: bool) -> Value {
@@ -290,31 +328,6 @@ fn project_message_preview(message: Value, verbose_receipt: bool) -> Value {
         }
     }
     message
-}
-
-fn compute_message_payload_hash(
-    target_key: &str,
-    text: &str,
-    attachment_refs: &[String],
-    delivery_policy: &str,
-    in_reply_to: Option<&str>,
-    reference_message_id: Option<&str>,
-    cleanup_after_accepted: bool,
-) -> String {
-    let mut payload_fp = json!({
-        "target_key": target_key,
-        "text": text,
-        "attachment_refs": attachment_refs,
-        "delivery_policy": delivery_policy,
-        "in_reply_to": in_reply_to,
-    });
-    if let Some(ref_id) = reference_message_id {
-        payload_fp["reference_message_id"] = json!(ref_id);
-    }
-    if cleanup_after_accepted {
-        payload_fp["cleanup_after_accepted"] = json!(true);
-    }
-    sha256_hex(payload_fp.to_string().as_bytes())
 }
 
 fn deterministic_uuid_from_seed(seed: &str) -> String {
@@ -500,13 +513,9 @@ async fn handle_send_message_with_options(
         .filter(|s| !s.trim().is_empty() && s.len() <= 262_144)
         .ok_or_else(|| EngineError::invalid_input("text 必须为非空文本且不超过 256 KiB"))?;
     let origin = validate_origin(principal, caller, args)?;
-    let delivery_policy = args
-        .get("delivery_policy")
-        .and_then(Value::as_str)
-        .unwrap_or("next_model_boundary");
-    if !matches!(delivery_policy, "next_model_boundary" | "when_idle") {
-        return Err(EngineError::invalid_input("delivery_policy 无效"));
-    }
+    let intent = parse_delivery_intent(args.get("delivery_policy"), args.get("when_idle_mode"))?;
+    let delivery_policy = intent.policy_str();
+    let when_idle_mode = intent.idle_mode();
     let message_visibility = args
         .get("message_visibility")
         .and_then(Value::as_str)
@@ -698,8 +707,24 @@ async fn handle_send_message_with_options(
             "text": text,
             "attachments": &attachment_refs,
         });
+        if delivery_policy == "when_idle" {
+            batch_fp["delivery_policy"] = json!("when_idle");
+            if intent.is_when_idle_sequential() {
+                batch_fp["when_idle_mode"] = json!("sequential");
+            }
+        }
         if enable_cleanup {
             batch_fp["cleanup_after_accepted"] = json!(true);
+        }
+        if reply_required {
+            batch_fp["reply_required"] = json!(true);
+        }
+        if let Some(vis) = args.get("message_visibility").and_then(Value::as_str) {
+            batch_fp["message_visibility"] = json!(vis);
+        }
+        if let Some(raw_exp) = args.get("expires_at") {
+            batch_fp["explicit_expires_at"] =
+                crate::serve::engine::relay_control::canonical_expiry_digest_value(Some(raw_exp));
         }
         if all_same_norm {
             if let Some(ref ref_id) = batch_eff_ref {
@@ -893,6 +918,7 @@ async fn handle_send_message_with_options(
                 text,
                 &attachment_refs,
                 delivery_policy,
+                when_idle_mode,
                 message_visibility,
                 reply_required,
                 &expires_at,
@@ -975,11 +1001,11 @@ async fn handle_send_message_with_options(
         // Compute expected payload_hash via the single shared helper so an idempotent retry AFTER
         // cleanup completed (or after a temporary file moved) returns `duplicate: true` cleanly
         // BEFORE pinning/blocking on any concurrent cleaner.
-        let expected_hash = compute_message_payload_hash(
+        let expected_hash = compute_creation_payload_hash(
             &resolved.target_key,
             text,
             &attachment_refs,
-            delivery_policy,
+            intent,
             eff_in_reply_to.as_deref(),
             eff_reference_id.as_deref(),
             enable_cleanup,
@@ -1019,7 +1045,7 @@ async fn handle_send_message_with_options(
                 .to_string();
             return Ok(json!({
                 "message": project_message_preview(existing_msg, verbose_receipt),
-                "delivery": existing_del,
+                "delivery": existing_del.map(sanitize_delivery_for_client),
                 "next_cursor": next_cursor,
                 "duplicate": true,
                 "status_hint": send_status_hint(&status),
@@ -1097,6 +1123,7 @@ async fn handle_send_message_with_options(
         text,
         &attachment_refs,
         delivery_policy,
+        when_idle_mode,
         message_visibility,
         reply_required,
         &expires_at,
@@ -1124,7 +1151,7 @@ async fn handle_send_message_with_options(
 
     Ok(json!({
         "message": project_message_preview(staged.message, verbose_receipt),
-        "delivery": staged.delivery,
+        "delivery": staged.delivery.map(sanitize_delivery_for_client),
         "next_cursor": next_cursor,
         "duplicate": staged.duplicate,
         "status_hint": send_status_hint(&status),
@@ -1384,6 +1411,7 @@ async fn stage_single_message(
     text: &str,
     attachment_refs: &[String],
     delivery_policy: &str,
+    when_idle_mode: Option<IdleMode>,
     message_visibility: &str,
     reply_required: bool,
     expires_at: &Value,
@@ -1425,14 +1453,18 @@ async fn stage_single_message(
         "reference_message_id": effective_reference_id,
         "origin_receipt_binding": origin_receipt_binding,
     });
+    if let Some(mode) = when_idle_mode {
+        envelope["when_idle_mode"] = json!(mode.as_str());
+    }
     if attachment_cleanup.is_some() {
         envelope["cleanup_after_accepted"] = json!(true);
     }
-    let payload_hash = compute_message_payload_hash(
+    let intent = intent_from_envelope(&envelope);
+    let payload_hash = compute_creation_payload_hash(
         &resolved.target_key,
         text,
         attachment_refs,
-        delivery_policy,
+        intent,
         effective_in_reply_to.as_deref(),
         effective_reference_id.as_deref(),
         attachment_cleanup.is_some(),
@@ -1570,6 +1602,11 @@ pub async fn handle_ack_processing(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| EngineError::invalid_input("缺少 message_id"))?;
+    if message_id.starts_with("pack-") || message_id.starts_with("batch-") {
+        return Err(EngineError::invalid_input(
+            "该 ID 是合并投递批次传输号，不是业务消息 ID；请改用合并包中各条子消息各自的 message_id 逐条调用 communication_ack_processing",
+        ));
+    }
     let processing = args
         .get("processing")
         .and_then(Value::as_str)
@@ -1585,17 +1622,26 @@ pub async fn handle_ack_processing(
     let note_owned = note.map(str::to_string);
     let (stored, next_cursor) = engine
         .with_store(move |store| {
-            let st = store
-                .ack_processing(ProcessingAck {
-                    message_id: &mid_owned,
-                    recipient_key: &recipient_key,
-                    delivery_id: did_owned.as_deref(),
-                    binding_generation,
-                    processing: &proc_owned,
-                    note: note_owned.as_deref(),
-                    model_observed_on_ack: true,
-                })
-                .map_err(EngineError::from_store)?;
+            let st = match store.ack_processing(ProcessingAck {
+                message_id: &mid_owned,
+                recipient_key: &recipient_key,
+                delivery_id: did_owned.as_deref(),
+                binding_generation,
+                processing: &proc_owned,
+                note: note_owned.as_deref(),
+                model_observed_on_ack: true,
+            }) {
+                Ok(s) => s,
+                Err(StoreError::Invalid("message_not_found")) => {
+                    if let Ok(Some(cnt)) = store.find_pack_wire_message_member_count(&mid_owned) {
+                        return Err(EngineError::invalid_input(format!(
+                            "该 ID 是合并投递批次的外层传输号（包含 {cnt} 条子消息），不是业务消息 ID；请改用合并包中各条子消息各自的 message_id 逐条调用 communication_ack_processing"
+                        )));
+                    }
+                    return Err(EngineError::from_store(StoreError::Invalid("message_not_found")));
+                }
+                Err(e) => return Err(EngineError::from_store(e)),
+            };
             let cur = store
                 .message_event_page(&mid_owned, None, WaitFor::Any, 100)
                 .map(|p| p.next_cursor)
@@ -1606,8 +1652,8 @@ pub async fn handle_ack_processing(
 
     engine.notify_message_event(message_id);
     Ok(json!({
-        "message": sanitize_message_for_client(stored.message),
-        "delivery": stored.delivery,
+        "message": sanitize_message_for_client_with_role(stored.message, false),
+        "delivery": stored.delivery.map(sanitize_delivery_for_client),
         "next_cursor": next_cursor,
         "duplicate": stored.duplicate,
     }))
@@ -1623,12 +1669,23 @@ pub async fn handle_get_message(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| EngineError::invalid_input("缺少 message_id"))?;
+    if message_id.starts_with("pack-") || message_id.starts_with("batch-") {
+        return Err(EngineError::invalid_input(
+            "该 ID 是合并投递批次传输号，不是业务消息 ID；请改用合并包中各条子消息各自的 message_id 调用 communication_get_message",
+        ));
+    }
     let caller_key = identity_key(caller).map_err(EngineError::from_store)?;
+    let ck_for_role = caller_key.clone();
     let mid_owned = message_id.to_string();
 
     let (message, delivery, page) = engine
         .with_store(move |store| {
             let Some(msg) = store.get_message(&mid_owned).map_err(EngineError::from_store)? else {
+                if let Ok(Some(cnt)) = store.find_pack_wire_message_member_count(&mid_owned) {
+                    return Err(EngineError::invalid_input(format!(
+                        "该 ID 是合并投递批次的外层传输号（包含 {cnt} 条子消息），不是业务消息 ID；请改用各条子消息各自的 message_id 调用 communication_get_message"
+                    )));
+                }
                 return Err(EngineError::not_found("没有找到可访问的消息"));
             };
             if msg["source_key"].as_str() != Some(caller_key.as_str())
@@ -1646,10 +1703,11 @@ pub async fn handle_get_message(
         })
         .await?;
 
+    let is_sender = message["source_key"].as_str() == Some(ck_for_role.as_str());
     Ok(json!({
-        "message": sanitize_message_for_client(message),
-        "delivery": delivery,
-        "events": page.events,
+        "message": sanitize_message_for_client_with_role(message, is_sender),
+        "delivery": delivery.map(sanitize_delivery_for_client),
+        "events": sanitize_events_for_role(page.events, is_sender),
         "next_cursor": page.next_cursor,
     }))
 }
@@ -1665,6 +1723,11 @@ pub async fn handle_wait(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| EngineError::invalid_input("缺少 message_id"))?;
+    if message_id.starts_with("pack-") || message_id.starts_with("batch-") {
+        return Err(EngineError::invalid_input(
+            "该 ID 是合并投递批次传输号，不是业务消息 ID；请改用合并包中各条子消息各自的 message_id 调用 communication_wait",
+        ));
+    }
     let after_cursor = args.get("after_cursor").and_then(Value::as_str);
     let until_str = args.get("until").and_then(Value::as_str).unwrap_or("any");
     let wait_for = match until_str {
@@ -1687,12 +1750,17 @@ pub async fn handle_wait(
         .clamp(1, 100) as usize;
     let caller_key = identity_key(caller).map_err(EngineError::from_store)?;
 
-    // Verify ownership once
+    // Verify ownership once (and detect synthetic outer Codex pack UUIDs on not-found)
     let mid_verify = message_id.to_string();
     let ck_verify = caller_key.clone();
-    engine
+    let is_sender = engine
         .with_store(move |store| {
             let Some(msg) = store.get_message(&mid_verify).map_err(EngineError::from_store)? else {
+                if let Ok(Some(cnt)) = store.find_pack_wire_message_member_count(&mid_verify) {
+                    return Err(EngineError::invalid_input(format!(
+                        "该 ID 是合并投递批次的外层传输号（包含 {cnt} 条子消息），不是业务消息 ID；请改用各条子消息各自的 message_id 调用 communication_wait"
+                    )));
+                }
                 return Err(EngineError::not_found("没有找到可访问的消息"));
             };
             if msg["source_key"].as_str() != Some(ck_verify.as_str())
@@ -1700,7 +1768,7 @@ pub async fn handle_wait(
             {
                 return Err(EngineError::forbidden("当前对话无权等待该消息"));
             }
-            Ok::<_, EngineError>(())
+            Ok::<_, EngineError>(msg["source_key"].as_str() == Some(ck_verify.as_str()))
         })
         .await?;
 
@@ -1724,7 +1792,7 @@ pub async fn handle_wait(
                 "matched": page.matched,
                 "matched_by": page.matched_by,
                 "timed_out": !page.matched,
-                "events": page.events,
+                "events": sanitize_events_for_role(page.events, is_sender),
                 "next_cursor": page.next_cursor,
             }));
         }
@@ -1811,13 +1879,27 @@ async fn scan_prepared_buckets(
     let mut after_id = initial_cursor.clone();
     let mut reached_end = false;
 
+    let decode_cursor = |raw: &Option<String>| -> Option<(String, String)> {
+        let s = raw.as_deref()?;
+        let (ca, did) = s.split_once('\x1f')?;
+        Some((ca.to_string(), did.to_string()))
+    };
+    let encode_cursor = |d: &Value| -> Option<String> {
+        let ca = d.get("created_at").and_then(Value::as_str)?;
+        let did = d.get("delivery_id").and_then(Value::as_str)?;
+        Some(format!("{ca}\x1f{did}"))
+    };
+
     while pending.len() < cap && !engine.shutdown.is_cancelled() {
         let remaining = (cap - pending.len()).min(DISPATCH_PAGE_SIZE);
-        let cur = after_id.clone();
+        let cur = decode_cursor(&after_id);
         let page = engine
             .with_store(move |store| {
                 store
-                    .list_deliveries(Some(&["prepared"]), remaining, cur.as_deref())
+                    .list_prepared_deliveries_ordered(
+                        remaining,
+                        cur.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+                    )
                     .unwrap_or_default()
             })
             .await;
@@ -1826,10 +1908,7 @@ async fn scan_prepared_buckets(
             reached_end = true;
             break;
         }
-        after_id = page
-            .last()
-            .and_then(|d| d.get("delivery_id").and_then(Value::as_str))
-            .map(str::to_string);
+        after_id = page.last().and_then(encode_cursor);
         pending.extend(page);
         if page_len < remaining || after_id.is_none() {
             reached_end = true;
@@ -1844,11 +1923,14 @@ async fn scan_prepared_buckets(
             let mut wrap_end = false;
             while pending.len() < cap && !engine.shutdown.is_cancelled() {
                 let remaining = (cap - pending.len()).min(DISPATCH_PAGE_SIZE);
-                let cur = wrap_after.clone();
+                let cur = decode_cursor(&wrap_after);
                 let page = engine
                     .with_store(move |store| {
                         store
-                            .list_deliveries(Some(&["prepared"]), remaining, cur.as_deref())
+                            .list_prepared_deliveries_ordered(
+                                remaining,
+                                cur.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+                            )
                             .unwrap_or_default()
                     })
                     .await;
@@ -1857,10 +1939,7 @@ async fn scan_prepared_buckets(
                     wrap_end = true;
                     break;
                 }
-                wrap_after = page
-                    .last()
-                    .and_then(|d| d.get("delivery_id").and_then(Value::as_str))
-                    .map(str::to_string);
+                wrap_after = page.last().and_then(encode_cursor);
                 pending.extend(page);
                 if page_len < remaining || wrap_after.is_none() {
                     wrap_end = true;
@@ -2163,127 +2242,497 @@ pub(crate) fn spawn_relay_inbound_terminal_ack(
     });
 }
 
+pub(crate) fn spawn_relay_inbound_terminal_ack_by_id(
+    engine: &Arc<CoreEngine>,
+    message_id: String,
+    delivery_status: String,
+    error_pair: Option<(String, String)>,
+) {
+    let engine_bg = Arc::clone(engine);
+    let local_mid = engine.local_machine_id.clone();
+    tokio::spawn(async move {
+        let mid_q = message_id.clone();
+        let (route_opt, msg_opt) = engine_bg
+            .with_store(move |store| {
+                let r = store.relay_inbound_route(&mid_q).ok().flatten();
+                let m = store.get_message(&mid_q).ok().flatten();
+                (r, m)
+            })
+            .await;
+        let Some(route) = route_opt else {
+            return;
+        };
+        let Some(bridge) = engine_bg
+            .await_relay_bridge(Duration::from_secs(10))
+            .await
+        else {
+            return;
+        };
+        let req_id = msg_opt
+            .as_ref()
+            .and_then(|m| m.get("relay_request_id").and_then(Value::as_str))
+            .unwrap_or(&route.origin_message_id)
+            .to_string();
+        let mut row = json!({
+            "local_message_id": message_id,
+            "origin_message_id": route.origin_message_id,
+            "target_key": route.target_key,
+            "delivery_status": delivery_status,
+        });
+        if let Some((err_code, err_msg)) = error_pair {
+            row["error_code"] = json!(err_code);
+            row["error_message"] = json!(err_msg);
+        }
+        let req = RelaySendRequest {
+            target_machine: route.from_machine.clone(),
+            op: "delivery_ack".to_string(),
+            dedupe_key: format!(
+                "reply:{}:delivery_ack_{}:{}",
+                route.origin_relay_id, delivery_status, message_id
+            ),
+            source: format!("core/system/{local_mid}"),
+            recipients: vec![json!("core/system/dispatcher")],
+            in_reply_to: Some(route.origin_relay_id.clone()),
+            body: String::new(),
+            meta: json!({
+                "ok": true,
+                "origin_relay_id": route.origin_relay_id,
+                "request_id": req_id,
+                "recipient_deliveries": [row],
+            }),
+            attachments: Vec::new(),
+        };
+        let _ = bridge.send_frame(req).await;
+    });
+}
+
+/// Recompute per-member `cc_dispatch_v1` metadata in SQLite when one or more pack members were
+/// filtered out pre-send (e.g. `pending_event_denial` revocation on a non-head member — Codex
+/// counterexample #3). Never alters `attempt_count` or leaves stale pack wire IDs behind.
+/// P0-3 / P1-1: Atomically recompute and persist per-member `cc_dispatch_v1` metadata inside a
+/// single `BEGIN IMMEDIATE` transaction when one or more pack members were pruned pre-send.
+/// Returns `Err` if ANY member CAS fails so the caller fails closed and NEVER sends a POST whose
+/// wire ID diverges from SQLite!
+async fn recompute_surviving_pack_meta(
+    engine: &Arc<CoreEngine>,
+    surviving: &mut [ClaimedDispatchMember],
+) -> Result<
+    (
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<Value>,
+        Option<String>,
+    ),
+    StoreError,
+> {
+    let is_pack = surviving.len() > 1;
+    let is_codex = surviving.first().is_some_and(|m| {
+        m.delivery.pointer("/target_snapshot/host").and_then(Value::as_str) == Some("codex")
+            && m.delivery
+                .pointer("/target_snapshot/machine_id")
+                .and_then(Value::as_str)
+                == Some(engine.local_machine_id.as_str())
+            && m.delivery
+                .pointer("/target_snapshot/adapter_id")
+                .and_then(Value::as_str)
+                != Some("core-remote-relay")
+    });
+
+    let mut wire_did: Option<String> = None;
+    let mut wire_mid: Option<String> = None;
+    let mut wire_origin: Option<Value> = None;
+    let mut post_vis: Option<String> = None;
+    let mut pack_key: Option<String> = None;
+
+    if is_codex {
+        if is_pack {
+            let candidates: Vec<PackCandidate> = surviving
+                .iter()
+                .filter_map(|m| {
+                    PackCandidate::from_records(
+                        &engine.config.principals,
+                        &engine.local_machine_id,
+                        m.message.clone(),
+                        m.delivery.clone(),
+                        false,
+                    )
+                })
+                .collect();
+            let refs: Vec<&PackCandidate> = candidates.iter().collect();
+            if refs.len() == surviving.len() {
+                if let Some(w) = derive_codex_pack_wire_identity(&engine.local_machine_id, &refs) {
+                    wire_did = Some(w.wire_delivery_id);
+                    wire_mid = Some(w.wire_message_id);
+                    wire_origin = Some(w.wire_origin);
+                    post_vis = Some(w.post_visibility);
+                    pack_key = Some(w.pack_key);
+                }
+            }
+        } else if let Some(first) = surviving.first() {
+            if first.edit_revision > 0 {
+                let (pk, wdid, wmid) = derive_codex_edited_singleton_wire_ids(
+                    &first.delivery_id,
+                    &first.message_id,
+                    first.edit_revision,
+                    &first.effective_hash,
+                );
+                pack_key = Some(pk);
+                wire_did = Some(wdid);
+                wire_mid = Some(wmid);
+                post_vis = Some(
+                    crate::serve::engine::dispatch_plan::effective_codex_visibility(&first.message)
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let member_dids: Vec<String> = surviving.iter().map(|m| m.delivery_id.clone()).collect();
+    let member_mids: Vec<String> = surviving.iter().map(|m| m.message_id.clone()).collect();
+    let now_str = now_iso();
+    let updates: Vec<(String, i64, Value)> = surviving
+        .iter()
+        .enumerate()
+        .map(|(ordinal, m)| {
+            let meta_val = if is_pack || wire_did.is_some() {
+                json!({
+                    "v": 1,
+                    "is_pack": is_pack,
+                    "ordinal": ordinal,
+                    "member_count": surviving.len(),
+                    "member_delivery_ids": member_dids,
+                    "member_message_ids": member_mids,
+                    "frozen_revision": m.edit_revision,
+                    "frozen_effective_hash": m.effective_hash,
+                    "pack_key": pack_key,
+                    "wire_delivery_id": wire_did,
+                    "wire_message_id": wire_mid,
+                    "wire_origin": wire_origin,
+                    "post_visibility": post_vis,
+                    "binding_generation": m.delivery.pointer("/target_snapshot/binding_generation").and_then(Value::as_i64).unwrap_or(1),
+                    "claimed_at": now_str,
+                })
+            } else {
+                Value::Null
+            };
+            (m.delivery_id.clone(), m.next_attempt, meta_val)
+        })
+        .collect();
+
+    let updated_dels = engine
+        .with_store(move |store| store.update_dispatching_pack_meta(&updates))
+        .await?;
+    for (m, u) in surviving.iter_mut().zip(updated_dels.into_iter()) {
+        m.delivery = u;
+    }
+
+    Ok((is_pack, wire_did, wire_mid, wire_origin, post_vis))
+}
+
 /// Returns `true` when this bucket hit a target-level unavailable/capacity backoff OR
-/// entered shared `when_idle` backoff without any other non-`when_idle` work remaining.
+/// entered shared `when_idle` backoff/post-accept cooldown without leaving actionable work.
 async fn dispatch_target_bucket(
     engine: &Arc<CoreEngine>,
-    target_key: &str,
+    route_key: &str,
     bucket: Vec<Value>,
 ) -> bool {
+    // P0-1: Split adapter-qualified route bucket key (`{db_target_key}#adapter:{adapter_id}`)
+    // so QQ / CatLink deliveries query the real SQLite `deliveries.target_key` with SQL adapter filter!
+    let (db_target_key, adapter_filter) = route_key
+        .split_once("#adapter:")
+        .map(|(tk, ad)| (tk, Some(ad)))
+        .unwrap_or((route_key, None));
+    let target_key = route_key;
+    let bucket_budget = bucket.len().max(1);
+    let mut processed_members = 0usize;
     let mut skip_when_idle = false;
     let mut hit_target_backoff = false;
     let mut hit_when_idle_backoff = false;
 
-    for delivery in bucket {
-        if engine.shutdown.is_cancelled() {
+    for _round in 0..64 {
+        if engine.shutdown.is_cancelled()
+            || hit_target_backoff
+            || processed_members >= bucket_budget
+            || engine.is_target_in_unavailable_backoff(target_key)
+        {
             break;
         }
-        let Some(delivery_id) = delivery.get("delivery_id").and_then(Value::as_str).map(str::to_string) else {
-            continue;
-        };
-        let Some(message_id) = delivery.get("message_id").and_then(Value::as_str).map(str::to_string) else {
-            continue;
-        };
-        let prev_attempt = delivery.get("attempt_count").and_then(Value::as_i64).unwrap_or(0);
 
-        let mid_read = message_id.clone();
-        let message = engine
-            .with_store(move |store| store.get_message(&mid_read).ok().flatten())
+        let effective_skip_when_idle =
+            skip_when_idle || engine.is_target_in_when_idle_backoff(target_key);
+        let backed_off = engine.snapshot_backed_off_deliveries();
+        let principals = engine.config.principals.clone();
+        let local_mid = engine.local_machine_id.clone();
+        let tk_db = db_target_key.to_string();
+        let af_owned = adapter_filter.map(str::to_string);
+        let claim_res = engine
+            .with_store(move |store| {
+                store.claim_next_dispatch_unit_for_target(
+                    &principals,
+                    &local_mid,
+                    &tk_db,
+                    af_owned.as_deref(),
+                    effective_skip_when_idle,
+                    &backed_off,
+                    Utc::now(),
+                )
+            })
             .await;
-        let Some(message) = message else {
-            continue;
+        let batch = match claim_res {
+            Ok(b) => b,
+            Err(_) => break,
         };
 
-        // Always drain expired rows even when target or delivery is in backoff
-        if let Some(exp_str) = message.pointer("/envelope/expires_at").and_then(Value::as_str) {
-            if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_str) {
-                if exp.to_utc() <= Utc::now() {
-                    engine.clear_delivery_backoff(&delivery_id);
-                    let patch = json!({
-                        "status": "expired",
-                        "updated_at": now_iso(),
-                        "error": { "code": "expired", "message": "消息已超过有效期" }
-                    });
-                    let did_exp = delivery_id.clone();
-                    engine
-                        .with_store(move |store| {
-                            let _ = store.commit_delivery_transition(
-                                &did_exp,
-                                "prepared",
-                                prev_attempt,
-                                &patch,
-                                Some("expired"),
-                            );
-                        })
-                        .await;
-                    engine.notify_message_event(&message_id);
-                    continue;
+        for cleared in &batch.cleared_notices {
+            engine.clear_delivery_backoff(&cleared.delivery_id);
+            engine.notify_message_event(&cleared.message_id);
+            if cleared.relay_inbound
+                && matches!(cleared.final_status, "failed_before_send" | "expired")
+            {
+                let err_pair = if cleared.final_status == "failed_before_send" {
+                    Some((
+                        cleared.error_code.to_string(),
+                        cleared.error_message.clone(),
+                    ))
+                } else {
+                    None
+                };
+                spawn_relay_inbound_terminal_ack_by_id(
+                    engine,
+                    cleared.message_id.clone(),
+                    cleared.final_status.to_string(),
+                    err_pair,
+                );
+            }
+        }
+
+        if batch.members.is_empty() {
+            if batch.more_cleanup_needed {
+                continue;
+            }
+            if batch.hit_only_backed_off || effective_skip_when_idle {
+                if effective_skip_when_idle {
+                    hit_when_idle_backoff = true;
+                }
+            }
+            break;
+        }
+
+        // Codex counterexample #3: independently check `pending_event_denial` on EVERY claimed
+        // member BEFORE sending! Revoked members settle as `failed_before_send` immediately and
+        // surviving members recompute their exact pack/singleton wire identity.
+        let orig_member_count = batch.members.len();
+        let mut surviving: Vec<ClaimedDispatchMember> = Vec::with_capacity(orig_member_count);
+        let mut denied_members: Vec<(ClaimedDispatchMember, String)> = Vec::new();
+        let mut auth_busy_members: Vec<(ClaimedDispatchMember, String, String)> = Vec::new();
+        for member in batch.members {
+            match super::events::pending_event_denial(engine, &member.message).await {
+                Ok(None) => surviving.push(member),
+                Ok(Some(code)) => denied_members.push((member, code.to_string())),
+                Err(err) => auth_busy_members.push((member, err.code, err.message)),
+            }
+        }
+
+        for (m, code) in denied_members {
+            engine.clear_delivery_backoff(&m.delivery_id);
+            let spec = vec![(
+                m.delivery_id.clone(),
+                m.message_id.clone(),
+                m.next_attempt,
+                m.prev_error_code.clone(),
+            )];
+            let err_val = json!({ "code": code, "message": "事件订阅权限已撤销" });
+            let ev_val = json!({
+                "outcome": "failed_before_send",
+                "evidence": { "operation": "deliver", "kind": "receipt", "request_sent": false }
+            });
+            let notices = engine
+                .with_store(move |store| {
+                    store
+                        .commit_dispatch_batch_outcome(
+                            "dispatching",
+                            &spec,
+                            "failed_before_send",
+                            Some("failed_before_send"),
+                            &err_val,
+                            &ev_val,
+                            false,
+                            Utc::now(),
+                        )
+                        .unwrap_or_default()
+                })
+                .await;
+            for n in notices {
+                engine.notify_message_event(&n.message_id);
+                if n.relay_inbound && n.final_status == "failed_before_send" {
+                    spawn_relay_inbound_terminal_ack_by_id(
+                        engine,
+                        n.message_id,
+                        n.final_status,
+                        Some((code.clone(), "事件订阅权限已撤销".to_string())),
+                    );
                 }
             }
         }
 
-        if hit_target_backoff
-            || engine.is_target_in_unavailable_backoff(target_key)
-            || engine.is_delivery_in_backoff(&delivery_id)
-        {
-            continue;
-        }
-
-        let delivery_policy = message
-            .pointer("/envelope/delivery_policy")
-            .and_then(Value::as_str)
-            .unwrap_or("next_model_boundary");
-        if delivery_policy == "when_idle"
-            && (skip_when_idle || engine.is_target_in_when_idle_backoff(target_key))
-        {
-            continue;
-        }
-
-        // Transition prepared -> dispatching atomically (or cancel in-place if the explicitly
-        // guarded task-resume self-reminder subscription has already been unsubscribed).
-        // Suppress redundant `dispatching` rows in `message_events` on repeated retry ticks
-        // (`next_attempt > 1`) while keeping `deliveries`/`messages` state atomic for crash recovery.
-        let next_attempt = prev_attempt + 1;
-        let dispatch_patch = json!({
-            "status": "dispatching",
-            "attempt_count": next_attempt,
-            "updated_at": now_iso(),
-        });
-        let did_claim = delivery_id.clone();
-        let record_dispatch_event = next_attempt <= 1;
-        let claim_outcome = engine
-            .with_store(move |store| {
-                store
-                    .claim_prepared_delivery_for_dispatch(
-                        &did_claim,
-                        prev_attempt,
-                        &dispatch_patch,
-                        record_dispatch_event,
-                    )
-                    .unwrap_or(ClaimDeliveryOutcome::NotReady)
-            })
-            .await;
-        let claimed_delivery = match claim_outcome {
-            ClaimDeliveryOutcome::Claimed(d) => d,
-            ClaimDeliveryOutcome::CancelledBeforeSend(_) => {
-                engine.clear_delivery_backoff(&delivery_id);
-                engine.notify_message_event(&message_id);
-                continue;
+        for (m, code, msg) in auth_busy_members {
+            let delay = engine.record_delivery_busy_backoff(&m.delivery_id);
+            let spec = vec![(
+                m.delivery_id.clone(),
+                m.message_id.clone(),
+                m.next_attempt,
+                m.prev_error_code.clone(),
+            )];
+            let err_val = json!({ "code": code, "message": msg });
+            let ev_val = json!({
+                "outcome": "busy",
+                "retry_after_ms": delay.as_millis() as u64,
+                "evidence": { "operation": "deliver", "kind": "transport", "request_sent": false }
+            });
+            let notices = engine
+                .with_store(move |store| {
+                    store
+                        .commit_dispatch_batch_outcome(
+                            "dispatching",
+                            &spec,
+                            "prepared",
+                            Some("busy"),
+                            &err_val,
+                            &ev_val,
+                            true,
+                            Utc::now(),
+                        )
+                        .unwrap_or_default()
+                })
+                .await;
+            for n in notices {
+                if n.cancelled_on_unsubscribe || n.expired_on_requeue {
+                    engine.clear_delivery_backoff(&n.delivery_id);
+                }
+                engine.notify_message_event(&n.message_id);
             }
-            ClaimDeliveryOutcome::NotReady => continue,
-        };
-        let prev_error_code = claimed_delivery
-            .pointer("/error/code")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        }
 
-        let outcome = match delivery_hard_timeout(engine, &message, &claimed_delivery) {
-            Some(hard_timeout) => match timeout(
-                hard_timeout,
-                execute_single_delivery(engine, &message, &claimed_delivery),
-            )
-            .await
-            {
+        if surviving.is_empty() {
+            continue;
+        }
+
+        let (mut is_pack, mut codex_wire_did, mut codex_wire_mid, mut codex_wire_origin, mut codex_post_vis) = (
+            batch.is_pack,
+            batch.codex_wire_delivery_id,
+            batch.codex_wire_message_id,
+            batch.codex_wire_origin,
+            batch.codex_post_visibility,
+        );
+        if surviving.len() < orig_member_count {
+            match recompute_surviving_pack_meta(engine, &mut surviving).await {
+                Ok(recomputed) => {
+                    is_pack = recomputed.0;
+                    codex_wire_did = recomputed.1;
+                    codex_wire_mid = recomputed.2;
+                    codex_wire_origin = recomputed.3;
+                    codex_post_vis = recomputed.4;
+                }
+                Err(_) => {
+                    // Fail-closed: NEVER send a POST if persisting the updated wire manifest failed;
+                    // requeue surviving members safely back to `prepared` (request_sent == false)!
+                    let spec: Vec<(String, String, i64, Option<String>)> = surviving
+                        .iter()
+                        .map(|m| {
+                            (
+                                m.delivery_id.clone(),
+                                m.message_id.clone(),
+                                m.next_attempt,
+                                m.prev_error_code.clone(),
+                            )
+                        })
+                        .collect();
+                    let err_v = json!({
+                        "code": "busy",
+                        "message": "合包裁剪后元数据持久化冲突，安全重排下一拍重算"
+                    });
+                    let ev_v = json!({
+                        "outcome": "busy",
+                        "evidence": { "operation": "deliver", "kind": "transport", "request_sent": false }
+                    });
+                    let _ = engine
+                        .with_store(move |store| {
+                            store.commit_dispatch_batch_outcome(
+                                "dispatching",
+                                &spec,
+                                "prepared",
+                                Some("busy"),
+                                &err_v,
+                                &ev_v,
+                                true,
+                                Utc::now(),
+                            )
+                        })
+                        .await;
+                    break;
+                }
+            }
+        }
+
+        let has_when_idle = surviving.iter().any(|m| m.intent.is_when_idle());
+        let first_host = surviving[0]
+            .delivery
+            .pointer("/target_snapshot/host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let is_mock = engine.config.adapter_mode.as_deref() == Some("mock");
+
+        let hard_timeout_opt = if surviving.len() == 1 {
+            delivery_hard_timeout(engine, &surviving[0].message, &surviving[0].delivery)
+        } else {
+            Some(LOCAL_DELIVERY_HARD_TIMEOUT)
+        };
+
+        let exec_fut = async {
+            if is_pack && surviving.len() >= 2 {
+                if is_mock {
+                    DeliveryExecOutcome::Accepted(json!({
+                        "outcome": "accepted",
+                        "pack_member_count": surviving.len(),
+                        "evidence": { "operation": "deliver", "kind": "simulated", "packed": true }
+                    }))
+                } else if first_host == "codex" {
+                    if let (Some(ref wdid), Some(ref wmid), Some(ref worig), Some(ref pvis)) = (
+                        &codex_wire_did,
+                        &codex_wire_mid,
+                        &codex_wire_origin,
+                        &codex_post_vis,
+                    ) {
+                        execute_codex_pack_delivery(engine, &surviving, wdid, wmid, worig, pvis)
+                            .await
+                    } else {
+                        DeliveryExecOutcome::FailedBeforeSend(
+                            "codex_config_invalid".to_string(),
+                            "合包缺少有效 Codex wire 标识".to_string(),
+                        )
+                    }
+                } else if first_host == "antigravity" {
+                    deliver_antigravity_pack(engine, &surviving).await
+                } else {
+                    execute_single_delivery(engine, &surviving[0].message, &surviving[0].delivery)
+                        .await
+                }
+            } else if !is_mock && first_host == "codex" && codex_wire_did.is_some() {
+                execute_codex_edited_singleton_delivery(
+                    engine,
+                    &surviving[0],
+                    codex_wire_did.as_deref().unwrap(),
+                )
+                .await
+            } else {
+                execute_single_delivery(engine, &surviving[0].message, &surviving[0].delivery).await
+            }
+        };
+
+        let outcome = match hard_timeout_opt {
+            Some(hard_timeout) => match timeout(hard_timeout, exec_fut).await {
                 Ok(out) => out,
                 Err(_) => DeliveryExecOutcome::Unknown(
                     "delivery_dispatch_timeout".to_string(),
@@ -2293,158 +2742,156 @@ async fn dispatch_target_bucket(
                     ),
                 ),
             },
-            None => execute_single_delivery(engine, &message, &claimed_delivery).await,
-        };
-        let (final_status, outcome_label, err_val, evidence_val, record_finish_event) = match outcome
-        {
-            DeliveryExecOutcome::Accepted(ev) => {
-                engine.clear_delivery_backoff(&delivery_id);
-                engine.clear_target_unavailable_backoff(target_key);
-                if delivery_policy == "when_idle" {
-                    engine.clear_target_when_idle_backoff(target_key);
-                }
-                ("accepted", Some("accepted"), Value::Null, ev, true)
-            }
-            DeliveryExecOutcome::Busy(code, msg) => {
-                const MISSING_TARGET_MAX_BACKOFF_SECS: u64 = 600;
-                let max_backoff_secs = if code == "target_conversation_not_found" {
-                    MISSING_TARGET_MAX_BACKOFF_SECS
-                } else {
-                    30
-                };
-                let mut delay =
-                    engine.record_delivery_busy_backoff_capped(&delivery_id, max_backoff_secs);
-                let is_target_level_failure = matches!(
-                    code.as_str(),
-                    "unavailable"
-                        | "target_conversation_not_found"
-                        | "catlink_bridge_unavailable"
-                        | "codex_proxy_unavailable"
-                        | "qq_gateway_unavailable"
-                        | "qq_onebot_unavailable"
-                        | "relay_transport_busy"
-                        | "relay_rate_limited"
-                        | "NODE_BUSY"
-                        | "NODE_DRAINING"
-                        | "NO_ACTIVE_CLOUD_NODES"
-                        | "NO_FALLBACK_TRANSPORT"
-                        | "windsurf_bridge_spawn_failed"
-                );
-                if is_target_level_failure {
-                    // Target-level failure (`unavailable`, `target_conversation_not_found`, etc.):
-                    // apply shared target backoff so queued offline/misspelled rows NEVER storm RPCs!
-                    delay = delay.max(
-                        engine
-                            .record_target_unavailable_backoff_capped(target_key, max_backoff_secs),
-                    );
-                    hit_target_backoff = true;
-                } else if delivery_policy == "when_idle" {
-                    // Normal `when_idle` busy shares target-level `when_idle` throttle (2s->30s)
-                    // while NEVER blocking urgent `next_model_boundary` sends to the same target.
-                    delay = delay.max(engine.record_target_when_idle_backoff(target_key));
-                    skip_when_idle = true;
-                    hit_when_idle_backoff = true;
-                }
-                let record_event =
-                    next_attempt <= 1 || prev_error_code.as_deref() != Some(code.as_str());
-                let label = if record_event { Some("busy") } else { None };
-                (
-                    "prepared",
-                    label,
-                    json!({ "code": code, "message": msg }),
-                    json!({
-                        "outcome": "busy",
-                        "retry_after_ms": delay.as_millis() as u64,
-                        "evidence": { "operation": "deliver", "kind": "transport", "request_sent": false }
-                    }),
-                    record_event,
-                )
-            }
-            DeliveryExecOutcome::BusyWithEvidence(code, msg, mut ev) => {
-                let mut delay = engine.record_delivery_busy_backoff(&delivery_id);
-                if delivery_policy == "when_idle" {
-                    delay = delay.max(engine.record_target_when_idle_backoff(target_key));
-                    skip_when_idle = true;
-                    hit_when_idle_backoff = true;
-                }
-                if let Some(obj) = ev.as_object_mut() {
-                    obj.insert("retry_after_ms".to_string(), json!(delay.as_millis() as u64));
-                }
-                let record_event =
-                    next_attempt <= 1 || prev_error_code.as_deref() != Some(code.as_str());
-                let label = if record_event { Some("busy") } else { None };
-                (
-                    "prepared",
-                    label,
-                    json!({ "code": code, "message": msg }),
-                    ev,
-                    record_event,
-                )
-            }
-            DeliveryExecOutcome::FailedBeforeSend(code, msg) => {
-                engine.clear_delivery_backoff(&delivery_id);
-                (
-                    "failed_before_send",
-                    Some("failed_before_send"),
-                    json!({ "code": code, "message": msg }),
-                    json!({ "outcome": "failed_before_send", "evidence": { "operation": "deliver", "kind": "receipt", "request_sent": false } }),
-                    true,
-                )
-            }
-            DeliveryExecOutcome::Unknown(code, msg) => {
-                engine.clear_delivery_backoff(&delivery_id);
-                (
-                    "unknown",
-                    Some("unknown"),
-                    json!({ "code": code, "message": msg }),
-                    json!({ "outcome": "unknown", "evidence": { "operation": "deliver", "kind": "transport" } }),
-                    true,
-                )
-            }
-            DeliveryExecOutcome::UnknownWithEvidence(code, msg, ev) => {
-                engine.clear_delivery_backoff(&delivery_id);
-                (
-                    "unknown",
-                    Some("unknown"),
-                    json!({ "code": code, "message": msg }),
-                    ev,
-                    true,
-                )
-            }
+            None => exec_fut.await,
         };
 
-        let mut finish_patch = json!({
-            "status": final_status,
-            "updated_at": now_iso(),
-            "evidence": evidence_val,
-        });
-        if !err_val.is_null() {
-            finish_patch["error"] = err_val;
-        } else {
-            finish_patch["error"] = Value::Null;
-        }
-        let is_relay_inbound = message
-            .get("relay_inbound")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let did_finish = delivery_id.clone();
-        let mid_finish = message_id.clone();
-        let outcome_label_owned = outcome_label.map(str::to_string);
-        let is_awaiting_remote_ack = final_status == "unknown"
-            && finish_patch
-                .pointer("/evidence/evidence/awaiting_remote_delivery_ack")
+        let (mut final_status, mut outcome_label, mut err_val, mut evidence_val, proven_unsent_requeue) =
+            match outcome {
+                DeliveryExecOutcome::Accepted(ev) => {
+                    for m in &surviving {
+                        engine.clear_delivery_backoff(&m.delivery_id);
+                    }
+                    engine.clear_target_unavailable_backoff(target_key);
+                    if has_when_idle {
+                        // Codex counterexample #1: arm a cross-tick post-accept cooldown so the
+                        // 250ms dispatch tick never double-fires a second pack/sequential message
+                        // before the host surfaces its busy state, while STILL allowing urgent
+                        // `next_model_boundary` (e.g. stop instructions) through immediately!
+                        engine.record_target_when_idle_post_accept_cooldown(target_key);
+                        skip_when_idle = true;
+                        hit_when_idle_backoff = true;
+                    }
+                    ("accepted", Some("accepted"), Value::Null, ev, false)
+                }
+                DeliveryExecOutcome::Busy(code, msg) => {
+                    const MISSING_TARGET_MAX_BACKOFF_SECS: u64 = 600;
+                    let max_backoff_secs = if code == "target_conversation_not_found" {
+                        MISSING_TARGET_MAX_BACKOFF_SECS
+                    } else {
+                        30
+                    };
+                    let mut delay = Duration::from_secs(0);
+                    for m in &surviving {
+                        delay = delay.max(
+                            engine.record_delivery_busy_backoff_capped(
+                                &m.delivery_id,
+                                max_backoff_secs,
+                            ),
+                        );
+                    }
+                    let is_target_level_failure = matches!(
+                        code.as_str(),
+                        "unavailable"
+                            | "target_conversation_not_found"
+                            | "catlink_bridge_unavailable"
+                            | "codex_proxy_unavailable"
+                            | "qq_gateway_unavailable"
+                            | "qq_onebot_unavailable"
+                            | "relay_transport_busy"
+                            | "relay_rate_limited"
+                            | "NODE_BUSY"
+                            | "NODE_DRAINING"
+                            | "NO_ACTIVE_CLOUD_NODES"
+                            | "NO_FALLBACK_TRANSPORT"
+                            | "windsurf_bridge_spawn_failed"
+                    );
+                    if is_target_level_failure {
+                        delay = delay.max(
+                            engine.record_target_unavailable_backoff_capped(
+                                target_key,
+                                max_backoff_secs,
+                            ),
+                        );
+                        hit_target_backoff = true;
+                    } else if has_when_idle {
+                        delay = delay.max(engine.record_target_when_idle_backoff(target_key));
+                        skip_when_idle = true;
+                        hit_when_idle_backoff = true;
+                    }
+                    (
+                        "prepared",
+                        Some("busy"),
+                        json!({ "code": code, "message": msg }),
+                        json!({
+                            "outcome": "busy",
+                            "retry_after_ms": delay.as_millis() as u64,
+                            "evidence": { "operation": "deliver", "kind": "transport", "request_sent": false }
+                        }),
+                        true,
+                    )
+                }
+                DeliveryExecOutcome::BusyWithEvidence(code, msg, mut ev) => {
+                    let mut delay = Duration::from_secs(0);
+                    for m in &surviving {
+                        delay = delay.max(engine.record_delivery_busy_backoff(&m.delivery_id));
+                    }
+                    if has_when_idle {
+                        delay = delay.max(engine.record_target_when_idle_backoff(target_key));
+                        skip_when_idle = true;
+                        hit_when_idle_backoff = true;
+                    }
+                    if let Some(obj) = ev.as_object_mut() {
+                        obj.insert("retry_after_ms".to_string(), json!(delay.as_millis() as u64));
+                    }
+                    (
+                        "prepared",
+                        Some("busy"),
+                        json!({ "code": code, "message": msg }),
+                        ev,
+                        true,
+                    )
+                }
+                DeliveryExecOutcome::FailedBeforeSend(code, msg) => {
+                    for m in &surviving {
+                        engine.clear_delivery_backoff(&m.delivery_id);
+                    }
+                    (
+                        "failed_before_send",
+                        Some("failed_before_send"),
+                        json!({ "code": code, "message": msg }),
+                        json!({ "outcome": "failed_before_send", "evidence": { "operation": "deliver", "kind": "receipt", "request_sent": false } }),
+                        false,
+                    )
+                }
+                DeliveryExecOutcome::Unknown(code, msg) => {
+                    for m in &surviving {
+                        engine.clear_delivery_backoff(&m.delivery_id);
+                    }
+                    (
+                        "unknown",
+                        Some("unknown"),
+                        json!({ "code": code, "message": msg }),
+                        json!({ "outcome": "unknown", "evidence": { "operation": "deliver", "kind": "transport" } }),
+                        false,
+                    )
+                }
+                DeliveryExecOutcome::UnknownWithEvidence(code, msg, ev) => {
+                    for m in &surviving {
+                        engine.clear_delivery_backoff(&m.delivery_id);
+                    }
+                    (
+                        "unknown",
+                        Some("unknown"),
+                        json!({ "code": code, "message": msg }),
+                        ev,
+                        false,
+                    )
+                }
+            };
+
+        // Early remote `processing_ack` reconciliation for single cross-machine sends
+        if surviving.len() == 1
+            && final_status == "unknown"
+            && evidence_val
+                .pointer("/evidence/awaiting_remote_delivery_ack")
                 .and_then(Value::as_bool)
-                == Some(true);
-        let (committed_status, relay_ack) = engine
-            .with_store(move |store| {
-                // Early remote `processing_ack` reconciliation: if the peer already sent a valid
-                // `processing_ack` while this outbound send was still in `dispatching`, promote
-                // directly to `accepted` instead of downgrading to `unknown`.
-                let mut effective_patch = finish_patch;
-                let mut effective_label = outcome_label_owned;
-                if is_awaiting_remote_ack {
-                    if let Ok(Some(cur_msg)) = store.get_message(&mid_finish) {
-                        let has_remote_proc = cur_msg
+                == Some(true)
+        {
+            let mid_chk = surviving[0].message_id.clone();
+            let has_remote_proc = engine
+                .with_store(move |store| {
+                    store.get_message(&mid_chk).ok().flatten().is_some_and(|cur_msg| {
+                        cur_msg
                             .get("remote_processing_sequence")
                             .and_then(Value::as_i64)
                             .unwrap_or(0)
@@ -2452,91 +2899,113 @@ async fn dispatch_target_bucket(
                             && matches!(
                                 cur_msg.get("processing").and_then(Value::as_str),
                                 Some("processing" | "done" | "failed")
-                            );
-                        if has_remote_proc {
-                            effective_patch["status"] = json!("accepted");
-                            effective_patch["error"] = Value::Null;
-                            effective_patch["evidence"]["outcome"] = json!("accepted");
-                            effective_label = Some("accepted".to_string());
-                        }
-                    }
-                }
-                let commit_res = store.commit_dispatch_outcome_with_guard(
-                    &did_finish,
-                    next_attempt,
-                    &effective_patch,
-                    effective_label.as_deref(),
-                    record_finish_event,
-                );
-                // Only emit cross-machine terminal `delivery_ack` from an authoritative persisted
-                // terminal status (`accepted` or `failed_before_send`). Never emit a stale
-                // pre-commit status when CAS missed (e.g., `ack_processing` already promoted
-                // `dispatching` -> `accepted`) or when the store write failed!
-                let (st, ack_terminal): (Option<String>, Option<&'static str>) = match commit_res {
-                    Ok(Some(del)) => {
-                        let s = del
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        let ack_st = match s.as_deref() {
-                            Some("accepted") => Some("accepted"),
-                            Some("failed_before_send") => Some("failed_before_send"),
-                            _ => None,
-                        };
-                        (s, ack_st)
-                    }
-                    Ok(None) => {
-                        let persisted_ack = if is_relay_inbound {
-                            store
-                                .get_delivery(&did_finish)
-                                .ok()
-                                .flatten()
-                                .and_then(|d| match d.get("status").and_then(Value::as_str) {
-                                    Some("accepted") => Some("accepted"),
-                                    Some("failed_before_send") => Some("failed_before_send"),
-                                    _ => None,
-                                })
-                        } else {
-                            None
-                        };
-                        (None, persisted_ack)
-                    }
-                    Err(_) => (None, None),
-                };
-                let relay_ack = if is_relay_inbound {
-                    ack_terminal.and_then(|ack_st| {
-                        store
-                            .relay_inbound_route(&mid_finish)
-                            .ok()
-                            .flatten()
-                            .map(|route| (route, ack_st))
+                            )
                     })
+                })
+                .await;
+            if has_remote_proc {
+                final_status = "accepted";
+                outcome_label = Some("accepted");
+                err_val = Value::Null;
+                if let Some(obj) = evidence_val.as_object_mut() {
+                    obj.insert("outcome".to_string(), json!("accepted"));
+                }
+            }
+        }
+
+        let member_specs: Vec<(String, String, i64, Option<String>)> = surviving
+            .iter()
+            .map(|m| {
+                (
+                    m.delivery_id.clone(),
+                    m.message_id.clone(),
+                    m.next_attempt,
+                    m.prev_error_code.clone(),
+                )
+            })
+            .collect();
+        let f_st = final_status.to_string();
+        let o_lbl = outcome_label.map(str::to_string);
+        let err_clone = err_val.clone();
+        let ev_clone = evidence_val.clone();
+        let notices = engine
+            .with_store(move |store| {
+                store
+                    .commit_dispatch_batch_outcome(
+                        "dispatching",
+                        &member_specs,
+                        &f_st,
+                        o_lbl.as_deref(),
+                        &err_clone,
+                        &ev_clone,
+                        proven_unsent_requeue,
+                        Utc::now(),
+                    )
+                    .unwrap_or_default()
+            })
+            .await;
+
+        let mut accepted_mids_for_cleanup: Vec<String> = Vec::new();
+        for n in notices {
+            if n.cancelled_on_unsubscribe || n.expired_on_requeue {
+                engine.clear_delivery_backoff(&n.delivery_id);
+            }
+            if n.relay_inbound
+                && matches!(
+                    n.final_status.as_str(),
+                    "accepted" | "failed_before_send" | "expired"
+                )
+            {
+                let err_pair = if n.final_status == "failed_before_send" {
+                    let persisted_err = n.delivery.as_ref().and_then(|d| d.get("error"));
+                    let c = persisted_err
+                        .and_then(|e| e.get("code"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            if n.cancelled_on_unsubscribe {
+                                "subscription_unsubscribed".to_string()
+                            } else {
+                                err_val
+                                    .get("code")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("failed_before_send")
+                                    .to_string()
+                            }
+                        });
+                    let m = persisted_err
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .or_else(|| err_val.get("message").and_then(Value::as_str))
+                        .unwrap_or("投递发送前失败")
+                        .to_string();
+                    Some((c, m))
                 } else {
                     None
                 };
-                (st, relay_ack)
-            })
-            .await;
-        let cancelled_on_unsub =
-            final_status == "prepared" && committed_status.as_deref() == Some("failed_before_send");
-        if cancelled_on_unsub {
-            engine.clear_delivery_backoff(&delivery_id);
+                spawn_relay_inbound_terminal_ack_by_id(
+                    engine,
+                    n.message_id.clone(),
+                    n.final_status.clone(),
+                    err_pair,
+                );
+            }
+            if n.cas_matched && n.final_status == "accepted" {
+                accepted_mids_for_cleanup.push(n.message_id.clone());
+            }
+            engine.notify_message_event(&n.message_id);
         }
-        if let Some((route, ack_status)) = relay_ack {
-            spawn_relay_inbound_terminal_ack(engine, &message, &message_id, route, ack_status);
-        }
-        if committed_status.as_deref() == Some("accepted") {
+
+        if !accepted_mids_for_cleanup.is_empty() {
             let eng_clean = Arc::clone(engine);
-            let mid_clean = message_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                cleanup_accepted_messages_blocking(&eng_clean, &[mid_clean]);
+                cleanup_accepted_messages_blocking(&eng_clean, &accepted_mids_for_cleanup);
             })
             .await;
         }
-        if record_finish_event || next_attempt <= 1 || cancelled_on_unsub {
-            engine.notify_message_event(&message_id);
-        }
+        processed_members = processed_members.saturating_add(surviving.len());
     }
+
     hit_target_backoff || hit_when_idle_backoff
 }
 
@@ -2906,14 +3375,14 @@ async fn execute_single_delivery(
             .unwrap_or("hidden");
         let request_id = format!("req_{delivery_id}");
         let target_key_str = delivery["target_key"].as_str().unwrap_or("");
-        let expires_at_val = message
-            .pointer("/envelope/expires_at")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
+        let expires_at_val: Value = match message.pointer("/envelope/expires_at") {
+            Some(Value::Null) => Value::Null,
+            Some(Value::String(s)) => json!(s),
+            _ => json!(
                 (Utc::now() + chrono::Duration::milliseconds(DEFAULT_EXPIRES_MS))
                     .to_rfc3339_opts(SecondsFormat::Millis, true)
-            });
+            ),
+        };
         let reply_required = message
             .pointer("/envelope/reply_required")
             .and_then(Value::as_bool)
@@ -2966,15 +3435,22 @@ async fn execute_single_delivery(
         let req_id_stage = request_id.clone();
         let dr_stage = dispatch_record.clone();
         let mid_stage = message_id.to_string();
-        engine
+        let staged_ok = engine
             .with_store(move |store| {
-                if store.read_relay_dispatch(&req_id_stage).ok().flatten().is_none() {
-                    let _ = store.stage_relay_dispatch(&dr_stage);
+                if store.read_relay_dispatch(&req_id_stage)?.is_none() {
+                    store.stage_relay_dispatch(&dr_stage)?;
                 }
-                let _ = store.claim_relay_dispatch(&req_id_stage);
-                let _ = store.update_message(&mid_stage, &json!({ "relay_request_id": req_id_stage }));
+                store.claim_relay_dispatch(&req_id_stage)?;
+                store.update_message(&mid_stage, &json!({ "relay_request_id": req_id_stage }))?;
+                Ok::<(), crate::serve::store::StoreError>(())
             })
             .await;
+        if staged_ok.is_err() {
+            return DeliveryExecOutcome::Busy(
+                "relay_transport_busy".to_string(),
+                "跨机发送暂存记录写入失败，稍后重试".to_string(),
+            );
+        }
 
         let mut relay_meta = json!({
             "request_id": request_id,
@@ -2986,6 +3462,12 @@ async fn execute_single_delivery(
                 "visibility": visibility,
             }],
         });
+        if delivery_policy == "when_idle" {
+            let idle_mode = intent_from_envelope(&message["envelope"])
+                .idle_mode()
+                .unwrap_or(IdleMode::Together);
+            relay_meta["when_idle_mode"] = json!(idle_mode.as_str());
+        }
         if reply_required {
             relay_meta["reply_required"] = json!(true);
         }
@@ -3170,194 +3652,15 @@ async fn execute_single_delivery(
             text,
             None,
         );
-        // Core itself enforces the `when_idle` gate in `deliver_to_antigravity_summary` by
-        // checking `status == RUNNING` before calling LS. Once Core admits delivery, always inject
-        // directly via `MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION`: passing
-        // `MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE` to Antigravity 2.0 LS deadlocks messages in the
-        // UI queue whenever `notFullyIdle=true` / `backgroundTaskCount > 0` (e.g. a recurring
-        // built-in `cron` timer), even though the conversation itself is already `IDLE`.
-        let delivery_strategy = "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION";
-
-        let mut first_live_ep: Option<crate::serve::hosts::antigravity::ResolvedLsEndpoint> = None;
-        let mut did_force_refresh = false;
-        let mut checked_ep_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        // Try cached discovery first; if no LS responds, force-refresh once (`dev-v18` parity)
-        for force_refresh in [false, true] {
-            if force_refresh {
-                did_force_refresh = true;
-            }
-            let endpoints = match ag.discover_async(force_refresh).await {
-                Ok(eps) if !eps.is_empty() => eps,
-                _ => continue,
-            };
-            for ep in &endpoints {
-                checked_ep_pids.insert(ep.pid);
-                let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await else {
-                    continue;
-                };
-                if first_live_ep.is_none() {
-                    first_live_ep = Some(ep.clone());
-                }
-                if let Some(summary) = all
-                    .get("trajectorySummaries")
-                    .and_then(|v| v.get(conversation_id))
-                {
-                    if summary
-                        .pointer("/trajectoryMetadata/rootConversationId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .is_some_and(|root_id| root_id != conversation_id)
-                    {
-                        continue;
-                    }
-                    return deliver_to_antigravity_summary(
-                        engine,
-                        ag,
-                        ep,
-                        conversation_id,
-                        delivery_id,
-                        delivery_policy,
-                        delivery_strategy,
-                        &formatted,
-                        summary,
-                    )
-                    .await;
-                }
-            }
-            if first_live_ep.is_some() {
-                break;
-            }
-        }
-
-        // Cold/unloaded persisted conversation warm-load path (`NOT_LOADED` recovery after reboot):
-        // Triggered ONLY on actual delivery (never during read-only `get_status` / `list`).
-        let mut target_confirmed_missing = false;
-        if let Some(ref live_ep) = first_live_ep {
-            let ag_bg = Arc::clone(ag);
-            let cid_bg = conversation_id.to_string();
-            let (lookup, has_disk_file) = tokio::task::spawn_blocking(move || {
-                let res = ag_bg.lookup_catalog_conversation(&cid_bg);
-                let has_file = matches!(
-                    res,
-                    crate::serve::hosts::antigravity_catalog::CatalogLookupResult::NotFoundInCatalog
-                ) && ag_bg.has_persisted_conversation_file(&cid_bg);
-                (res, has_file)
-            })
-            .await
-            .unwrap_or((
-                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::CatalogUnavailable,
-                false,
-            ));
-
-            target_confirmed_missing =
-                is_antigravity_target_authoritatively_missing(&lookup, has_disk_file);
-            // Multi-window safety: before committing to `target_conversation_not_found` (600s cap),
-            // force-refresh discovery once if we only checked cached LS windows, so a freshly opened
-            // second Antigravity window with an in-memory conversation is never misclassified.
-            if target_confirmed_missing && !did_force_refresh {
-                if let Ok(fresh_eps) = ag.discover_async(true).await {
-                    for ep in &fresh_eps {
-                        if checked_ep_pids.contains(&ep.pid) {
-                            continue;
-                        }
-                        let Ok(all) =
-                            ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await
-                        else {
-                            continue;
-                        };
-                        if let Some(summary) = all
-                            .get("trajectorySummaries")
-                            .and_then(|v| v.get(conversation_id))
-                        {
-                            if summary
-                                .pointer("/trajectoryMetadata/rootConversationId")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .is_some_and(|root_id| root_id != conversation_id)
-                            {
-                                continue;
-                            }
-                            return deliver_to_antigravity_summary(
-                                engine,
-                                ag,
-                                ep,
-                                conversation_id,
-                                delivery_id,
-                                delivery_policy,
-                                delivery_strategy,
-                                &formatted,
-                                summary,
-                            )
-                            .await;
-                        }
-                    }
-                }
-            }
-            let (can_try_warm_load, known_steps, fallback_summary) = match lookup {
-                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::Found(cat) => {
-                    let mut synth = json!({
-                        "status": "CASCADE_RUN_STATUS_NOT_LOADED",
-                        "stepCount": cat.step_count,
-                    });
-                    if let Some(idx) = cat.last_user_input_step_index {
-                        synth["lastUserInputStepIndex"] = json!(idx);
-                    }
-                    (true, Some(cat.step_count), Some(synth))
-                }
-                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::ExcludedOrDeleted => {
-                    (false, None, None)
-                }
-                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::NotFoundInCatalog => {
-                    (has_disk_file, None, None)
-                }
-                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::CatalogUnavailable => {
-                    (true, None, None)
-                }
-            };
-
-            if can_try_warm_load {
-                if let Ok(warm) = ag
-                    .warm_load_cold_trajectory(live_ep, conversation_id, known_steps)
-                    .await
-                {
-                    let summary_opt = match warm {
-                        crate::serve::hosts::antigravity::ColdWarmLoadResult::Loaded(s) => Some(s),
-                        crate::serve::hosts::antigravity::ColdWarmLoadResult::AcceptedWithoutSummary => {
-                            fallback_summary
-                        }
-                        crate::serve::hosts::antigravity::ColdWarmLoadResult::NotFound => None,
-                    };
-                    if let Some(summary) = summary_opt {
-                        return deliver_to_antigravity_summary(
-                            engine,
-                            ag,
-                            live_ep,
-                            conversation_id,
-                            delivery_id,
-                            delivery_policy,
-                            delivery_strategy,
-                            &formatted,
-                            &summary,
-                        )
-                        .await;
-                    }
-                }
-            }
-        }
-
-        if target_confirmed_missing {
-            return DeliveryExecOutcome::Busy(
-                "target_conversation_not_found".to_string(),
-                "本机 Antigravity 目录与本地存档均未发现目标对话，请核对 conversation_id 是否拼写正确".to_string(),
-            );
-        }
-
-        return DeliveryExecOutcome::Busy(
-            "unavailable".to_string(),
-            "本机 Antigravity LS 尚未发现或尚未加载目标对话".to_string(),
-        );
+        return deliver_formatted_text_to_antigravity(
+            engine,
+            ag,
+            conversation_id,
+            delivery_id,
+            delivery_policy,
+            &formatted,
+        )
+        .await;
     }
 
     // 4) Codex Local Control Proxy native delivery (delegated to dedicated `codex_delivery` module)
@@ -4141,6 +4444,266 @@ fn maybe_spawn_qq_offline_alert(engine: &Arc<CoreEngine>, reason: &str) {
     });
 }
 
+/// Deliver a frozen multi-message `when_idle(together)` pack to a local Antigravity target in
+/// ONE `SendUserCascadeMessage` RPC + ONE `async_plan_model_recovery_check`.
+async fn deliver_antigravity_pack(
+    engine: &Arc<CoreEngine>,
+    members: &[ClaimedDispatchMember],
+) -> DeliveryExecOutcome {
+    for m in members {
+        if has_non_empty_attachments(&m.message) {
+            return DeliveryExecOutcome::FailedBeforeSend(
+                "attachment_mapping_unsupported".to_string(),
+                "该目标暂不支持发送附件".to_string(),
+            );
+        }
+    }
+    let Some(ref ag) = engine.ag_client else {
+        return DeliveryExecOutcome::Busy(
+            "unavailable".to_string(),
+            "Antigravity LS 客户端未初始化".to_string(),
+        );
+    };
+    let Some(first) = members.first() else {
+        return DeliveryExecOutcome::FailedBeforeSend(
+            "invalid_input".to_string(),
+            "空合包无法投递".to_string(),
+        );
+    };
+    let conversation_id = first
+        .delivery
+        .pointer("/target_snapshot/conversation_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let candidates: Vec<PackCandidate> = members
+        .iter()
+        .filter_map(|m| {
+            PackCandidate::from_records(
+                &engine.config.principals,
+                &engine.local_machine_id,
+                m.message.clone(),
+                m.delivery.clone(),
+                false,
+            )
+        })
+        .collect();
+    if candidates.len() != members.len() {
+        return DeliveryExecOutcome::FailedBeforeSend(
+            "invalid_input".to_string(),
+            "合包成员记录不完整".to_string(),
+        );
+    }
+    let refs: Vec<&PackCandidate> = candidates.iter().collect();
+    let merged = render_merged_pack_text(&refs, None, false);
+    let mut seed = String::from("ag-pack-v1|");
+    for m in members {
+        seed.push_str(&m.delivery_id);
+        seed.push(':');
+        seed.push_str(&m.edit_revision.to_string());
+        seed.push(';');
+    }
+    let client_msg_id = format!("pack-{}", &sha256_hex(seed.as_bytes())[..24]);
+    deliver_formatted_text_to_antigravity(
+        engine,
+        ag,
+        conversation_id,
+        &client_msg_id,
+        "when_idle",
+        &merged,
+    )
+    .await
+}
+
+async fn deliver_formatted_text_to_antigravity(
+    engine: &Arc<CoreEngine>,
+    ag: &Arc<crate::serve::hosts::antigravity::AntigravityLsClient>,
+    conversation_id: &str,
+    delivery_id: &str,
+    delivery_policy: &str,
+    formatted: &str,
+) -> DeliveryExecOutcome {
+    // Core itself enforces the `when_idle` gate in `deliver_to_antigravity_summary` by
+    // checking `status == RUNNING` before calling LS. Once Core admits delivery, always inject
+    // directly via `MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION`: passing
+    // `MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE` to Antigravity 2.0 LS deadlocks messages in the
+    // UI queue whenever `notFullyIdle=true` / `backgroundTaskCount > 0` (e.g. a recurring
+    // built-in `cron` timer), even though the conversation itself is already `IDLE`.
+    let delivery_strategy = "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION";
+
+    let mut first_live_ep: Option<crate::serve::hosts::antigravity::ResolvedLsEndpoint> = None;
+    let mut did_force_refresh = false;
+    let mut checked_ep_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for force_refresh in [false, true] {
+        if force_refresh {
+            did_force_refresh = true;
+        }
+        let endpoints = match ag.discover_async(force_refresh).await {
+            Ok(eps) if !eps.is_empty() => eps,
+            _ => continue,
+        };
+        for ep in &endpoints {
+            checked_ep_pids.insert(ep.pid);
+            let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await else {
+                continue;
+            };
+            if first_live_ep.is_none() {
+                first_live_ep = Some(ep.clone());
+            }
+            if let Some(summary) = all
+                .get("trajectorySummaries")
+                .and_then(|v| v.get(conversation_id))
+            {
+                if summary
+                    .pointer("/trajectoryMetadata/rootConversationId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|root_id| root_id != conversation_id)
+                {
+                    continue;
+                }
+                return deliver_to_antigravity_summary(
+                    engine,
+                    ag,
+                    ep,
+                    conversation_id,
+                    delivery_id,
+                    delivery_policy,
+                    delivery_strategy,
+                    formatted,
+                    summary,
+                )
+                .await;
+            }
+        }
+        if first_live_ep.is_some() {
+            break;
+        }
+    }
+
+    let mut target_confirmed_missing = false;
+    if let Some(ref live_ep) = first_live_ep {
+        let ag_bg = Arc::clone(ag);
+        let cid_bg = conversation_id.to_string();
+        let (lookup, has_disk_file) = tokio::task::spawn_blocking(move || {
+            let res = ag_bg.lookup_catalog_conversation(&cid_bg);
+            let has_file = matches!(
+                res,
+                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::NotFoundInCatalog
+            ) && ag_bg.has_persisted_conversation_file(&cid_bg);
+            (res, has_file)
+        })
+        .await
+        .unwrap_or((
+            crate::serve::hosts::antigravity_catalog::CatalogLookupResult::CatalogUnavailable,
+            false,
+        ));
+
+        target_confirmed_missing =
+            is_antigravity_target_authoritatively_missing(&lookup, has_disk_file);
+        if target_confirmed_missing && !did_force_refresh {
+            if let Ok(fresh_eps) = ag.discover_async(true).await {
+                for ep in &fresh_eps {
+                    if checked_ep_pids.contains(&ep.pid) {
+                        continue;
+                    }
+                    let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await else {
+                        continue;
+                    };
+                    if let Some(summary) = all
+                        .get("trajectorySummaries")
+                        .and_then(|v| v.get(conversation_id))
+                    {
+                        if summary
+                            .pointer("/trajectoryMetadata/rootConversationId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|root_id| root_id != conversation_id)
+                        {
+                            continue;
+                        }
+                        return deliver_to_antigravity_summary(
+                            engine,
+                            ag,
+                            ep,
+                            conversation_id,
+                            delivery_id,
+                            delivery_policy,
+                            delivery_strategy,
+                            formatted,
+                            summary,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        let (can_try_warm_load, known_steps, fallback_summary) = match lookup {
+            crate::serve::hosts::antigravity_catalog::CatalogLookupResult::Found(cat) => {
+                let mut synth = json!({
+                    "status": "CASCADE_RUN_STATUS_NOT_LOADED",
+                    "stepCount": cat.step_count,
+                });
+                if let Some(idx) = cat.last_user_input_step_index {
+                    synth["lastUserInputStepIndex"] = json!(idx);
+                }
+                (true, Some(cat.step_count), Some(synth))
+            }
+            crate::serve::hosts::antigravity_catalog::CatalogLookupResult::ExcludedOrDeleted => {
+                (false, None, None)
+            }
+            crate::serve::hosts::antigravity_catalog::CatalogLookupResult::NotFoundInCatalog => {
+                (has_disk_file, None, None)
+            }
+            crate::serve::hosts::antigravity_catalog::CatalogLookupResult::CatalogUnavailable => {
+                (true, None, None)
+            }
+        };
+
+        if can_try_warm_load {
+            if let Ok(warm) = ag
+                .warm_load_cold_trajectory(live_ep, conversation_id, known_steps)
+                .await
+            {
+                let summary_opt = match warm {
+                    crate::serve::hosts::antigravity::ColdWarmLoadResult::Loaded(s) => Some(s),
+                    crate::serve::hosts::antigravity::ColdWarmLoadResult::AcceptedWithoutSummary => {
+                        fallback_summary
+                    }
+                    crate::serve::hosts::antigravity::ColdWarmLoadResult::NotFound => None,
+                };
+                if let Some(summary) = summary_opt {
+                    return deliver_to_antigravity_summary(
+                        engine,
+                        ag,
+                        live_ep,
+                        conversation_id,
+                        delivery_id,
+                        delivery_policy,
+                        delivery_strategy,
+                        formatted,
+                        &summary,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    if target_confirmed_missing {
+        return DeliveryExecOutcome::Busy(
+            "target_conversation_not_found".to_string(),
+            "本机 Antigravity 目录与本地存档均未发现目标对话，请核对 conversation_id 是否拼写正确".to_string(),
+        );
+    }
+
+    DeliveryExecOutcome::Busy(
+        "unavailable".to_string(),
+        "本机 Antigravity LS 尚未发现或尚未加载目标对话".to_string(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn deliver_to_antigravity_summary(
     engine: &Arc<CoreEngine>,
@@ -4153,12 +4716,30 @@ async fn deliver_to_antigravity_summary(
     formatted: &str,
     summary: &Value,
 ) -> DeliveryExecOutcome {
-    let st = summary.get("status").and_then(Value::as_str).unwrap_or("IDLE");
-    let running = matches!(st, "RUNNING" | "CASCADE_RUN_STATUS_RUNNING" | "running");
-    if delivery_policy == "when_idle" && running {
+    let raw_status = summary.get("status").and_then(Value::as_str);
+    let running = raw_status
+        .is_some_and(|st| matches!(st, "RUNNING" | "CASCADE_RUN_STATUS_RUNNING" | "running"));
+    // P1-N: For `when_idle`, NEVER treat missing or unrecognized status enums as IDLE!
+    // Only dispatch when the LS explicitly reports an idle/waiting state.
+    let explicitly_idle = raw_status.is_some_and(|st| {
+        matches!(
+            st,
+            "IDLE"
+                | "CASCADE_RUN_STATUS_IDLE"
+                | "idle"
+                | "WAITING_FOR_USER"
+                | "CASCADE_RUN_STATUS_WAITING_FOR_USER"
+                | "waiting_for_user"
+        )
+    });
+    if delivery_policy == "when_idle" && !explicitly_idle {
         return DeliveryExecOutcome::Busy(
             "busy".to_string(),
-            "目标反重力对话正在运行，按 when_idle 策略等待空闲".to_string(),
+            if running {
+                "目标反重力对话正在运行，按 when_idle 策略等待空闲".to_string()
+            } else {
+                "目标反重力对话空闲状态暂未明确确认，按 when_idle 策略限速复查".to_string()
+            },
         );
     }
     let prev_step_count = summary.get("stepCount").and_then(Value::as_u64).unwrap_or(0);

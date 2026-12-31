@@ -4,8 +4,10 @@ mod activity;
 mod bindings;
 mod boards;
 mod contacts;
+mod dispatch_batch;
 mod events;
 mod messages;
+mod pending;
 mod relay;
 mod schema;
 
@@ -13,8 +15,10 @@ pub use activity::*;
 pub use bindings::{identity_key, StoreIdentity};
 pub use boards::*;
 pub use contacts::*;
+pub use dispatch_batch::*;
 pub use events::*;
 pub use messages::*;
+pub use pending::*;
 pub use relay::*;
 
 use std::path::Path;
