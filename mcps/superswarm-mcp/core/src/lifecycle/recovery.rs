@@ -126,6 +126,7 @@ impl StopReason {
                 Some(_) => None,
                 None => delivery_release_reason(cause),
             })
+            .or_else(|| fallback_reason(cause))
     }
 
     pub(super) fn may_retry_release(cause: &Value) -> bool {
@@ -134,6 +135,7 @@ impl StopReason {
             && cause["reason_code"] != "PLATFORM_TRANSIENT"
             && !ReleaseReason::from_error(cause).is_some_and(ReleaseReason::requires_change)
             && delivery_release_reason(cause).is_none()
+            && fallback_reason(cause).is_none()
     }
 
     pub(super) fn release_record(cause: &Value) -> Value {
@@ -185,6 +187,22 @@ impl StopReason {
 
 fn primary_error_code(cause: &Value) -> Option<&str> {
     cause["code"].as_str().or_else(|| cause.as_str())
+}
+
+fn fallback_reason(cause: &Value) -> Option<(&'static str, &'static str)> {
+    if !cause["reason_code"].is_null()
+        || !(cause["code"].is_null() || cause["code"] == "TASK_FAILED")
+    {
+        return None;
+    }
+    let reason = cause["reason"].as_str()?;
+    match reason {
+        "WORKER_REFUSED" => Some(("WORKER_REFUSED", "执行方拒绝了任务")),
+        "WORKER_BLOCKED" => Some(("WORKER_BLOCKED", "执行方遇到阻塞")),
+        "PARTIAL_DELIVERY" | "NEEDS_LOCAL_VERIFICATION" => delivery_release_reason(&json!(reason)),
+        "PLATFORM_TRANSIENT" => Some(ReleaseReason::PlatformTransient.description()),
+        _ => ReleaseReason::parse(reason).map(ReleaseReason::description),
+    }
 }
 
 fn delivery_release_reason(cause: &Value) -> Option<(&'static str, &'static str)> {

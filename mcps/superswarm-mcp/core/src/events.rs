@@ -211,6 +211,10 @@ fn save_subscription(tx: &mut Tx<'_>, sub: &Subscription) -> Result<()> {
 }
 
 fn deactivate(tx: &mut Tx<'_>, sub: &mut Subscription) -> Result<()> {
+    end_subscription(tx, sub, true)
+}
+
+fn end_subscription(tx: &mut Tx<'_>, sub: &mut Subscription, gone: bool) -> Result<()> {
     let stamp = now();
     if sub.kind == EventKind::Available && sub.provider == "dot" && sub.live(stamp) {
         let prefix = route_prefix(&sub.principal_id, sub.kind);
@@ -233,21 +237,76 @@ fn deactivate(tx: &mut Tx<'_>, sub: &mut Subscription) -> Result<()> {
     }
     sub.active = false;
     save_subscription(tx, sub)?;
+    if sub.kind == EventKind::Available
+        && sub.provider == "dot"
+        && sub.verified_at > 0
+        && slot_available_sub_ids(tx, &sub.principal_id, stamp)?.is_empty()
+    {
+        tx.put(
+            &format!("dot_route_end:{}", sub.principal_id),
+            &json!({"queue": sub.queue, "at": stamp, "gone": gone}),
+        )?;
+    }
     outbox::cancel_pending(tx, &sub.id)
 }
 
-pub(crate) fn slot_available_sub_ids(tx: &Tx<'_>, principal_id: &str) -> Result<Vec<String>> {
+fn available_routes(tx: &Tx<'_>, principal_id: &str) -> Result<Vec<Subscription>> {
     if !ident(principal_id) {
         return Ok(Vec::new());
     }
     let prefix = route_prefix(principal_id, EventKind::Available);
-    let mut ids = Vec::new();
+    let mut routes = Vec::new();
     for (key, _) in tx.scan(&prefix)? {
-        if let Some(sub_id) = key.strip_prefix(&prefix) {
-            ids.push(sub_id.to_owned());
+        if let Some(id) = key.strip_prefix(&prefix)
+            && let Some(sub) = read_subscription(tx, id)?
+            && sub.id == id
+            && sub.active
+            && sub.tenant == TENANT
+            && sub.principal_id == principal_id
+            && sub.kind == EventKind::Available
+            && sub.authorized(tx)?
+        {
+            routes.push(sub);
         }
     }
-    Ok(ids)
+    Ok(routes)
+}
+
+pub(crate) fn slot_available_sub_ids(
+    tx: &Tx<'_>,
+    principal_id: &str,
+    stamp: u64,
+) -> Result<Vec<String>> {
+    Ok(available_routes(tx, principal_id)?
+        .into_iter()
+        .filter(|sub| sub.live(stamp))
+        .map(|sub| sub.id)
+        .collect())
+}
+
+pub(crate) fn missing_dot_subscription_since(
+    tx: &Tx<'_>,
+    principal_id: &str,
+    queue: &str,
+    stamp: u64,
+) -> Result<Option<u64>> {
+    let mut latest = None;
+    for sub in available_routes(tx, principal_id)? {
+        if sub.live(stamp) {
+            return Ok(None);
+        }
+        if sub.provider == "dot" && sub.verified_at > 0 && sub.verified_at < sub.expires_at {
+            latest = latest.max(Some(sub.expires_at));
+        }
+    }
+    if let Some(end) = tx.get(&format!("dot_route_end:{principal_id}"))?
+        && end["queue"] == queue
+        && let Some(at) = end["at"].as_u64()
+        && latest.is_none_or(|expiration| expiration <= at)
+    {
+        return Ok((end["gone"] == true).then_some(at));
+    }
+    Ok(latest)
 }
 
 pub(crate) fn slot_subscription_health(
@@ -255,35 +314,13 @@ pub(crate) fn slot_subscription_health(
     principal_id: &str,
     stamp: u64,
 ) -> Result<Value> {
-    if !ident(principal_id) {
-        return Ok(json!({
-            "live": false,
-            "active_count": 0,
-            "expires_at": null
-        }));
-    }
-    let prefix = route_prefix(principal_id, EventKind::Available);
     let mut active_count = 0_u64;
     let mut max_expires_at = None::<u64>;
-    for (key, _) in tx.scan(&prefix)? {
-        let Some(sub_id) = key.strip_prefix(&prefix) else {
-            continue;
-        };
-        let Some(sub) = read_subscription(tx, sub_id)?.filter(|sub| {
-            sub.live(stamp)
-                && sub.tenant == TENANT
-                && sub.id == sub_id
-                && sub.principal_id == principal_id
-                && sub.kind == EventKind::Available
-        }) else {
-            continue;
-        };
-        if !sub.authorized(tx)? {
-            continue;
+    for sub in available_routes(tx, principal_id)? {
+        if sub.live(stamp) {
+            active_count += 1;
+            max_expires_at = max_expires_at.max(Some(sub.expires_at));
         }
-        active_count = active_count.saturating_add(1);
-        max_expires_at =
-            Some(max_expires_at.map_or(sub.expires_at, |current| current.max(sub.expires_at)));
     }
     Ok(json!({
         "live": active_count > 0,
@@ -786,7 +823,7 @@ async fn dispatch(app: &App, principal: &Value, method: &str, params: &Value) ->
                 if let Some(mut sub) =
                     read_subscription(tx, &spec.id)?.filter(|sub| sub.matches(&spec))
                 {
-                    deactivate(tx, &mut sub)?;
+                    end_subscription(tx, &mut sub, false)?;
                 }
                 Ok(json!({}))
             })

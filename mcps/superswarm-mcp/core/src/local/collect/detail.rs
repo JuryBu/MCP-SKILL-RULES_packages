@@ -280,18 +280,18 @@ impl<'task> Detail<'task> {
     }
 
     fn set_summary_result(&self, item: &mut Value, limit: usize, prefer_inline: bool) {
-        if let Some((body, reference)) = &self.result
-            && let Some(object) = item.as_object_mut()
-        {
+        if let Some((body, reference)) = &self.result {
             let preview = chars_prefix(body, limit);
             if prefer_inline && preview.len() == body.len() {
-                object.remove("result_ref");
-                object.remove("result_truncated");
-                object.insert("result".to_owned(), self.task["result"].clone());
+                if let Some(object) = item.as_object_mut() {
+                    object.remove("result_ref");
+                    object.remove("result_truncated");
+                    object.remove("result_preview");
+                    object.remove("result_read");
+                }
+                item["result"] = self.task["result"].clone();
             } else {
-                object.insert("result_ref".to_owned(), reference.view());
-                object.insert("result_truncated".to_owned(), json!(true));
-                object.insert("result".to_owned(), json!(preview));
+                super::body::preview(item, reference, preview, false);
             }
         }
     }
@@ -374,16 +374,15 @@ impl<'task> Detail<'task> {
         if let Some((body, reference)) = &self.result {
             let inline_limit = if tail { 384 } else { DEFAULT_BYTES };
             if body.len() > inline_limit || size(&self.task["result"]) > inline_limit {
-                item["result_ref"] = reference.view();
-                item["result"] = json!(excerpt(body, inline_limit.min(512), tail));
+                let preview = excerpt(body, inline_limit.min(512), tail);
+                super::body::preview(&mut item, reference, preview, tail);
             } else {
                 item["result"] = self.task["result"].clone();
             }
         }
         if first && !fits(&item) {
             if let Some((body, reference)) = &self.result {
-                item["result_ref"] = reference.view();
-                item["result"] = json!(excerpt(body, 180, tail));
+                super::body::preview(&mut item, reference, excerpt(body, 180, tail), tail);
             }
             while count > 1 && !fits(&item) {
                 count -= 1;
@@ -433,6 +432,12 @@ fn trim_previews(item: &mut Value, limit: usize, include_referenced_result: bool
         if let Some(Value::String(value)) = item.pointer_mut(pointer) {
             *value = excerpt(value, limit, tail && pointer == "/result").to_owned();
         }
+    }
+    if include_referenced_result && !item["result_ref"].is_null() {
+        item["result_truncated"] = json!(
+            (item["result"].as_str().map_or(0, str::len) as u64)
+                < item["result_ref"]["bytes"].as_u64().unwrap_or_default()
+        );
     }
 }
 
@@ -490,13 +495,12 @@ pub(super) fn render(
         if let Some(hit) = entry.hit() {
             let mut detail = Detail::prepare(app, hit, summary, artifact_offset, at)?;
             let fits = |item: &Value| {
-                if summary {
-                    let mut page = candidate.clone();
-                    push_item(&mut page, item.clone()).is_ok()
-                        && crate::rpc::fits_local(&page, envelope)
-                } else {
-                    fits_legacy(&candidate, item, view)
+                if !summary && !fits_legacy(&candidate, item, view) {
+                    return false;
                 }
+                let mut page = candidate.clone();
+                push_item(&mut page, item.clone()).is_ok()
+                    && crate::rpc::fits_local(&page, envelope)
             };
             let first = returned_tasks == 0;
             let pack = |detail: &Detail<'_>| {
@@ -527,7 +531,7 @@ pub(super) fn render(
             detail.persist(app, &item)?;
             push_item(&mut candidate, item)?;
             returned_tasks += 1;
-        } else if summary && !crate::rpc::fits_local(&candidate, envelope) {
+        } else if !crate::rpc::fits_local(&candidate, envelope) {
             ensure!(
                 index > 0,
                 "COLLECT_RECORD_TOO_LARGE 单项结果超出安全响应预算"
@@ -536,11 +540,9 @@ pub(super) fn render(
         }
         output = candidate;
     }
-    if summary {
-        ensure!(
-            crate::rpc::fits_local(&output, envelope),
-            "COLLECT_RECORD_TOO_LARGE 单项结果超出安全响应预算"
-        );
-    }
+    ensure!(
+        crate::rpc::fits_local(&output, envelope),
+        "COLLECT_RECORD_TOO_LARGE 单项结果超出安全响应预算"
+    );
     Ok(output)
 }

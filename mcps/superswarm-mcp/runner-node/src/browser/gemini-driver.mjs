@@ -45,6 +45,7 @@ import {
 import {
   ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN,
   BLACKLIST_HARD_GUARD_RULES,
+  INVISIBLE_FORMAT_RE,
   MCP_APPROVE_ONCE_BTN_PATTERN,
   MCP_CARD_HARD_EXCLUSION_PATTERNS,
   NON_ACTION_CONFIRMATION_BTN_PATTERN,
@@ -60,12 +61,15 @@ import {
   isNonActionConfirmationButton,
   matchBlacklistHardGuard,
   normalizeMcpToolName,
+  normalizeSingleLineCardText,
+  stripInvisibleFormatChars,
 } from './approval-policy.mjs';
 
 export {
   ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN,
   BLACKLIST_HARD_GUARD_RULES,
   DomVerificationError,
+  INVISIBLE_FORMAT_RE,
   MATERIAL_ICON_LIGATURE_PATTERN,
   MCP_APPROVE_ONCE_BTN_PATTERN,
   ModelUnavailableError,
@@ -92,7 +96,9 @@ export {
   normalizeModeLabel,
   normalizeModeRequest,
   normalizeModelLabel,
+  normalizeSingleLineCardText,
   resolveRequestedGeminiModel,
+  stripInvisibleFormatChars,
   verifySelectedModeAndModel,
 };
 
@@ -839,16 +845,33 @@ const MEDIA_FILE_EXTENSIONS = new Set([
   '.png',
   '.jpg',
   '.jpeg',
+  '.jfif',
   '.webp',
   '.gif',
   '.bmp',
   '.svg',
+  '.ico',
+  '.tif',
+  '.tiff',
   '.avif',
   '.heic',
+  '.heif',
   '.mp4',
+  '.m4v',
   '.mov',
   '.webm',
   '.mkv',
+  '.avi',
+  '.mpeg',
+  '.mpg',
+  '.3gp',
+  '.ogv',
+  '.mp3',
+  '.wav',
+  '.ogg',
+  '.m4a',
+  '.flac',
+  '.aac',
 ]);
 
 /**
@@ -1375,8 +1398,23 @@ export function selectFileUploadPlan(inputDescriptors = [], filePaths = []) {
   const nonCapture = all.filter((d) => !d.capture);
   if (nonCapture.length === 0) return [];
   const pool = nonCapture;
-  const isMediaOnly = (d) => Boolean(d.accept) && /image/i.test(d.accept) && !d.accept.includes('*/*');
-  const isUniversal = (d) => !d.accept || d.accept.includes('*/*');
+  const parseAcceptTokens = (accept) =>
+    String(accept || '')
+      .split(',')
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean);
+  const isMediaAcceptToken = (t) =>
+    /^(?:image|video|audio)\/(?:\*|[a-z0-9.+-]+)$/i.test(t) ||
+    MEDIA_FILE_EXTENSIONS.has(t);
+  const isMediaOnly = (d) => {
+    const tokens = parseAcceptTokens(d.accept);
+    if (tokens.length === 0 || tokens.includes('*/*')) return false;
+    return tokens.every((t) => isMediaAcceptToken(t));
+  };
+  const isUniversal = (d) => {
+    const tokens = parseAcceptTokens(d.accept);
+    return tokens.length === 0 || tokens.includes('*/*');
+  };
 
   const mediaMulti = pool.find((d) => isMediaOnly(d) && d.multiple) || null;
   const mediaSingle = pool.find((d) => isMediaOnly(d) && !d.multiple) || null;
@@ -1420,12 +1458,17 @@ export function selectFileUploadPlan(inputDescriptors = [], filePaths = []) {
   }
 
   // 场景 3：无通用多文件框时按类型回退（若落到 multiple=false 控件且文件 > 1，自动走 sequential 逐张送入）
+  // 严禁在仅存在纯媒体框（accept=image/*,video/*,audio/*）时把纯文档硬塞入 pool[0] 短路轮询与菜单回退
+  const nonMediaPool = pool.filter((d) => !isMediaOnly(d));
   const mediaTarget = mediaFiles.length > 0
     ? (mediaMulti || (mediaFiles.length === 1 ? (mediaSingle || universalSingle || pool[0]) : (universalSingle || mediaSingle || pool[0])))
     : null;
   const docTarget = docFiles.length > 0
-    ? (docMulti || docSingle || universalSingle || pool[0])
+    ? (docMulti || docSingle || universalSingle || nonMediaPool[0] || null)
     : null;
+  if (docFiles.length > 0 && !docTarget) {
+    return [];
+  }
 
   if (mediaTarget && docTarget && mediaTarget.idx === docTarget.idx) {
     return [makeStep(mediaTarget, files)];
@@ -2787,8 +2830,8 @@ export class PlaywrightPageAdapter {
     return { observedMode, observedModel };
   }
 
-  async _uploadViaDomFileInputs(page, filePaths) {
-    const descriptors = await page
+  async _readFileInputDescriptors(page) {
+    return page
       .evaluate(() =>
         Array.from(document.querySelectorAll('input[type="file"]')).map((el, idx) => ({
           idx,
@@ -2799,13 +2842,69 @@ export class PlaywrightPageAdapter {
         })),
       )
       .catch(() => []);
-    if (descriptors.length === 0) {
-      return false;
+  }
+
+  async _findUploadToolsMenuTrigger(page) {
+    const NOT_SIDENAV =
+      ':not(bard-sidenav *):not(side-navigation-content *):not([data-test-id*="sidenav"] *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
+    // 严格分档探测，优先精确匹配「上传和工具」，严禁把纯「Tools」按钮混入高优抢点
+    const tieredSelectors = [
+      `input-container button[aria-label*="上传和工具"]${NOT_SIDENAV}:visible`,
+      `input-container button[aria-label*="Upload and tools" i]${NOT_SIDENAV}:visible`,
+      `button[aria-label*="上传和工具"]${NOT_SIDENAV}:visible`,
+      `button[aria-label*="Upload and tools" i]${NOT_SIDENAV}:visible`,
+      `input-container button[aria-label*="输入菜单"]${NOT_SIDENAV}:visible`,
+      `input-container button[aria-label*="input menu" i]${NOT_SIDENAV}:visible`,
+      `input-container button[aria-label*="上传"][aria-haspopup="menu"]${NOT_SIDENAV}:visible`,
+      `input-container button[aria-label*="Upload" i][aria-haspopup="menu"]${NOT_SIDENAV}:visible`,
+      `button[aria-label*="输入菜单"]${NOT_SIDENAV}:visible`,
+      `button[aria-label*="input menu" i]${NOT_SIDENAV}:visible`,
+    ];
+    for (const sel of tieredSelectors) {
+      const loc = page.locator(sel).first();
+      const vis = await loc.isVisible().catch(() => false);
+      if (vis) return loc;
+    }
+    return null;
+  }
+
+  async _tryUploadViaDomFileInputs(
+    page,
+    filePaths,
+    {
+      waitMs = 0,
+      pollIntervalMs = DEFAULTS.FILE_INPUT_MOUNT_POLL_INTERVAL_MS,
+      allowEarlyMenuFallback = false,
+    } = {},
+  ) {
+    const safeWaitMs = Math.max(0, Number(waitMs) || 0);
+    const safePollMs = Math.max(20, Number(pollIntervalMs) || 250);
+    const startedAt = Date.now();
+    let descriptors = await this._readFileInputDescriptors(page);
+    let plan = descriptors.length > 0 ? selectFileUploadPlan(descriptors, filePaths) : [];
+
+    // 仅当页面瞬态尚未挂载 input[type="file"]（最多等 waitMs）或已有节点但全是 capture/不匹配（最多短等 500ms）时轮询；
+    // 若已见到新版「上传和工具」触发按钮且持续 >= 1.5s 仍 descriptors===0，提前切入菜单回退避免白等满 5s。
+    while (plan.length === 0 && safeWaitMs > 0) {
+      const elapsed = Date.now() - startedAt;
+      const capMs = descriptors.length === 0 ? safeWaitMs : Math.min(safeWaitMs, 500);
+      if (elapsed >= capMs) break;
+      if (allowEarlyMenuFallback && descriptors.length === 0 && elapsed >= 1500) {
+        const menuTrigger = await this._findUploadToolsMenuTrigger(page).catch(() => null);
+        if (menuTrigger) break;
+      }
+      const sleepMs = Math.min(safePollMs, capMs - elapsed);
+      if (typeof page?.waitForTimeout === 'function') {
+        await page.waitForTimeout(sleepMs).catch(() => {});
+      } else {
+        await new Promise((r) => setTimeout(r, sleepMs));
+      }
+      descriptors = await this._readFileInputDescriptors(page);
+      plan = descriptors.length > 0 ? selectFileUploadPlan(descriptors, filePaths) : [];
     }
 
-    const plan = selectFileUploadPlan(descriptors, filePaths);
-    if (plan.length === 0) {
-      return false;
+    if (descriptors.length === 0 || plan.length === 0) {
+      return { uploaded: false, descriptorsCount: descriptors.length, planLength: plan.length };
     }
 
     const allInputs = page.locator('input[type="file"]');
@@ -2814,29 +2913,151 @@ export class PlaywrightPageAdapter {
       if (step.mode === 'sequential') {
         for (const singleFile of step.files) {
           await target.setInputFiles(singleFile);
-          await page.waitForTimeout(450);
+          await page.waitForTimeout(450).catch(() => {});
         }
       } else {
         await target.setInputFiles(step.files);
-        await page.waitForTimeout(700);
+        await page.waitForTimeout(700).catch(() => {});
       }
     }
-    return true;
+    return { uploaded: true, descriptorsCount: descriptors.length, planLength: plan.length };
   }
 
-  async uploadFiles(page, filePaths) {
+  async _uploadViaDomFileInputs(page, filePaths, opts = {}) {
+    const res = await this._tryUploadViaDomFileInputs(page, filePaths, opts);
+    return res.uploaded;
+  }
+
+  async _applyFileChooserUpload(page, initialChooser, filePaths, reopenTriggerAndClick, onCleanup = null) {
+    const supportsMultiple =
+      typeof initialChooser.isMultiple === 'function' ? Boolean(initialChooser.isMultiple()) : true;
+    if (supportsMultiple || filePaths.length <= 1) {
+      await initialChooser.setFiles(filePaths);
+      await page.waitForTimeout(500).catch(() => {});
+      return;
+    }
+    await initialChooser.setFiles(filePaths[0]);
+    await page.waitForTimeout(450).catch(() => {});
+    for (let i = 1; i < filePaths.length; i += 1) {
+      const nextChooserPromise = page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null);
+      let reopenedOpened = false;
+      try {
+        const res = await reopenTriggerAndClick();
+        if (typeof res === 'boolean') {
+          reopenedOpened = res;
+        } else {
+          reopenedOpened = Boolean(res?.clicked);
+        }
+        const nextChooser = reopenedOpened ? await nextChooserPromise : null;
+        if (nextChooser) {
+          await nextChooser.setFiles(filePaths[i]);
+          await page.waitForTimeout(450).catch(() => {});
+        } else if (await this._uploadViaDomFileInputs(page, [filePaths[i]], { waitMs: 500 })) {
+          // 动态挂载出 input[type="file"] 时安全兜底续传
+        } else {
+          if (typeof onCleanup === 'function') await onCleanup();
+          throw new Error('单文件选择器逐张续传时未能再次打开文件选择器');
+        }
+      } catch (err) {
+        if (typeof onCleanup === 'function') await onCleanup();
+        throw err;
+      }
+    }
+  }
+
+  async _dismissUploadOverlayMenu(page) {
+    await page?.keyboard?.press?.('Escape').catch(() => {});
+    await page?.waitForTimeout?.(150).catch(() => {});
+  }
+
+  async _openUploadToolsMenuAndFindFileItem(page) {
+    const menuTrigger = await this._findUploadToolsMenuTrigger(page);
+    if (!menuTrigger) {
+      return { opened: false, itemLocator: null };
+    }
+
+    await menuTrigger.click({ timeout: 5000 });
+    await page.waitForTimeout(450).catch(() => {});
+
+    const FILE_ITEM_EXCLUDE_RE =
+      /云端硬盘|雲端硬碟|Google\s*Drive|\bDrive\b|相册|相簿|照片|Photos|更多上传选项|更多上傳選項|More\s+upload|GitHub|导入代码|匯入程式碼|Import\s+code|NotebookLM|Deep\s*Research|Canvas|工具|Tools|拍照|相机|相機|Camera/i;
+    const FILE_ITEM_MATCH_RE =
+      /^(?:文件|檔案|上传文件|上傳檔案|从本地上传|從本地上傳|从计算机上传|從電腦上傳|从设备上传|從裝置上傳|Upload\s+files?|Add\s+files?|Files?)(?:\s|[.。·:：]|$)/i;
+    const overlayItems = page.locator(
+      '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane button, mat-menu-panel button, [role="menu"] [role="menuitem"]',
+    );
+    const count = await overlayItems.count().catch(() => 0);
+    for (let i = 0; i < count; i += 1) {
+      const candidate = overlayItems.nth(i);
+      const vis = await candidate.isVisible().catch(() => false);
+      if (!vis) continue;
+      const info = await candidate
+        .evaluate((el) => {
+          const skipSel =
+            'mat-icon, gem-icon, svg, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, .material-symbols-rounded, [aria-hidden="true"]';
+          let text = '';
+          if (el && typeof el.cloneNode === 'function' && typeof document !== 'undefined' && typeof document.createTreeWalker === 'function') {
+            const clone = el.cloneNode(true);
+            for (const icon of clone.querySelectorAll?.(skipSel) || []) {
+              icon.remove?.();
+            }
+            const parts = [];
+            const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+            let node = walker.nextNode();
+            while (node) {
+              const piece = String(node.nodeValue || '').trim();
+              if (piece) parts.push(piece);
+              node = walker.nextNode();
+            }
+            text = parts.join(' ').replace(/\s+/g, ' ').trim();
+          }
+          if (!text) {
+            text = String(el?.innerText || el?.textContent || '').replace(/\s+/g, ' ').trim();
+          }
+          return {
+            text,
+            aria: String(el?.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim(),
+            hasPopupMenu: el?.getAttribute?.('aria-haspopup') === 'menu',
+          };
+        })
+        .catch(() => ({ text: '', aria: '', hasPopupMenu: false }));
+      if (info.hasPopupMenu) continue;
+      const combined = `${info.text} ${info.aria}`.trim();
+      if (!combined || FILE_ITEM_EXCLUDE_RE.test(combined)) continue;
+      if (FILE_ITEM_MATCH_RE.test(info.text) || FILE_ITEM_MATCH_RE.test(info.aria)) {
+        return { opened: true, itemLocator: candidate };
+      }
+    }
+    return { opened: true, itemLocator: null };
+  }
+
+  async uploadFiles(
+    page,
+    filePaths,
+    {
+      mountWaitMs = DEFAULTS.FILE_INPUT_MOUNT_WAIT_MS,
+      pollIntervalMs = DEFAULTS.FILE_INPUT_MOUNT_POLL_INTERVAL_MS,
+    } = {},
+  ) {
+    if (!Array.isArray(filePaths) || filePaths.length === 0) return;
     for (const fp of filePaths) {
       if (!fs.existsSync(fp)) {
         throw new Error(`待上传本地附件不存在：${path.basename(fp)}`);
       }
     }
 
-    if (await this._uploadViaDomFileInputs(page, filePaths)) {
+    const domAttempt = await this._tryUploadViaDomFileInputs(page, filePaths, {
+      waitMs: mountWaitMs,
+      pollIntervalMs,
+      allowEarlyMenuFallback: true,
+    });
+    if (domAttempt.uploaded) {
       return;
     }
+    let lastDescriptorsCount = domAttempt.descriptorsCount;
 
     const NOT_SIDENAV_OR_MENU =
-      ':not([aria-haspopup="menu"]):not(.mat-mdc-menu-trigger):not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
+      ':not([aria-haspopup="menu"]):not([aria-expanded]):not([aria-label*="上传和工具"]):not([aria-label*="Upload and tools" i]):not(.mat-mdc-menu-trigger):not(bard-sidenav *):not(side-navigation-content *):not([data-test-id*="sidenav"] *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
     const uploadTrigger = page
       .locator(
         [
@@ -2852,43 +3073,95 @@ export class PlaywrightPageAdapter {
       )
       .first();
     const triggerVisible = await uploadTrigger.isVisible().catch(() => false);
-    if (!triggerVisible) {
-      throw new Error('页面未找到可用的附件上传控件');
-    }
-
-    const chooserPromise = page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null);
-    await uploadTrigger.click({ timeout: 5000 });
-    const chooser = await chooserPromise;
-    if (chooser) {
-      const supportsMultiple = typeof chooser.isMultiple === 'function' ? Boolean(chooser.isMultiple()) : true;
-      if (supportsMultiple || filePaths.length <= 1) {
-        await chooser.setFiles(filePaths);
-        await page.waitForTimeout(500);
+    if (triggerVisible) {
+      const chooserPromise = page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null);
+      await uploadTrigger.click({ timeout: 5000 });
+      const chooser = await chooserPromise;
+      if (chooser) {
+        await this._applyFileChooserUpload(page, chooser, filePaths, async () => {
+          await uploadTrigger.click({ timeout: 5000 });
+          return true;
+        });
         return;
       }
-      await chooser.setFiles(filePaths[0]);
-      await page.waitForTimeout(450);
-      for (let i = 1; i < filePaths.length; i += 1) {
-        const nextChooserPromise = page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null);
-        await uploadTrigger.click({ timeout: 5000 });
-        const nextChooser = await nextChooserPromise;
-        if (nextChooser) {
-          await nextChooser.setFiles(filePaths[i]);
-          await page.waitForTimeout(450);
-        } else if (await this._uploadViaDomFileInputs(page, [filePaths[i]])) {
-          // 动态挂载出 input[type="file"] 时安全兜底续传
-        } else {
-          throw new Error('单文件选择器逐张续传时未能再次打开文件选择器');
-        }
+      const postClickDom = await this._tryUploadViaDomFileInputs(page, filePaths, {
+        waitMs: Math.min(mountWaitMs, 1000),
+        pollIntervalMs,
+      });
+      if (postClickDom.uploaded) {
+        return;
       }
-      return;
+      lastDescriptorsCount = postClickDom.descriptorsCount;
+      throw new Error(`触发上传按钮后仍未检测到文件选择器或文件输入框（descriptors=${lastDescriptorsCount}）`);
     }
 
-    if (await this._uploadViaDomFileInputs(page, filePaths)) {
-      return;
-    }
+    // 回退链二：适配新版 Gemini 输入区「上传和工具」（aria-haspopup="menu"）→「文件」菜单项；
+    // 任意未完成路径（抛错、无选择器、未命中文件项或续传失败）一律在 finally 中按 Escape 收起浮层。
+    const menuRes = await this._openUploadToolsMenuAndFindFileItem(page).catch(() => ({
+      opened: false,
+      itemLocator: null,
+    }));
+    let uploadSucceeded = false;
+    let menuDismissed = false;
+    try {
+      if (menuRes.opened && menuRes.itemLocator) {
+        const chooserPromise = page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null);
+        await menuRes.itemLocator.click({ timeout: 5000 });
+        const chooser = await chooserPromise;
+        if (chooser) {
+          await this._applyFileChooserUpload(
+            page,
+            chooser,
+            filePaths,
+            async () => {
+              const nextMenu = await this._openUploadToolsMenuAndFindFileItem(page).catch(() => ({
+                opened: false,
+                itemLocator: null,
+              }));
+              if (!nextMenu.opened || !nextMenu.itemLocator) {
+                if (nextMenu.opened) await this._dismissUploadOverlayMenu(page);
+                return false;
+              }
+              await nextMenu.itemLocator.click({ timeout: 5000 });
+              return true;
+            },
+            () => this._dismissUploadOverlayMenu(page),
+          );
+          uploadSucceeded = true;
+          return;
+        }
+        const postMenuDom = await this._tryUploadViaDomFileInputs(page, filePaths, {
+          waitMs: Math.min(mountWaitMs, 1200),
+          pollIntervalMs: Math.min(pollIntervalMs, 200),
+        });
+        if (postMenuDom.uploaded) {
+          uploadSucceeded = true;
+          return;
+        }
+        lastDescriptorsCount = postMenuDom.descriptorsCount;
+        throw new Error(`展开「上传和工具」并点击「文件」后仍未检测到文件选择器或文件输入框（descriptors=${lastDescriptorsCount}）`);
+      }
 
-    throw new Error('触发上传按钮后仍未检测到文件选择器或文件输入框');
+      if (menuRes.opened) {
+        await this._dismissUploadOverlayMenu(page);
+        menuDismissed = true;
+        const postOpenDom = await this._tryUploadViaDomFileInputs(page, filePaths, {
+          waitMs: Math.min(mountWaitMs, 800),
+          pollIntervalMs: Math.min(pollIntervalMs, 200),
+        });
+        if (postOpenDom.uploaded) {
+          uploadSucceeded = true;
+          return;
+        }
+        lastDescriptorsCount = postOpenDom.descriptorsCount;
+      }
+
+      throw new Error(`页面未找到可用的附件上传控件（descriptors=${lastDescriptorsCount}）`);
+    } finally {
+      if (menuRes.opened && !uploadSucceeded && !menuDismissed) {
+        await this._dismissUploadOverlayMenu(page);
+      }
+    }
   }
 
   async _clearContentEditableEditor(page, editor) {
@@ -3951,11 +4224,19 @@ export class PlaywrightPageAdapter {
     }
 
     return page
-      .evaluate((cardSel) => {
-        const isVis = (el) => {
-          if (!el) return false;
+      .evaluate(async ({ cardSel, scrollSettleMs, invisiblePatternSource, alwaysAllowSource }) => {
+        const invisibleRe = new RegExp(invisiblePatternSource, 'gu');
+        const alwaysAllowRe = new RegExp(alwaysAllowSource, 'i');
+        const substantiveRe = /[\p{L}\p{N}]/u;
+        const stripInvisible = (s) => String(s || '').replace(invisibleRe, '');
+        const normalizeSingle = (s) => stripInvisible(s).replace(/\s+/g, ' ').trim();
+        const isCssHidden = (el) => {
+          if (!el) return true;
           const st = window.getComputedStyle(el);
-          if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+          return !st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0;
+        };
+        const isVis = (el) => {
+          if (isCssHidden(el)) return false;
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         };
@@ -3968,13 +4249,56 @@ export class PlaywrightPageAdapter {
           return false;
         };
         const inSidenavEl = (el) => Boolean(el?.closest?.('bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside'));
+        const nonActionTestIdRe = /(?:expand|collapse|toggle|detail|copy)/i;
+        const nonActionIconTextRe =
+          /^(?:keyboard_arrow_(?:down|up|left|right)|expand_(?:more|less)|chevron_(?:left|right)|content_copy|more_(?:vert|horiz))$/i;
+        const noiseRemoveSel =
+          '[data-test-id="confirmation-buttons-row"], .button-row, .button-group, button, mat-icon, gem-icon, svg, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, .material-symbols-rounded, style, script, noscript, template, [hidden], [aria-hidden="true"]';
 
-        const results = [];
-        const cardNodes = Array.from(document.querySelectorAll(cardSel));
-        for (let idx = 0; idx < cardNodes.length; idx += 1) {
-          const card = cardNodes[idx];
-          const isLegacyRemy = card.tagName.toLowerCase() === 'remy-confirmation-card-v2';
-          const isIslandCard = !isLegacyRemy && card.getAttribute('data-test-id') === 'confirmation-action-card';
+        const readCardContentText = (card) => {
+          // 摒弃 detached clone.innerText（按规范会退化为 textContent 并泄漏 <style>/<script>/CSS 隐藏占位文），
+          // 直接在活 DOM 上以 TreeWalker 仅采集真实可见、非噪声子树内的文本节点。
+          if (!card || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function') {
+            return '';
+          }
+          const showTextFlag = typeof NodeFilter !== 'undefined' && NodeFilter.SHOW_TEXT ? NodeFilter.SHOW_TEXT : 4;
+          try {
+            const parts = [];
+            const walker = document.createTreeWalker(card, showTextFlag);
+            let node = walker.nextNode();
+            while (node) {
+              const rawVal = stripInvisible(node.nodeValue || '').trim();
+              if (rawVal) {
+                const parentEl = node.parentElement;
+                let skip = !parentEl;
+                if (!skip && !isVis(parentEl)) {
+                  skip = true;
+                }
+                let cur = parentEl;
+                while (!skip && cur && cur !== card) {
+                  if (typeof cur.matches === 'function' && cur.matches(noiseRemoveSel)) {
+                    skip = true;
+                    break;
+                  }
+                  if (isCssHidden(cur)) {
+                    skip = true;
+                    break;
+                  }
+                  cur = cur.parentElement;
+                }
+                if (!skip) {
+                  parts.push(rawVal);
+                }
+              }
+              node = walker.nextNode();
+            }
+            return parts.join(' ').replace(/\s+/g, ' ').trim();
+          } catch {
+            return '';
+          }
+        };
+
+        const readCardFields = (card, isIslandCard) => {
           const titleEl = isIslandCard
             ? card.querySelector('h3, h2, [role="heading"], [data-test-id="gem-banner-title-slot"] h3, [data-test-id="gem-banner-title-slot"]')
             : card.querySelector('[data-test-id="gem-banner-title-slot"] h3, [data-test-id="gem-banner-title-slot"], h3, h2');
@@ -3985,13 +4309,14 @@ export class PlaywrightPageAdapter {
             ? card.querySelector('[data-test-id="confirmation-collapsed-details"], .collapsed-details')
             : card.querySelector('.collapsed-details, [data-test-id="confirmation-collapsed-details"]');
           const detailItems = Array.from(card.querySelectorAll('[data-test-id="confirmation-detail-item"]'))
-            .map((el) => (el.innerText || '').trim())
+            .map((el) => stripInvisible(el.innerText || '').trim())
             .filter(Boolean);
-          let detailsRaw = (collapsedDetailsEl?.innerText || '').trim();
+          let detailsRaw = stripInvisible(collapsedDetailsEl?.innerText || '').trim();
           if (!detailsRaw && detailItems.length > 0) {
             detailsRaw = detailItems.join('\n');
           }
-          const cardFullRaw = (card.innerText || '').trim();
+          const cardFullRaw = stripInvisible(card.innerText || '').trim();
+          const contentRaw = readCardContentText(card);
           const extractCwdLines = (...sources) => {
             const found = [];
             const seen = new Set();
@@ -4008,23 +4333,34 @@ export class PlaywrightPageAdapter {
             }
             return found.slice(-4);
           };
-          const cwdDetailLines = extractCwdLines(...detailItems, detailsRaw, cardFullRaw);
+          const cwdDetailLines = extractCwdLines(...detailItems, detailsRaw, contentRaw, cardFullRaw);
+          let hasTruncatedText = false;
           const preserveHeadTailAndCwd = (rawText, headLen, tailLen) => {
             const str = String(rawText || '');
-            let base = str.length <= headLen + tailLen
-              ? str
-              : `${str.slice(0, headLen)}\n...\n${str.slice(-tailLen)}`;
+            let base;
+            if (str.length <= headLen + tailLen) {
+              base = str;
+            } else {
+              hasTruncatedText = true;
+              base = `${str.slice(0, headLen)}\n...\n${str.slice(-tailLen)}`;
+            }
             const missingCwd = cwdDetailLines.filter((line) => !base.includes(line));
             if (missingCwd.length > 0) {
               base = base ? `${base}\n${missingCwd.join('\n')}` : missingCwd.join('\n');
             }
             return base;
           };
-          const detailsText = preserveHeadTailAndCwd(detailsRaw, 1000, 600);
-          const fullText = preserveHeadTailAndCwd(cardFullRaw, 1600, 800);
-          const nonActionTestIdRe = /(?:expand|collapse|toggle|detail|copy)/i;
-          const nonActionIconTextRe =
-            /^(?:keyboard_arrow_(?:down|up|left|right)|expand_(?:more|less)|chevron_(?:left|right)|content_copy|more_(?:vert|horiz))$/i;
+          return {
+            titleText: normalizeSingle(titleEl?.innerText || ''),
+            bodyRowText: normalizeSingle(bodyRowEl?.innerText || ''),
+            detailsText: preserveHeadTailAndCwd(detailsRaw, 1000, 600),
+            contentText: preserveHeadTailAndCwd(contentRaw, 1600, 800),
+            fullText: preserveHeadTailAndCwd(cardFullRaw, 1600, 800),
+            hasTruncatedText,
+          };
+        };
+
+        const readCardButtons = (card) => {
           const actionRowContainer = card.querySelector(
             '[data-test-id="confirmation-buttons-row"], .button-row, .button-group',
           );
@@ -4040,38 +4376,102 @@ export class PlaywrightPageAdapter {
           for (const b of btnNodes) {
             if (seenBtns.has(b)) continue;
             seenBtns.add(b);
-            const text = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+            const innerNorm = normalizeSingle(b.innerText || '');
+            const tcNorm = normalizeSingle(b.textContent || '');
+            const ariaNorm = normalizeSingle(b.getAttribute?.('aria-label') || '');
+            const titleNorm = normalizeSingle(b.getAttribute?.('title') || '');
+            const text = innerNorm || tcNorm;
             if (!text) continue;
-            const dtid = String(b.getAttribute('data-test-id') || '');
+            const dtid = String(b.getAttribute?.('data-test-id') || '');
             if (
-              b.hasAttribute('aria-expanded') ||
+              b.hasAttribute?.('aria-expanded') ||
               (dtid && nonActionTestIdRe.test(dtid)) ||
               nonActionIconTextRe.test(text)
             ) {
               continue;
             }
+            const isAlwaysAllowForbidden = [innerNorm, tcNorm, ariaNorm, titleNorm].some(
+              (v) => v && alwaysAllowRe.test(v),
+            );
             buttons.push({
               text,
+              textContent: tcNorm,
+              ariaLabel: ariaNorm,
+              title: titleNorm,
+              isAlwaysAllowForbidden,
               visible: isVis(b),
+              cssHidden: isCssHidden(b),
               disabled: isBtnDisabled(b),
-              isPrimary: Boolean(dtid.startsWith('confirmation-primary-button') || b.closest('gem-button.primary-button')),
-              isSecondary: Boolean(dtid.startsWith('confirmation-secondary-button') || b.closest('gem-button.secondary-button')),
+              isPrimary: Boolean(dtid.startsWith('confirmation-primary-button') || b.closest?.('gem-button.primary-button')),
+              isSecondary: Boolean(dtid.startsWith('confirmation-secondary-button') || b.closest?.('gem-button.secondary-button')),
             });
           }
-          results.push({
+          return buttons;
+        };
+
+        const snapshotCard = (card, idx) => {
+          const isLegacyRemy = card.tagName.toLowerCase() === 'remy-confirmation-card-v2';
+          const isIslandCard = !isLegacyRemy && card.getAttribute('data-test-id') === 'confirmation-action-card';
+          const fields = readCardFields(card, isIslandCard);
+          const buttons = readCardButtons(card);
+          return {
             cardIndex: idx,
             cardVariant: isLegacyRemy ? 'remy_v2' : 'island_action_card',
             isRemyConfirmationCard: isLegacyRemy,
             isIslandConfirmationCard: isIslandCard,
             visible: isVis(card),
             inSidenav: inSidenavEl(card),
-            titleText: (titleEl?.innerText || '').replace(/\s+/g, ' ').trim(),
-            bodyRowText: (bodyRowEl?.innerText || '').replace(/\s+/g, ' ').trim(),
-            detailsText,
-            fullText,
-            buttons,
-          });
+            titleText: fields.titleText,
+            bodyRowText: fields.bodyRowText,
+            detailsText: fields.detailsText,
+            contentText: fields.contentText,
+            fullText: fields.fullText,
+            hasTruncatedText: Boolean(fields.hasTruncatedText),
+            buttons: buttons.map(({ cssHidden: _drop, ...rest }) => rest),
+            _hasCandidateActionBtn: buttons.some((b) => !b.cssHidden && !b.disabled),
+          };
+        };
+
+        let cardNodes = Array.from(document.querySelectorAll(cardSel));
+        let scrolledCount = 0;
+        const MAX_OFFSCREEN_SCROLLS = 3;
+
+        // 优先从末尾最新确认卡向前检查：仅对可见、非侧边栏、含非禁用且非显式 CSS 隐藏动作按钮
+        // （兼容 content-visibility: auto 下离屏子按钮 rect=0x0），且实质净正文为空的卡片执行滚入重绘。
+        for (let idx = cardNodes.length - 1; idx >= 0 && scrolledCount < MAX_OFFSCREEN_SCROLLS; idx -= 1) {
+          const card = cardNodes[idx];
+          if (!card || card.isConnected === false) continue;
+          const snap = snapshotCard(card, idx);
+          const substantive = `${snap.titleText} ${snap.bodyRowText} ${snap.detailsText} ${snap.contentText}`;
+          if (snap.visible && !snap.inSidenav && snap._hasCandidateActionBtn && !substantiveRe.test(substantive)) {
+            if (typeof card.scrollIntoView === 'function') {
+              try {
+                card.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+              } catch {
+                try {
+                  card.scrollIntoView();
+                } catch {
+                  // 忽略个别宿主不支持 scrollIntoView 的异常
+                }
+              }
+            }
+            void card.offsetHeight;
+            scrolledCount += 1;
+            if (scrollSettleMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, scrollSettleMs));
+            }
+          }
         }
+
+        // 若发生过任意滚动等待，重新全量采集 DOM 节点以彻底消除异步增删/分离引起的 cardIndex 漂移
+        if (scrolledCount > 0) {
+          cardNodes = Array.from(document.querySelectorAll(cardSel)).filter((el) => el && el.isConnected !== false);
+        }
+
+        const results = cardNodes.map((card, idx) => {
+          const { _hasCandidateActionBtn: _drop, ...clean } = snapshotCard(card, idx);
+          return clean;
+        });
 
         // 兜底检查非正规确认卡容器的可见确认弹窗（如账号/OAuth/MCP 弹窗），
         // 仅在同时含未禁用「允许/始终允许」与「不允许/拒绝/取消」双按钮时记为 other_confirmation，严禁误报常规页面按钮。
@@ -4084,7 +4484,7 @@ export class PlaywrightPageAdapter {
           const btns = Array.from(box.querySelectorAll('button'))
             .filter((b) => isVis(b) && !isBtnDisabled(b))
             .map((b) => ({
-              text: (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim(),
+              text: normalizeSingle(b.innerText || b.textContent || ''),
               visible: true,
               disabled: false,
               isPrimary: false,
@@ -4099,16 +4499,22 @@ export class PlaywrightPageAdapter {
               isIslandConfirmationCard: false,
               visible: true,
               inSidenav: false,
-              titleText: (box.querySelector('h1, h2, h3, [role="heading"]')?.innerText || '').replace(/\s+/g, ' ').trim(),
+              titleText: normalizeSingle(box.querySelector('h1, h2, h3, [role="heading"]')?.innerText || ''),
               bodyRowText: '',
               detailsText: '',
-              fullText: (box.innerText || '').slice(0, 1200),
+              contentText: '',
+              fullText: stripInvisible(box.innerText || '').slice(0, 1200),
               buttons: btns,
             });
           }
         }
         return results;
-      }, CONFIRMATION_CARD_SELECTOR)
+      }, {
+        cardSel: CONFIRMATION_CARD_SELECTOR,
+        scrollSettleMs: DEFAULTS.APPROVAL_OFFSCREEN_SCROLL_SETTLE_MS,
+        invisiblePatternSource: INVISIBLE_FORMAT_RE.source,
+        alwaysAllowSource: ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN.source,
+      })
       .catch(() => []);
   }
 
@@ -4193,20 +4599,30 @@ export class PlaywrightPageAdapter {
       return { approved: false, reason: 'approve_button_not_visible' };
     }
 
-    // 点击前二次文本硬校验：物理层面杜绝误点「始终允许 / Always allow」
-    const actualBtnText = String(await btnLocator.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-    if (!actualBtnText || ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN.test(actualBtnText) || !validBtnPattern.test(actualBtnText)) {
-      return { approved: false, reason: 'approve_button_text_mismatch' };
+    // 硬要求物理锁死同一具体 DOM 元素实例（ElementHandle），彻底禁止惰性 nth() Locator 兜底重绑
+    const supportsElementHandle =
+      typeof cardLocator?.elementHandle === 'function' &&
+      typeof btnLocator?.elementHandle === 'function' &&
+      typeof page?.evaluate === 'function';
+    if (!supportsElementHandle) {
+      return { approved: false, reason: 'card_handle_unavailable' };
     }
 
-    // 超长确认卡按钮常被顶至视口下方：先瞬间居中远离底部固定输入栏，再由 Playwright 二次保底进入视口
-    await btnLocator
-      .evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }))
-      .catch(() => {});
-    await btnLocator.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
-    await page.waitForTimeout(80).catch(() => {});
+    let cardHandle = null;
+    let btnHandle = null;
+    const disposeHandles = async () => {
+      if (btnHandle && typeof btnHandle.dispose === 'function') {
+        await btnHandle.dispose().catch(() => {});
+      }
+      if (cardHandle && typeof cardHandle.dispose === 'function') {
+        await cardHandle.dispose().catch(() => {});
+      }
+      btnHandle = null;
+      cardHandle = null;
+    };
 
-    // 点击前挂载轻量同源 POST RPC 监听（严格在 try/finally 中解绑防泄漏），防止前端乐观置灰按钮后秒关页砍断审批提交请求
+    // 提前解析 pageOrigin 并挂载轻量同源 POST 监听（finally 中统一解绑），
+    // 确保 atomicCheck 通过后零多余操作立刻执行 btnHandle.click({ timeout: 1500 })。
     let pageOrigin = '';
     try {
       const curUrl = typeof page?.url === 'function' ? page.url() : '';
@@ -4219,6 +4635,7 @@ export class PlaywrightPageAdapter {
     const inFlightPosts = new Set();
     let postSettledCount = 0;
     let postFailedCount = 0;
+    let listenersAttached = false;
 
     const onRequest = (req) => {
       try {
@@ -4261,15 +4678,274 @@ export class PlaywrightPageAdapter {
       }
     };
 
-    if (canTrackNetwork) {
-      page.on('request', onRequest);
-      page.on('response', onResponse);
-      page.on('requestfailed', onRequestFailed);
-    }
-
-    const clickStartedAt = Date.now();
     try {
-      const clicked = await btnLocator.click({ timeout: 4000 }).then(() => true).catch(() => false);
+      cardHandle = await cardLocator.elementHandle({ timeout: 1000 }).catch(() => null);
+      btnHandle = await btnLocator.elementHandle({ timeout: 1000 }).catch(() => null);
+      if (!cardHandle || !btnHandle) {
+        return { approved: false, reason: 'card_handle_unavailable' };
+      }
+
+      await btnHandle
+        .evaluate((el) => {
+          if (typeof el.scrollIntoView === 'function') {
+            try {
+              el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+            } catch {
+              el.scrollIntoView();
+            }
+          }
+        })
+        .catch(() => {});
+      if (typeof btnHandle.scrollIntoViewIfNeeded === 'function') {
+        await btnHandle.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+      }
+      await page.waitForTimeout(DEFAULTS.APPROVAL_OFFSCREEN_SCROLL_SETTLE_MS).catch(() => {});
+
+      // 滚动与重绘等待期 TOCTOU 防护：零等待二次全页重审，严防换卡、重绘出黑名单正文或新弹不可放行确认卡
+      const postCards = await this.inspectApprovalCards(page, { settleWaitMs: 0 });
+      const postEval = evaluateApprovalCards(postCards, {
+        blacklistMode: Boolean(blacklistMode || isCloudToolKind),
+      });
+      if (
+        !postEval.hasActiveApproval ||
+        !postEval.canAutoApprove ||
+        postEval.approvalKind !== expectedKind ||
+        postEval.targetCardIndex !== cardIndex ||
+        (isMcpKind && postEval.toolName !== expectedToolName) ||
+        normalizeSingleLineCardText(postEval.approveButtonText || '').toLowerCase() !==
+          normalizeSingleLineCardText(expectedBtnText).toLowerCase()
+      ) {
+        return { approved: false, reason: 'card_changed_after_scroll' };
+      }
+
+      const expectedPostCard = postCards.find((c) => c.cardIndex === postEval.targetCardIndex) || postCards[postEval.targetCardIndex] || null;
+      if (!expectedPostCard) {
+        return { approved: false, reason: 'card_changed_after_scroll' };
+      }
+      const expectedCardCount = postCards.filter((c) => Number.isInteger(c?.cardIndex) && c.cardIndex >= 0).length;
+
+      if (canTrackNetwork) {
+        page.on('request', onRequest);
+        page.on('response', onResponse);
+        page.on('requestfailed', onRequestFailed);
+        listenersAttached = true;
+      }
+
+      // 单次原子 evaluate 同时校验：同一 DOM 节点存活与包含关系、实时卡片总数与下标未变、
+      // 完整可见内容（title/body/details/content/full）指纹未变、页面无新叠出双按钮确认弹窗、
+      // 按钮可见未禁用及四通道文本安全；通过后零多余操作立刻点击已锁定 btnHandle。
+      const atomicCheck = await page
+        .evaluate(
+          ({
+            cardEl,
+            btnEl,
+            cardSel,
+            expectedIdx,
+            expectedCardCount: expCount,
+            expectedBtn,
+            expectedTitle,
+            expectedBody,
+            expectedDetails,
+            expectedContent,
+            expectedFull,
+            validBtnSource,
+            alwaysAllowSource,
+            invisiblePatternSource,
+          }) => {
+            const invisibleRe = new RegExp(invisiblePatternSource, 'gu');
+            const alwaysAllowRe = new RegExp(alwaysAllowSource, 'i');
+            const validBtnRe = new RegExp(validBtnSource, 'i');
+            const stripInv = (s) => String(s || '').replace(invisibleRe, '');
+            const normSingle = (s) => stripInv(s).replace(/\s+/g, ' ').trim();
+            const isCssHidden = (el) => {
+              if (!el) return true;
+              if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return false;
+              const st = window.getComputedStyle(el);
+              return !st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0;
+            };
+            const isVis = (el) => {
+              if (isCssHidden(el)) return false;
+              const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+              return !r || (r.width > 0 && r.height > 0);
+            };
+            const isBtnDis = (btn) => {
+              const gemBtn = btn?.closest?.('gem-button');
+              return Boolean(
+                btn?.disabled ||
+                btn?.hasAttribute?.('disabled') ||
+                btn?.getAttribute?.('aria-disabled') === 'true' ||
+                btn?.classList?.contains('mat-mdc-button-disabled') ||
+                gemBtn?.classList?.contains('gem-button-disabled') ||
+                gemBtn?.hasAttribute?.('disabled'),
+              );
+            };
+
+            if (!cardEl || !btnEl || !cardEl.isConnected || !btnEl.isConnected) {
+              return { ok: false, reason: 'card_changed_after_scroll' };
+            }
+            if (typeof cardEl.contains === 'function' && !cardEl.contains(btnEl)) {
+              return { ok: false, reason: 'card_changed_after_scroll' };
+            }
+            const liveCards = document.querySelectorAll(cardSel);
+            if (liveCards.length !== expCount || liveCards[expectedIdx] !== cardEl) {
+              return { ok: false, reason: 'card_changed_after_scroll' };
+            }
+
+            // 校验页面无新叠出的含允许/拒绝双按钮确认弹窗
+            const otherContainers = Array.from(
+              document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, action-card'),
+            );
+            const allowDlgRe = /^(允许|始终允许|Allow|Always allow)$/i;
+            const denyDlgRe = /^(不允许|拒绝|取消|Deny|Don't allow|Decline|Cancel)$/i;
+            for (const box of otherContainers) {
+              if (box.closest?.(cardSel) || box.querySelector?.(cardSel)) continue;
+              if (!isVis(box) || box.closest?.('bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside')) continue;
+              const dlgBtns = Array.from(box.querySelectorAll?.('button') || [])
+                .filter((b) => isVis(b) && !isBtnDis(b))
+                .map((b) => normSingle(b.innerText || b.textContent || ''))
+                .filter(Boolean);
+              if (dlgBtns.some((t) => allowDlgRe.test(t)) && dlgBtns.some((t) => denyDlgRe.test(t))) {
+                return { ok: false, reason: 'card_changed_after_scroll' };
+              }
+            }
+
+            // 校验同一 cardEl 的完整可见内容（title / body / details / TreeWalker 净正文 content / full）未发生变化
+            const isLegacyRemy = String(cardEl.tagName || '').toLowerCase() === 'remy-confirmation-card-v2';
+            const isIslandCard = !isLegacyRemy && cardEl.getAttribute?.('data-test-id') === 'confirmation-action-card';
+            const titleEl = isIslandCard
+              ? cardEl.querySelector?.('h3, h2, [role="heading"], [data-test-id="gem-banner-title-slot"] h3, [data-test-id="gem-banner-title-slot"]')
+              : cardEl.querySelector?.('[data-test-id="gem-banner-title-slot"] h3, [data-test-id="gem-banner-title-slot"], h3, h2');
+            const bodyRowEl = isIslandCard
+              ? cardEl.querySelector?.('[data-test-id="confirmation-body"], .v2-body-content .body-row, .body-row')
+              : cardEl.querySelector?.('.v2-body-content .body-row, .body-row, [data-test-id="confirmation-body"]');
+            const collapsedDetailsEl = isIslandCard
+              ? cardEl.querySelector?.('[data-test-id="confirmation-collapsed-details"], .collapsed-details')
+              : cardEl.querySelector?.('.collapsed-details, [data-test-id="confirmation-collapsed-details"]');
+            const detailItems = Array.from(cardEl.querySelectorAll?.('[data-test-id="confirmation-detail-item"]') || [])
+              .map((el) => stripInv(el.innerText || '').trim())
+              .filter(Boolean);
+            let detailsRaw = stripInv(collapsedDetailsEl?.innerText || '').trim();
+            if (!detailsRaw && detailItems.length > 0) {
+              detailsRaw = detailItems.join('\n');
+            }
+            const noiseRemoveSel =
+              '[data-test-id="confirmation-buttons-row"], .button-row, .button-group, button, mat-icon, gem-icon, svg, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, .material-symbols-rounded, style, script, noscript, template, [hidden], [aria-hidden="true"]';
+            let contentRaw = '';
+            if (typeof document !== 'undefined' && typeof document.createTreeWalker === 'function') {
+              const showTextFlag = typeof NodeFilter !== 'undefined' && NodeFilter.SHOW_TEXT ? NodeFilter.SHOW_TEXT : 4;
+              const parts = [];
+              const walker = document.createTreeWalker(cardEl, showTextFlag);
+              let node = walker.nextNode();
+              while (node) {
+                const rawVal = stripInv(node.nodeValue || '').trim();
+                if (rawVal) {
+                  const parentEl = node.parentElement;
+                  let skip = !parentEl || !isVis(parentEl);
+                  let cur = parentEl;
+                  while (!skip && cur && cur !== cardEl) {
+                    if ((typeof cur.matches === 'function' && cur.matches(noiseRemoveSel)) || isCssHidden(cur)) {
+                      skip = true;
+                      break;
+                    }
+                    cur = cur.parentElement;
+                  }
+                  if (!skip) parts.push(rawVal);
+                }
+                node = walker.nextNode();
+              }
+              contentRaw = parts.join(' ').replace(/\s+/g, ' ').trim();
+            }
+            const cardFullRaw = stripInv(cardEl.innerText || '').trim();
+            const cwdLines = [];
+            const seenCwd = new Set();
+            for (const src of [...detailItems, detailsRaw, contentRaw, cardFullRaw]) {
+              const matches = String(src || '').match(/\bCwd\s*:[^\r\n]{0,200}/gi) || [];
+              for (const rawLine of matches) {
+                const line = rawLine.trim();
+                if (line && !seenCwd.has(line)) {
+                  seenCwd.add(line);
+                  cwdLines.push(line);
+                }
+              }
+            }
+            const cappedCwd = cwdLines.slice(-4);
+            const preserveHeadTail = (rawText, headLen, tailLen) => {
+              const str = String(rawText || '');
+              let base = str.length <= headLen + tailLen
+                ? str
+                : `${str.slice(0, headLen)}\n...\n${str.slice(-tailLen)}`;
+              const missing = cappedCwd.filter((line) => !base.includes(line));
+              if (missing.length > 0) {
+                base = base ? `${base}\n${missing.join('\n')}` : missing.join('\n');
+              }
+              return base;
+            };
+            const liveTitle = normSingle(titleEl?.innerText || '');
+            const liveBody = normSingle(bodyRowEl?.innerText || '');
+            const liveDetails = preserveHeadTail(detailsRaw, 1000, 600);
+            const liveContent = preserveHeadTail(contentRaw, 1600, 800);
+            const liveFull = preserveHeadTail(cardFullRaw, 1600, 800);
+            if (
+              liveTitle !== normSingle(expectedTitle) ||
+              liveBody !== normSingle(expectedBody) ||
+              liveDetails !== stripInv(expectedDetails) ||
+              liveContent !== stripInv(expectedContent) ||
+              liveFull !== stripInv(expectedFull)
+            ) {
+              return { ok: false, reason: 'card_changed_after_scroll' };
+            }
+
+            if (!isVis(btnEl)) {
+              return { ok: false, reason: 'approve_button_not_visible' };
+            }
+            if (isBtnDis(btnEl)) {
+              return { ok: false, reason: 'card_changed_after_scroll' };
+            }
+            const actualInner = normSingle(btnEl.innerText || '');
+            const actualTc = normSingle(btnEl.textContent || '');
+            const actualAria = normSingle(btnEl.getAttribute?.('aria-label') || '');
+            const actualTitleAttr = normSingle(btnEl.getAttribute?.('title') || '');
+            if (
+              [actualInner, actualTc, actualAria, actualTitleAttr].some(
+                (v) => v && alwaysAllowRe.test(v),
+              )
+            ) {
+              return { ok: false, reason: 'always_allow_forbidden' };
+            }
+            if (
+              !actualInner ||
+              !validBtnRe.test(actualInner) ||
+              actualInner.toLowerCase() !== normSingle(expectedBtn).toLowerCase()
+            ) {
+              return { ok: false, reason: 'approve_button_text_mismatch' };
+            }
+            return { ok: true, reason: null };
+          },
+          {
+            cardEl: cardHandle,
+            btnEl: btnHandle,
+            cardSel: CONFIRMATION_CARD_SELECTOR,
+            expectedIdx: postEval.targetCardIndex,
+            expectedCardCount,
+            expectedBtn: expectedBtnText,
+            expectedTitle: expectedPostCard.titleText || '',
+            expectedBody: expectedPostCard.bodyRowText || '',
+            expectedDetails: expectedPostCard.detailsText || '',
+            expectedContent: expectedPostCard.contentText || '',
+            expectedFull: expectedPostCard.fullText || '',
+            validBtnSource: validBtnPattern.source,
+            alwaysAllowSource: ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN.source,
+            invisiblePatternSource: INVISIBLE_FORMAT_RE.source,
+          },
+        )
+        .catch(() => ({ ok: false, reason: 'card_changed_after_scroll' }));
+
+      if (!atomicCheck?.ok) {
+        return { approved: false, reason: atomicCheck?.reason || 'card_changed_after_scroll' };
+      }
+
+      const clickStartedAt = Date.now();
+      const clicked = await btnHandle.click({ timeout: 1500 }).then(() => true).catch(() => false);
       if (!clicked) {
         return { approved: false, reason: 'approve_button_click_failed' };
       }
@@ -4421,11 +5097,12 @@ export class PlaywrightPageAdapter {
         postClickDwellMs,
       };
     } finally {
-      if (canTrackNetwork) {
+      if (listenersAttached) {
         page.off('request', onRequest);
         page.off('response', onResponse);
         page.off('requestfailed', onRequestFailed);
       }
+      await disposeHandles();
     }
   }
 

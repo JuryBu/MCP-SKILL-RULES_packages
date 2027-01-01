@@ -30,7 +30,12 @@ const MAX_NAME: usize = 28;
 const MIN_PROGRESS: usize = 24;
 const MAX_PROGRESS: usize = 48;
 
-fn row(task: &Value, at: u64, dictionary: &mut Vec<String>) -> [Value; COLUMNS.len()] {
+fn row(
+    task: &Value,
+    error: &Value,
+    at: u64,
+    dictionary: &mut Vec<String>,
+) -> [Value; COLUMNS.len()] {
     let mut cells = [
         task["id"].clone(),
         Value::Null,
@@ -49,7 +54,7 @@ fn row(task: &Value, at: u64, dictionary: &mut Vec<String>) -> [Value; COLUMNS.l
         json!(crate::lifecycle::idle_sec(task, at)),
         json!(lease_remaining_sec(task, at)),
         Value::Null,
-        task_error(task)["code"].clone(),
+        error["code"].clone(),
         task["slot_alias"].clone(),
     ];
     for column in ENUM_COLUMNS {
@@ -133,14 +138,22 @@ pub(super) fn pack<'task>(
     for consumed in (usize::from(total > 0)..=total).rev() {
         let tasks = tasks_for_prefix(consumed);
         let mut dictionary = Vec::new();
+        let mut reason_codes = Vec::with_capacity(tasks.len());
         let rows = tasks
             .iter()
-            .map(|task| row(task, at, &mut dictionary))
+            .map(|task| {
+                let error = task_error(task);
+                reason_codes.push(error["reason_code"].clone());
+                row(task, &error, at, &mut dictionary)
+            })
             .collect::<Vec<_>>();
         let mut output = json!({
             "ok": true, "columns": COLUMNS, "rows": rows,
             "enum_columns": ENUM_COLUMNS, "dictionary": dictionary,
         });
+        if reason_codes.iter().any(|code| !code.is_null()) {
+            output["reason_codes"] = json!(reason_codes);
+        }
         let parallelism = tasks
             .iter()
             .map(|task| gemini_parallelism(task))

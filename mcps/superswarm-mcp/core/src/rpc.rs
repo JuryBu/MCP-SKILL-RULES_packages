@@ -138,6 +138,21 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
     let code = error_code(error);
     let detail = error.to_string();
     let (message, suggested, retryable) = match (remote, code.as_str()) {
+        (false, "INVALID_ARGUMENT") if detail == "INVALID_ARGUMENT result_cursor" => (
+            "正文读取参数无效",
+            "直接用 result_read 作为 swarm_collect 参数。续读只替换 result_cursor，不要混入任务或附件游标。",
+            false,
+        ),
+        (false, "RESULT_CHANGED") => (
+            "正文游标与当前任务或结果不符",
+            "请重新查询原单，使用该单最新的 result_read 从头取正文，不要拼接旧片段。",
+            false,
+        ),
+        (false, "COLLECT_RECORD_TOO_LARGE") => (
+            "当前回执无法装入安全长度",
+            "请单独查询原单，并缩短请求编号；不必重新派单。",
+            false,
+        ),
         (false, "INVALID_ARGUMENT") if detail == crate::auth::INVALID_OTP_TTL => (
             "ttl_seconds 须为 60 至 3600 秒的整数",
             "请传入有效秒数，或省略该字段使用默认的 1800 秒。",
@@ -238,6 +253,9 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
             | "max_dim"
     );
     let suggested = match (code.as_str(), field) {
+        ("INVALID_ARGUMENT", "task_ids") if !remote && detail.contains("须包含") => {
+            "task_ids 一次只能传 1 至 16 个任务号，请分批查询原单。"
+        }
         ("INVALID_ARGUMENT", "weight") if !remote => "weight 须为 1 到 100 的整数。",
         ("INVALID_ARGUMENT", "priority") if !remote => "priority 须为整数，数值越小越优先。",
         ("INVALID_ARGUMENT", "expected_base_sha256") => {
@@ -497,6 +515,23 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+pub(crate) fn oversized_collect_id(request: &Value) -> Option<Value> {
+    if request["method"] != "tools/call" || request["params"]["name"] != "swarm_collect" {
+        return None;
+    }
+    let id = &request["id"];
+    if !id.is_string() || id.to_string().len() <= 8_192 {
+        return None;
+    }
+    let message = "swarm_collect 请求编号过长，请缩短后按原任务号重查。";
+    let error = rpc_error(id, -32600, message);
+    Some(if error.to_string().len() <= 9_600 {
+        error
+    } else {
+        rpc_error(&Value::Null, -32600, message)
+    })
+}
+
 pub async fn process(app: &App, principal: Option<&Value>, bytes: &[u8]) -> Option<Value> {
     process_http(app, principal, bytes, None).await
 }
@@ -518,6 +553,11 @@ pub(crate) async fn process_http(
         return Some(rpc_error(&Value::Null, -32600, "Invalid Request"));
     }
     request.get("id")?;
+    if principal.is_none()
+        && let Some(error) = oversized_collect_id(&request)
+    {
+        return Some(error);
+    }
     let invalid = || rpc_error(&id, -32602, "Invalid params");
     let method = request["method"].as_str().unwrap_or_default().to_owned();
     let mut params = request

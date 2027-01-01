@@ -36,6 +36,7 @@ pub struct App {
     pub(crate) workspace_reads: Arc<crate::lifecycle::ReadLedger>,
     pub(crate) dot_polls: Arc<crate::lifecycle::doorbell::PollLedger>,
     pub(crate) dot_diag: Arc<crate::lifecycle::doorbell::DotDiagnostics>,
+    pub(crate) dot_wake_scan: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) sample_clock: Arc<crate::sampling::timing::Clock>,
     files: Arc<files::Lane>,
     browse_upgrade: Arc<Mutex<browse::Upgrade>>,
@@ -105,6 +106,7 @@ impl App {
             workspace_reads: Arc::default(),
             dot_polls: Arc::default(),
             dot_diag: Arc::default(),
+            dot_wake_scan: Arc::default(),
             sample_clock: Arc::default(),
             files: Arc::default(),
             browse_upgrade: Arc::default(),
@@ -416,6 +418,8 @@ impl Tx<'_> {
             crate::workspace::mark_terminal(self, &task)?;
             if phase(&task) == "completed" {
                 crate::lifecycle::reset_stalled_on_activity(self, &task, now())?;
+            } else if phase(&task) == "cancelled" && !sample && task["provider"] == "dot" {
+                crate::lifecycle::doorbell::cancel_reprobe(self, &task, now())?;
             }
             if !sample {
                 notice::finish(self, &task)?;

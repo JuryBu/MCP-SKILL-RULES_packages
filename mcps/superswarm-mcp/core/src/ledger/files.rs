@@ -331,18 +331,11 @@ impl Changes {
             writer.save_task(task)?;
             if task["provider"] == "dot"
                 && !crate::sampling::is_sample(task)
-                && (crate::phase(task) == "completed" || crate::lifecycle::has_ws_io_activity(task))
-                && let (Some(slot), Some(id)) = (
-                    task["slot_id"].as_str().filter(|slot| crate::ident(slot)),
-                    task["id"].as_str(),
-                )
+                && crate::phase(task) == "claimed_by_model"
+                && crate::lifecycle::has_ws_io_activity(task)
+                && crate::lifecycle::StopReason::has_artifacts(task)
             {
-                let key = format!("acct:{slot}");
-                if let Some(mut account) = writer.get(&key)?
-                    && crate::lifecycle::doorbell::clear_pending_reprobe_for_task(&mut account, id)
-                {
-                    writer.put(&key, &account)?;
-                }
+                crate::lifecycle::doorbell::record_reprobe(writer, task, crate::now())?;
             }
         }
         Ok(())

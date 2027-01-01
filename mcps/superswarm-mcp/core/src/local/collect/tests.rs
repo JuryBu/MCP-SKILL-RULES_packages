@@ -5,6 +5,8 @@ use crate::{App, now, sha, test_app};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+mod result_read;
+
 const GROUP: &str = "compact-regression";
 
 fn fixture(index: usize, at: u64) -> Value {

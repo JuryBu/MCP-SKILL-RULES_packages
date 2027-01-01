@@ -695,6 +695,8 @@ fn call_at(
                         queued::record_claim(tx, &task, admitted_at)?;
                         queued::stamp_stalled_claim(tx, &mut task)?;
                     }
+                } else if task["provider"] == "dot" && !sample {
+                    doorbell::rebind_reprobe(tx, &task)?;
                 }
                 granted
             }
@@ -712,12 +714,20 @@ fn call_at(
                 let deadline = cap_sample_lease(&task, deadline);
                 io::explicit_renew(&mut task, at, deadline);
                 task["last_heartbeat_at"] = json!(at);
-                queued::reset_stalled_on_activity(tx, &task, at)?;
                 if name == "report_progress" && !sample {
                     let summary = text(args, "summary")?;
                     ensure!(summary.len() <= 8192, "INVALID_ARGUMENT");
                     task["progress"] = json!({"summary":summary,"percent":args["percent"],"at":at});
+                    if task["provider"] == "dot"
+                        && args["percent"]
+                            .as_u64()
+                            .is_some_and(|value| (1..=100).contains(&value))
+                        && !summary.trim().is_empty()
+                    {
+                        doorbell::record_reprobe(tx, &task, at)?;
+                    }
                 }
+                queued::reset_stalled_on_activity(tx, &task, at)?;
                 task["lease_expires_at"] = json!(deadline);
                 task["reminders"] = json!(0);
                 let mut report = json!({"ok":true,"pending_steers":pending(&mut task,args,name == "heartbeat_task")?,"lease_expires_at":task["lease_expires_at"]});
@@ -791,12 +801,7 @@ fn call_at(
                     tx.put(&key, &account)?;
                 }
                 if !sample && task["provider"] == "dot" {
-                    let acct_key = format!("acct:{}", text(&task, "slot_id")?);
-                    if let Some(mut account) = tx.get(&acct_key)?
-                        && doorbell::clear_pending_reprobe_for_task(&mut account, id)
-                    {
-                        tx.put(&acct_key, &account)?;
-                    }
+                    doorbell::end_reprobe(tx, &task, admitted_at)?;
                 }
                 let tries = task["retry_count"].as_u64().unwrap_or_default();
                 if !sample
@@ -889,7 +894,7 @@ fn reminder_due(task: &Value, epoch: u64) -> bool {
 
 fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
     let at = clock();
-    let (due, check_files) = app.read(|tx| {
+    let (due, check_files, expired_slots) = app.read(|tx| {
         let tasks = tx.active_tasks()?;
         let mut due = runner::needs_tick(app, tx, &tasks, at)?
             || tx
@@ -906,11 +911,16 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                 || (phase(task) == "queued" && queued::notification_due(task, at))
                 || (phase(task) == "claimed_by_model" && lease_elapsed(task, at));
         }
-        Ok((due, check_files))
+        Ok((due, check_files, doorbell::wake::due_slots(app, tx, at)?))
     })?;
     let needs_poll_flush = app.dot_polls.needs_flush(at);
     let needs_diag_flush = app.dot_diag.needs_flush(at);
-    if !due && check_files.is_empty() && !needs_poll_flush && !needs_diag_flush {
+    if !due
+        && check_files.is_empty()
+        && expired_slots.is_empty()
+        && !needs_poll_flush
+        && !needs_diag_flush
+    {
         return Ok(());
     }
     let mut partial = std::collections::HashMap::new();
@@ -948,6 +958,13 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
         if let Some((ver, ref slots, ref evs)) = dirty_diag {
             doorbell::DotDiagnostics::write_snapshot_in_tx(tx, slots, evs)?;
             flushed_diag_version = Some(ver);
+        }
+        for slot in &expired_slots {
+            if let Some(cmd) =
+                doorbell::wake::claim_if_due(tx, &app.config, slot, "no_subscription", epoch)?
+            {
+                wake_commands.push(cmd);
+            }
         }
         if !due && check_files.is_empty() {
             return Ok(epoch);
@@ -1008,7 +1025,7 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                                 acct["provider"] == "dot" && acct["enabled"] == true
                             })
                         {
-                            let sub_ids = events::slot_available_sub_ids(tx, &slot)?;
+                            let sub_ids = events::slot_available_sub_ids(tx, &slot, epoch)?;
                             if (!sub_ids.is_empty() || doorbell::recommended(&account, epoch))
                                 && doorbell::mark_suspect_with_subs(
                                     &mut account,
@@ -1061,14 +1078,14 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                         queued::claim_start_at(task),
                     )
                     && queued::has_no_claim_activity(app, tx, task)?
-                    && !queued::stalled_activity_after(tx, slot, claim_start)?
+                    && !queued::stalled_activity_after(tx, slot, task, claim_start)?
                 {
                     let key = format!("acct:{slot}");
                     if let Some(mut account) = tx
                         .get(&key)?
                         .filter(|acct| acct["provider"] == "dot" && acct["enabled"] == true)
                     {
-                        let sub_ids = events::slot_available_sub_ids(tx, slot)?;
+                        let sub_ids = events::slot_available_sub_ids(tx, slot, epoch)?;
                         if doorbell::mark_stalled_suspect_with_subs(
                             &mut account,
                             text(task, "id")?,
@@ -1097,16 +1114,8 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                             tx.put(&key, &account)?;
                         }
                     }
-                } else if task["provider"] == "dot"
-                    && !crate::sampling::is_sample(task)
-                    && let Some(slot) = task["slot_id"].as_str().filter(|slot| ident(slot))
-                {
-                    let key = format!("acct:{slot}");
-                    if let Some(mut account) = tx.get(&key)?
-                        && doorbell::clear_pending_reprobe_for_task(&mut account, text(task, "id")?)
-                    {
-                        tx.put(&key, &account)?;
-                    }
+                } else if task["provider"] == "dot" && !crate::sampling::is_sample(task) {
+                    doorbell::end_reprobe(tx, task, epoch)?;
                 }
                 task["internal_phase"] = json!("expired");
                 let (code, message) = StopReason::expiry(&task).description();

@@ -55,6 +55,9 @@ pub(super) fn record_claim(tx: &mut Tx<'_>, task: &Value, epoch: u64) -> Result<
     let key = format!("acct:{slot}");
     let mut account = tx.require(&key)?;
     doorbell::mark_alive_on_claim(&mut account, task_id, epoch);
+    if account["dot_reprobe_pending_task_id"] == task_id {
+        account["dot_reprobe_pending_generation"] = task["lease_generation"].clone();
+    }
     reset_unclaimed(&mut account, epoch);
     tx.put(&key, &account)?;
     if task["provider"] == "dot" {
@@ -146,19 +149,8 @@ pub(crate) fn reset_stalled_on_activity(tx: &mut Tx<'_>, task: &Value, epoch: u6
         record["last_activity_at"] = json!(epoch);
         tx.put(&key, &record)?;
     }
-    let acct_key = format!("acct:{slot}");
-    if let Some(mut account) = tx.get(&acct_key)?
-        && account.get("dot_reprobe_pending_task_id").is_some()
-    {
-        doorbell::clear_pending_reprobe(&mut account);
-        tx.put(&acct_key, &account)?;
-        tx.dot_diag.record(
-            slot,
-            "reprobe_recovered",
-            task["id"].as_str(),
-            Some("first_activity_verified"),
-            epoch,
-        );
+    if crate::phase(task) == "completed" {
+        doorbell::record_reprobe(tx, task, epoch)?;
     }
     let lease_gen = task["lease_generation"].as_u64().unwrap_or(0).to_string();
     tx.dot_diag.record(
@@ -171,8 +163,19 @@ pub(crate) fn reset_stalled_on_activity(tx: &mut Tx<'_>, task: &Value, epoch: u6
     Ok(())
 }
 
-pub(crate) fn stalled_activity_after(tx: &Tx<'_>, slot: &str, claim_start: u64) -> Result<bool> {
+pub(crate) fn stalled_activity_after(
+    tx: &Tx<'_>,
+    slot: &str,
+    task: &Value,
+    claim_start: u64,
+) -> Result<bool> {
     if !ident(slot) {
+        return Ok(false);
+    }
+    if tx
+        .get(&format!("acct:{slot}"))?
+        .is_some_and(|account| doorbell::pending_for(&account, task))
+    {
         return Ok(false);
     }
     Ok(tx

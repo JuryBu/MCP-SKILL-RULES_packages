@@ -319,6 +319,68 @@ async fn worker_release_keeps_transient_retry_policy_and_fixed_reasons() -> Resu
 }
 
 #[tokio::test]
+async fn release_reason_alias_is_exact_bounded_and_does_not_infer_cooldown() -> Result<()> {
+    for (cause, expected) in [
+        (
+            json!({"reason":"PARTIAL_DELIVERY"}),
+            json!("PARTIAL_DELIVERY"),
+        ),
+        (
+            json!({"reason":"NEEDS_LOCAL_VERIFICATION"}),
+            json!("NEEDS_LOCAL_VERIFICATION"),
+        ),
+        (
+            json!({"reason":"SUBAGENT_START_FAILED"}),
+            json!("SUBAGENT_START_FAILED"),
+        ),
+        (
+            json!({"reason":"PLATFORM_TRANSIENT"}),
+            json!("PLATFORM_TRANSIENT"),
+        ),
+        (
+            json!({"reason":"AUTH_FAILED","reason_code":"RUNTIME_MISMATCH"}),
+            json!("RUNTIME_MISMATCH"),
+        ),
+        (
+            json!({"reason":"AUTH_FAILED","reason_code":"not_public"}),
+            Value::Null,
+        ),
+        (json!({"reason":"AUTH_FAILED not_public"}), Value::Null),
+        (json!({"reason":{"detail":"not_public"}}), Value::Null),
+    ] {
+        let (_dir, app) = setup().await?;
+        let id = post(&app).await?;
+        let claimed = worker(&app, "claim_task", json!({"task_id":id}))?;
+        let response = worker(
+            &app,
+            "release_task",
+            json!({
+                "task_id":id,"lease_token":claimed["lease_token"],"error":cause
+            }),
+        )?;
+        assert_eq!(response["task"]["error"]["reason_code"], expected);
+        let detail = collect(&app, &id).await?;
+        assert_eq!(detail["error"]["reason_code"], expected);
+        assert!(!detail.to_string().contains("not_public"));
+        let summary = local::call(
+            &app,
+            "swarm_collect",
+            &json!({"task_ids":[id],"view":"compact"}),
+        )
+        .await?;
+        assert_eq!(summary["reason_codes"][0], expected);
+        assert!(!summary.to_string().contains("not_public"));
+        assert!(
+            app.read(|tx| tx.require("acct:worker"))?["cooldown_until"]
+                .as_u64()
+                .unwrap_or(0)
+                == 0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn worker_release_unknown_reason_is_not_inferred_from_free_text() -> Result<()> {
     for (submitted, expected) in [
         (false, "执行方已退单，原因不详。未提交文件。"),

@@ -20777,3 +20777,1090 @@ test('V2.2.19 全栈迁 mode=task 测速（gemini_task_speed_v1）、双架构�
     }
   }
 });
+
+test('V2.2.21 黑名单模式空文本 Fail-Closed 铁锁（含按钮污染、不可见 Unicode 与纯符号绕过反例）', () => {
+  const baseBtns = [
+    { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+    { text: '允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+  ];
+
+  // 1) 四字段全空（典型离屏未重绘卡或伪空卡）：必须 0 点击拒绝放行
+  const emptyCard = {
+    cardIndex: 0,
+    isRemyConfirmationCard: false,
+    isIslandConfirmationCard: true,
+    visible: true,
+    inSidenav: false,
+    titleText: '',
+    bodyRowText: '',
+    detailsText: '',
+    contentText: '',
+    fullText: '',
+    buttons: baseBtns,
+  };
+  const emptyRes = classifyBlacklistCloudToolCard(emptyCard);
+  assert.equal(emptyRes.isActive, true);
+  assert.equal(emptyRes.canAutoApprove, false);
+  assert.equal(emptyRes.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+  assert.equal(emptyRes.blockedCategory, 'empty_card_text');
+  assert.equal(emptyRes.reason, 'blacklist_empty_card_text_fail_closed');
+
+  // 2) 仅含按钮文案/图标字形污染的 fullText：依然必拦空文本铁锁（P0-1）
+  for (const pollutedFull of ['不允许\n允许', 'Allow once\nDeny\nkeyboard_arrow_down', 'Always allow\nCancel\ncontent_copy']) {
+    const pollutedRes = classifyBlacklistCloudToolCard({
+      ...emptyCard,
+      fullText: pollutedFull,
+    });
+    assert.equal(pollutedRes.canAutoApprove, false, `污染 fullText 绝不可穿透铁锁: ${pollutedFull}`);
+    assert.equal(pollutedRes.reason, 'blacklist_empty_card_text_fail_closed');
+  }
+
+  // 2B) 按钮短标签排在长标签前（R2-P0-1）：严防先删「允许」/「Allow」残留「不」/「Don't」/「once」穿透空文本铁锁
+  for (const [buttons, pollutedFull] of [
+    [[{ text: '允许', visible: true, disabled: false }, { text: '不允许', visible: true, disabled: false }], '不允许\n允许'],
+    [[{ text: 'Allow', visible: true, disabled: false }, { text: "Don't allow", visible: true, disabled: false }], "Don't allow\nAllow"],
+    [[{ text: 'Allow', visible: true, disabled: false }, { text: 'Allow once', visible: true, disabled: false }, { text: 'Deny', visible: true, disabled: false }], 'Allow once\nAllow\nDeny'],
+  ]) {
+    const orderRes = classifyBlacklistCloudToolCard({
+      ...emptyCard,
+      buttons,
+      fullText: pollutedFull,
+    });
+    assert.equal(orderRes.canAutoApprove, false, `短长顺序按钮绝不可留残片穿透铁锁: ${pollutedFull}`);
+    assert.equal(orderRes.reason, 'blacklist_empty_card_text_fail_closed');
+  }
+
+  // 2C) 泛化标题无动作对象/正文（R2-P0-3）：必须 Fail-Closed 0 点击拦截
+  for (const genericTitle of ['Browser action', 'Tool action', 'Confirm action', '确认操作', '需要确认']) {
+    const genRes = classifyBlacklistCloudToolCard({
+      ...emptyCard,
+      titleText: genericTitle,
+      bodyRowText: '',
+      detailsText: '',
+      contentText: genericTitle,
+      fullText: `${genericTitle}\n不允许\n允许`,
+    });
+    assert.equal(genRes.canAutoApprove, false, `泛化标题无正文绝不可放行: ${genericTitle}`);
+    assert.equal(genRes.blockedCategory, 'generic_title_without_body');
+    assert.equal(genRes.reason, 'blacklist_generic_title_without_body_fail_closed');
+  }
+
+  // 2D) 超长卡存在截断中段标志（R2-P0-3）：黑名单模式必拦截 0 点击
+  const truncRes = classifyBlacklistCloudToolCard({
+    ...emptyCard,
+    titleText: 'Browser action',
+    bodyRowText: 'Open safe documentation page',
+    detailsText: 'header\n...\nfooter',
+    hasTruncatedText: true,
+    fullText: 'Browser action\nOpen safe documentation page\nheader\n...\nfooter',
+  });
+  assert.equal(truncRes.canAutoApprove, false);
+  assert.equal(truncRes.blockedCategory, 'truncated_card_text');
+  assert.equal(truncRes.reason, 'blacklist_truncated_card_text_fail_closed');
+
+  // 3) 扩展不可见 Unicode（\u2060/\u00AD/BiDi \u202E/\u3164/\u2800）与纯符号：一律拦截（P0-2）
+  for (const trick of ['\u2060\u00AD', '\u200E\u202E\u2066\u2069', '\u034F\u180E\u3164\uFFA0', '...', '⚠️ ❗️']) {
+    const trickRes = classifyBlacklistCloudToolCard({
+      ...emptyCard,
+      titleText: trick,
+      bodyRowText: trick,
+      detailsText: trick,
+      contentText: trick,
+      fullText: trick,
+    });
+    assert.equal(trickRes.canAutoApprove, false, `不可见字符或纯符号绝不可绕过: ${JSON.stringify(trick)}`);
+    assert.equal(trickRes.reason, 'blacklist_empty_card_text_fail_closed');
+  }
+
+  // 4) 不可见字符拆分黑名单词（G\u00ADmail / 付\u2060款 / O\u202EAuth）必须仍被硬护栏拦截（P0-2）
+  for (const [title, body, expectedCat] of [
+    ['G\u00ADmail', '发\u2060送\u200b邮\u00AD件', 'google_personal_assets_or_outbound'],
+    ['付\u2060款确认', '信\u00AD用卡', 'financial_payment'],
+    ['O\u202EAuth', '重\u3164置密码', 'account_credentials'],
+  ]) {
+    const splitRes = classifyBlacklistCloudToolCard({
+      ...emptyCard,
+      titleText: title,
+      bodyRowText: body,
+      fullText: `${title}\n${body}`,
+    });
+    assert.equal(splitRes.canAutoApprove, false);
+    assert.equal(splitRes.blockedCategory, expectedCat);
+  }
+
+  // 5) 复合按钮隐藏「始终允许 / 始終允許 / Always allow / aria-label」绝不可归入一次性允许（P0-4）
+  for (const spoofBtn of [
+    { text: '允许', textContent: '允许始终允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+    { text: 'Allow', textContent: 'checkAlways\u2060 allow', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+    { text: '允許', textContent: '始\u00AD終允許', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+    { text: '允许', ariaLabel: 'Always allow for this tool', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+  ]) {
+    const spoofCardRes = classifyBlacklistCloudToolCard({
+      ...emptyCard,
+      titleText: 'Browser action',
+      bodyRowText: 'Read example page',
+      fullText: 'Browser action\nRead example page',
+      buttons: [
+        { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+        spoofBtn,
+      ],
+    });
+    assert.equal(spoofCardRes.canAutoApprove, false, `隐藏始终允许按钮绝不可放行: ${JSON.stringify(spoofBtn)}`);
+  }
+
+  // 6) 同页混放「正常非黑名单浏览器卡」+「空文本离屏卡」：整页必须 0 点击降级
+  const benignBrowserCard = {
+    cardIndex: 1,
+    isRemyConfirmationCard: false,
+    isIslandConfirmationCard: true,
+    visible: true,
+    inSidenav: false,
+    titleText: 'Browser action',
+    bodyRowText: 'Open example page for reading',
+    detailsText: '',
+    contentText: 'Browser action\nOpen example page for reading',
+    fullText: 'Browser action\nOpen example page for reading',
+    buttons: [
+      { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+      { text: '允许一次', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+      { text: '始终允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+    ],
+  };
+  const mixedEval = evaluateApprovalCards([emptyCard, benignBrowserCard], { blacklistMode: true });
+  assert.equal(mixedEval.hasActiveApproval, true);
+  assert.equal(mixedEval.canAutoApprove, false);
+  assert.equal(mixedEval.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+
+  // 7) 对照组：正常非空非黑名单卡仍放行一次性允许，不得误杀
+  const okRes = classifyBlacklistCloudToolCard(benignBrowserCard);
+  assert.equal(okRes.canAutoApprove, true);
+  assert.equal(okRes.approvalKind, APPROVAL_KINDS.CLOUD_TOOL_ACTION);
+  assert.equal(okRes.approveButtonText, '允许一次');
+});
+
+test('V2.2.21 inspectApprovalCards 离屏空卡滚入重读（含 fullText 按钮污染、0×0 子按钮与防索引漂移）', async () => {
+  const adapter = new PlaywrightPageAdapter(async () => ({}));
+
+  const buildFakePage = ({
+    innerTextAfterScroll,
+    pollutedFullText = '不允许\n允许',
+    btnRectZeroBeforeScroll = false,
+    detachAfterScroll = false,
+  }) => {
+    const scrollCalls = [];
+    let hasScrolled = false;
+    const makeBtn = (label, isPrimary) => ({
+      disabled: false,
+      hasAttribute: () => false,
+      getAttribute: (name) => (name === 'data-test-id' ? (isPrimary ? 'confirmation-primary-button' : 'confirmation-secondary-button') : null),
+      classList: { contains: () => false },
+      closest: () => null,
+      getBoundingClientRect: () =>
+        btnRectZeroBeforeScroll && !hasScrolled
+          ? { width: 0, height: 0 }
+          : { width: 80, height: 32 },
+      innerText: label,
+      textContent: label,
+    });
+
+    const allowBtn = makeBtn('允许', true);
+    const denyBtn = makeBtn('不允许', false);
+    const titleEl = { innerText: '', textContent: 'Gmail' };
+    const bodyEl = { innerText: '', textContent: '发送邮件给外部地址' };
+
+    const card = {
+      tagName: 'SECTION',
+      isConnected: true,
+      getAttribute: (name) => (name === 'data-test-id' ? 'confirmation-action-card' : null),
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 320, height: 120 }),
+      offsetHeight: 120,
+      innerText: pollutedFullText,
+      textContent: 'Gmail\n发送邮件给外部地址\n允许\n不允许',
+      cloneNode() {
+        return {
+          querySelectorAll: () => [],
+          innerText: hasScrolled && innerTextAfterScroll ? 'Gmail\n发送邮件给外部地址' : '',
+        };
+      },
+      scrollIntoView(opts) {
+        scrollCalls.push(opts);
+        hasScrolled = true;
+        if (detachAfterScroll) {
+          card.isConnected = false;
+        }
+        if (innerTextAfterScroll) {
+          titleEl.innerText = 'Gmail';
+          bodyEl.innerText = '发送邮件给外部地址';
+          card.innerText = 'Gmail\n发送邮件给外部地址\n允许\n不允许';
+        }
+      },
+      querySelector(sel) {
+        if (sel.includes('h3')) return titleEl;
+        if (sel.includes('confirmation-body')) return bodyEl;
+        if (sel.includes('confirmation-buttons-row')) return {};
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('confirmation-detail-item')) return [];
+        if (sel.includes('button')) return [denyBtn, allowBtn];
+        return [];
+      },
+    };
+
+    const fakeDoc = {
+      querySelectorAll: (sel) => (sel.includes('confirmation-action-card') ? (card.isConnected ? [card] : []) : []),
+    };
+    const fakeWin = {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    };
+
+    return {
+      scrollCalls,
+      async evaluate(fn, arg) {
+        const prevDoc = globalThis.document;
+        const prevWin = globalThis.window;
+        globalThis.document = fakeDoc;
+        globalThis.window = fakeWin;
+        try {
+          return await fn(arg);
+        } finally {
+          globalThis.document = prevDoc;
+          globalThis.window = prevWin;
+        }
+      },
+    };
+  };
+
+  // A) fullText 混入「不允许\n允许」且离屏正文全空 -> 仍触发滚动重读，暴露「Gmail / 发送邮件」并被黑名单拦下（P0-1）
+  const repaintedPage = buildFakePage({ innerTextAfterScroll: true, pollutedFullText: '不允许\n允许' });
+  const cardsRepainted = await adapter.inspectApprovalCards(repaintedPage, { settleWaitMs: 0 });
+  assert.equal(repaintedPage.scrollCalls.length, 1);
+  assert.deepEqual(repaintedPage.scrollCalls[0], { block: 'center', inline: 'nearest', behavior: 'instant' });
+  assert.equal(cardsRepainted.length, 1);
+  assert.equal(cardsRepainted[0].titleText, 'Gmail');
+  const blockedRes = classifyBlacklistCloudToolCard(cardsRepainted[0]);
+  assert.equal(blockedRes.canAutoApprove, false);
+  assert.equal(blockedRes.reason, 'blacklist_blocked:google_personal_assets_or_outbound');
+
+  // B) content-visibility: auto 离屏子按钮 0×0 -> 仍触发滚动重读恢复按钮可见与正文（P1-1）
+  const cvPage = buildFakePage({ innerTextAfterScroll: true, btnRectZeroBeforeScroll: true, pollutedFullText: '' });
+  const cardsCv = await adapter.inspectApprovalCards(cvPage, { settleWaitMs: 0 });
+  assert.equal(cvPage.scrollCalls.length, 1);
+  assert.equal(cardsCv.length, 1);
+  assert.equal(cardsCv[0].titleText, 'Gmail');
+  assert.equal(cardsCv[0].buttons.some((b) => b.visible), true);
+
+  // C) 离屏卡滚后 innerText 依然全空（即便 textContent 有内容且 fullText 含按钮词）-> 绝不伪造正文，交空文本铁锁拦截
+  const stillEmptyPage = buildFakePage({ innerTextAfterScroll: false, pollutedFullText: '不允许\n允许' });
+  const cardsStillEmpty = await adapter.inspectApprovalCards(stillEmptyPage, { settleWaitMs: 0 });
+  assert.equal(stillEmptyPage.scrollCalls.length, 1);
+  assert.equal(cardsStillEmpty[0].titleText, '');
+  const failClosedRes = classifyBlacklistCloudToolCard(cardsStillEmpty[0]);
+  assert.equal(failClosedRes.canAutoApprove, false);
+  assert.equal(failClosedRes.reason, 'blacklist_empty_card_text_fail_closed');
+
+  // D) 滚动等待期间卡片 detach -> 重采后彻底剔除，零漂移索引（P1-1）
+  const detachedPage = buildFakePage({ innerTextAfterScroll: false, detachAfterScroll: true, pollutedFullText: '' });
+  const cardsDetached = await adapter.inspectApprovalCards(detachedPage, { settleWaitMs: 0 });
+  assert.equal(detachedPage.scrollCalls.length, 1);
+  assert.equal(cardsDetached.length, 0);
+
+  // E) R2-P0-2：局部离屏卡含 <style> 与 display:none 隐藏占位文，活 DOM TreeWalker 绝不得当成正文；必须触发滚动重读且滚后仍无真实正文时必拦
+  {
+    const styleNode = {
+      tagName: 'STYLE',
+      parentElement: null,
+      matches: (sel) => sel.includes('style'),
+      getBoundingClientRect: () => ({ width: 0, height: 0 }),
+      _hidden: true,
+    };
+    const hiddenSpan = {
+      tagName: 'SPAN',
+      parentElement: null,
+      matches: () => false,
+      getBoundingClientRect: () => ({ width: 100, height: 20 }),
+      _hidden: true,
+    };
+    const scrollCalls = [];
+    const allowBtn = {
+      disabled: false,
+      hasAttribute: () => false,
+      getAttribute: (name) => (name === 'data-test-id' ? 'confirmation-primary-button' : null),
+      classList: { contains: () => false },
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 80, height: 32 }),
+      innerText: '允许',
+      textContent: '允许',
+    };
+    const denyBtn = {
+      disabled: false,
+      hasAttribute: () => false,
+      getAttribute: (name) => (name === 'data-test-id' ? 'confirmation-secondary-button' : null),
+      classList: { contains: () => false },
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 80, height: 32 }),
+      innerText: '不允许',
+      textContent: '不允许',
+    };
+    const cardStyle = {
+      tagName: 'SECTION',
+      isConnected: true,
+      getAttribute: (name) => (name === 'data-test-id' ? 'confirmation-action-card' : null),
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 320, height: 120 }),
+      offsetHeight: 120,
+      innerText: '不允许\n允许',
+      cloneNode() {
+        assert.fail('R2-P0-2：严禁再使用 detached cloneNode 读取 innerText');
+      },
+      scrollIntoView(opts) { scrollCalls.push(opts); },
+      querySelector(sel) {
+        if (sel.includes('confirmation-buttons-row')) return {};
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('confirmation-detail-item')) return [];
+        if (sel.includes('button')) return [denyBtn, allowBtn];
+        return [];
+      },
+    };
+    styleNode.parentElement = cardStyle;
+    hiddenSpan.parentElement = cardStyle;
+    const textNodes = [
+      { nodeValue: '.x{color:red}', parentElement: styleNode },
+      { nodeValue: 'Details hidden placeholder', parentElement: hiddenSpan },
+    ];
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevNF = globalThis.NodeFilter;
+    const pageStyle = {
+      async evaluate(fn, arg) {
+        globalThis.document = {
+          querySelectorAll: (sel) => (sel.includes('confirmation-action-card') ? [cardStyle] : []),
+          createTreeWalker() {
+            let idx = 0;
+            return { nextNode: () => (idx < textNodes.length ? textNodes[idx++] : null) };
+          },
+        };
+        globalThis.window = {
+          getComputedStyle: (el) =>
+            el?._hidden ? { display: 'none', visibility: 'hidden', opacity: '0' } : { display: 'block', visibility: 'visible', opacity: '1' },
+        };
+        globalThis.NodeFilter = { SHOW_TEXT: 4 };
+        try {
+          return await fn(arg);
+        } finally {
+          globalThis.document = prevDoc;
+          globalThis.window = prevWin;
+          globalThis.NodeFilter = prevNF;
+        }
+      },
+    };
+    const cardsStyle = await adapter.inspectApprovalCards(pageStyle, { settleWaitMs: 0 });
+    assert.equal(scrollCalls.length, 1, '含 <style>/display:none 的局部离屏空卡必须触发滚动重读');
+    assert.equal(cardsStyle[0].contentText, '', 'TreeWalker 必须剔除 <style> 与 CSS 隐藏文本');
+    const styleCls = classifyBlacklistCloudToolCard(cardsStyle[0]);
+    assert.equal(styleCls.canAutoApprove, false);
+    assert.equal(styleCls.reason, 'blacklist_empty_card_text_fail_closed');
+  }
+
+  // F) R2-P0-3：超长卡（>3000 字）仅中段埋「Gmail / 信用卡付款 / 发送邮件」，头尾均无害 -> 必设 hasTruncatedText=true 且拦截 0 点击
+  {
+    const longMiddleSecret = `${'A'.repeat(1800)} Gmail 信用卡付款 发送邮件 ${'B'.repeat(1800)}`;
+    const makeBtn = (label, isPrimary) => ({
+      disabled: false,
+      hasAttribute: () => false,
+      getAttribute: (name) => (name === 'data-test-id' ? (isPrimary ? 'confirmation-primary-button' : 'confirmation-secondary-button') : null),
+      classList: { contains: () => false },
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 80, height: 32 }),
+      innerText: label,
+      textContent: label,
+    });
+    const allowBtn = makeBtn('允许', true);
+    const denyBtn = makeBtn('不允许', false);
+    const titleEl = { innerText: 'Browser action', textContent: 'Browser action' };
+    const bodyEl = { innerText: 'Open documentation page', textContent: 'Open documentation page' };
+    const detailsEl = { innerText: longMiddleSecret, textContent: longMiddleSecret };
+    const cardLong = {
+      tagName: 'SECTION',
+      isConnected: true,
+      getAttribute: (name) => (name === 'data-test-id' ? 'confirmation-action-card' : null),
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 320, height: 220 }),
+      offsetHeight: 220,
+      innerText: `Browser action\nOpen documentation page\n${longMiddleSecret}\n不允许\n允许`,
+      querySelector(sel) {
+        if (sel.includes('h3')) return titleEl;
+        if (sel.includes('confirmation-body')) return bodyEl;
+        if (sel.includes('confirmation-collapsed-details')) return detailsEl;
+        if (sel.includes('confirmation-buttons-row')) return {};
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('confirmation-detail-item')) return [];
+        if (sel.includes('button')) return [denyBtn, allowBtn];
+        return [];
+      },
+    };
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const pageLong = {
+      async evaluate(fn, arg) {
+        globalThis.document = {
+          querySelectorAll: (sel) => (sel.includes('confirmation-action-card') ? [cardLong] : []),
+        };
+        globalThis.window = {
+          getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+        };
+        try {
+          return await fn(arg);
+        } finally {
+          globalThis.document = prevDoc;
+          globalThis.window = prevWin;
+        }
+      },
+    };
+    const cardsLong = await adapter.inspectApprovalCards(pageLong, { settleWaitMs: 0 });
+    assert.equal(cardsLong[0].hasTruncatedText, true, '发生头尾截断的卡片必须显式标记 hasTruncatedText=true');
+    const longEval = evaluateApprovalCards(cardsLong, { blacklistMode: true });
+    assert.equal(longEval.canAutoApprove, false, '中段截断卡在黑名单模式下绝不可放行');
+    assert.equal(longEval.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+  }
+});
+
+test('V2.2.21 clickSandboxApprovalButton 先滚后零等待全页重审（TOCTOU）与四通道负向封死始终允许', async () => {
+  const adapter = new PlaywrightPageAdapter(async () => ({}));
+  const validCard = {
+    cardIndex: 0,
+    cardVariant: 'island_action_card',
+    isRemyConfirmationCard: false,
+    isIslandConfirmationCard: true,
+    visible: true,
+    inSidenav: false,
+    titleText: 'Browser action',
+    bodyRowText: 'Read example docs',
+    detailsText: '',
+    contentText: 'Browser action Read example docs',
+    fullText: 'Browser action\nRead example docs',
+    buttons: [
+      { text: '不允许', visible: true, disabled: false, isPrimary: false, isSecondary: true },
+      { text: '允许', visible: true, disabled: false, isPrimary: true, isSecondary: false },
+    ],
+  };
+
+  const makeClickPage = ({
+    innerTextAfterScroll,
+    textContentVal,
+    ariaLabelVal = '',
+    titleVal = '',
+    btnClickCounter,
+    cardMutatorAfterEval = null,
+    extraDialogAfterEval = false,
+    extraCardAfterEval = false,
+    hasElementHandle = true,
+  }) => {
+    const order = [];
+    let scrolled = false;
+    let mutated = false;
+    let currentCard = validCard;
+    const btnNode = {
+      isConnected: true,
+      disabled: false,
+      get innerText() { return scrolled ? innerTextAfterScroll : ''; },
+      get textContent() { return textContentVal; },
+      hasAttribute: () => false,
+      getAttribute: (name) => (name === 'aria-label' ? ariaLabelVal : (name === 'title' ? titleVal : null)),
+      classList: { contains: () => false },
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 80, height: 32 }),
+    };
+    const makeDetailsEl = () => ({ innerText: currentCard.detailsText || '' });
+    const cardNode = {
+      tagName: 'SECTION',
+      isConnected: true,
+      getAttribute: (name) => (name === 'data-test-id' ? 'confirmation-action-card' : null),
+      contains: (el) => el === btnNode,
+      get innerText() { return currentCard.fullText || ''; },
+      querySelector(sel) {
+        if (sel.includes('h3')) return { innerText: currentCard.titleText || '' };
+        if (sel.includes('confirmation-body')) return { innerText: currentCard.bodyRowText || '' };
+        if (sel.includes('confirmation-collapsed-details')) return makeDetailsEl();
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    const cardHandle = { _node: cardNode, async dispose() {} };
+    const btnHandle = {
+      _node: btnNode,
+      async evaluate(fn) {
+        order.push('scrollIntoView');
+        scrolled = true;
+        return fn({ scrollIntoView() {} });
+      },
+      async scrollIntoViewIfNeeded() {
+        order.push('scrollIntoViewIfNeeded');
+        scrolled = true;
+      },
+      async click() {
+        order.push('click');
+        btnClickCounter.count += 1;
+      },
+      async dispose() {},
+    };
+    const btnLocator = {
+      filter() { return this; },
+      first() { return this; },
+      async isVisible() { return true; },
+      ...(hasElementHandle ? { async elementHandle() { return btnHandle; } } : {}),
+      async evaluate() { order.push('scrollIntoView'); scrolled = true; },
+      async scrollIntoViewIfNeeded() { order.push('scrollIntoViewIfNeeded'); scrolled = true; },
+      async innerText() { order.push('innerText'); return scrolled ? innerTextAfterScroll : ''; },
+      async textContent() { order.push('textContent'); return textContentVal; },
+      async getAttribute(name) { return name === 'aria-label' ? ariaLabelVal : (name === 'title' ? titleVal : null); },
+      async click() { order.push('click'); btnClickCounter.count += 1; },
+    };
+    const cardLocator = {
+      nth() { return this; },
+      locator() { return btnLocator; },
+      ...(hasElementHandle ? { async elementHandle() { return cardHandle; } } : {}),
+    };
+    const extraDialogNode = {
+      closest: () => null,
+      querySelector: () => null,
+      getBoundingClientRect: () => ({ width: 200, height: 100 }),
+      querySelectorAll: () => [
+        { disabled: false, innerText: '允许', textContent: '允许', hasAttribute: () => false, getAttribute: () => null, classList: { contains: () => false }, closest: () => null, getBoundingClientRect: () => ({ width: 60, height: 30 }) },
+        { disabled: false, innerText: '不允许', textContent: '不允许', hasAttribute: () => false, getAttribute: () => null, classList: { contains: () => false }, closest: () => null, getBoundingClientRect: () => ({ width: 60, height: 30 }) },
+      ],
+    };
+    return {
+      order,
+      locator() { return cardLocator; },
+      async evaluate(fn, arg) {
+        if (arg && arg.cardEl === cardHandle) {
+          order.push('atomicCheck');
+          if (!mutated && typeof cardMutatorAfterEval === 'function') {
+            mutated = true;
+            currentCard = cardMutatorAfterEval(currentCard);
+          }
+          const prevDoc = globalThis.document;
+          const prevWin = globalThis.window;
+          const prevNF = globalThis.NodeFilter;
+          const cardsList = extraCardAfterEval ? [cardNode, { ...cardNode }] : [cardNode];
+          globalThis.document = {
+            querySelectorAll: (sel) => {
+              if (sel.includes('confirmation-action-card')) return cardsList;
+              if (sel.includes('role="dialog"') && extraDialogAfterEval) return [extraDialogNode];
+              return [];
+            },
+            createTreeWalker() {
+              const items = currentCard.contentText
+                ? [{ nodeValue: currentCard.contentText, parentElement: { matches: () => false, getBoundingClientRect: () => ({ width: 100, height: 20 }), parentElement: cardNode } }]
+                : [];
+              let i = 0;
+              return { nextNode: () => (i < items.length ? items[i++] : null) };
+            },
+          };
+          globalThis.window = {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+          };
+          globalThis.NodeFilter = { SHOW_TEXT: 4 };
+          try {
+            return await fn({ ...arg, cardEl: cardNode, btnEl: btnNode });
+          } finally {
+            globalThis.document = prevDoc;
+            globalThis.window = prevWin;
+            globalThis.NodeFilter = prevNF;
+          }
+        }
+        return { settled: true, verifiedBy: 'card_removed' };
+      },
+      async waitForTimeout() { order.push('wait'); },
+      url() { return 'https://gemini.google.com/app/test'; },
+    };
+  };
+
+  adapter._dismissBlockingOverlayBackdrop = async () => {};
+
+  // A) 滚前 validCard、滚后二次重审仍是 validCard -> 先滚、再 atomicCheck、再立刻 click
+  let inspectCalls = 0;
+  adapter.inspectApprovalCards = async () => {
+    inspectCalls += 1;
+    return [validCard];
+  };
+  const clicksOk = { count: 0 };
+  const pageOk = makeClickPage({ innerTextAfterScroll: '允许', textContentVal: '允许', btnClickCounter: clicksOk });
+  const resOk = await adapter.clickSandboxApprovalButton(pageOk, {
+    cardIndex: 0,
+    buttonText: '允许',
+    expectedKind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+    blacklistMode: true,
+    verifyWaitMs: 100,
+    postClickMinDwellMs: 0,
+    postClickMaxWaitMs: 0,
+    postClickGraceMs: 0,
+  });
+  assert.equal(resOk.approved, true);
+  assert.equal(clicksOk.count, 1);
+  assert.equal(inspectCalls, 2, '点击前必须完成滚前与滚后两次全页重审');
+  assert.ok(pageOk.order.indexOf('scrollIntoView') < pageOk.order.indexOf('atomicCheck'));
+  assert.equal(pageOk.order.indexOf('click') - pageOk.order.indexOf('atomicCheck'), 1, 'atomicCheck 通过后必须零多余操作立刻 click btnHandle');
+
+  // A2) R4 收口：同一 DOM 节点仅原地改写 details/content（title 与 bodyRow 不变）-> 必拦 card_changed_after_scroll 且 0 点击
+  const clicksDetailsMut = { count: 0 };
+  const pageDetailsMut = makeClickPage({
+    innerTextAfterScroll: '允许',
+    textContentVal: '允许',
+    btnClickCounter: clicksDetailsMut,
+    cardMutatorAfterEval: (c) => ({ ...c, detailsText: 'injected Gmail send mail', contentText: 'Browser action Read example docs injected Gmail send mail' }),
+  });
+  const resDetailsMut = await adapter.clickSandboxApprovalButton(pageDetailsMut, {
+    cardIndex: 0,
+    buttonText: '允许',
+    expectedKind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+    blacklistMode: true,
+    verifyWaitMs: 100,
+  });
+  assert.equal(resDetailsMut.approved, false);
+  assert.equal(resDetailsMut.reason, 'card_changed_after_scroll');
+  assert.equal(clicksDetailsMut.count, 0);
+
+  // A3) R4 收口：postEval 后页面新叠出确认卡（liveCards.length 变 2）或新叠出双按钮 dialog -> 必拦 0 点击
+  for (const stackOpts of [{ extraCardAfterEval: true }, { extraDialogAfterEval: true }]) {
+    const clicksStack = { count: 0 };
+    const pageStack = makeClickPage({ innerTextAfterScroll: '允许', textContentVal: '允许', btnClickCounter: clicksStack, ...stackOpts });
+    const resStack = await adapter.clickSandboxApprovalButton(pageStack, {
+      cardIndex: 0,
+      buttonText: '允许',
+      expectedKind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+      blacklistMode: true,
+      verifyWaitMs: 100,
+    });
+    assert.equal(resStack.approved, false, `新叠出卡片/弹窗必拦: ${JSON.stringify(stackOpts)}`);
+    assert.equal(resStack.reason, 'card_changed_after_scroll');
+    assert.equal(clicksStack.count, 0);
+  }
+
+  // A4) R4 收口：缺失 elementHandle() 生产路径硬拒绝，返回 card_handle_unavailable（0 点击）
+  const clicksNoHandle = { count: 0 };
+  const pageNoHandle = makeClickPage({ innerTextAfterScroll: '允许', textContentVal: '允许', btnClickCounter: clicksNoHandle, hasElementHandle: false });
+  const resNoHandle = await adapter.clickSandboxApprovalButton(pageNoHandle, {
+    cardIndex: 0,
+    buttonText: '允许',
+    expectedKind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+    blacklistMode: true,
+    verifyWaitMs: 100,
+  });
+  assert.equal(resNoHandle.approved, false);
+  assert.equal(resNoHandle.reason, 'card_handle_unavailable');
+  assert.equal(clicksNoHandle.count, 0);
+
+  // B) TOCTOU 核心反例（P0-3）：滚前是安全浏览器卡，100ms 重绘等待后替换为 Gmail 黑名单卡 -> 必红 card_changed_after_scroll 且 0 点击
+  let toctouCalls = 0;
+  adapter.inspectApprovalCards = async () => {
+    toctouCalls += 1;
+    if (toctouCalls === 1) return [validCard];
+    return [
+      {
+        ...validCard,
+        titleText: 'Gmail',
+        bodyRowText: '发送邮件给外部地址',
+        contentText: 'Gmail\n发送邮件给外部地址',
+        fullText: 'Gmail\n发送邮件给外部地址',
+      },
+    ];
+  };
+  const clicksToctou = { count: 0 };
+  const pageToctou = makeClickPage({ innerTextAfterScroll: '允许', textContentVal: '允许', btnClickCounter: clicksToctou });
+  const resToctou = await adapter.clickSandboxApprovalButton(pageToctou, {
+    cardIndex: 0,
+    buttonText: '允许',
+    expectedKind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+    blacklistMode: true,
+    verifyWaitMs: 100,
+  });
+  assert.equal(resToctou.approved, false);
+  assert.equal(resToctou.reason, 'card_changed_after_scroll');
+  assert.equal(clicksToctou.count, 0);
+
+  // C) 四通道负向封死复合/繁体/aria-label/title 隐藏「始终允许」（P0-4）
+  adapter.inspectApprovalCards = async () => [validCard];
+  for (const spoofOpts of [
+    { innerTextAfterScroll: '允许', textContentVal: '允许始终允许' },
+    { innerTextAfterScroll: '允许', textContentVal: 'checkAlways\u2060 allow' },
+    { innerTextAfterScroll: '允许', textContentVal: '始\u00AD終允許' },
+    { innerTextAfterScroll: '允许', textContentVal: '允许', ariaLabelVal: 'Always allow for this tool' },
+    { innerTextAfterScroll: '允许', textContentVal: '允许', titleVal: '永久允许' },
+  ]) {
+    const clicksSpoof = { count: 0 };
+    const pageSpoof = makeClickPage({ ...spoofOpts, btnClickCounter: clicksSpoof });
+    const resSpoof = await adapter.clickSandboxApprovalButton(pageSpoof, {
+      cardIndex: 0,
+      buttonText: '允许',
+      expectedKind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+      blacklistMode: true,
+      verifyWaitMs: 100,
+    });
+    assert.equal(resSpoof.approved, false, `隐藏永久授权必拦: ${JSON.stringify(spoofOpts)}`);
+    assert.equal(resSpoof.reason, 'always_allow_forbidden');
+    assert.equal(clicksSpoof.count, 0);
+  }
+
+  // D) 滚后 innerText 仍为空（即便 textContent 为「允许」）-> approve_button_text_mismatch 0 点击
+  const clicksEmpty = { count: 0 };
+  const pageEmpty = makeClickPage({ innerTextAfterScroll: '', textContentVal: '允许', btnClickCounter: clicksEmpty });
+  const resEmpty = await adapter.clickSandboxApprovalButton(pageEmpty, {
+    cardIndex: 0,
+    buttonText: '允许',
+    expectedKind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+    blacklistMode: true,
+    verifyWaitMs: 100,
+  });
+  assert.equal(resEmpty.approved, false);
+  assert.equal(resEmpty.reason, 'approve_button_text_mismatch');
+  assert.equal(clicksEmpty.count, 0);
+
+  // E) R2-P0-4：postEval 通过后、点击前原 cardHandle/btnHandle 失活 detach 且 nth(0) 被换为新「允许」卡
+  //    必须拒绝重绑到新卡、返回 approved=false 且新旧按钮点击计数均为 0，同时妥善 dispose 句柄！
+  {
+    let oldClicks = 0;
+    let newClicks = 0;
+    let disposedCount = 0;
+    const oldBtnNode = {
+      isConnected: true,
+      disabled: false,
+      innerText: '允许',
+      textContent: '允许',
+      hasAttribute: () => false,
+      getAttribute: () => null,
+      classList: { contains: () => false },
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 80, height: 32 }),
+    };
+    const oldCardNode = {
+      tagName: 'SECTION',
+      isConnected: true,
+      getAttribute: (name) => (name === 'data-test-id' ? 'confirmation-action-card' : null),
+      contains: (el) => el === oldBtnNode,
+      querySelector(sel) {
+        if (sel.includes('h3')) return { innerText: 'Browser action' };
+        if (sel.includes('confirmation-body')) return { innerText: 'Read example docs' };
+        return null;
+      },
+    };
+    const replacementCardNode = {
+      tagName: 'SECTION',
+      isConnected: true,
+      getAttribute: (name) => (name === 'data-test-id' ? 'confirmation-action-card' : null),
+      contains: () => false,
+      querySelector(sel) {
+        if (sel.includes('h3')) return { innerText: 'Browser action' };
+        if (sel.includes('confirmation-body')) return { innerText: 'Read example docs' };
+        return null;
+      },
+    };
+    const cardHandle = {
+      _node: oldCardNode,
+      async dispose() { disposedCount += 1; },
+    };
+    const btnHandle = {
+      _node: oldBtnNode,
+      async evaluate(fn) { return fn(oldBtnNode); },
+      async scrollIntoViewIfNeeded() {},
+      async click() { oldClicks += 1; },
+      async dispose() { disposedCount += 1; },
+    };
+    const newCardBtnLocator = {
+      filter() { return this; },
+      first() { return this; },
+      async isVisible() { return true; },
+      async elementHandle() { return btnHandle; },
+      async click() { newClicks += 1; },
+    };
+    const cardLoc = {
+      nth() { return this; },
+      locator() { return newCardBtnLocator; },
+      async elementHandle() { return cardHandle; },
+    };
+    let liveCards = [oldCardNode];
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const pageSwap = {
+      locator() { return cardLoc; },
+      async waitForTimeout() {},
+      url() { return 'https://gemini.google.com/app/test'; },
+      async evaluate(fn, arg) {
+        globalThis.document = { querySelectorAll: () => liveCards };
+        globalThis.window = {
+          getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+        };
+        try {
+          const resolvedArg = arg && arg.cardEl === cardHandle
+            ? { ...arg, cardEl: cardHandle._node, btnEl: btnHandle._node }
+            : arg;
+          return await fn(resolvedArg);
+        } finally {
+          globalThis.document = prevDoc;
+          globalThis.window = prevWin;
+        }
+      },
+    };
+    let evalPass = 0;
+    adapter.inspectApprovalCards = async () => {
+      evalPass += 1;
+      if (evalPass === 2) {
+        // 模拟 postEval 返回之后、原子终检之前原卡被移除且同下标 nth(0) 被换为新卡
+        oldCardNode.isConnected = false;
+        oldBtnNode.isConnected = false;
+        liveCards = [replacementCardNode];
+      }
+      return [validCard];
+    };
+    const swapRes = await adapter.clickSandboxApprovalButton(pageSwap, {
+      cardIndex: 0,
+      buttonText: '允许',
+      expectedKind: APPROVAL_KINDS.CLOUD_TOOL_ACTION,
+      blacklistMode: true,
+      verifyWaitMs: 100,
+    });
+    assert.equal(swapRes.approved, false, '原句柄失活并换卡时必须拒绝重绑点击');
+    assert.equal(swapRes.reason, 'card_changed_after_scroll');
+    assert.equal(oldClicks, 0);
+    assert.equal(newClicks, 0);
+    assert.equal(disposedCount, 2, 'cardHandle 与 btnHandle 必须在 finally 中释放');
+  }
+});
+
+test('V2.2.21 selectFileUploadPlan 新版长扩展名 docMulti、防纯媒体框短路与全媒体 token 判定', () => {
+  const longDocAccept = '.txt,.pdf,.doc,.docx,.md,.py,.json,.csv,.xls,.xlsx,.zip';
+  const prodInputs = [
+    { idx: 0, accept: longDocAccept, multiple: true, capture: false, inUploader: true },
+    { idx: 1, accept: 'image/*,video/*', multiple: true, capture: false, inUploader: false },
+    { idx: 2, accept: longDocAccept, multiple: true, capture: false, inUploader: false },
+  ];
+
+  // 纯文档必命中 idx=0 (inUploader=true)
+  const docPlan = selectFileUploadPlan(prodInputs, ['/tmp/a.md', '/tmp/b.py']);
+  assert.equal(docPlan.length, 1);
+  assert.equal(docPlan[0].targetIdx, 0);
+  assert.equal(docPlan[0].mode, 'batch');
+
+  // 纯图片必命中 idx=1
+  const imgPlan = selectFileUploadPlan(prodInputs, ['/tmp/shot.png']);
+  assert.equal(imgPlan.length, 1);
+  assert.equal(imgPlan[0].targetIdx, 1);
+
+  // 图 + 文档混合：双框分型上传（图->idx=1，文档->idx=0）
+  const mixPlan = selectFileUploadPlan(prodInputs, ['/tmp/shot.png', '/tmp/spec.md']);
+  assert.equal(mixPlan.length, 2);
+  assert.equal(mixPlan[0].targetIdx, 1);
+  assert.equal(mixPlan[1].targetIdx, 0);
+
+  // 反例稳健性：若 idx=0 超长文档清单未来混入 .webp 或 image/png，绝不可被误判为 mediaOnly
+  const mixedAcceptInputs = [
+    { idx: 0, accept: `${longDocAccept},.webp,image/png`, multiple: true, capture: false, inUploader: true },
+    { idx: 1, accept: 'image/*,video/*', multiple: true, capture: false, inUploader: false },
+  ];
+  const docWithMixedAccept = selectFileUploadPlan(mixedAcceptInputs, ['/tmp/report.md']);
+  assert.equal(docWithMixedAccept.length, 1);
+  assert.equal(docWithMixedAccept[0].targetIdx, 0);
+
+  // P1-2：仅挂载纯媒体框（含 audio/* / .tiff）传纯文档 .md 时必返 []，绝不短路硬塞给 pool[0]
+  assert.deepEqual(
+    selectFileUploadPlan(
+      [{ idx: 0, accept: 'image/*,video/*,audio/*,.tiff', multiple: true, capture: false, inUploader: true }],
+      ['/tmp/report.md'],
+    ),
+    [],
+  );
+
+  // P1-2：accept=" , " 纯逗号视作通用框（isUniversal=true）
+  const commaPlan = selectFileUploadPlan(
+    [{ idx: 0, accept: ' , ', multiple: true, capture: false, inUploader: false }],
+    ['/tmp/report.md'],
+  );
+  assert.equal(commaPlan.length, 1);
+  assert.equal(commaPlan[0].targetIdx, 0);
+});
+
+test('V2.2.21 uploadFiles 空数组防御、延迟挂载、图标剥离菜单回退、Escape 收浮层与单文件逐张续传', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-v2221-upload-'));
+  const secretName = 'private_doc_token_check.md';
+  const filePath = path.join(tmpDir, secretName);
+  const filePath2 = path.join(tmpDir, 'second_doc.md');
+  fs.writeFileSync(filePath, 'ok', 'utf8');
+  fs.writeFileSync(filePath2, 'ok2', 'utf8');
+
+  try {
+    const adapter = new PlaywrightPageAdapter(async () => ({}));
+
+    // 0) 空数组直接返回，零页面操作
+    await adapter.uploadFiles({}, []);
+
+    // A) 前 2 次 descriptors 为空，第 3 次延迟挂载成功 -> 轮询窗内直接走 setInputFiles
+    let readCount = 0;
+    const uploadedViaInput = [];
+    const pageDelayed = {
+      async evaluate() {
+        readCount += 1;
+        if (readCount < 3) return [];
+        return [{ idx: 0, accept: '.txt,.md,.pdf', multiple: true, capture: false, inUploader: true }];
+      },
+      locator(sel) {
+        assert.equal(sel, 'input[type="file"]');
+        return {
+          nth(idx) {
+            return {
+              async setInputFiles(files) {
+                uploadedViaInput.push({ idx, files });
+              },
+            };
+          },
+        };
+      },
+      async waitForTimeout() {},
+    };
+    await adapter.uploadFiles(pageDelayed, [filePath], { mountWaitMs: 600, pollIntervalMs: 25 });
+    assert.equal(readCount, 3);
+    assert.deepEqual(uploadedViaInput, [{ idx: 0, files: [filePath] }]);
+
+    // B) 菜单项含 <mat-icon>upload_file</mat-icon> 与排除词（照片/GitHub/Deep Research/云端硬盘）+ 单文件 chooser 逐张续传（P1-3）
+    const makeMenuPage = ({ emitChooserFn, items, onEscape }) => ({
+      async evaluate() { return []; },
+      async waitForTimeout() {},
+      keyboard: { async press(k) { onEscape.push(k); } },
+      waitForEvent(name) {
+        if (name !== 'filechooser') return Promise.resolve(null);
+        return emitChooserFn();
+      },
+      locator(sel) {
+        if (sel.includes(':not([aria-haspopup="menu"])')) {
+          return { first: () => ({ async isVisible() { return false; } }) };
+        }
+        if (sel.includes('上传和工具')) {
+          return {
+            first: () => ({
+              async isVisible() { return true; },
+              async click() {},
+            }),
+          };
+        }
+        if (sel.includes('.cdk-overlay-pane')) {
+          return {
+            async count() { return items.length; },
+            nth(i) {
+              const item = items[i];
+              return {
+                async isVisible() { return true; },
+                async evaluate(fn) {
+                  const fakeEl = {
+                    innerText: item.rawInnerText ?? item.text,
+                    textContent: item.rawInnerText ?? item.text,
+                    getAttribute: (name) => (name === 'aria-label' ? (item.aria || '') : (name === 'aria-haspopup' ? (item.haspopup || null) : null)),
+                    cloneNode: () => ({
+                      querySelectorAll: () => [],
+                      // 模拟已剥离图标字形后的纯文本节点
+                      _stripped: item.text,
+                    }),
+                  };
+                  const prevDoc = globalThis.document;
+                  const prevNF = globalThis.NodeFilter;
+                  globalThis.document = {
+                    createTreeWalker(clone) {
+                      let done = false;
+                      return {
+                        nextNode() {
+                          if (done) return null;
+                          done = true;
+                          return { nodeValue: clone._stripped };
+                        },
+                      };
+                    },
+                  };
+                  globalThis.NodeFilter = { SHOW_TEXT: 4 };
+                  try {
+                    return fn(fakeEl);
+                  } finally {
+                    globalThis.document = prevDoc;
+                    globalThis.NodeFilter = prevNF;
+                  }
+                },
+                async click() {
+                  if (item.onClick) await item.onClick();
+                },
+              };
+            },
+          };
+        }
+        return { first: () => ({ async isVisible() { return false; } }) };
+      },
+    });
+
+    const seqChosen = [];
+    const seqEsc = [];
+    let pendingResolve = null;
+    const seqItems = [
+      { text: '照片', aria: '照片', rawInnerText: 'photo 照片', onClick: () => assert.fail('绝不可误点照片') },
+      { text: 'GitHub', aria: 'GitHub', rawInnerText: 'code GitHub', onClick: () => assert.fail('绝不可误点 GitHub') },
+      { text: 'Deep Research', aria: 'Deep Research', rawInnerText: 'Deep Research', onClick: () => assert.fail('绝不可误点 Deep Research') },
+      {
+        text: '文件',
+        aria: '文件. 文档、数据、代码文件',
+        rawInnerText: 'upload_file 文件',
+        onClick: () => {
+          if (pendingResolve) {
+            const r = pendingResolve;
+            pendingResolve = null;
+            r({
+              isMultiple: () => false,
+              async setFiles(files) { seqChosen.push(files); },
+            });
+          }
+        },
+      },
+    ];
+    const pageSeq = makeMenuPage({
+      emitChooserFn: () => new Promise((resolve) => { pendingResolve = resolve; }),
+      items: seqItems,
+      onEscape: seqEsc,
+    });
+    await adapter.uploadFiles(pageSeq, [filePath, filePath2], { mountWaitMs: 40, pollIntervalMs: 20 });
+    assert.deepEqual(seqChosen, [filePath, filePath2]);
+    assert.deepEqual(seqEsc, []);
+
+    // C) 点击「文件」后无 chooser 且无 input -> finally 必按 Escape 收浮层且报错脱敏含 descriptors=0（P1-3）
+    const failEsc = [];
+    const pageNoChooser = makeMenuPage({
+      emitChooserFn: () => Promise.resolve(null),
+      items: [{ text: '文件', aria: '文件', rawInnerText: 'upload_file 文件', onClick: async () => {} }],
+      onEscape: failEsc,
+    });
+    await assert.rejects(
+      () => adapter.uploadFiles(pageNoChooser, [filePath], { mountWaitMs: 40, pollIntervalMs: 20 }),
+      (err) => {
+        assert.match(err.message, /descriptors=0/);
+        assert.equal(err.message.includes(secretName), false, '报错严禁泄露文件名');
+        assert.equal(err.message.includes(tmpDir), false, '报错严禁泄露本地路径');
+        return true;
+      },
+    );
+    assert.deepEqual(failEsc, ['Escape']);
+
+    // D) 菜单仅含「云端硬盘」-> 绝不误点，按 Escape 收浮层并报 descriptors=0
+    const onlyDriveEsc = [];
+    const pageOnlyDrive = makeMenuPage({
+      emitChooserFn: () => Promise.resolve(null),
+      items: [{ text: '云端硬盘', aria: '从云端硬盘添加', onClick: () => assert.fail('绝不允许误点云端硬盘') }],
+      onEscape: onlyDriveEsc,
+    });
+    await assert.rejects(
+      () => adapter.uploadFiles(pageOnlyDrive, [filePath], { mountWaitMs: 40, pollIntervalMs: 20 }),
+      (err) => /descriptors=0/.test(err.message),
+    );
+    assert.deepEqual(onlyDriveEsc, ['Escape'], '未找到「文件」项时应仅按一次 Escape 收起浮层');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

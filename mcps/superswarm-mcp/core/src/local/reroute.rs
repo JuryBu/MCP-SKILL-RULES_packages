@@ -435,7 +435,7 @@ fn redistribute_waiting(
             {
                 let key = format!("acct:{source}");
                 let mut account = tx.require(&key)?;
-                let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                let sub_ids = crate::events::slot_available_sub_ids(tx, &source, at)?;
                 if doorbell::mark_suspect_with_subs(&mut account, task, at, sub_ids) {
                     tx.put(&key, &account)?;
                     tx.dot_diag.record(
@@ -463,11 +463,11 @@ fn redistribute_waiting(
                 && route[0].0 == "dot"
                 && let Some(source) = task["slot_id"].as_str().map(str::to_owned)
                 && task["dot_suspect_recorded_slot"].as_str() != Some(source.as_str())
-                && !stalled_activity_after(tx, &source, claim_start)?
+                && !stalled_activity_after(tx, &source, task, claim_start)?
             {
                 let key = format!("acct:{source}");
                 let mut account = tx.require(&key)?;
-                let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                let sub_ids = crate::events::slot_available_sub_ids(tx, &source, at)?;
                 if doorbell::mark_stalled_suspect_with_subs(
                     &mut account,
                     text(task, "id")?,
@@ -518,7 +518,7 @@ fn redistribute_waiting(
                     {
                         let key = format!("acct:{source}");
                         let mut account = tx.require(&key)?;
-                        let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                        let sub_ids = crate::events::slot_available_sub_ids(tx, &source, at)?;
                         if doorbell::mark_suspect_with_subs(&mut account, task, at, sub_ids) {
                             tx.put(&key, &account)?;
                             tx.dot_diag.record(
@@ -560,9 +560,9 @@ fn redistribute_waiting(
                     let mut marked = false;
                     if !manual_closed {
                         let _ = record_stalled_first_report(tx, task, at)?;
-                        if !stalled_activity_after(tx, &source, claim_start)? {
+                        if !stalled_activity_after(tx, &source, task, claim_start)? {
                             let mut account = tx.require(&key)?;
-                            let sub_ids = crate::events::slot_available_sub_ids(tx, &source)?;
+                            let sub_ids = crate::events::slot_available_sub_ids(tx, &source, at)?;
                             if doorbell::mark_stalled_suspect_with_subs(
                                 &mut account,
                                 &task_id,

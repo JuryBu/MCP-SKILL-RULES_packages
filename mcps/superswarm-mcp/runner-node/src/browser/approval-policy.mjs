@@ -31,8 +31,75 @@ export const SUPERSWARM_MCP_APP_NAME_PATTERN = /\bSuperswarm\s*Mcp\b/i;
 
 export const MCP_APPROVE_ONCE_BTN_PATTERN = /^(允许|允许一次|Allow|Allow once)$/i;
 export const STRICT_ALLOW_ONCE_BTN_PATTERN = /^(允许一次|Allow once)$/i;
-export const ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN = /^(始终允许|Always allow)$/i;
+export const ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN =
+  /(?:始终允许|始終允許|总是允许|總是允許|永久允许|永久允許|永远允许|永遠允許|一律允许|一律允許|always[\s_-]*allow|allow[\s_-]*always)/i;
 export const MCP_DENY_BTN_PATTERN = /^(不允许|拒绝|Deny|Don't allow|Decline)$/i;
+
+/**
+ * 统一剥离不可见 Unicode 格式字符、BiDi 控制符、软连字符、空白填充与 C0/C1 控制字符，
+ * 防止空文本铁锁、黑名单硬护栏与按钮校验被不可见字符拆分绕过。
+ */
+export const INVISIBLE_FORMAT_RE =
+  /[\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u180E\u2800\u3164\uFFA0]/gu;
+
+export function stripInvisibleFormatChars(raw) {
+  return String(raw ?? '').replace(INVISIBLE_FORMAT_RE, '');
+}
+
+export function normalizeSingleLineCardText(raw) {
+  return stripInvisibleFormatChars(raw).replace(/\s+/g, ' ').trim();
+}
+
+const CARD_SHELL_TOKEN_RE =
+  /(?:允许一次|允許一次|始终允许|始終允許|总是允许|總是允許|永久允许|永久允許|永远允许|永遠允許|一律允许|一律允許|不允许|不允許|允许|允許|拒绝|拒絕|取消|详情|詳情|\bAllow\s+once\b|\bAlways\s+allow\b|\bAllow\s+always\b|\bDon['’]?t\s+allow\b|\bAllow\b|\bDeny\b|\bDecline\b|\bCancel\b|\bDetails\b|\bkeyboard_arrow_(?:down|up|left|right)\b|\bexpand_(?:more|less)\b|\bchevron_(?:left|right)\b|\bcontent_copy\b|\bmore_(?:vert|horiz)\b)/gi;
+
+const SUBSTANTIVE_TEXT_RE = /[\p{L}\p{N}]/u;
+
+function escapeRegexLiteral(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const BLACKLIST_GENERIC_ACTION_TITLE_PATTERN =
+  /^(?:Browser\s+action|Tool\s+action|Cloud\s+tool(?:\s+action)?|Action\s+required|Confirm(?:\s+action)?|Confirmation|Permission\s+required|Allow\s+action|需要确认|确认操作|操作确认|工具操作|浏览器操作|权限确认)$/i;
+
+const TRUNCATION_MARKER_RE = /\.\.\.<truncated>\.\.\./i;
+
+function stripButtonAndShellNoiseFromFullText(rawFullText, buttons = [], extraLabels = []) {
+  let cleaned = stripInvisibleFormatChars(rawFullText);
+  if (!cleaned) return '';
+  // 先收集全部按钮文案与附加壳标签去重，严格按长度降序替换，
+  // 防止「允许」先于「不允许」或「Allow」先于「Don't allow」留下残片「不」/「Don't」穿透空文本铁锁。
+  const labelsSet = new Set();
+  for (const btn of Array.isArray(buttons) ? buttons : []) {
+    for (const field of [btn?.text, btn?.innerText, btn?.textContent, btn?.ariaLabel, btn?.title]) {
+      const label = normalizeSingleLineCardText(field);
+      if (label) labelsSet.add(label);
+    }
+  }
+  for (const extra of Array.isArray(extraLabels) ? extraLabels : []) {
+    const label = normalizeSingleLineCardText(extra);
+    if (label) labelsSet.add(label);
+  }
+  const sortedLabels = Array.from(labelsSet).sort((a, b) => b.length - a.length);
+  for (const label of sortedLabels) {
+    cleaned = cleaned.replace(new RegExp(escapeRegexLiteral(label), 'gi'), ' ');
+  }
+  cleaned = cleaned.replace(CARD_SHELL_TOKEN_RE, ' ');
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  return cleaned;
+}
+
+function isAlwaysAllowForbiddenButton(btn = {}) {
+  if (!btn || typeof btn !== 'object') return false;
+  if (btn.isAlwaysAllowForbidden === true) return true;
+  for (const field of [btn.text, btn.innerText, btn.textContent, btn.ariaLabel, btn.title]) {
+    const norm = normalizeSingleLineCardText(field);
+    if (norm && ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN.test(norm)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const SUPERSWARM_STRICT_TITLE_PATTERN =
   /^(?:(?:使用|允许|Allow|Use)\s+)?Superswarm\s*Mcp(?:\s*[:：\-·/|]\s*[A-Za-z0-9_\s-]{2,64})?$/i;
@@ -190,7 +257,11 @@ export function classifySuperswarmMcpApprovalCard(card = {}) {
   const activeButtons = rawButtons
     .filter((b) => b && b.visible !== false && !b.disabled && !isNonActionConfirmationButton(b))
     .map((b) => ({
-      text: String(b.text || '').replace(/\s+/g, ' ').trim(),
+      text: normalizeSingleLineCardText(b.text),
+      textContent: b.textContent,
+      ariaLabel: b.ariaLabel,
+      title: b.title,
+      isAlwaysAllowForbidden: isAlwaysAllowForbiddenButton(b),
       isPrimary: Boolean(b.isPrimary),
       isSecondary: Boolean(b.isSecondary),
     }))
@@ -261,7 +332,9 @@ export function classifySuperswarmMcpApprovalCard(card = {}) {
   }
 
   // 仅允许一次性「允许 / 允许一次 / Allow / Allow once」+ 拒绝按钮（若有 3 按钮亦绝不越权点击「始终允许」）
-  const allowButtons = activeButtons.filter((b) => MCP_APPROVE_ONCE_BTN_PATTERN.test(b.text));
+  const allowButtons = activeButtons.filter(
+    (b) => MCP_APPROVE_ONCE_BTN_PATTERN.test(b.text) && !b.isAlwaysAllowForbidden,
+  );
   const denyButtons = activeButtons.filter((b) => MCP_DENY_BTN_PATTERN.test(b.text));
   const preferredAllowBtn =
     allowButtons.find((b) => b.isPrimary) || (allowButtons.length === 1 ? allowButtons[0] : null);
@@ -347,16 +420,22 @@ export function matchBlacklistHardGuard({
   titleText = '',
   bodyRowText = '',
   detailsText = '',
+  contentText = '',
   fullText = '',
 } = {}) {
-  const safeTitle = String(titleText || '').replace(/\s+/g, ' ').trim();
-  const safeBody = String(bodyRowText || '').replace(/\s+/g, ' ').trim();
-  const safeDetails = String(detailsText || '');
-  const safeFull = String(fullText || `${safeTitle}\n${safeBody}\n${safeDetails}`);
+  const safeTitle = normalizeSingleLineCardText(titleText);
+  const safeBody = normalizeSingleLineCardText(bodyRowText);
+  const safeDetails = stripInvisibleFormatChars(detailsText);
+  const safeContent = stripInvisibleFormatChars(contentText);
+  const safeFull = stripInvisibleFormatChars(fullText || `${safeTitle}\n${safeBody}\n${safeContent}\n${safeDetails}`);
   const headerCombined = `${safeTitle}\n${safeBody}`;
 
   for (const rule of BLACKLIST_HARD_GUARD_RULES) {
-    if (rule.fullPatterns.some((pat) => pat.test(safeFull) || pat.test(safeTitle))) {
+    if (
+      rule.fullPatterns.some(
+        (pat) => pat.test(safeFull) || pat.test(safeContent) || pat.test(safeTitle) || pat.test(safeBody) || pat.test(safeDetails),
+      )
+    ) {
       return rule.category;
     }
     if (rule.headerPatterns.some((pat) => pat.test(headerCombined))) {
@@ -381,7 +460,11 @@ export function classifyBlacklistCloudToolCard(card = {}) {
   const activeButtons = rawButtons
     .filter((b) => b && b.visible !== false && !b.disabled && !isNonActionConfirmationButton(b))
     .map((b) => ({
-      text: String(b.text || '').replace(/\s+/g, ' ').trim(),
+      text: normalizeSingleLineCardText(b.text),
+      textContent: b.textContent,
+      ariaLabel: b.ariaLabel,
+      title: b.title,
+      isAlwaysAllowForbidden: isAlwaysAllowForbiddenButton(b),
       isPrimary: Boolean(b.isPrimary),
       isSecondary: Boolean(b.isSecondary),
     }))
@@ -411,16 +494,39 @@ export function classifyBlacklistCloudToolCard(card = {}) {
     };
   }
 
-  const titleText = String(card.titleText || '').replace(/\s+/g, ' ').trim();
-  const bodyRowText = String(card.bodyRowText || '').replace(/\s+/g, ' ').trim();
-  const detailsText = String(card.detailsText || '');
-  const fullText = String(card.fullText || `${titleText}\n${bodyRowText}\n${detailsText}`);
+  const titleText = normalizeSingleLineCardText(card.titleText);
+  const bodyRowText = normalizeSingleLineCardText(card.bodyRowText);
+  const detailsText = stripInvisibleFormatChars(card.detailsText);
+  const contentText = stripInvisibleFormatChars(card.contentText);
+  const fullText = stripInvisibleFormatChars(
+    card.fullText || `${titleText}\n${bodyRowText}\n${contentText}\n${detailsText}`,
+  );
+
+  // 0) Fail-Closed 空文本铁锁：优先检验排除按钮/图标后的实质正文（title/body/details/content），
+  //    仅当核心字段全空时才回退剥离按钮文案与动作壳词/图标 ligature 后的 fullText；
+  //    清洗后仍不含任何字母或数字（含纯不可见字符、纯标点符号、纯按钮词）一律 0 点击拒绝放行。
+  const primarySubstantiveText = `${titleText} ${bodyRowText} ${detailsText} ${contentText}`;
+  const hasPrimarySubstantive = SUBSTANTIVE_TEXT_RE.test(primarySubstantiveText);
+  const fallbackStrippedFull = hasPrimarySubstantive
+    ? ''
+    : stripButtonAndShellNoiseFromFullText(fullText, rawButtons);
+  if (!hasPrimarySubstantive && !SUBSTANTIVE_TEXT_RE.test(fallbackStrippedFull)) {
+    return {
+      isActive: true,
+      approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+      canAutoApprove: false,
+      approveButtonText: null,
+      blockedCategory: 'empty_card_text',
+      reason: 'blacklist_empty_card_text_fail_closed',
+    };
+  }
 
   // 1) 必拦黑名单硬护栏（0 点击）
   const blockedCategory = matchBlacklistHardGuard({
     titleText,
     bodyRowText,
     detailsText,
+    contentText,
     fullText,
   });
   if (blockedCategory) {
@@ -431,6 +537,23 @@ export function classifyBlacklistCloudToolCard(card = {}) {
       approveButtonText: null,
       blockedCategory,
       reason: `blacklist_blocked:${blockedCategory}`,
+    };
+  }
+
+  // 1B) 截断中段 Fail-Closed：存在未检视中段时绝不可自动放行（避免黑名单词被截断漏检；不影响沙箱白名单超长命令）
+  if (
+    card.hasTruncatedText === true ||
+    TRUNCATION_MARKER_RE.test(detailsText) ||
+    TRUNCATION_MARKER_RE.test(contentText) ||
+    TRUNCATION_MARKER_RE.test(fullText)
+  ) {
+    return {
+      isActive: true,
+      approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+      canAutoApprove: false,
+      approveButtonText: null,
+      blockedCategory: 'truncated_card_text',
+      reason: 'blacklist_truncated_card_text_fail_closed',
     };
   }
 
@@ -446,9 +569,29 @@ export function classifyBlacklistCloudToolCard(card = {}) {
     };
   }
 
-  // 3) 关键按钮红线：必须存在一次性允许 + 拒绝按钮，严禁点「始终允许 / Always allow」
+  // 2B) 仅见泛化标题（如 Browser action / 确认操作）且无动作说明/目标对象时，Fail-Closed 0 点击拦截
+  const hasBodyOrDetails = SUBSTANTIVE_TEXT_RE.test(`${bodyRowText} ${detailsText}`);
+  if (!hasBodyOrDetails && titleText && BLACKLIST_GENERIC_ACTION_TITLE_PATTERN.test(titleText)) {
+    const residualFromContent = stripButtonAndShellNoiseFromFullText(contentText, rawButtons, [titleText]);
+    const residualFromFull = stripButtonAndShellNoiseFromFullText(fullText, rawButtons, [titleText]);
+    if (!SUBSTANTIVE_TEXT_RE.test(residualFromContent) && !SUBSTANTIVE_TEXT_RE.test(residualFromFull)) {
+      return {
+        isActive: true,
+        approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+        canAutoApprove: false,
+        approveButtonText: null,
+        blockedCategory: 'generic_title_without_body',
+        reason: 'blacklist_generic_title_without_body_fail_closed',
+      };
+    }
+  }
+
+  // 3) 关键按钮红线：必须存在一次性允许 + 拒绝按钮，严禁点「始终允许 / Always allow」（同步阻断复合子节点与 aria-label/title 隐藏变体）
   const oneTimeAllowButtons = activeButtons.filter(
-    (b) => MCP_APPROVE_ONCE_BTN_PATTERN.test(b.text) && !ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN.test(b.text),
+    (b) =>
+      MCP_APPROVE_ONCE_BTN_PATTERN.test(b.text) &&
+      !b.isAlwaysAllowForbidden &&
+      !ALWAYS_ALLOW_FORBIDDEN_BTN_PATTERN.test(b.text),
   );
   const denyButtons = activeButtons.filter((b) => MCP_DENY_BTN_PATTERN.test(b.text));
   const explicitOnceBtn = oneTimeAllowButtons.find((b) => STRICT_ALLOW_ONCE_BTN_PATTERN.test(b.text));

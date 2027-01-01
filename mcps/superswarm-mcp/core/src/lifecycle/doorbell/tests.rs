@@ -5,6 +5,8 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::{Arc, Barrier};
 
+mod trial;
+
 fn account(app: &App, slot: &str, live: bool) -> Result<()> {
     app.write(|tx| {
         let queue = format!("{slot}_q");
@@ -1724,7 +1726,6 @@ fn claimed_reprobe_recovery_stall_preserves_backoff_and_release_clears_pending()
     assert!(super::is_suspect_sub_id(&after, "sub_alpha"));
     assert_eq!(avoid_until(&after), t_claim + 320_000 + 30 * 60_000);
 
-    // Release on a claimed reprobe task cleanly clears pending cap so account isn't locked at 1
     let t_rel = avoid_until(&after);
     enqueue(&app, "j3", "alpha", t_rel)?;
     let g3 = claim(&app, "alpha", "j3", t_rel)?;
@@ -1741,6 +1742,10 @@ fn claimed_reprobe_recovery_stall_preserves_backoff_and_release_clears_pending()
         &read(&app, "acct:alpha")?,
         t_rel + 5_000
     ));
+    let released = read(&app, "acct:alpha")?;
+    assert_eq!(released["dot_suspect_at"], t1);
+    assert_eq!(super::reprobe_failures(&released), 2);
+    assert_eq!(avoid_until(&released), t_rel + 5_000 + 60 * 60_000);
     Ok(())
 }
 

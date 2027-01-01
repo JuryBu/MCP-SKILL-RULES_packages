@@ -279,6 +279,10 @@ pub(super) async fn run(root: &Path) -> Result<()> {
             continue;
         }
         let request = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        if let Some(error) = crate::rpc::oversized_collect_id(&request) {
+            output(error)?;
+            continue;
+        }
         let id = request.get("id").cloned();
         let valid_id = id
             .as_ref()

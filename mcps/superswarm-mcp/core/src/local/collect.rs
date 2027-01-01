@@ -8,7 +8,7 @@ use crate::lifecycle::{
 };
 use crate::runner::dispatch_failure_reason;
 use crate::{App, Tx, active, now, phase, sha};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::{
     fs,
@@ -18,6 +18,7 @@ use std::{
 use tokio::time::{Instant, sleep};
 
 mod approval;
+mod body;
 mod compact;
 mod detail;
 mod selection;
@@ -347,6 +348,13 @@ pub(super) async fn collect(app: &App, args: &Value) -> Result<Value> {
 }
 
 pub(super) async fn collect_with_budget(app: &App, args: &Value, envelope: usize) -> Result<Value> {
+    if args.get("result_cursor").is_some() {
+        let state = app.clone();
+        let request = args.clone();
+        return tokio::task::spawn_blocking(move || body::read(&state, &request, envelope))
+            .await
+            .context("COLLECT_FAILED")?;
+    }
     if args["task_ids"].is_null() && args["iteration_group_id"].is_null() {
         return super::browse::list(app, args, envelope).await;
     }

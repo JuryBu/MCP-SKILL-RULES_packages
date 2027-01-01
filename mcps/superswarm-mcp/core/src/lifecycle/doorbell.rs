@@ -1,5 +1,6 @@
-use super::recovery::claimable_at;
-use crate::App;
+use super::recovery::{StopReason, claimable_at};
+use crate::{App, Tx};
+use anyhow::Result;
 use serde_json::{Value, json};
 
 pub(crate) mod diagnostics;
@@ -188,9 +189,120 @@ pub(crate) fn clear_pending_reprobe(account: &mut Value) {
     if let Some(fields) = account.as_object_mut() {
         fields.remove("dot_reprobe_pending_failures");
         fields.remove("dot_reprobe_pending_task_id");
+        fields.remove("dot_reprobe_pending_generation");
+        fields.remove("dot_reprobe_pending_progress");
         fields.remove("dot_reprobe_pending_suspect_at");
         fields.remove("dot_reprobe_pending_sub_ids");
     }
+}
+
+pub(crate) fn pending_for(account: &Value, task: &Value) -> bool {
+    task["id"].is_string()
+        && account["dot_reprobe_pending_task_id"] == task["id"]
+        && account["dot_reprobe_pending_generation"]
+            .as_u64()
+            .is_none_or(|generation| task["lease_generation"] == generation)
+}
+
+pub(super) fn rebind_reprobe(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
+    let Some(slot) = task["slot_id"].as_str() else {
+        return Ok(());
+    };
+    let key = format!("acct:{slot}");
+    if let Some(mut account) = tx.get(&key)?
+        && account["dot_reprobe_pending_task_id"] == task["id"]
+        && account["dot_reprobe_pending_generation"]
+            .as_u64()
+            .is_none_or(|previous| {
+                previous
+                    .checked_add(1)
+                    .is_some_and(|next| task["lease_generation"] == next)
+            })
+    {
+        account["dot_reprobe_pending_generation"] = task["lease_generation"].clone();
+        if let Some(fields) = account.as_object_mut() {
+            fields.remove("dot_reprobe_pending_progress");
+        }
+        tx.put(&key, &account)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_reprobe(tx: &mut Tx<'_>, task: &Value, at: u64) -> Result<()> {
+    let Some(slot) = task["slot_id"].as_str() else {
+        return Ok(());
+    };
+    let key = format!("acct:{slot}");
+    let Some(mut account) = tx.get(&key)?.filter(|account| pending_for(account, task)) else {
+        return Ok(());
+    };
+    let event = if crate::phase(task) == "completed" || StopReason::has_artifacts(task) {
+        clear_pending_reprobe(&mut account);
+        Some(("reprobe_recovered", "result_verified"))
+    } else if has_pending_reprobe(&account, at) {
+        if account["dot_reprobe_pending_progress"] == true {
+            return Ok(());
+        }
+        account["dot_reprobe_pending_progress"] = json!(true);
+        None
+    } else {
+        clear_pending_reprobe(&mut account);
+        None
+    };
+    tx.put(&key, &account)?;
+    if let Some((kind, detail)) = event {
+        tx.dot_diag
+            .record(slot, kind, task["id"].as_str(), Some(detail), at);
+    }
+    Ok(())
+}
+
+pub(super) fn end_reprobe(tx: &mut Tx<'_>, task: &Value, at: u64) -> Result<()> {
+    let Some(slot) = task["slot_id"].as_str() else {
+        return Ok(());
+    };
+    let key = format!("acct:{slot}");
+    let Some(mut account) = tx.get(&key)?.filter(|account| pending_for(account, task)) else {
+        return Ok(());
+    };
+    if account["enabled"] == true
+        && has_pending_reprobe(&account, at)
+        && !StopReason::has_artifacts(task)
+    {
+        apply_suspect(&mut account, at, Vec::new());
+        tx.dot_diag.record(
+            slot,
+            "suspect_marked",
+            task["id"].as_str(),
+            Some("reprobe_no_output"),
+            at,
+        );
+    } else {
+        clear_pending_reprobe(&mut account);
+    }
+    tx.put(&key, &account)
+}
+
+pub(crate) fn cancel_reprobe(tx: &mut Tx<'_>, task: &Value, at: u64) -> Result<()> {
+    let Some(slot) = task["slot_id"].as_str() else {
+        return Ok(());
+    };
+    let key = format!("acct:{slot}");
+    let Some(mut account) = tx.get(&key)?.filter(|account| pending_for(account, task)) else {
+        return Ok(());
+    };
+    if let Some((start, failures, subs)) = take_pending_reprobe(&mut account, at)
+        && account["enabled"] == true
+        && !StopReason::has_artifacts(task)
+    {
+        account["dot_suspect_at"] = json!(start);
+        account["dot_suspect_updated_at"] = json!(at);
+        account["dot_reprobe_failures"] = json!(failures.saturating_sub(1));
+        account["dot_suspect_sub_ids"] = json!(subs);
+        account["dot_reprobe_immediate"] = json!(true);
+        account["dot_reprobe_next_at"] = json!(at);
+    }
+    tx.put(&key, &account)
 }
 
 pub(crate) fn clear_pending_reprobe_for_task(account: &mut Value, task_id: &str) -> bool {

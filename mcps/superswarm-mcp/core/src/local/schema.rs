@@ -141,7 +141,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "单发或批量。auto 默认 Dot，仅传 mode 用 Gemini。Gemini 仅支持 task 模式（默认 carbon/task，禁传 effort，已全面禁用 chat），subagent_count 建议 1～10 占一席。Gemini 看图用 attachments（≤10张），不用 workspace_read_image；动态读图用 dot。默认租期 task 1800s，其余 900s；软截止仅建议。读写缺省沿 allowed_globs，仅设一侧则禁另一侧；ro 禁写。",
+            "单发/批量。auto 默认 Dot，仅传 mode 用 Gemini。Gemini 仅 task，默认 carbon，禁传 effort；subagent_count 建议 1～10 占一席。Gemini 看图用 attachments（≤10张），不用 workspace_read_image；动态读图用 Dot。默认租期 task 1800s，其余 900s；软截止仅建议。读写沿 allowed_globs，仅设一侧禁另一侧；ro 禁写。",
             spawn,
             false,
             false
@@ -162,14 +162,15 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_collect",
-            "无参查活跃单，recent 查近期。指定任务或组默认 summary。按 next_cursor、next_artifact_cursor 分页收齐任务和产物。",
+            "无参查活跃单，recent 查近期。单/组默认 summary。任务、附件翻页用 next_cursor、next_artifact_cursor。正文节选用 result_read 重调，按 next_result_cursor 续读。",
             object(
                 json!({ "task_ids": list(json!({}), 1, MAX_BATCH), "iteration_group_id": identifier(),
                     "status_filter": {"type":"string","enum":["active","recent"]},
                     "view": { "type": "string", "enum": ["compact", "summary", "tail", "full"],
-                        "description": "compact 的 enum_columns 按 dictionary 从0取值；其余视图含实核模型。" },
+                        "description": "compact 的 enum_columns 按 dictionary 从0取值；其余含实核模型。" },
                     "verify_checksums": {"type":"boolean",
-                        "description":"默认严校 outbox，workspace 逐件标记；compact 默认不验。true 全严校，false 不验。"},
+                        "description":"文件默认严校 outbox，workspace 标记；compact 默认不验。true 全严校，false 不验。"},
+                    "result_cursor": {"type":"string"},
                     "wait_seconds": integer(30, 0),
                     "cursor": {"anyOf":[{"type":"integer","minimum":0,"maximum":1000000},{"type":"string","pattern":"^[ar]:[0-9]{20}$"}]},
                     "artifact_cursor": integer(1000000, 0), "limit": { "type": "integer", "minimum": 1, "maximum": MAX_BATCH },

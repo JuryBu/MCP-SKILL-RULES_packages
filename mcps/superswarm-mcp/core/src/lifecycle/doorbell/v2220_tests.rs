@@ -428,8 +428,6 @@ fn v2220_followup_skips_notified_rep_and_ignores_other_slot_claim() -> Result<()
         "followup bell must target unnotified t2"
     );
 
-    // P1-1 regression: on another slot pair, if t1 is rerouted to beta and claimed by beta,
-    // alpha must NOT treat beta's claim as alpha progress to fire a fresh bell into dead alpha!
     let (_dir2, app2) = test_app()?;
     let s2 = now();
     seed_dot(&app2, "alpha", true, 4, 0)?;
@@ -437,7 +435,23 @@ fn v2220_followup_skips_notified_rep_and_ignores_other_slot_claim() -> Result<()
     seed_task(&app2, "r1", "alpha", s2)?;
     assert_eq!(crate::events::deliver_due_for_test(&app2, s2 + 1_000, 200)?, 1);
     seed_task(&app2, "r2", "alpha", s2 + 5_000)?;
-    // Manually move r1 to beta and claim on beta without alpha ever polling
+    seed_task(&app2, "other", "beta", s2 + 7_000)?;
+    call_with_clock(
+        &app2,
+        &json!({"principal_id":"beta"}),
+        "claim_task",
+        &json!({"task_id":"other"}),
+        0,
+        || s2 + 8_000,
+    )?;
+    maintain_with_clock(&app2, || s2 + 20_000)?;
+    assert_eq!(
+        app2.read(|tx| tx.scan("event_outbox:"))?
+            .iter()
+            .filter(|(_, event)| event["sub_id"] == "sub_alpha")
+            .count(),
+        1
+    );
     app2.write(|tx| {
         let mut r1 = tx.require("task:r1")?;
         r1["slot_id"] = json!("beta");
@@ -452,10 +466,21 @@ fn v2220_followup_skips_notified_rep_and_ignores_other_slot_claim() -> Result<()
         .into_iter()
         .filter(|(_, v)| v["sub_id"] == "sub_alpha")
         .collect();
+    assert_eq!(alpha_bells.len(), 2);
     assert_eq!(
-        alpha_bells.len(),
-        1,
-        "claiming r1 on beta must NOT trigger a followup bell on silent alpha"
+        alpha_bells
+            .iter()
+            .filter(|(_, event)| event["task_id"] == "r2")
+            .count(),
+        1
+    );
+    maintain_with_clock(&app2, || s2 + 90_000)?;
+    assert_eq!(
+        app2.read(|tx| tx.scan("event_outbox:"))?
+            .iter()
+            .filter(|(_, event)| event["sub_id"] == "sub_alpha")
+            .count(),
+        2
     );
     Ok(())
 }

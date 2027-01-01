@@ -186,7 +186,10 @@ fn caps(account: &Value, config: &Value) -> (u64, u64) {
 
 fn effective_caps(account: &Value, config: &Value, time: u64) -> (u64, u64) {
     let (soft, hard) = caps(account, config);
-    if doorbell::recommended(account, time) || doorbell::has_pending_reprobe(account, time) {
+    if doorbell::recommended(account, time)
+        || (doorbell::has_pending_reprobe(account, time)
+            && account["dot_reprobe_pending_progress"] != true)
+    {
         (soft.min(1), hard.min(1))
     } else {
         (soft, hard)
@@ -198,6 +201,28 @@ fn can_work(account: &Value) -> bool {
         && account["scopes"]
             .as_array()
             .is_some_and(|scopes| scopes.iter().any(|scope| scope == "work"))
+}
+
+pub(crate) fn dot_wake_allowed(tx: &Tx<'_>, account: &Value, time: u64) -> Result<bool> {
+    if account["provider"] != "dot"
+        || !can_work(account)
+        || account["hard_cap"] == 0
+        || account["hard_brake"] == true
+        || account["cooldown_until"].as_u64().unwrap_or_default() > time
+    {
+        return Ok(false);
+    }
+    let Some(slot) = account["principal_id"].as_str() else {
+        return Ok(false);
+    };
+    if budget::configured_seconds(account).is_none() {
+        return Ok(true);
+    }
+    let budgets =
+        budget::load_dot_budgets(tx, std::slice::from_ref(account), &BTreeMap::new(), time)?;
+    Ok(budgets
+        .get(slot)
+        .is_some_and(|budget| budget.remaining_ms > 0))
 }
 
 fn unavailable_until(account: &Value) -> u64 {

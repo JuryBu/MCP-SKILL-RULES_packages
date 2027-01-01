@@ -29,6 +29,7 @@ const LOCK_MS: u64 = 120_000;
 const COALESCE_GRACE_MS: u64 = 15_000;
 const MAX_INFLIGHT_WAIT_MS: u64 = 45_000;
 const MAX_ATTEMPTS: u32 = 8;
+const SUPERSEDED: &str = "superseded";
 const PAGE_SIZE: usize = 64;
 const MAX_LANES: usize = 4;
 const MAX_PER_SUBSCRIPTION: usize = 2;
@@ -291,7 +292,7 @@ pub(super) fn cancel_pending(tx: &mut Tx<'_>, sub_id: &str) -> Result<()> {
 }
 
 pub fn enqueue(tx: &mut Tx<'_>, task: &Value, name: &str) -> Result<()> {
-    enqueue_to(tx, task, name, None)
+    enqueue_to(tx, task, name, None, now())
 }
 
 pub(super) fn preserve_running_bells(
@@ -367,6 +368,28 @@ struct QueueBell {
     needs_followup: bool,
 }
 
+impl QueueBell {
+    fn belongs_to(&self, sub: &Subscription) -> bool {
+        sub.tenant == TENANT
+            && sub.provider == "dot"
+            && sub.kind == EventKind::Available
+            && sub.id == self.sub_id
+            && sub.principal_id == self.principal_id
+            && sub.queue == self.queue
+            && sub.generation == self.generation
+    }
+
+    fn represents(&self, delivery: &Delivery) -> bool {
+        self.sub_id == delivery.sub_id
+            && self.generation == delivery.generation
+            && self.inflight_event_id.as_deref() == Some(delivery.id.as_str())
+            && self
+                .inflight_task_id
+                .as_deref()
+                .is_none_or(|task_id| task_id == delivery.task_id)
+    }
+}
+
 fn queue_bell_key(sub_id: &str) -> String {
     format!("{QUEUE_BELL_PREFIX}{sub_id}")
 }
@@ -390,6 +413,25 @@ fn is_queued_dot_bell(delivery: &Delivery) -> bool {
         })
 }
 
+fn representative(tx: &Tx<'_>, bell: &QueueBell) -> Result<Option<Delivery>> {
+    let Some(event_id) = bell.inflight_event_id.as_deref() else {
+        return Ok(None);
+    };
+    Ok(load(tx, event_id)?
+        .filter(|delivery| bell.represents(delivery) && is_queued_dot_bell(delivery)))
+}
+
+fn supersede(tx: &mut Tx<'_>, delivery: &mut Delivery) -> Result<()> {
+    let last_action = delivery.next_action();
+    match delivery.state {
+        State::Pending => delivery.state = State::Dead,
+        State::Sending => {}
+        State::Delivered | State::Dead => return Ok(()),
+    }
+    delivery.last_reason = Some(SUPERSEDED.into());
+    save(tx, delivery, last_action)
+}
+
 pub(crate) fn waiting_for_bell(
     tx: &Tx<'_>,
     task: &Value,
@@ -410,6 +452,8 @@ pub(crate) fn waiting_for_bell(
         };
         let Some(sub) = read_subscription(tx, sub_id)?.filter(|sub| {
             sub.live(at)
+                && sub.tenant == TENANT
+                && sub.id == sub_id
                 && sub.principal_id == slot
                 && sub.queue == task["queue"]
                 && sub.provider == "dot"
@@ -422,17 +466,7 @@ pub(crate) fn waiting_for_bell(
         }
         saw_live_sub = true;
         let receipt = format!("event_once:{sub_id}:{}:{id}:{revision}", sub.generation);
-        let delivery = if let Some(event_id) = tx.get(&receipt)?.and_then(|v| v.as_str().map(str::to_owned)) {
-            load(tx, &event_id)?
-        } else if let Some(batch_id) = task["dot_bell_batch_id"].as_str() {
-            load(tx, batch_id)?.filter(|d| d.sub_id == sub.id && d.generation == sub.generation)
-        } else if let Some(qb) = load_queue_bell(tx, &sub.id)?.filter(|qb| qb.generation == sub.generation) {
-            qb.inflight_event_id
-                .as_deref()
-                .and_then(|eid| load(tx, eid).ok().flatten())
-        } else {
-            None
-        };
+        let delivery = waiting_delivery(tx, &sub, task, &receipt, at)?;
         let Some(delivery) = delivery else {
             continue;
         };
@@ -482,15 +516,58 @@ pub(crate) fn waiting_for_bell(
     Ok(state)
 }
 
-fn rep_task_progressed_on_slot(tx: &Tx<'_>, qb: &QueueBell) -> bool {
-    qb.inflight_task_id
-        .as_deref()
-        .and_then(|tid| tx.get(&format!("task:{tid}")).ok().flatten())
-        .is_some_and(|t| {
-            t["slot_id"] == qb.principal_id
-                && t["queue"] == qb.queue
-                && matches!(crate::phase(&t), "claimed_by_model" | "completed")
+fn waiting_delivery(
+    tx: &Tx<'_>,
+    sub: &Subscription,
+    task: &Value,
+    receipt: &str,
+    at: u64,
+) -> Result<Option<Delivery>> {
+    if let Some(event_id) = tx
+        .get(receipt)?
+        .and_then(|value| value.as_str().map(str::to_owned))
+        && let Some(delivery) = load(tx, &event_id)?.filter(|delivery| {
+            delivery.sub_id == sub.id
+                && delivery.generation == sub.generation
+                && task["id"] == delivery.task_id
+                && delivery.last_reason.as_deref() != Some(SUPERSEDED)
         })
+    {
+        return Ok(Some(delivery));
+    }
+    let mut current = match load_queue_bell(tx, &sub.id)?.filter(|bell| bell.belongs_to(sub)) {
+        Some(bell) => representative(tx, &bell)?,
+        None => None,
+    };
+    if let Some(delivery) = current.as_ref()
+        && matches!(delivery.state, State::Pending | State::Sending)
+    {
+        if permitted(tx, delivery, at)?.is_some() {
+            return Ok(current);
+        }
+        current = None;
+    }
+    let batch = match task["dot_bell_batch_id"].as_str() {
+        Some(event_id) => load(tx, event_id)?
+            .filter(|delivery| delivery.sub_id == sub.id && delivery.generation == sub.generation),
+        None => None,
+    };
+    Ok(batch.or(current))
+}
+
+fn queued_here(task: &Value, sub: &Subscription) -> bool {
+    task["slot_id"] == sub.principal_id
+        && task["queue"] == sub.queue
+        && task["provider"] == "dot"
+        && crate::phase(task) == "queued"
+}
+
+fn live_queue_subscription(
+    tx: &Tx<'_>,
+    bell: &QueueBell,
+    stamp: u64,
+) -> Result<Option<Subscription>> {
+    Ok(read_subscription(tx, &bell.sub_id)?.filter(|sub| bell.belongs_to(sub) && sub.live(stamp)))
 }
 
 fn find_unnotified_queued(
@@ -498,21 +575,21 @@ fn find_unnotified_queued(
     sub: &Subscription,
     stamp: u64,
 ) -> Result<(Option<Value>, usize)> {
-    let mut candidates = Vec::new();
+    let mut earliest = None::<Value>;
+    let mut count = 0;
     for task in tx.active_tasks()? {
-        if task["slot_id"] != sub.principal_id
-            || task["queue"] != sub.queue
-            || task["provider"] != "dot"
-            || crate::phase(&task) != "queued"
+        if !queued_here(&task, sub)
             || task["defer_notify"] == true
             || task["available_at"].as_u64().unwrap_or_default() > stamp
         {
             continue;
         }
-        let Some(task_id) = task["task_id"].as_str().or_else(|| task["id"].as_str()) else {
+        let Some(task_id) = task["task_id"].as_str().filter(|id| ident(id)) else {
             continue;
         };
-        let revision = task["revision"].as_u64().unwrap_or_default();
+        let Some(revision) = task["revision"].as_u64() else {
+            continue;
+        };
         let receipt = format!(
             "event_once:{}:{}:{task_id}:{revision}",
             sub.id, sub.generation
@@ -520,58 +597,112 @@ fn find_unnotified_queued(
         if tx.get(&receipt)?.is_some() {
             continue;
         }
-        candidates.push(task);
+        count += 1;
+        if earliest.as_ref().is_none_or(|current| {
+            task["cursor"].as_u64().unwrap_or(u64::MAX)
+                < current["cursor"].as_u64().unwrap_or(u64::MAX)
+        }) {
+            earliest = Some(task);
+        }
     }
-    let count = candidates.len();
-    let earliest = candidates
-        .into_iter()
-        .min_by_key(|task| task["cursor"].as_u64().unwrap_or(u64::MAX));
     Ok((earliest, count))
+}
+
+fn recover_followup(tx: &mut Tx<'_>, delivery: &Delivery, stamp: u64) -> Result<()> {
+    if !is_queued_dot_bell(delivery) {
+        return Ok(());
+    }
+    if let Some(mut bell) = load_queue_bell(tx, &delivery.sub_id)?
+        .filter(|bell| bell.represents(delivery) && !bell.needs_followup)
+        && let Some(sub) = live_queue_subscription(tx, &bell, stamp)?
+        && sub.authorized(tx)?
+        && find_unnotified_queued(tx, &sub, stamp)?.0.is_some()
+    {
+        bell.needs_followup = true;
+        save_queue_bell(tx, &bell)?;
+    }
+    Ok(())
+}
+
+enum Followup {
+    Wait,
+    Drop,
+    Ready(Subscription, Option<Delivery>),
+}
+
+fn delivery_grace(bell: &QueueBell, delivery: Option<&Delivery>) -> Option<(Option<u64>, u64)> {
+    match delivery {
+        Some(delivery) if delivery.state == State::Delivered => {
+            let sent_at = delivery.delivered_at.or(bell.delivered_at);
+            Some((sent_at, sent_at.unwrap_or(delivery.due_at)))
+        }
+        None => bell.delivered_at.map(|sent_at| (Some(sent_at), sent_at)),
+        _ => None,
+    }
+}
+
+fn polled_after(last_poll_at: Option<u64>, sent_at: Option<u64>) -> bool {
+    last_poll_at
+        .zip(sent_at)
+        .is_some_and(|(poll, sent)| poll > sent)
+}
+
+fn followup(
+    tx: &Tx<'_>,
+    bell: &QueueBell,
+    last_poll_at: Option<u64>,
+    stamp: u64,
+) -> Result<Followup> {
+    if !bell.needs_followup {
+        return Ok(Followup::Wait);
+    }
+    let Some(sub) = live_queue_subscription(tx, bell, stamp)? else {
+        return Ok(Followup::Drop);
+    };
+    if !sub.authorized(tx)? {
+        return Ok(Followup::Wait);
+    }
+    let delivery = representative(tx, bell)?;
+    if let Some(delivery) = delivery.as_ref()
+        && matches!(delivery.state, State::Pending | State::Sending)
+        && permitted(tx, delivery, stamp)?.is_some()
+    {
+        return Ok(Followup::Wait);
+    }
+    if let Some((sent_at, grace_start)) = delivery_grace(bell, delivery.as_ref()) {
+        if stamp.saturating_sub(grace_start) < COALESCE_GRACE_MS {
+            return Ok(Followup::Wait);
+        }
+        let task_id = delivery
+            .as_ref()
+            .map(|delivery| delivery.task_id.as_str())
+            .or(bell.inflight_task_id.as_deref());
+        if !polled_after(last_poll_at, sent_at)
+            && let Some(task_id) = task_id
+            && tx
+                .get(&format!("task:{task_id}"))?
+                .is_some_and(|task| queued_here(&task, &sub))
+        {
+            return Ok(Followup::Wait);
+        }
+    }
+    Ok(Followup::Ready(sub, delivery))
 }
 
 pub(crate) fn has_followup_due(tx: &Tx<'_>, stamp: u64) -> Result<bool> {
     let polls = tx.dot_polls.snapshot_all();
     for (_, value) in tx.scan(QUEUE_BELL_PREFIX)? {
-        let Ok(qb) = serde_json::from_value::<QueueBell>(value) else {
+        let Ok(bell) = serde_json::from_value::<QueueBell>(value) else {
             continue;
         };
-        if !qb.needs_followup {
-            continue;
-        }
-        let Some(sub) = read_subscription(tx, &qb.sub_id)?.filter(|sub| {
-            sub.live(stamp)
-                && sub.generation == qb.generation
-                && sub.provider == "dot"
-                && sub.kind == EventKind::Available
-        }) else {
-            continue;
-        };
-        if !sub.authorized(tx)? {
-            continue;
-        }
-        let Some(event_id) = qb.inflight_event_id.as_deref() else {
+        let last_poll_at = polls
+            .get(&bell.principal_id)
+            .and_then(|poll| poll.last_poll_at);
+        if matches!(
+            followup(tx, &bell, last_poll_at, stamp)?,
+            Followup::Ready(..)
+        ) {
             return Ok(true);
-        };
-        let Some(delivery) = load(tx, event_id)? else {
-            return Ok(true);
-        };
-        match delivery.state {
-            State::Pending | State::Sending => continue,
-            State::Dead => return Ok(true),
-            State::Delivered => {
-                let delivered_at = delivery.delivered_at.unwrap_or(0);
-                if stamp.saturating_sub(delivered_at) < COALESCE_GRACE_MS {
-                    continue;
-                }
-                let polled_after = polls
-                    .get(&qb.principal_id)
-                    .and_then(|r| r.last_poll_at)
-                    .is_some_and(|p| p > delivered_at);
-                let rep_progressed = rep_task_progressed_on_slot(tx, &qb);
-                if polled_after || rep_progressed {
-                    return Ok(true);
-                }
-            }
         }
     }
     Ok(false)
@@ -581,66 +712,32 @@ pub(crate) fn pump_queue_followup(tx: &mut Tx<'_>, stamp: u64) -> Result<()> {
     let polls = tx.dot_polls.snapshot_all();
     let rows = tx.scan(QUEUE_BELL_PREFIX)?;
     for (_, value) in rows {
-        let Ok(mut qb) = serde_json::from_value::<QueueBell>(value) else {
+        let Ok(mut bell) = serde_json::from_value::<QueueBell>(value) else {
             continue;
         };
-        if !qb.needs_followup {
-            continue;
-        }
-        let Some(sub) = read_subscription(tx, &qb.sub_id)?.filter(|sub| {
-            sub.live(stamp)
-                && sub.generation == qb.generation
-                && sub.provider == "dot"
-                && sub.kind == EventKind::Available
-        }) else {
-            qb.needs_followup = false;
-            save_queue_bell(tx, &qb)?;
-            continue;
+        let last_poll_at = polls
+            .get(&bell.principal_id)
+            .and_then(|poll| poll.last_poll_at);
+        let (sub, delivery) = match followup(tx, &bell, last_poll_at, stamp)? {
+            Followup::Wait => continue,
+            Followup::Drop => {
+                bell.needs_followup = false;
+                save_queue_bell(tx, &bell)?;
+                continue;
+            }
+            Followup::Ready(sub, delivery) => (sub, delivery),
         };
-        if !sub.authorized(tx)? {
-            continue;
-        }
-        let should_fire = match qb
-            .inflight_event_id
-            .as_deref()
-            .and_then(|eid| load(tx, eid).ok().flatten())
-        {
-            None => true,
-            Some(delivery) => match delivery.state {
-                State::Pending | State::Sending => false,
-                State::Dead => true,
-                State::Delivered => {
-                    let delivered_at = delivery.delivered_at.unwrap_or(0);
-                    if stamp.saturating_sub(delivered_at) < COALESCE_GRACE_MS {
-                        false
-                    } else {
-                        let polled_after = polls
-                            .get(&qb.principal_id)
-                            .and_then(|r| r.last_poll_at)
-                            .is_some_and(|p| p > delivered_at);
-                        let rep_progressed = rep_task_progressed_on_slot(tx, &qb);
-                        polled_after || rep_progressed
-                    }
-                }
-            },
-        };
-        if !should_fire {
-            continue;
+        if let Some(mut delivery) = delivery {
+            supersede(tx, &mut delivery)?;
         }
         let (earliest, remaining_count) = find_unnotified_queued(tx, &sub, stamp)?;
-        qb.needs_followup = false;
-        qb.inflight_event_id = None;
-        qb.inflight_task_id = None;
-        qb.delivered_at = None;
-        save_queue_bell(tx, &qb)?;
+        bell.needs_followup = remaining_count > 1;
+        bell.inflight_event_id = None;
+        bell.inflight_task_id = None;
+        bell.delivered_at = None;
+        save_queue_bell(tx, &bell)?;
         if let Some(task) = earliest {
-            enqueue_to(tx, &task, "task.available", Some(&sub.id))?;
-            if remaining_count > 1
-                && let Some(mut updated) = load_queue_bell(tx, &sub.id)?
-            {
-                updated.needs_followup = true;
-                save_queue_bell(tx, &updated)?;
-            }
+            enqueue_to(tx, &task, "task.available", Some(&sub.id), stamp)?;
         }
     }
     Ok(())
@@ -651,19 +748,23 @@ pub(super) fn backfill(tx: &mut Tx<'_>, sub: &Subscription, stamp: u64) -> Resul
         return Ok(());
     }
     for task in tx.active_tasks()? {
-        if task["slot_id"] == sub.principal_id
-            && task["queue"] == sub.queue
-            && crate::phase(&task) == "queued"
+        if queued_here(&task, sub)
             && task["defer_notify"] != true
             && task["available_at"].as_u64().unwrap_or_default() <= stamp
         {
-            enqueue_to(tx, &task, "task.available", Some(&sub.id))?;
+            enqueue_to(tx, &task, "task.available", Some(&sub.id), stamp)?;
         }
     }
     Ok(())
 }
 
-fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> Result<()> {
+fn enqueue_to(
+    tx: &mut Tx<'_>,
+    task: &Value,
+    name: &str,
+    only: Option<&str>,
+    stamp: u64,
+) -> Result<()> {
     let kind = EventKind::parse(name)?;
     let Some(principal_id) = task["slot_id"].as_str().filter(|id| ident(id)) else {
         return Ok(());
@@ -685,7 +786,6 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
     let revision = task["revision"]
         .as_u64()
         .ok_or_else(|| anyhow!("EVENT_TASK_REVISION"))?;
-    let stamp = now();
     let event_time = timestamp(stamp)?;
     let is_queued_dot = provider == "dot" && kind == EventKind::Available && status == "queued";
     let polls = if is_queued_dot {
@@ -728,7 +828,7 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
         let mut queue_bell_state = None;
         if is_queued_dot {
             let mut qb = load_queue_bell(tx, &sub.id)?
-                .filter(|existing| existing.generation == sub.generation)
+                .filter(|existing| existing.belongs_to(&sub))
                 .unwrap_or_else(|| QueueBell {
                     sub_id: sub.id.clone(),
                     principal_id: principal_id.to_owned(),
@@ -737,42 +837,28 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
                     ..Default::default()
                 });
             qb.eligible_version = qb.eligible_version.saturating_add(1);
-            let mut coalesced = false;
-            if let Some(inflight_id) = qb.inflight_event_id.clone()
-                && let Some(mut existing) = load(tx, &inflight_id)?
+            let mut existing = representative(tx, &qb)?;
+            let coalesced = if let Some(delivery) = existing.as_mut()
+                && matches!(delivery.state, State::Pending | State::Sending)
             {
-                match existing.state {
-                    State::Pending => {
-                        if permitted(tx, &existing, stamp)?.is_some() {
-                            qb.needs_followup = true;
-                            coalesced = true;
-                        } else {
-                            let last_action = existing.next_action();
-                            existing.state = State::Dead;
-                            existing.last_reason = Some("superseded".into());
-                            save(tx, &existing, last_action)?;
-                        }
-                    }
-                    State::Sending => {
-                        qb.needs_followup = true;
-                        coalesced = true;
-                    }
-                    State::Delivered => {
-                        let delivered_at = existing.delivered_at.unwrap_or(0);
-                        let polled_after = polls
-                            .as_ref()
-                            .and_then(|map| map.get(principal_id))
-                            .and_then(|r| r.last_poll_at)
-                            .is_some_and(|p| p > delivered_at);
-                        if !polled_after && stamp.saturating_sub(delivered_at) < COALESCE_GRACE_MS {
-                            qb.needs_followup = true;
-                            coalesced = true;
-                        }
-                    }
-                    State::Dead => {}
+                if permitted(tx, delivery, stamp)?.is_some() {
+                    true
+                } else {
+                    supersede(tx, delivery)?;
+                    false
                 }
-            }
+            } else if let Some((sent_at, grace_start)) = delivery_grace(&qb, existing.as_ref()) {
+                let last_poll_at = polls
+                    .as_ref()
+                    .and_then(|map| map.get(principal_id))
+                    .and_then(|poll| poll.last_poll_at);
+                !polled_after(last_poll_at, sent_at)
+                    && stamp.saturating_sub(grace_start) < COALESCE_GRACE_MS
+            } else {
+                false
+            };
             if coalesced {
+                qb.needs_followup = true;
                 save_queue_bell(tx, &qb)?;
                 tx.dot_diag.record(
                     principal_id,
@@ -821,7 +907,6 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
             qb.inflight_task_id = Some(task_id.to_owned());
             qb.sent_version = qb.eligible_version;
             qb.delivered_at = None;
-            qb.needs_followup = false;
             save_queue_bell(tx, &qb)?;
             tx.dot_diag
                 .record(principal_id, "bell_enqueued", Some(task_id), None, stamp);
@@ -851,6 +936,9 @@ fn permitted(
     delivery: &Delivery,
     stamp: u64,
 ) -> Result<Option<(Subscription, Value)>> {
+    if delivery.last_reason.as_deref() == Some(SUPERSEDED) {
+        return Ok(None);
+    }
     let Some(sub) = read_subscription(tx, &delivery.sub_id)?.filter(|sub| {
         sub.tenant == TENANT
             && sub.id == delivery.sub_id
@@ -904,19 +992,15 @@ fn reserve(
     let Some((sub, _)) = sub else {
         delivery.state = State::Dead;
         delivery.lock_until = 0;
-        delivery.last_reason = Some(if delivery.attempts >= MAX_ATTEMPTS {
+        delivery.last_reason = Some(if delivery.last_reason.as_deref() == Some(SUPERSEDED) {
+            SUPERSEDED.into()
+        } else if delivery.attempts >= MAX_ATTEMPTS {
             "attempts_exhausted".into()
         } else {
             "authorization_changed".into()
         });
         save(tx, &delivery, Some(at))?;
-        if is_queued_dot_bell(&delivery)
-            && let Some(mut qb) = load_queue_bell(tx, &delivery.sub_id)?
-                .filter(|qb| qb.inflight_event_id.as_deref() == Some(delivery.id.as_str()))
-        {
-            qb.needs_followup = true;
-            save_queue_bell(tx, &qb)?;
-        }
+        recover_followup(tx, &delivery, stamp)?;
         audit_dead_delivery(
             tx,
             stamp,
@@ -968,12 +1052,12 @@ fn same_attempt(current: &Delivery, reserved: &Delivery) -> bool {
 fn prepare(app: &App, reserved: &Delivery, url: &str) -> Result<Option<(HeaderMap, Vec<u8>)>> {
     app.read(|tx| {
         let stamp = now();
-        let valid = load(tx, &reserved.id)?
-            .is_some_and(|current| same_attempt(&current, reserved) && current.lock_until > stamp);
-        if !valid {
+        let Some(current) = load(tx, &reserved.id)?
+            .filter(|current| same_attempt(current, reserved) && current.lock_until > stamp)
+        else {
             return Ok(None);
-        }
-        let Some((sub, task)) = permitted(tx, reserved, stamp)? else {
+        };
+        let Some((sub, task)) = permitted(tx, &current, stamp)? else {
             return Ok(None);
         };
         if sub.url != url
@@ -1007,6 +1091,53 @@ enum Attempt {
     Cancelled,
 }
 
+fn record_queue_delivery(
+    tx: &mut Tx<'_>,
+    delivery: &Delivery,
+    sub: &Subscription,
+    stamp: u64,
+) -> Result<()> {
+    if sub.kind != EventKind::Available
+        || !sub.live(stamp)
+        || !sub.authorized(tx)?
+        || !is_queued_dot_bell(delivery)
+    {
+        return Ok(());
+    }
+    if let Some(mut bell) = load_queue_bell(tx, &delivery.sub_id)? {
+        if !bell.belongs_to(sub) || !bell.represents(delivery) {
+            return Ok(());
+        }
+        bell.delivered_at = Some(stamp);
+        bell.needs_followup |= bell.eligible_version > bell.sent_version;
+        save_queue_bell(tx, &bell)?;
+    }
+    if !tx
+        .get(&format!("task:{}", delivery.task_id))?
+        .is_some_and(|task| queued_here(&task, sub) && current_bell(delivery, &task, stamp))
+    {
+        return Ok(());
+    }
+    for mut task in tx.active_tasks()? {
+        if queued_here(&task, sub)
+            && task["defer_notify"] != true
+            && task["available_at"].as_u64().unwrap_or_default() <= stamp
+            && !tx.file_busy(&task)
+        {
+            let slot_start = crate::lifecycle::doorbell::slot_start(&task).unwrap_or_default();
+            let previous = task["dot_bell_sent_at"].as_u64().unwrap_or(0);
+            if (previous < slot_start || previous == 0)
+                && let Some(task_id) = task["id"].as_str().map(str::to_owned)
+            {
+                task["dot_bell_sent_at"] = json!(stamp);
+                task["dot_bell_batch_id"] = json!(delivery.id);
+                tx.put(&format!("task:{task_id}"), &task)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) -> Result<()> {
     let Some(mut delivery) =
         load(tx, &reserved.id)?.filter(|current| same_attempt(current, reserved))
@@ -1014,8 +1145,11 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
         return Ok(());
     };
     let last_action = delivery.next_action();
+    let superseded = delivery.last_reason.as_deref() == Some(SUPERSEDED);
     delivery.lock_until = 0;
-    let sub_meta = read_subscription(tx, &delivery.sub_id)?;
+    let sub_meta = read_subscription(tx, &delivery.sub_id)?.filter(|sub| {
+        sub.tenant == TENANT && sub.id == delivery.sub_id && sub.generation == delivery.generation
+    });
     let mut deactivated_principal = None::<String>;
     let is_rate_limited = matches!(attempt, Attempt::Http(429));
     let (reason, retry) = match attempt {
@@ -1069,37 +1203,8 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
             Some(&delivery.id),
             stamp,
         );
-        if is_queued_dot_bell(&delivery) {
-            if let Some(mut qb) = load_queue_bell(tx, &delivery.sub_id)?
-                .filter(|qb| qb.inflight_event_id.as_deref() == Some(delivery.id.as_str()))
-            {
-                qb.delivered_at = Some(stamp);
-                if qb.eligible_version > qb.sent_version {
-                    qb.needs_followup = true;
-                }
-                save_queue_bell(tx, &qb)?;
-            }
-            for mut queued_task in tx.active_tasks()? {
-                if queued_task["slot_id"] == sub.principal_id
-                    && queued_task["queue"] == sub.queue
-                    && queued_task["provider"] == "dot"
-                    && crate::phase(&queued_task) == "queued"
-                    && queued_task["defer_notify"] != true
-                    && queued_task["available_at"].as_u64().unwrap_or_default() <= stamp
-                    && !tx.file_busy(&queued_task)
-                {
-                    let slot_start = crate::lifecycle::doorbell::slot_start(&queued_task)
-                        .unwrap_or_default();
-                    let prev_sent = queued_task["dot_bell_sent_at"].as_u64().unwrap_or(0);
-                    if prev_sent < slot_start || prev_sent == 0 {
-                        if let Some(tid) = queued_task["id"].as_str().map(str::to_owned) {
-                            queued_task["dot_bell_sent_at"] = json!(stamp);
-                            queued_task["dot_bell_batch_id"] = json!(delivery.id);
-                            tx.put(&format!("task:{tid}"), &queued_task)?;
-                        }
-                    }
-                }
-            }
+        if !superseded {
+            record_queue_delivery(tx, &delivery, sub, stamp)?;
         }
     }
     if let Some(principal_id) = deactivated_principal.as_deref() {
@@ -1117,6 +1222,9 @@ fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) ->
         );
     }
     if delivery.state == State::Dead {
+        if !superseded {
+            recover_followup(tx, &delivery, stamp)?;
+        }
         if let Some(sub) = sub_meta.as_ref().filter(|s| s.provider == "dot") {
             tx.dot_diag.record(
                 &sub.principal_id,
@@ -1306,6 +1414,9 @@ pub(super) fn delayed_http_410_for_test(app: &App) -> Result<impl FnOnce() -> Re
         .ok_or_else(|| anyhow!("RESERVE_FAILED"))?;
     Ok(move || app.write(|tx| settle(tx, &reserved, Attempt::Http(410), stamp)))
 }
+
+#[cfg(test)]
+mod followup_tests;
 
 #[cfg(test)]
 mod tests {

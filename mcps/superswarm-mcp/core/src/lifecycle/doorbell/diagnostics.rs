@@ -375,6 +375,7 @@ impl DotDiagnostics {
                     "last_subscribe_error": poll.and_then(|r| r.last_subscribe_error.as_deref()),
                     "event_budget": budget,
                     "last_wake_at": wake_last.or(c.last_wake_at),
+                    "wake": super::wake::status(tx, &app.config, slot, at)?,
                     "counters": c,
                 }));
             }
