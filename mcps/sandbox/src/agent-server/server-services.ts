@@ -465,6 +465,11 @@ export async function createAgentServices(options: ServerServiceOptions) {
             if (!conversation) throw new AgentFault('NOT_FOUND', '媒体所属会话已关闭');
             return conversation.value.retention;
         } });
+    const stopMediaCleanup = options.store.onTemporaryTransition(async transition => {
+        if (transition.purgeConversationId) {
+            await media.onConversationClosed({ conversationId: transition.purgeConversationId, retention: { mode: 'temporary' } });
+        }
+    });
     const lifecycleStorage = createMigratingConversationLifecycleStorage({
         store: options.store, persistent: options.store.persistent, journal, media, workspace,
         runMutation: operation => options.store.withConversationLifecycleMutation(operation),
@@ -1528,8 +1533,20 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 || String(params.artifactId).startsWith('media:'))) {
                 const allowed = await options.runtime.dispatch('conversations.get', { conversationId: params.conversationId }, client);
                 if (!allowed.ok) return allowed;
-                return { ok: true, data: await inputAttachments.read({ conversationId: String(params.conversationId), artifactId: String(params.artifactId),
-                    offset: params.offset as number | undefined, maxBytes: params.maxBytes as number | undefined }) as unknown as JsonValue };
+                const query = { conversationId: String(params.conversationId), artifactId: String(params.artifactId),
+                    offset: params.offset as number | undefined, maxBytes: params.maxBytes as number | undefined };
+                const conversation = allowed.data as { state: string; retention: { mode: string } };
+                if (conversation.state === 'closing' && conversation.retention.mode === 'temporary' && query.artifactId.startsWith('media:')) {
+                    const artifact = await media.get(query.conversationId, query.artifactId);
+                    const run = artifact && await options.store.getRecord<{ initiator?: ClientIdentity }>({
+                        conversationId: query.conversationId, kind: 'run', id: artifact.runId });
+                    if (!artifact || artifact.conversationId !== query.conversationId || artifact.state !== 'ready'
+                        || run?.value.initiator?.principalId !== client.principalId || run.value.initiator.clientId !== client.clientId) {
+                        throw new AgentFault('E_ATTACHMENT_OWNER_STALE', '正在关闭的临时会话只允许原调用方读取已有的媒体原件');
+                    }
+                    return { ok: true, data: await media.read(query) as unknown as JsonValue };
+                }
+                return { ok: true, data: await inputAttachments.read(query) as unknown as JsonValue };
             }
             if (method === 'conversations.listArtifacts') {
                 const allowed = await options.runtime.dispatch('conversations.get', { conversationId: params.conversationId }, client);
@@ -1643,12 +1660,12 @@ export async function createAgentServices(options: ServerServiceOptions) {
             if (!contextService.releaseConversation(conversation.conversationId)) {
                 throw new AgentFault('CLEANUP_UNCONFIRMED', '所属上下文仍有未确认的压缩动作，原文继续保留');
             }
-            await media.onConversationClosed(conversation);
             if (resourceOwner) await shared!.forgetTemporaryConversation(resourceOwner);
             for (const key of tokenCounts.keys()) if (key.startsWith(`${conversation.conversationId}:`)) tokenCounts.delete(key);
         },
         close: async (): Promise<void> => {
             closed = true;
+            stopMediaCleanup();
             workspaceService.close();
             metadataAbort.abort();
             await Promise.allSettled([...contextWriteCommands.values()].map(command => command.promise));

@@ -49,8 +49,10 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
         principalId: authority.principalId, dataDir };
     const store = await openAgentStore({ dataDir: join(dataDir, 'store') });
     let services: Awaited<ReturnType<typeof createAgentServices>> | undefined;
+    let retentionMaintenance: ReturnType<typeof createRetentionMaintenance> | undefined;
     const runtime = createAgentRuntime({ store,
         serverIdentity: { serverInstanceId: descriptor.serverInstanceId, pid: descriptor.pid, startedAt: descriptor.processStartedAt },
+        prepareClose: async () => retentionMaintenance?.stop(),
         onConversationClosed: async conversation => services?.onConversationClosed(conversation),
         reconcileRunCleanup: input => services?.reconcileRunCleanup(input) ?? Promise.resolve('unconfirmed'),
         ...(typeof store.persistent.sweepRetention === 'function' ? { internalChildRetentionOwnership: 'parent-cascade-v1' as const } : {}) });
@@ -67,30 +69,44 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
     let activeRequests = 0;
     let idleCheckPending = false;
     let closing: Promise<void> | null = null;
-    let retentionMaintenance: ReturnType<typeof createRetentionMaintenance> | undefined;
 
     const close = (): Promise<void> => {
         if (closing) return closing;
         closing = (async () => {
+            const failures: unknown[] = [];
+            try { await runtime.close(); }
+            catch (error) {
+                if (!runtime.isClosed() && error instanceof AgentFault && error.code === 'CLEANUP_UNCONFIRMED') {
+                    closing = null;
+                    throw error;
+                }
+                failures.push(error);
+            }
             if (idleTimer) clearInterval(idleTimer);
             if (deadlineTimer) clearTimeout(deadlineTimer);
-            await retentionMaintenance?.stop();
+            const finish = async (operation: () => unknown): Promise<void> => {
+                try { await operation(); } catch (error) { failures.push(error); }
+            };
+            await finish(() => retentionMaintenance?.stop());
+            await finish(unsubscribeTerminal);
+            await finish(() => terminalNotifier.close());
+            await finish(() => services?.close());
+            if (transport) await finish(() => retireDescriptor(authority, descriptor));
+            await finish(() => transport?.close());
+            authority.secret.fill(0);
             process.removeListener('SIGINT', handleSignal);
             process.removeListener('SIGTERM', handleSignal);
-            await runtime.close();
-            unsubscribeTerminal();
-            await terminalNotifier.close();
-            await services?.close();
-            try {
-                if (transport) await retireDescriptor(authority, descriptor);
-            } finally {
-                try { await transport?.close(); }
-                finally { authority.secret.fill(0); }
-            }
+            if (failures.length) throw failures[0];
         })();
         return closing;
     };
-    const handleSignal = (): void => { void close().catch(() => { process.exitCode = 1; }); };
+    const handleSignal = (): void => {
+        void close().catch(error => {
+            if (!runtime.isClosed() && error instanceof AgentFault && error.code === 'CLEANUP_UNCONFIRMED') {
+                console.error('[sandbox-agent] CLEANUP_UNCONFIRMED: 仍有临时会话待清理，请核实原任务后重新申请关闭。');
+            } else process.exitCode = 1;
+        });
+    };
 
     try {
         const { catalogPort } = createSqliteConfigurationPorts(store.persistent);
@@ -103,7 +119,7 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
                 activeRequests++;
                 try { return await services!.dispatch(method, params, client); }
                 finally { activeRequests--; lastActiveAt = performance.now(); }
-            }, subscribe: runtime.subscribe }, onShutdown: handleSignal });
+            }, subscribe: runtime.subscribe }, onShutdown: () => { if (runtime.consumeShutdownRequest()) handleSignal(); } });
         await publishDescriptor(authority, descriptor);
         lastActiveAt = performance.now();
         retentionMaintenance = createRetentionMaintenance({
@@ -137,8 +153,8 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
             deadlineTimer = setTimeout(handleSignal, Math.min(delay, 2_147_483_647));
             deadlineTimer.unref();
         }
-        process.once('SIGINT', handleSignal);
-        process.once('SIGTERM', handleSignal);
+        process.on('SIGINT', handleSignal);
+        process.on('SIGTERM', handleSignal);
         return { descriptor, close };
     } catch (error) {
         await close();

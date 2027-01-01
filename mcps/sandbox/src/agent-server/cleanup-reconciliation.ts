@@ -20,7 +20,7 @@ export interface CleanupReconciliationPorts {
 
 export function isReleasedUnknownWait(snapshot: Partial<RunSnapshot>): boolean {
     return snapshot.kind === 'task' && snapshot.state === 'cancelled' && snapshot.stopTarget === 'cancelled'
-        && snapshot.stopReason === 'SERVER_CLOSED' && snapshot.cleanupState === 'released'
+        && snapshot.cleanupState === 'released'
         && snapshot.internalOwnCleanupState === 'released' && snapshot.resultStatus === 'unknown' && snapshot.effectState === 'unknown'
         && Number.isSafeInteger(snapshot.runEpoch) && Number(snapshot.runEpoch) > 1
         && (snapshot.rootRunId == null || snapshot.rootRunId === snapshot.runId);
@@ -29,7 +29,8 @@ export function isReleasedUnknownWait(snapshot: Partial<RunSnapshot>): boolean {
 export function isStoppedUnknownWait(snapshot: Partial<RunSnapshot>): boolean {
     if (isReleasedUnknownWait(snapshot)) return true;
     const cancelled = snapshot.state === 'cancelled' && snapshot.stopTarget === 'cancelled'
-        && ['BUDGET_EXCEEDED', 'runs.cancel'].includes(String(snapshot.stopReason)) && ['cancelled', 'unknown'].includes(String(snapshot.resultStatus));
+        && ((snapshot.resultStatus === 'unknown' && snapshot.effectState === 'unknown')
+            || (['BUDGET_EXCEEDED', 'runs.cancel', 'SERVER_CLOSED', 'SERVER_SHUTDOWN'].includes(String(snapshot.stopReason)) && ['cancelled', 'unknown'].includes(String(snapshot.resultStatus))));
     const paused = snapshot.state === 'paused' && snapshot.stopTarget === 'paused'
         && snapshot.resultStatus === 'unknown' && snapshot.effectState === 'unknown';
     const pausedAfterRelease = paused && snapshot.cleanupState === 'released' && snapshot.internalOwnCleanupState === 'released';
@@ -44,6 +45,7 @@ async function stoppedUnknownEvidence(input: RunCleanupInput, ports: CleanupReco
     const budget = await ports.readBudget(rootBudgetId);
     if (budget.budget.rootBudgetId !== rootBudgetId || budget.budget.amountUnknown !== true) return false;
     let matched = false;
+    const priorClose = isReleasedUnknownWait(input.snapshot) && ['SERVER_CLOSED', 'SERVER_SHUTDOWN'].includes(String(input.snapshot.stopReason));
     const failure = input.snapshot.failure as { attemptId?: string } | undefined;
     let verifiedAttempt: UnknownContextCleanupInput['verifiedAttempt'];
     for (const reservation of budget.reservations) {
@@ -55,10 +57,10 @@ async function stoppedUnknownEvidence(input: RunCleanupInput, ports: CleanupReco
             || recorded.attempt.snapshot.conversationId !== input.snapshot.conversationId
             || recorded.attempt.snapshot.runId !== input.snapshot.runId
             || !Number.isSafeInteger(recorded.attempt.snapshot.runEpoch) || recorded.attempt.snapshot.runEpoch < 1
-            || (input.snapshot.state === 'paused' || isReleasedUnknownWait(input.snapshot) ? recorded.attempt.snapshot.runEpoch >= input.snapshot.runEpoch
+            || (input.snapshot.state === 'paused' || priorClose ? recorded.attempt.snapshot.runEpoch >= input.snapshot.runEpoch
                 : recorded.attempt.snapshot.runEpoch !== input.snapshot.runEpoch - 1)
             || !recorded.failure || !['accepted', 'unknown'].includes(recorded.failure.acceptance)) return false;
-        matched ||= isReleasedUnknownWait(input.snapshot) || recorded.attempt.snapshot.runEpoch === input.snapshot.runEpoch - 1;
+        matched ||= priorClose || recorded.attempt.snapshot.runEpoch === input.snapshot.runEpoch - 1;
         if (failure?.attemptId && failure.attemptId === reservation.attemptId && recorded.attempt.attemptId === reservation.attemptId) {
             verifiedAttempt = { attemptId: reservation.attemptId, runEpoch: recorded.attempt.snapshot.runEpoch };
         }

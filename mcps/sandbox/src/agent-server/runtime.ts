@@ -232,6 +232,7 @@ export interface AgentRuntimeOptions {
     now?: () => number;
     executor?: AgentExecutor;
     cleanupGraceMs?: number;
+    prepareClose?: () => Promise<void>;
     approvalLedger?: RuntimeApprovalLedger;
     pendingTools?: Pick<PendingToolCoordinator, 'cancel'>;
     accountingPort?: Pick<AccountingPort, 'read'>;
@@ -341,7 +342,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     let internalChildren: InternalChildren;
     let historyReader: Pick<StorePort, 'readHistory'> = store;
     let accepting = true;
-    let shutdownPlan: { mode: 'drain' | 'cancel'; graceMs: number } | undefined;
+    let shutdownPlan: { mode: 'drain' | 'cancel'; graceMs: number; pending: boolean } | undefined;
     let closed = false;
     let closing: Promise<void> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -553,7 +554,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         for (const record of records) if (record.key.kind === 'run') {
             const run = record.value as RunData;
             if (isTerminal(run) || run.state === 'stopping' || run.state === 'outcome_unknown') deadlineRetries.delete(`run:${run.runId}`);
-            if (isTerminal(run) && (run.cleanupState === 'released' || run.cleanupState === 'not_needed')) {
+            if (isTerminal(run) && (run.cleanupState === 'released' || run.cleanupState === 'not_needed')
+                && !(value.retention.mode === 'temporary' && unknownPending(run))) {
                 liveRuns.delete(run.runId);
                 monotonicDeadlines.delete(run.runId);
             } else {
@@ -936,11 +938,28 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         await commit(conversation, [], [{ type: 'conversation.cleanupUnconfirmed', payload: { stage, error: conversation.value.cleanupError } }], null);
     }
 
+    function explicitlyEnded(run: RunData): boolean {
+        const ended = run.unknownWaitEnd as Record<string, unknown> | null | undefined;
+        return run.state === 'cancelled' && run.waitEnded === true && run.stopReason === 'CALLER_ENDED_UNKNOWN_WAIT'
+            && run.cleanupState === 'released' && ['outcome_unknown', 'cancelled', 'paused'].includes(String(ended?.originalState))
+            && Number.isSafeInteger(ended?.originalRunEpoch) && Number(ended?.originalRunEpoch) + 1 === run.runEpoch;
+    }
+
+    function unknownPending(run: RunData): boolean {
+        return run.state === 'outcome_unknown'
+            || (run.effectState === 'unknown' || run.resultStatus === 'unknown') && !explicitlyEnded(run);
+    }
+
     async function finishClose(conversationId: string): Promise<boolean> {
         let conversation = await getConversation(conversationId, undefined, true);
         if (conversation.value.state === 'closed') { pendingConversationClosures.delete(conversationId); return true; }
         pendingConversationClosures.add(conversationId);
         let runs = await listAll<RunData>('run', conversationId);
+        if (conversation.value.retention.mode === 'temporary' && runs.some(record => unknownPending(record.value))) {
+            await recordCleanupFailure(conversationId, 'resources', new AgentFault('CLEANUP_UNCONFIRMED',
+                '原执行结果仍待核对，请先保留原件并核实费用', undefined, true));
+            return false;
+        }
         for (const parent of runs) for (const link of childLinks(parent.value)) {
             const child = await getConversation(link.childConversationId, undefined, true);
             if (child.value.state === 'closed') continue;
@@ -1039,7 +1058,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
 
     function schedule(run: RunData): void {
         if (run.kind === 'maintenance' || workspaceStops.has(run.conversationId)) return;
-        if (!executor || closed || run.state !== 'queued' || scheduled.has(run.runId) || executions.has(run.runId)) return;
+        if (!executor || closed || shutdownPlan?.mode === 'cancel' || run.state !== 'queued' || scheduled.has(run.runId) || executions.has(run.runId)) return;
         if (run.continuationInteractionId && !executor.capabilities?.toolApprovalContinuation) return;
         scheduled.add(run.runId);
         executionConversations.set(run.runId, run.conversationId);
@@ -1418,6 +1437,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         while (!signal.aborted && !closed) {
             execution.enteredExecutor = false;
             const prepared = await retryStoredRevision(() => serial.run(async () => {
+                if (shutdownPlan?.mode === 'cancel') return null;
                 const record = await getRun(conversationId, runId);
                 if (record.value.runEpoch !== execution.runEpoch) return null;
                 if (record.value.state !== 'queued' && record.value.state !== 'running') return null;
@@ -2657,14 +2677,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     async function requireIdleResources(conversation: ConversationData, options: { allowClosed?: boolean; errorCode?: string; allowEndedUnknownWait?: boolean } = {}): Promise<void> {
         const busy = (): never => { throw new AgentFault(options.errorCode ?? 'POLICY_UPDATE_BUSY', '当前任务及派生资源尚未全部收尾，请先正常取消并等待清理',
             { conversationId: conversation.conversationId, policyRevision: conversation.policyRevision }); };
-        const hasUnresolvedEffect = (run: RunData): boolean => {
-            if (run.effectState !== 'unknown') return false;
-            const ended = run.unknownWaitEnd as Record<string, unknown> | null | undefined;
-            return !(options.allowEndedUnknownWait && run.state === 'cancelled' && run.waitEnded === true
-                && run.stopReason === 'CALLER_ENDED_UNKNOWN_WAIT' && run.cleanupState === 'released'
-                && ['outcome_unknown', 'cancelled', 'paused'].includes(String(ended?.originalState)) && Number.isSafeInteger(ended?.originalRunEpoch)
-                && Number(ended?.originalRunEpoch) + 1 === run.runEpoch);
-        };
+        const hasUnresolvedEffect = (run: RunData): boolean => run.effectState === 'unknown'
+            && !(options.allowEndedUnknownWait && explicitlyEnded(run));
         const hasResources = (conversationId: string): boolean => {
             if (workspaceStops.has(conversationId) || pendingConversationClosures.has(conversationId)) return true;
             for (const [runId, owner] of executionConversations) if (owner === conversationId) return true;
@@ -2696,15 +2710,28 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         if (method === 'server.shutdown') {
             const control = await store.getRecord<ControlLease>(controlKey(null));
             requireControl(control, command.params, command.client, now());
-            accepting = false;
-            shutdownPlan = { mode: command.params.mode as 'drain' | 'cancel', graceMs: Number(command.params.graceMs ?? 30_000) };
-            if (command.params.mode === 'cancel') for (const run of [...liveRuns.values()]) {
-                if (!isTerminal(run) && run.state !== 'outcome_unknown') await stopRun(await getConversation(run.conversationId, undefined, true),
-                    await getRun(run.conversationId, run.runId), 'cancelled', 'SERVER_SHUTDOWN');
+            if (closing || shutdownPlan) throw new AgentFault('INVALID_STATE',
+                '已有关闭请求正在处理，请先核对原命令及核心状态。', { reason: 'shutdown_in_progress' });
+            let blockingTemporaryCount = 0;
+            for (const conversation of await listAll<ConversationData>('conversation')) {
+                if (conversation.value.retention.mode !== 'temporary' || conversation.value.state === 'closed') continue;
+                const runs = await listAll<RunData>('run', conversation.value.conversationId);
+                if (runs.some(({ value }) => unknownPending(value) || value.cleanupState === 'unconfirmed')) blockingTemporaryCount++;
             }
+            if (blockingTemporaryCount) {
+                throw new AgentFault('CLEANUP_UNCONFIRMED',
+                    '临时会话仍有结果或资源待核实，未开始关机。请原调用方核对原件、费用和清理状态，处理后用新命令申请关闭。',
+                    { blockingTemporaryCount });
+            }
+            const mode = command.params.mode as 'drain' | 'cancel';
+            const graceMs = Number(command.params.graceMs ?? 30_000);
             const counts = runCounts(liveRuns, liveInteractions);
-            return standaloneCommit([], [], { shutdown: true, mode: command.params.mode, graceMs: command.params.graceMs ?? 30_000,
-                activeRuns: counts.activeRunCount, ...counts }, command);
+            const result = await standaloneCommit([], [], { shutdown: true, mode, graceMs, activeRuns: counts.activeRunCount, ...counts }, command);
+            if (result.ok) {
+                accepting = false;
+                shutdownPlan = { mode, graceMs, pending: true };
+            }
+            return result;
         }
         const conversation = await getConversation(String(command.params.conversationId), command.client);
         await requireConversationControl(conversation, command);
@@ -2753,6 +2780,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         }
         if (method === 'runs.start' || method === 'runs.startInteractive') return startRun(conversation, command);
         if (method.startsWith('inputs.')) return modifyInput(method, conversation, command);
+        if ((!accepting || conversation.value.state !== 'open') && (method === 'interactions.respond' || method === 'runs.resume')) {
+            throw new AgentFault('INVALID_STATE', '核心或会话正在关闭，不能恢复执行或提交新的交互结果');
+        }
         if (method === 'interactions.respond') return respondInteraction(conversation, command);
         const record = await getRun(conversation.value.conversationId, String(command.params.runId));
         requireRunEpoch(record.value, command.params.expectedRunEpoch);
@@ -2846,6 +2876,19 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         } catch (error) { return failure(error); }
     }
 
+    async function releaseRuntime(): Promise<void> {
+        closed = true;
+        for (const [wake, waiter] of eventWaiters) { wake(); waiter.release(); }
+        eventWaiters.clear();
+        if (timer) clearTimeout(timer);
+        if (temporaryMetadataTimer) clearTimeout(temporaryMetadataTimer);
+        for (const cleanupTimer of cleanupTimers.values()) clearTimeout(cleanupTimer);
+        cleanupTimers.clear();
+        subscriptions.clear();
+        listeners.close();
+        await store.close();
+    }
+
     async function close(): Promise<void> {
         if (closing) return closing;
         closing = (async () => {
@@ -2879,7 +2922,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                             [{ type: 'run.paused', payload: { reason: 'SERVER_CLOSED', resumeRequired: true }, run: saved }], null);
                         continue;
                     }
-                    await stopRun(await getConversation(run.conversationId, undefined, true), await getRun(run.conversationId, run.runId), 'cancelled', 'SERVER_CLOSED');
+                    await stopRun(await getConversation(run.conversationId, undefined, true), await getRun(run.conversationId, run.runId),
+                        'cancelled', shutdownPlan?.mode === 'cancel' ? 'SERVER_SHUTDOWN' : 'SERVER_CLOSED');
                 }
             });
             await executions.wait(Math.max(0, graceMs - (performance.now() - closeStartedAt)));
@@ -2895,18 +2939,18 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                 if (incomplete.length) throw new AgentFault('CLEANUP_UNCONFIRMED', '临时会话尚未完成关闭清理，核心与原文保留供核对或重试',
                     { conversationIds: incomplete }, true);
             });
+            await options.prepareClose?.();
             await serial.idle();
-            closed = true;
-            for (const [wake, waiter] of eventWaiters) { wake(); waiter.release(); }
-            eventWaiters.clear();
-            if (timer) clearTimeout(timer);
-            if (temporaryMetadataTimer) clearTimeout(temporaryMetadataTimer);
-            for (const cleanupTimer of cleanupTimers.values()) clearTimeout(cleanupTimer);
-            cleanupTimers.clear();
-            subscriptions.clear();
-            listeners.close();
-            await store.close();
-        })().catch(error => { closing = undefined; throw error; });
+            await releaseRuntime();
+        })().catch(async error => {
+            if (!closed && error instanceof AgentFault && error.code === 'CLEANUP_UNCONFIRMED') {
+                closing = undefined;
+                shutdownPlan = undefined;
+            } else if (!closed) {
+                await releaseRuntime();
+            }
+            throw error;
+        });
         return closing;
     }
 
@@ -3168,6 +3212,12 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         subscribe: listener => listeners.subscribe(listener) });
 
     return { dispatch, close, authorizeGlobalWrite, authorizeConversationWrite, createMaintenanceRun, resumeMaintenanceRun, finishMaintenanceRun, quiesceWorkspace, internalChildren,
+        isClosed: () => closed,
+        consumeShutdownRequest: (): boolean => {
+            if (!shutdownPlan?.pending) return false;
+            shutdownPlan.pending = false;
+            return true;
+        },
         assertConversationIdle: async (conversationId: string, client: ClientIdentity, allowClosed = false): Promise<ConversationData> => {
             await ready();
             return serial.run(async () => {

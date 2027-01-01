@@ -425,8 +425,10 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
         for (const conversationId of closingIds) {
             if (![...this.attempts.values()].some(entry => entry.intent.conversationId === conversationId)
                 && ![...this.fences.values()].some(fence => fence.conversationId === conversationId)) continue;
-            this.closedConversations.add(conversationId);
-            for (const entry of this.attempts.values()) if (entry.intent.conversationId === conversationId) this.dropBody(entry);
+            if (transition.purgeConversationId === conversationId) {
+                this.closedConversations.add(conversationId);
+                for (const entry of this.attempts.values()) if (entry.intent.conversationId === conversationId) this.dropBody(entry);
+            }
         }
         const relevant = [...this.fences.values()].filter(fence => closingIds.has(fence.conversationId)
             || (transition.records ?? []).some(record => record.key.conversationId === fence.conversationId

@@ -188,6 +188,7 @@ test('direct OpenAI Images: offline service, metered generation, persisted origi
             const { createSqliteConfigurationPorts } = await import(implementation('storage/configuration', build));
             store = await openAgentStore({ dataDir: join(root, 'store') });
             runtime = createAgentRuntime({ store, cleanupGraceMs: 1000,
+                reconcileRunCleanup: input => services.reconcileRunCleanup(input),
                 onConversationClosed: conversation => services?.onConversationClosed(conversation) });
             services = await createAgentServices({ store, runtime, catalogPort: createSqliteConfigurationPorts(store.persistent).catalogPort,
                 sharedServices: [], configurationSourceRoots: [], authority: { dataDir: root, runtimeDir: join(root, 'runtime'),
@@ -462,7 +463,29 @@ test('direct OpenAI Images: offline service, metered generation, persisted origi
             const artifacts = await must('conversations.listArtifacts', { conversationId: temporary.conversationId, limit: 10 });
             assert.equal(artifacts.items.length, 1);
             assert.deepEqual(await readArtifact(temporary.conversationId, artifacts.items[0].artifactId, 'image/png', 43), Buffer.from(png[1], 'base64'));
+            const rawId = 'attempt:' + ledger.charges[0].attemptId;
+            const original = await readArtifact(temporary.conversationId, rawId, 'application/json', 256);
+            const commit = store.commitTransition;
+            const blocked = testContext.mock.method(store, 'commitTransition', function (transition) {
+                if (transition.purgeConversationId === temporary.conversationId) throw new Error('simulated close not committed');
+                return commit.call(this, transition);
+            });
+            try {
+                await must('conversations.close', { ...temporary, clientCommandId: randomUUID() });
+                const stillHere = await must('conversations.get', { conversationId: temporary.conversationId });
+                assert.equal(stillHere.state, 'closing');
+                assert.equal(stillHere.cleanupError.details.stage, 'contents');
+                assert.deepEqual(await readArtifact(temporary.conversationId, rawId, 'application/json', 256), original);
+                const foreign = await services.dispatch('conversations.readArtifact', { conversationId: temporary.conversationId,
+                    artifactId: artifacts.items[0].artifactId, offset: 0, maxBytes: 43 }, { ...client, clientId: randomUUID() });
+                assert.equal(foreign.error?.code, 'E_ATTACHMENT_OWNER_STALE');
+                assert.deepEqual(await readArtifact(temporary.conversationId, artifacts.items[0].artifactId, 'image/png', 43), Buffer.from(png[1], 'base64'));
+                assert.deepEqual((await must('budgets.get', { rootBudgetId: result.runId })).charges, ledger.charges);
+                assert.equal(requests.length, firstRequest + 1);
+            } finally { blocked.mock.restore(); }
             await must('conversations.close', { ...temporary, clientCommandId: randomUUID() });
+            assert.equal((await rpc('conversations.get', { conversationId: temporary.conversationId })).error?.code, 'TEMPORARY_GONE');
+            assert.equal(requests.length, firstRequest + 1);
         });
 
         await testContext.test('Images returns the original artifact even when the provider omits usage', async () => {
@@ -497,6 +520,68 @@ test('direct OpenAI Images: offline service, metered generation, persisted origi
             assert.equal((await must('runs.get', { conversationId, runId: first.runId })).state, 'succeeded');
             assert.equal(requests.length, before);
         });
+        const shutdown = async mode => {
+            const serverLease = lease(await must('server.claimControl', { scope: 'server', clientCommandId: randomUUID() }));
+            return rpc('server.shutdown', { ...serverLease, clientCommandId: randomUUID(), mode, graceMs: 1000 });
+        };
+        const reopen = async () => {
+            await runtime.close();
+            await services.close();
+            runtime = undefined;
+            services = undefined;
+            store = undefined;
+            await open();
+        };
+        for (const temporary of [true, false]) {
+            await testContext.test(temporary ? 'closing preserves a late failure until the caller ends the wait'
+                : 'a paused unknown can be acknowledged after cancel shutdown and reopen', async () => {
+                const firstRequest = requests.length;
+                const created = temporary ? await must('conversations.create', {
+                    clientCommandId: (await must('conversations.prepareTemporaryCreate', {})).clientCommandId,
+                    retention: { mode: 'temporary' }, options: { profileId, modelId: dialogue, toolsEnabled: false, tools: [] },
+                }) : await create(dialogue, {});
+                const conversationId = created.conversationId;
+                const control = { conversationId, ...lease(created) };
+                const release = Promise.withResolvers();
+                let entered = false;
+                beforeReply = () => { entered = true; return release.promise; };
+                try {
+                    const { runId } = await must('runs.startInteractive', start(control, { text: 'Stop before response' }));
+                    const until = performance.now() + 5000;
+                    while (!entered && performance.now() < until) await delay(10);
+                    assert.ok(entered, 'fixture never received the provider request');
+                    const query = { conversationId, runId };
+                    const running = await must('runs.get', query);
+                    if (temporary) await must('conversations.close', { ...control, clientCommandId: randomUUID() });
+                    else await must('runs.interrupt', { ...control, runId, expectedRunEpoch: running.runEpoch, clientCommandId: randomUUID() });
+                    let stopped = await waitRun(conversationId, runId);
+                    release.resolve();
+                    assert.equal(stopped.state, temporary ? 'cancelled' : 'paused');
+                    const original = await must('budgets.get', { rootBudgetId: runId });
+                    assert.equal(original.budget.amountUnknown, true);
+                    if (temporary) {
+                        assert.equal((await shutdown('drain')).error?.code, 'CLEANUP_UNCONFIRMED');
+                    } else {
+                        assert.equal((await shutdown('cancel')).ok, true);
+                        await reopen();
+                        Object.assign(control, lease(await must('server.claimControl', { scope: 'conversation', conversationId, clientCommandId: randomUUID() })));
+                        stopped = await must('runs.get', query);
+                        assert.equal(stopped.stopReason, 'SERVER_SHUTDOWN');
+                    }
+                    const ended = await must('runs.cancel', { ...control, runId, expectedRunEpoch: stopped.runEpoch,
+                        acknowledgeUnknown: true, clientCommandId: randomUUID() });
+                    assert.equal(ended.accountingUnchanged, true);
+                    if (temporary) {
+                        assert.equal((await rpc('conversations.get', { conversationId })).error?.code, 'TEMPORARY_GONE');
+                        assert.equal((await shutdown('drain')).ok, true);
+                        await reopen();
+                    } else {
+                        assert.deepEqual((await must('budgets.get', { rootBudgetId: runId })).charges, original.charges);
+                    }
+                    assert.equal(requests.length, firstRequest + 1);
+                } finally { beforeReply = undefined; release.resolve(); }
+            });
+        }
         if (process.env.SANDBOX_AGENT_IMAGE_TEST_PREVIOUS) {
             await testContext.test('the previous release can still read new originals, receipts and charges in the isolated store', async () => {
                 const before = requests.length;
