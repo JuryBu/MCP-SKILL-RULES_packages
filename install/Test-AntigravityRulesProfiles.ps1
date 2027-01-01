@@ -558,6 +558,7 @@ try {
     }
 
     Write-Output "Antigravity Rules engineering checks passed (structural + breathing cap <= $maxHealthyGeminiBytes B + toxic-regression block + 4-profile[catgirl/neutral/training/training-neutral] + rollback + sanitization). Note: model behavior must be verified via real-scenario regression, not static text checks."
+    Write-Output "[RULES PLAYBOOK REMINDER] Before editing rules/ or handing off, read rules/RULES_MAINTENANCE_PLAYBOOK.md and verify via: python -B rules/check_rule_review.py <local_review.json>"
 } finally {
     $resolvedRoot = [System.IO.Path]::GetFullPath($testRoot).TrimEnd('\', '/')
     $resolvedParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $resolvedRoot)).TrimEnd('\', '/')
