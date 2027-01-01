@@ -2331,7 +2331,7 @@ export class PlaywrightPageAdapter {
     }
   }
 
-  async selectModeAndModel(page, { mode, model, effort = null }) {
+  async selectModeAndModel(page, { mode, model, effort = null, modeWaitTimeoutMs = 15000 } = {}) {
     let observedMode = null;
     let observedModel = null;
     let observedEffort = null;
@@ -2393,8 +2393,16 @@ export class PlaywrightPageAdapter {
 
     if (expectedNormMode) {
       const candidates = buildModeCandidates(expectedNormMode);
-      const modeDeadline = Date.now() + 15000;
+      const PERSISTENT_REMY_TASK_STABLE_MS = 1500;
+      const effectiveModeWaitMs = Number.isFinite(Number(modeWaitTimeoutMs)) && Number(modeWaitTimeoutMs) > 0
+        ? Number(modeWaitTimeoutMs)
+        : 15000;
+      const modeStartAt = Date.now();
+      const modeDeadline = modeStartAt + effectiveModeWaitMs;
       let targetLocator = null;
+      let persistentEligibleSince = null;
+      let persistentEligibleSamples = 0;
+      let persistentTaskConfirmed = false;
 
       // Gemini SPA 在输入框骨架屏渲染后约 2～4s 才异步水合模式按钮，必须显式等待控件出现（严排侧边栏）
       while (Date.now() < modeDeadline && !targetLocator) {
@@ -2422,6 +2430,31 @@ export class PlaywrightPageAdapter {
           }
         }
         if (targetLocator) break;
+
+        // 仅限 expectedNormMode === 'task' 且未出现显式切换按钮时，走抗水合稳定的无按钮双类常驻任务态探测；chat 严禁兜底
+        if (expectedNormMode === GEMINI_MODES.TASK) {
+          const probe = await this._probePersistentRemyTaskState(page);
+          if (probe && probe.eligible) {
+            const now = Date.now();
+            if (persistentEligibleSince === null) {
+              persistentEligibleSince = now;
+              persistentEligibleSamples = 1;
+            } else {
+              persistentEligibleSamples += 1;
+            }
+            if (
+              persistentEligibleSamples >= 2 &&
+              now - persistentEligibleSince >= PERSISTENT_REMY_TASK_STABLE_MS &&
+              now - modeStartAt >= PERSISTENT_REMY_TASK_STABLE_MS
+            ) {
+              persistentTaskConfirmed = true;
+              break;
+            }
+          } else {
+            persistentEligibleSince = null;
+            persistentEligibleSamples = 0;
+          }
+        }
         await page.waitForTimeout(200);
       }
 
@@ -2463,8 +2496,10 @@ export class PlaywrightPageAdapter {
           }
           await page.waitForTimeout(250);
         }
+      } else if (expectedNormMode === GEMINI_MODES.TASK && persistentTaskConfirmed) {
+        observedMode = await this._readActiveMode(page, { allowPersistentRemyTask: true });
       } else {
-        observedMode = await this._readActiveMode(page);
+        observedMode = await this._readActiveMode(page, { allowPersistentRemyTask: false });
       }
     } else {
       observedMode = await this._readActiveMode(page);
@@ -2724,9 +2759,175 @@ export class PlaywrightPageAdapter {
     }
   }
 
-  async _readActiveMode(page) {
+  async _probePersistentRemyTaskState(page) {
     return page
       .evaluate(() => {
+        const SIDENAV_SELECTOR =
+          'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
+        const BASE_EXCLUDE_SELECTOR =
+          'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item, [role="alert"], [role="status"], [data-test-id*="promo" i], [data-test-id*="upsell" i], [data-test-id*="banner" i]';
+        const isVis = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+            if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+              const st = window.getComputedStyle(cur);
+              if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0)) return false;
+            }
+            cur = cur.parentElement;
+          }
+          if (typeof el.getBoundingClientRect === 'function') {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          }
+          return true;
+        };
+        const getClassTokens = (el) => {
+          if (!el) return new Set();
+          if (el.classList && typeof el.classList[Symbol.iterator] === 'function') {
+            return new Set(Array.from(el.classList));
+          }
+          const raw = typeof el.className === 'string' ? el.className : '';
+          return new Set(raw.split(/\s+/).filter(Boolean));
+        };
+
+        const modeBtnRe = /^(对话|任务|chat|tasks?)$/i;
+        const modeBtnSelectors = [
+          'gem-segmented-button button',
+          'button.gem-segmented-button-action',
+          'button[aria-pressed]',
+          '[role="tab"]',
+          '[role="radio"]',
+          '[role="menuitem"]',
+          '[role="option"]',
+          '[data-test-id*="mode"]',
+        ];
+        let hasExplicitModeButton = false;
+        for (const sel of modeBtnSelectors) {
+          for (const el of document.querySelectorAll(sel)) {
+            if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+            if (!isVis(el)) continue;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (txt && modeBtnRe.test(txt)) {
+              hasExplicitModeButton = true;
+              break;
+            }
+          }
+          if (hasExplicitModeButton) break;
+        }
+
+        const href = String((typeof location !== 'undefined' && location && location.href) || '');
+        let isLoginOrAuth = /accounts\.google\.com|\/servicelogin\b|\/v3\/signin\b/i.test(href);
+        if (!isLoginOrAuth) {
+          for (const el of document.querySelectorAll(
+            'a[href*="accounts.google.com/ServiceLogin"], a[href*="/v3/signin"], button, a[role="button"]',
+          )) {
+            if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+            if (!isVis(el)) continue;
+            if (
+              el.tagName === 'A' &&
+              /ServiceLogin|\/v3\/signin/i.test(String((el.getAttribute && el.getAttribute('href')) || ''))
+            ) {
+              isLoginOrAuth = true;
+              break;
+            }
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (/^(登录|立即登录|sign in|sign in with google|sign in to gemini)$/i.test(txt)) {
+              isLoginOrAuth = true;
+              break;
+            }
+          }
+        }
+
+        const errRe =
+          /(?:something went wrong|failed to send|message not sent|could(?:n't| not) send|conversation not found|chat not found|unable to load|unable to process|error sending|too many requests|rate limit|quota exceeded|network error|\b429\b|发送失败|消息未发送|无法加载对话|对话不存在|出了点问题|出错了|发生错误|请求过于频繁|达到.*上限|暂时无法处理|目前无法回答|请稍后重试|网络错误)/i;
+        let hasErrorBanner = false;
+        for (const el of document.querySelectorAll('[role="alert"], .error-banner, [data-test-id*="error"]')) {
+          if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+          if (!isVis(el)) continue;
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (txt && errRe.test(txt)) {
+            hasErrorBanner = true;
+            break;
+          }
+        }
+
+        let hasInputArea = false;
+        for (const el of document.querySelectorAll('rich-textarea, [contenteditable="true"]')) {
+          if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+          if (isVis(el)) {
+            hasInputArea = true;
+            break;
+          }
+        }
+
+        const modelSelectors = [
+          { sel: '[data-test-id="bard-mode-menu-button"]', excludeBannerRole: false },
+          { sel: 'bard-mode-switcher button', excludeBannerRole: false },
+          { sel: 'button[aria-label*="模式选择器"]', excludeBannerRole: false },
+          { sel: 'button.input-area-switch', excludeBannerRole: false },
+          { sel: 'button[aria-label*="mode picker" i]', excludeBannerRole: false },
+          { sel: 'button[data-test-id*="model"]', excludeBannerRole: true },
+          { sel: 'button[aria-label*="model" i]', excludeBannerRole: true },
+          { sel: 'button[aria-label*="模型"]', excludeBannerRole: true },
+        ];
+        let hasModelTrigger = false;
+        for (const item of modelSelectors) {
+          for (const el of document.querySelectorAll(item.sel)) {
+            if (el.closest && el.closest(BASE_EXCLUDE_SELECTOR)) continue;
+            if (item.excludeBannerRole && el.closest && el.closest('[role="banner"]')) continue;
+            if (isVis(el)) {
+              hasModelTrigger = true;
+              break;
+            }
+          }
+          if (hasModelTrigger) break;
+        }
+
+        let hasBothPersistentTaskClasses = false;
+        let hasRemyClass = false;
+        let hasKeepBlueClass = false;
+        for (const el of document.querySelectorAll('chat-window')) {
+          if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+          if (!isVis(el)) continue;
+          const tokens = getClassTokens(el);
+          const hasRemy = tokens.has('is-remy-mode');
+          const hasKeepBlue = tokens.has('keep-blue-in-task-mode');
+          if (hasRemy) hasRemyClass = true;
+          if (hasKeepBlue) hasKeepBlueClass = true;
+          if (hasRemy && hasKeepBlue) {
+            hasBothPersistentTaskClasses = true;
+            break;
+          }
+        }
+
+        const eligible =
+          !hasExplicitModeButton &&
+          !isLoginOrAuth &&
+          !hasErrorBanner &&
+          hasInputArea &&
+          hasModelTrigger &&
+          hasBothPersistentTaskClasses;
+
+        return {
+          hasExplicitModeButton,
+          hasInputArea,
+          hasModelTrigger,
+          isLoginOrAuth,
+          hasErrorBanner,
+          hasRemyClass,
+          hasKeepBlueClass,
+          hasBothPersistentTaskClasses,
+          eligible,
+        };
+      })
+      .catch(() => null);
+  }
+
+  async _readActiveMode(page, { allowPersistentRemyTask = true } = {}) {
+    return page
+      .evaluate((allowFallback) => {
         const SIDENAV_SELECTOR = 'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
         const activeSelectors = [
           'gem-segmented-button button[aria-pressed="true"]',
@@ -2740,24 +2941,151 @@ export class PlaywrightPageAdapter {
         for (const sel of activeSelectors) {
           const nodes = document.querySelectorAll(sel);
           for (const el of nodes) {
-            if (el.closest(SIDENAV_SELECTOR)) continue;
+            if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
             const txt = (el.textContent || '').trim();
             if (txt && /^(对话|任务|chat|tasks?)$/i.test(txt)) {
               return txt;
             }
           }
         }
+
+        if (allowFallback) {
+          const BASE_EXCLUDE_SELECTOR =
+            'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item, [role="alert"], [role="status"], [data-test-id*="promo" i], [data-test-id*="upsell" i], [data-test-id*="banner" i]';
+          const isVis = (el) => {
+            if (!el || el.nodeType !== 1) return false;
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+              if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+                const st = window.getComputedStyle(cur);
+                if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0)) return false;
+              }
+              cur = cur.parentElement;
+            }
+            if (typeof el.getBoundingClientRect === 'function') {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            }
+            return true;
+          };
+          const getClassTokens = (el) => {
+            if (!el) return new Set();
+            if (el.classList && typeof el.classList[Symbol.iterator] === 'function') {
+              return new Set(Array.from(el.classList));
+            }
+            const raw = typeof el.className === 'string' ? el.className : '';
+            return new Set(raw.split(/\s+/).filter(Boolean));
+          };
+
+          const modeBtnRe = /^(对话|任务|chat|tasks?)$/i;
+          const modeBtnSelectors = [
+            'gem-segmented-button button',
+            'button.gem-segmented-button-action',
+            'button[aria-pressed]',
+            '[role="tab"]',
+            '[role="radio"]',
+            '[role="menuitem"]',
+            '[role="option"]',
+            '[data-test-id*="mode"]',
+          ];
+          for (const sel of modeBtnSelectors) {
+            for (const el of document.querySelectorAll(sel)) {
+              if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+              if (!isVis(el)) continue;
+              const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+              if (txt && modeBtnRe.test(txt)) {
+                return null;
+              }
+            }
+          }
+
+          const href = String((typeof location !== 'undefined' && location && location.href) || '');
+          if (/accounts\.google\.com|\/servicelogin\b|\/v3\/signin\b/i.test(href)) {
+            return null;
+          }
+          for (const el of document.querySelectorAll(
+            'a[href*="accounts.google.com/ServiceLogin"], a[href*="/v3/signin"], button, a[role="button"]',
+          )) {
+            if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+            if (!isVis(el)) continue;
+            if (
+              el.tagName === 'A' &&
+              /ServiceLogin|\/v3\/signin/i.test(String((el.getAttribute && el.getAttribute('href')) || ''))
+            ) {
+              return null;
+            }
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (/^(登录|立即登录|sign in|sign in with google|sign in to gemini)$/i.test(txt)) {
+              return null;
+            }
+          }
+
+          const errRe =
+            /(?:something went wrong|failed to send|message not sent|could(?:n't| not) send|conversation not found|chat not found|unable to load|unable to process|error sending|too many requests|rate limit|quota exceeded|network error|\b429\b|发送失败|消息未发送|无法加载对话|对话不存在|出了点问题|出错了|发生错误|请求过于频繁|达到.*上限|暂时无法处理|目前无法回答|请稍后重试|网络错误)/i;
+          for (const el of document.querySelectorAll('[role="alert"], .error-banner, [data-test-id*="error"]')) {
+            if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+            if (!isVis(el)) continue;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (txt && errRe.test(txt)) {
+              return null;
+            }
+          }
+
+          let hasInputArea = false;
+          for (const el of document.querySelectorAll('rich-textarea, [contenteditable="true"]')) {
+            if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+            if (isVis(el)) {
+              hasInputArea = true;
+              break;
+            }
+          }
+          const modelSelectors = [
+            { sel: '[data-test-id="bard-mode-menu-button"]', excludeBannerRole: false },
+            { sel: 'bard-mode-switcher button', excludeBannerRole: false },
+            { sel: 'button[aria-label*="模式选择器"]', excludeBannerRole: false },
+            { sel: 'button.input-area-switch', excludeBannerRole: false },
+            { sel: 'button[aria-label*="mode picker" i]', excludeBannerRole: false },
+            { sel: 'button[data-test-id*="model"]', excludeBannerRole: true },
+            { sel: 'button[aria-label*="model" i]', excludeBannerRole: true },
+            { sel: 'button[aria-label*="模型"]', excludeBannerRole: true },
+          ];
+          let hasModelTrigger = false;
+          for (const item of modelSelectors) {
+            for (const el of document.querySelectorAll(item.sel)) {
+              if (el.closest && el.closest(BASE_EXCLUDE_SELECTOR)) continue;
+              if (item.excludeBannerRole && el.closest && el.closest('[role="banner"]')) continue;
+              if (isVis(el)) {
+                hasModelTrigger = true;
+                break;
+              }
+            }
+            if (hasModelTrigger) break;
+          }
+
+          if (hasInputArea && hasModelTrigger) {
+            for (const el of document.querySelectorAll('chat-window')) {
+              if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
+              if (!isVis(el)) continue;
+              const tokens = getClassTokens(el);
+              if (tokens.has('is-remy-mode') && tokens.has('keep-blue-in-task-mode')) {
+                return 'task';
+              }
+            }
+          }
+        }
+
         for (const sel of activeSelectors) {
           const nodes = document.querySelectorAll(sel);
           for (const el of nodes) {
-            if (el.closest(SIDENAV_SELECTOR)) continue;
+            if (el.closest && el.closest(SIDENAV_SELECTOR)) continue;
             if ((el.textContent || '').trim()) {
               return (el.textContent || '').trim();
             }
           }
         }
         return null;
-      })
+      }, Boolean(allowPersistentRemyTask))
       .catch(() => null);
   }
 

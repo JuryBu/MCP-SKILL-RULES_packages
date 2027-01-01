@@ -21864,3 +21864,346 @@ test('V2.2.21 uploadFiles 空数组防御、延迟挂载、图标剥离菜单回
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('V2.2.23 新版无按钮常驻任务态（is-remy-mode + keep-blue-in-task-mode）防抢跑与严禁放行反例', async () => {
+  const adapter = new PlaywrightPageAdapter({ logger: { log() {} } });
+  // 仅隔离模式判定链路：模型读取与触发器固定就绪，真实 _readActiveMode / _probePersistentRemyTaskState 均走原生 evaluate
+  adapter._dismissBlockingOverlayBackdrop = async () => {};
+  adapter._locateModelTrigger = async () => ({ isVisible: async () => true });
+  adapter._readActiveModel = async () => 'Carbon';
+  adapter._closeModelDropdownCleanly = async () => {};
+
+  const makeEl = ({
+    tagName = 'DIV',
+    className = '',
+    textContent = '',
+    attrs = {},
+    visible = true,
+    inSidenav = false,
+    parent = null,
+    width = 120,
+    height = 32,
+  } = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      className,
+      classList: new Set(className.split(/\s+/).filter(Boolean)),
+      textContent,
+      parentElement: parent,
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? String(attrMap.get(k)) : null),
+      setAttribute: (k, v) => { attrMap.set(k, String(v)); },
+      getBoundingClientRect: () => ({ width: visible ? width : 0, height: visible ? height : 0 }),
+      closest: (sel) => {
+        if (inSidenav && /bard-sidenav|side-navigation-content|sidenav|nav|aside|gem-nav-list-item/.test(sel)) {
+          return { nodeType: 1 };
+        }
+        if (sel.includes('[role="banner"]') && attrMap.get('data-in-banner') === 'true') {
+          return { nodeType: 1 };
+        }
+        return null;
+      },
+    };
+    return el;
+  };
+
+  const matchPart = (el, part) => {
+    const raw = part.trim();
+    if (!raw || raw === '*') return true;
+    if (raw.includes(' ')) {
+      const segs = raw.split(/\s+/);
+      const leaf = segs[segs.length - 1];
+      if (segs[0] === 'gem-segmented-button' && el.getAttribute('data-in-segmented') !== 'true') return false;
+      if (segs[0] === 'bard-mode-switcher' && el.getAttribute('data-in-switcher') !== 'true') return false;
+      return matchPart(el, leaf);
+    }
+    const clean = raw.replace(/:not\([^)]*\)/g, '').trim();
+    const tagMatch = clean.match(/^([a-z][a-z0-9-]*)/i);
+    if (tagMatch && el.tagName !== tagMatch[1].toUpperCase()) return false;
+    for (const cm of clean.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+      if (!el.classList.has(cm[1])) return false;
+    }
+    for (const am of clean.matchAll(/\[([a-zA-Z0-9_-]+)(?:([*^]?=)"([^"]*)"(?:\s+i)?)?\]/g)) {
+      const [, name, op, val] = am;
+      if (!op) {
+        if (!el.hasAttribute(name)) return false;
+      } else {
+        const cur = el.getAttribute(name);
+        if (cur === null) return false;
+        const ci = am[0].endsWith(' i]');
+        const lhs = ci ? cur.toLowerCase() : cur;
+        const rhs = ci ? val.toLowerCase() : val;
+        if (op === '=' && lhs !== rhs) return false;
+        if (op === '*=' && !lhs.includes(rhs)) return false;
+      }
+    }
+    return true;
+  };
+
+  const createMockPage = (getState) => {
+    let probeCalls = 0;
+    const makeLocator = (selector) => {
+      let textFilter = null;
+      const loc = {
+        filter({ hasText } = {}) {
+          textFilter = hasText || null;
+          return loc;
+        },
+        first() {
+          return loc;
+        },
+        _resolve() {
+          const st = getState();
+          const parts = selector.split(',');
+          for (const el of st.elements) {
+            if (el.getAttribute('data-in-sidenav') === 'true') continue;
+            if (!parts.some((p) => matchPart(el, p))) continue;
+            const txt = (el.textContent || '').trim();
+            if (textFilter instanceof RegExp && !textFilter.test(txt)) continue;
+            if (typeof textFilter === 'string' && !txt.includes(textFilter)) continue;
+            if (el.getBoundingClientRect().width <= 0 || el.getBoundingClientRect().height <= 0) continue;
+            return el;
+          }
+          return null;
+        },
+        async isVisible() {
+          return Boolean(loc._resolve());
+        },
+        async scrollIntoViewIfNeeded() {},
+        async click() {
+          const target = loc._resolve();
+          if (target && typeof stClick(target) === 'function') stClick(target)(target);
+        },
+        async evaluate(fn) {
+          const target = loc._resolve();
+          if (target) fn(target);
+        },
+      };
+      const stClick = (el) => el._onClick;
+      return loc;
+    };
+
+    return {
+      getProbeCalls: () => probeCalls,
+      locator: (selector) => makeLocator(selector),
+      async waitForTimeout(ms) {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+      },
+      async evaluate(fn, arg) {
+        if (fn.toString().includes('hasBothPersistentTaskClasses')) {
+          probeCalls += 1;
+        }
+        const st = getState();
+        const sandbox = {
+          location: { href: st.href || 'https://gemini.google.com/app' },
+          window: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+          },
+          document: {
+            querySelectorAll: (sel) => {
+              const parts = sel.split(',');
+              return st.elements.filter((el) => parts.some((p) => matchPart(el, p)));
+            },
+          },
+        };
+        return vm.runInNewContext(`(${fn.toString()})(__arg)`, { ...sandbox, __arg: arg });
+      },
+    };
+  };
+
+  const makeReadyChrome = (chatWindowClasses) => {
+    const els = [
+      makeEl({ tagName: 'RICH-TEXTAREA', width: 500, height: 60 }),
+      makeEl({ tagName: 'BUTTON', textContent: 'Carbon', attrs: { 'data-test-id': 'bard-mode-menu-button' } }),
+    ];
+    for (const cls of chatWindowClasses) {
+      els.push(makeEl({ tagName: 'CHAT-WINDOW', className: cls, width: 1200, height: 800 }));
+    }
+    return els;
+  };
+
+  // ① 双按钮常规页：即使同时存在双类，仍必须显式点击「任务」按钮并校验 aria-pressed="true"
+  {
+    let clicked = 0;
+    const elements = makeReadyChrome(['center-input-layout', 'is-remy-mode keep-blue-in-task-mode']);
+    const chatBtn = makeEl({
+      tagName: 'BUTTON',
+      textContent: '对话',
+      attrs: { 'aria-pressed': 'true', 'data-in-segmented': 'true' },
+    });
+    const taskBtn = makeEl({
+      tagName: 'BUTTON',
+      textContent: '任务',
+      attrs: { 'aria-pressed': 'false', 'data-in-segmented': 'true' },
+    });
+    taskBtn._onClick = () => {
+      clicked += 1;
+      chatBtn.setAttribute('aria-pressed', 'false');
+      taskBtn.setAttribute('aria-pressed', 'true');
+    };
+    elements.push(chatBtn, taskBtn);
+    const page = createMockPage(() => ({ elements }));
+    const res = await adapter.selectModeAndModel(page, { mode: 'task', model: 'carbon', modeWaitTimeoutMs: 2500 });
+    assert.equal(clicked, 1, '存在显式双按钮时必须点击「任务」按钮');
+    assert.equal(res.observedMode, '任务');
+    assert.equal(res.observedModel, 'Carbon');
+    assert.equal(page.getProbeCalls(), 0, '显式按钮存在时不应走无按钮兜底探测');
+  }
+
+  // ② 防 SPA 水合抢跑：前 500ms 无按钮但双类齐全，500ms 后双按钮挂载 -> 仍必走显式点击而非提前兜底
+  {
+    const startAt = Date.now();
+    let clicked = 0;
+    let buttonsMounted = false;
+    const elements = makeReadyChrome(['center-input-layout is-remy-mode keep-blue-in-task-mode']);
+    const chatBtn = makeEl({
+      tagName: 'BUTTON',
+      textContent: '对话',
+      attrs: { 'aria-pressed': 'true', 'data-in-segmented': 'true' },
+    });
+    const taskBtn = makeEl({
+      tagName: 'BUTTON',
+      textContent: '任务',
+      attrs: { 'aria-pressed': 'false', 'data-in-segmented': 'true' },
+    });
+    taskBtn._onClick = () => {
+      clicked += 1;
+      chatBtn.setAttribute('aria-pressed', 'false');
+      taskBtn.setAttribute('aria-pressed', 'true');
+    };
+    const page = createMockPage(() => {
+      if (!buttonsMounted && Date.now() - startAt >= 500) {
+        buttonsMounted = true;
+        elements.push(chatBtn, taskBtn);
+      }
+      return { elements };
+    });
+    const res = await adapter.selectModeAndModel(page, { mode: 'task', model: 'carbon', modeWaitTimeoutMs: 3000 });
+    assert.equal(buttonsMounted, true, '必须等待超过 500ms 直到水合出的显式按钮出现');
+    assert.equal(clicked, 1, '水合后出现显式按钮必须点击「任务」');
+    assert.equal(res.observedMode, '任务');
+  }
+
+  // ③ 无按钮 + 双类齐全 + 输入区/模型选择器就绪 + 非登录非报错 -> 真实等待 >=1500ms 两次稳定采样后识别 task
+  {
+    const elements = makeReadyChrome(['center-input-layout show-lm-background is-remy-mode keep-blue-in-task-mode']);
+    const page = createMockPage(() => ({ elements }));
+    const t0 = Date.now();
+    const res = await adapter.selectModeAndModel(page, { mode: 'task', model: 'carbon', modeWaitTimeoutMs: 4000 });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.observedMode, 'task');
+    assert.equal(res.observedModel, 'Carbon');
+    assert.ok(elapsed >= 1450, `应守住 1500ms 抗水合稳定窗口（实测 ${elapsed}ms）`);
+    assert.ok(page.getProbeCalls() >= 2, `至少需要两次间隔采样（实测 ${page.getProbeCalls()}）`);
+    assert.equal(await adapter._readActiveMode(page), 'task');
+  }
+
+  // ④ 负向必红反例集合：缺任一类、拆分双节点、空白、登录态、报错态、缺输入区/模型触发器 -> 均严格 Fail-Closed
+  const failCases = [
+    { name: '仅 is-remy-mode', elements: makeReadyChrome(['center-input-layout is-remy-mode']) },
+    { name: '仅 keep-blue-in-task-mode', elements: makeReadyChrome(['center-input-layout keep-blue-in-task-mode']) },
+    { name: '类名部分前缀混淆', elements: makeReadyChrome(['is-remy-mode-v2 keep-blue-in-task-mode']) },
+    { name: '拆分到两个 chat-window 节点', elements: makeReadyChrome(['is-remy-mode', 'keep-blue-in-task-mode']) },
+    { name: '空白无类', elements: makeReadyChrome(['center-input-layout']) },
+    {
+      name: '登录跳转 URL 误带双类',
+      href: 'https://accounts.google.com/v3/signin/identifier',
+      elements: makeReadyChrome(['is-remy-mode keep-blue-in-task-mode']),
+    },
+    {
+      name: '可见登录按钮误带双类',
+      elements: [
+        ...makeReadyChrome(['is-remy-mode keep-blue-in-task-mode']),
+        makeEl({ tagName: 'BUTTON', textContent: '登录' }),
+      ],
+    },
+    {
+      name: '可见报错横幅误带双类',
+      elements: [
+        ...makeReadyChrome(['is-remy-mode keep-blue-in-task-mode']),
+        makeEl({ tagName: 'DIV', textContent: '出了点问题，请稍后重试', attrs: { role: 'alert' } }),
+      ],
+    },
+    {
+      name: '缺少输入区骨架未就绪',
+      elements: [
+        makeEl({ tagName: 'BUTTON', textContent: 'Carbon', attrs: { 'data-test-id': 'bard-mode-menu-button' } }),
+        makeEl({ tagName: 'CHAT-WINDOW', className: 'is-remy-mode keep-blue-in-task-mode', width: 1200, height: 800 }),
+      ],
+    },
+    {
+      name: '缺少模型选择器骨架未就绪',
+      elements: [
+        makeEl({ tagName: 'RICH-TEXTAREA', width: 500, height: 60 }),
+        makeEl({ tagName: 'CHAT-WINDOW', className: 'is-remy-mode keep-blue-in-task-mode', width: 1200, height: 800 }),
+      ],
+    },
+    {
+      name: '短窗口未满 1500ms 严禁抢跑放行',
+      shortWindowMs: 420,
+      elements: makeReadyChrome(['is-remy-mode keep-blue-in-task-mode']),
+    },
+  ];
+  for (const fc of failCases) {
+    const page = createMockPage(() => ({ href: fc.href, elements: fc.elements }));
+    const res = await adapter.selectModeAndModel(page, {
+      mode: 'task',
+      model: 'carbon',
+      modeWaitTimeoutMs: fc.shortWindowMs || 450,
+    });
+    assert.equal(res.observedMode, null, `反例「${fc.name}」必须 Fail-Closed 返回 observedMode=null`);
+  }
+
+  // ⑤ 显式「对话」按钮按下或可见（即使误带双类）-> 严拒不放行
+  {
+    const elements = [
+      ...makeReadyChrome(['is-remy-mode keep-blue-in-task-mode']),
+      makeEl({ tagName: 'BUTTON', textContent: '对话', attrs: { 'aria-pressed': 'true', 'data-in-segmented': 'true' } }),
+    ];
+    const page = createMockPage(() => ({ elements }));
+    assert.equal(await adapter._readActiveMode(page), '对话');
+    const res = await adapter.selectModeAndModel(page, { mode: 'task', model: 'carbon', modeWaitTimeoutMs: 450 });
+    assert.equal(res.observedMode, '对话', '有显式对话按钮按下即使误带双类也绝不能判为 task');
+  }
+  {
+    const elements = [
+      ...makeReadyChrome(['is-remy-mode keep-blue-in-task-mode']),
+      makeEl({ tagName: 'BUTTON', textContent: '对话', attrs: { 'aria-pressed': 'false', 'data-in-segmented': 'true' } }),
+    ];
+    const page = createMockPage(() => ({ elements }));
+    assert.equal(await adapter._readActiveMode(page), null);
+    const res = await adapter.selectModeAndModel(page, { mode: 'task', model: 'carbon', modeWaitTimeoutMs: 450 });
+    assert.equal(res.observedMode, null, '页上存在可见对话切换按钮时严禁走无按钮双类兜底');
+  }
+
+  // ⑥ mode='chat' 严禁使用无按钮常驻任务态兜底
+  {
+    const elements = makeReadyChrome(['center-input-layout is-remy-mode keep-blue-in-task-mode']);
+    const page = createMockPage(() => ({ elements }));
+    const res = await adapter.selectModeAndModel(page, { mode: 'chat', model: 'carbon', modeWaitTimeoutMs: 450 });
+    assert.equal(res.observedMode, null, 'expectedNormMode=chat 绝不允许放行无按钮常驻任务态');
+    assert.equal(page.getProbeCalls(), 0, 'mode=chat 绝不能触发常驻任务态探测');
+  }
+
+  // ⑦ 防主区无关 aria-pressed="true" 开关截胡常驻任务态，且 _readActiveMode 同步校验输入区与模型触发器就绪
+  {
+    const elements = [
+      ...makeReadyChrome(['center-input-layout show-lm-background is-remy-mode keep-blue-in-task-mode']),
+      makeEl({ tagName: 'BUTTON', textContent: '工具开关', attrs: { 'aria-pressed': 'true' } }),
+    ];
+    const page = createMockPage(() => ({ elements }));
+    assert.equal(await adapter._readActiveMode(page), 'task', '无关 aria-pressed="true" 按钮不得截胡常驻任务态');
+    const res = await adapter.selectModeAndModel(page, { mode: 'task', model: 'carbon', modeWaitTimeoutMs: 4000 });
+    assert.equal(res.observedMode, 'task', '无关按钮存在时仍应准确识别无按钮常驻任务态');
+    assert.equal(res.observedModel, 'Carbon');
+  }
+  {
+    const elements = [
+      makeEl({ tagName: 'CHAT-WINDOW', className: 'is-remy-mode keep-blue-in-task-mode', width: 1200, height: 800 }),
+    ];
+    const page = createMockPage(() => ({ elements }));
+    assert.equal(await adapter._readActiveMode(page), null, '缺少输入区与模型选择器时 _readActiveMode 不得兜底返回 task');
+  }
+});
