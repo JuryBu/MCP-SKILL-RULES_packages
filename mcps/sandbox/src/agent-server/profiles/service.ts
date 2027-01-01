@@ -3,6 +3,7 @@ import { AgentFault, canonicalJson } from '../protocol.js';
 import type { ClientIdentity } from '../protocol.js';
 import type { CatalogSnapshot, ModelCatalog, ModelEntry } from '../models/catalog.js';
 import { describeEntry, storedEntry } from '../models/presentation.js';
+import { catalogState } from '../models/catalog-state.js';
 import { ProfileStore } from './profile-store.js';
 import type { ProfilePort } from './profile-store.js';
 import type { SecretVault } from './secret-vault.js';
@@ -32,6 +33,13 @@ export function redactProviderRpcParams(method: string, params: Record<string, u
 function catalogMetadata(catalog: CatalogSnapshot): Omit<CatalogSnapshot, 'entries'> {
     return { schemaVersion: catalog.schemaVersion, catalogVersion: catalog.catalogVersion, profileId: catalog.profileId,
         profileRevision: catalog.profileRevision, observedAt: catalog.observedAt, expiresAt: catalog.expiresAt };
+}
+
+function catalogHints(freshness: string, profileId: string, revisionMatches: boolean) {
+    if (freshness === 'current' && revisionMatches) return {};
+    const reason = freshness === 'expired' ? '目录已过期' : freshness === 'current' ? '目录与当前配置版本不符' : '目录时效无法确认';
+    return { catalogGuidance: { reason, refreshRequired: true, method: 'models.refresh', params: { profileId },
+        message: reason + '，暂不附加生图等能力说明。单项声明仍有效不代表目录有效；请刷新目录后再用 models.get 核对。' } };
 }
 
 export function createProfileModelService(options: ProfileModelServiceOptions) {
@@ -66,14 +74,17 @@ export function createProfileModelService(options: ProfileModelServiceOptions) {
             const page = await options.catalog.list(String(params.profileId), params.cursor as string | null | undefined, params.limit as number | undefined);
             const profile = page.catalog.freshness === 'current' ? await profiles.get(String(params.profileId)) : null;
             const now = Date.now();
-            return { ...page, entries: page.entries.map(item => describeEntry(item, profile, page.catalog.profileRevision, now)) };
+            return { ...page, ...catalogHints(page.catalog.freshness, String(params.profileId), profile?.revision === page.catalog.profileRevision),
+                entries: page.entries.map(item => describeEntry(item, profile, page.catalog.profileRevision, now)) };
         }
         if (method === 'models.get') {
             const { catalog, entry } = await options.catalog.get(String(params.profileId), String(params.modelId), params.routeId as string | null | undefined);
             const now = Date.now();
             const profile = Date.parse(catalog.expiresAt) > now && Date.parse(catalog.observedAt) <= now
                 ? await profiles.get(String(params.profileId)) : null;
-            return { catalogVersion: catalog.catalogVersion, catalog: catalogMetadata(catalog),
+            const { freshness } = catalogState(catalog, now);
+            return { catalogVersion: catalog.catalogVersion, catalog: { ...catalogMetadata(catalog), freshness },
+                ...catalogHints(freshness, catalog.profileId, profile?.revision === catalog.profileRevision),
                 entry: describeEntry(entry, profile, catalog.profileRevision, now) };
         }
         if (method === 'models.refresh') {

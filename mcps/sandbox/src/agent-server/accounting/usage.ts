@@ -189,6 +189,8 @@ export interface PriceEntry {
     coversAllParameters?: boolean;
     parameterHash?: string;
     inputCacheReadUpperBound?: number;
+    inputByModality?: Record<string, number | null>;
+    inputCacheReadByModality?: Record<string, number | null>;
     outputByModality?: Record<string, number | null>;
     reasoning?: number | null;
 }
@@ -232,6 +234,12 @@ export function validatePrice(price: PriceEntry, now = Date.now()): void {
         || !Number.isFinite(Date.parse(price.validFrom)) || Date.parse(price.validFrom) > now
         || !Number.isFinite(Date.parse(price.expiresAt)) || Date.parse(price.expiresAt) <= now) {
         throw new AgentFault('E_PRICE_UNKNOWN', '价格版本、币种、单位或有效期不完整');
+    }
+    for (const rates of [price.inputByModality, price.inputCacheReadByModality]) {
+        if (rates !== undefined && (!rates || typeof rates !== 'object' || Array.isArray(rates)
+            || Object.values(rates).some(rate => rate !== null && tokenCount(rate) === null))) {
+            throw new AgentFault('E_PRICE_UNKNOWN', '分模态输入价格必须为非负整数微金额或 null');
+        }
     }
     for (const rate of [price.inputUncached, price.inputCacheRead, price.inputCacheWrite, price.output,
         price.inputCacheReadUpperBound ?? null, price.reasoning ?? null, ...Object.values(price.outputByModality ?? {})]) {

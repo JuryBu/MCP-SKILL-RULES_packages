@@ -3,12 +3,24 @@ import type { ObjectFiles } from './objects.js';
 import { AgentFault } from '../protocol.js';
 import { summarizeUsageField, summarizeCacheRate } from '../accounting/usage-summary.js';
 import type { UsageMetric } from '../accounting/usage-summary.js';
-import type { NormalizedUsage } from '../accounting/usage.js';
+import type { ModalityUsage, NormalizedUsage } from '../accounting/usage.js';
 
 const MAX_UNKNOWN_CHARGE_SNAPSHOT_READS = 256;
+const estimatedChargeComponents = "component IN ('model_usage', 'image_generation')";
+const conservativeEstimateJson = `COALESCE(
+    ${['$.settlement.conservativeEstimate', '$.conservativeEstimate', '$.settlement.estimate', '$.estimate'].map(path =>
+        `CASE WHEN json_extract(usage_json,'${path}.kind') = 'conservative_estimate' THEN json_extract(usage_json,'${path}') END`).join(',\n    ')},
+    CASE WHEN json_extract(usage_json,'$.basis') = 'incomplete' AND json_type(usage_json,'$.conservativeEstimateMicros') = 'integer'
+        THEN json_object('kind','conservative_estimate','currency',json_extract(record_json,'$.currency'),
+            'amountMicros',json_extract(usage_json,'$.conservativeEstimateMicros')) END)`;
+const validEstimate = `COALESCE(json_extract(estimate,'$.currency') = currency
+    AND currency GLOB '[A-Z][A-Z][A-Z]' AND currency <> 'XXX'
+    AND json_type(estimate,'$.amountMicros') = 'integer'
+    AND json_extract(estimate,'$.amountMicros') BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}, 0)`;
 
 export interface UnknownModelCharge {
     attemptId: string;
+    component?: 'image_generation';
     modelId: string | null;
     baseUrl: string | null;
     protocol: string | null;
@@ -119,7 +131,7 @@ function nullableSafeInt(value: unknown): number | null {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-function parseNormalizedUsage(rawText: unknown): NormalizedUsage | null {
+function parseNormalizedUsage(rawText: unknown, imageTool: boolean): NormalizedUsage | null {
     if (typeof rawText !== 'string' || !rawText) return null;
     let parsed: unknown;
     try { parsed = JSON.parse(rawText); } catch { return null; }
@@ -132,7 +144,17 @@ function parseNormalizedUsage(rawText: unknown): NormalizedUsage | null {
     const isTemporaryFeeUsage = Object.hasOwn(obj, 'priceFingerprint');
     const inputIncludesCache = obj.inputIncludesCache !== undefined
         ? (obj.inputIncludesCache === true || obj.inputIncludesCache === 1)
-        : isTemporaryFeeUsage;
+        : isTemporaryFeeUsage || imageTool;
+    const modality = (sourceField: string, textField: string, imageField: string, totalField: string): ModalityUsage => {
+        const textTokens = nullableSafeInt(obj[textField]);
+        const imageTokens = nullableSafeInt(obj[imageField]);
+        const totalTokens = nullableSafeInt(obj[totalField]);
+        if (textTokens === null && imageTokens === null) return { tokens: null, status: 'unknown', sourceField, totalTokens, issues: [] };
+        const tokens = { ...(textTokens !== null ? { text: textTokens } : {}), ...(imageTokens !== null ? { image: imageTokens } : {}) };
+        const matchingTotal = textTokens !== null && imageTokens !== null && textTokens + imageTokens === totalTokens;
+        return { tokens, status: matchingTotal ? 'known' : 'partial', sourceField, totalTokens,
+            issues: !matchingTotal && totalTokens !== null && textTokens !== null && imageTokens !== null ? ['modality_bucket_mismatch'] : [] };
+    };
     return {
         inputTokens: nullableSafeInt(obj.inputTokens),
         inputUncachedTokens: nullableSafeInt(obj.inputUncachedTokens),
@@ -148,11 +170,17 @@ function parseNormalizedUsage(rawText: unknown): NormalizedUsage | null {
         raw: (obj.raw ?? null) as NormalizedUsage['raw'],
         issues,
         outputTokenDetails,
+        ...(imageTool ? { modalityUsage: {
+            input: modality('tool_usage.image_gen.input_tokens_details', 'inputTextTokens', 'inputImageTokens', 'inputTokens'),
+            output: modality('tool_usage.image_gen.output_tokens_details', 'outputTextTokens', 'outputImageTokens', 'outputTokens'),
+            cacheRead: modality('tool_usage.image_gen.cached_tokens_details', 'cacheReadTextTokens', 'cacheReadImageTokens', 'cacheReadTokens'),
+        } } : {}),
     };
 }
 
 interface SnapshotMeta {
     modelId: string | null;
+    imageModelId: string | null;
     baseUrl: string | null;
     protocol: string | null;
     routePolicyKind: string | null;
@@ -176,17 +204,15 @@ function readUnknownModelCharges(
     const hasServerState = tables.has('server_state');
     const hasJournal = tables.has('provider_attempt_journal');
     const rows = database.prepare(`WITH latest AS (
-        SELECT attempt_id, amount_micros,
+        SELECT attempt_id, component, amount_micros,
             json_extract(record_json,'$.currency') AS currency,
             COALESCE(json_extract(usage_json,'$.normalized'), json_extract(usage_json,'$.settlement.normalized'), usage_json, '{}') AS normalized_json,
             json_extract(usage_json,'$.frozenAt') AS frozen_at,
-            COALESCE(json_extract(usage_json,'$.settlement.conservativeEstimate'), json_extract(usage_json,'$.conservativeEstimate'),
-                CASE WHEN json_extract(usage_json,'$.basis') = 'incomplete' AND json_type(usage_json,'$.conservativeEstimateMicros') = 'integer'
-                    THEN json_object('kind','conservative_estimate','currency',json_extract(record_json,'$.currency'),
-                        'amountMicros',json_extract(usage_json,'$.conservativeEstimateMicros')) END) AS estimate,
-            ROW_NUMBER() OVER (PARTITION BY quota_scope_id,execution_key ORDER BY usage_revision DESC) AS position
-        FROM charges WHERE ${where} AND component = 'model_usage'
-    ) SELECT latest.attempt_id, latest.normalized_json, latest.frozen_at,
+            json_extract(usage_json,'$.componentModelId') AS component_model_id,
+            ${conservativeEstimateJson} AS estimate,
+            ROW_NUMBER() OVER (PARTITION BY quota_scope_id,execution_key,component ORDER BY usage_revision DESC) AS position
+        FROM charges WHERE ${where} AND ${estimatedChargeComponents}
+    ) SELECT latest.attempt_id, latest.component, latest.normalized_json, latest.frozen_at, latest.component_model_id,
         ${hasServerState
             ? `json_extract(owner.value_json,'$.modelId') AS owner_model_id,
         json_extract(owner.value_json,'$.observedAt') AS owner_observed_at,
@@ -198,24 +224,15 @@ function readUnknownModelCharges(
     FROM latest
     ${hasServerState ? `LEFT JOIN server_state owner ON owner.kind = 'providerAttemptProfile' AND owner.id = latest.attempt_id` : ''}
     ${hasJournal ? `LEFT JOIN provider_attempt_journal journal ON journal.attempt_id = latest.attempt_id` : ''}
-    WHERE latest.position = 1 AND latest.amount_micros IS NULL
-        AND NOT (
-            latest.estimate IS NOT NULL
-            AND json_valid(latest.estimate) = 1
-            AND COALESCE(json_extract(latest.estimate,'$.kind'), '') = 'conservative_estimate'
-            AND COALESCE(json_extract(latest.estimate,'$.currency'), '') = COALESCE(latest.currency, '')
-            AND COALESCE(latest.currency, '') GLOB '[A-Z][A-Z][A-Z]'
-            AND COALESCE(latest.currency, '') <> 'XXX'
-            AND COALESCE(json_type(latest.estimate,'$.amountMicros'), '') = 'integer'
-            AND COALESCE(json_extract(latest.estimate,'$.amountMicros'), -1) >= 0
-        )`).all(...values);
+    WHERE latest.position = 1 AND latest.amount_micros IS NULL AND NOT ${validEstimate}`).all(...values);
 
     const snapshotCache = new Map<string, SnapshotMeta | null>();
     const results: UnknownModelCharge[] = [];
     for (const row of rows) {
-        const usage = parseNormalizedUsage(row.normalized_json);
+        const imageTool = row.component === 'image_generation';
+        const usage = parseNormalizedUsage(row.normalized_json, imageTool);
         if (!usage) continue;
-        let modelId = nonEmptyString(row.owner_model_id);
+        let modelId = nonEmptyString(imageTool ? row.component_model_id : row.owner_model_id);
         let baseUrl = nonEmptyString(row.owner_base_url);
         let protocol = nonEmptyString(row.owner_protocol);
         let routePolicyKind = nonEmptyString(row.owner_route_policy_kind);
@@ -228,10 +245,12 @@ function readUnknownModelCharges(
                     const snapshot = files.read(database, snapshotHash) as {
                         modelId?: unknown;
                         frozenAt?: unknown;
+                        effectiveParameters?: { imageGeneration?: { model?: unknown } };
                         profile?: { baseUrl?: unknown; protocol?: unknown; routePolicy?: { kind?: unknown } };
                     } | null;
                     meta = snapshot && typeof snapshot === 'object' ? {
                         modelId: nonEmptyString(snapshot.modelId),
+                        imageModelId: nonEmptyString(snapshot.effectiveParameters?.imageGeneration?.model),
                         baseUrl: nonEmptyString(snapshot.profile?.baseUrl),
                         protocol: nonEmptyString(snapshot.profile?.protocol),
                         routePolicyKind: nonEmptyString(snapshot.profile?.routePolicy?.kind),
@@ -243,7 +262,7 @@ function readUnknownModelCharges(
                 snapshotCache.set(snapshotHash, meta);
             }
             if (meta) {
-                modelId ??= meta.modelId;
+                modelId ??= imageTool ? meta.imageModelId : meta.modelId;
                 baseUrl ??= meta.baseUrl;
                 protocol ??= meta.protocol;
                 routePolicyKind ??= meta.routePolicyKind;
@@ -252,6 +271,7 @@ function readUnknownModelCharges(
         }
         results.push({
             attemptId: String(row.attempt_id),
+            ...(imageTool ? { component: 'image_generation' as const } : {}),
             modelId,
             baseUrl,
             protocol,
@@ -283,17 +303,11 @@ export function readUsageSummary(database: SqlDatabase, query: UsageQuery, files
         WHERE ${where} AND amount_micros IS NULL`).get(...values);
     const estimatedCosts = Number(unknownCharges?.count) ? database.prepare(`WITH latest AS (
         SELECT amount_micros, json_extract(record_json,'$.currency') AS currency,
-            COALESCE(json_extract(usage_json,'$.settlement.conservativeEstimate'), json_extract(usage_json,'$.conservativeEstimate'),
-                CASE WHEN json_extract(usage_json,'$.basis') = 'incomplete' AND json_type(usage_json,'$.conservativeEstimateMicros') = 'integer'
-                    THEN json_object('kind','conservative_estimate','currency',json_extract(record_json,'$.currency'),
-                        'amountMicros',json_extract(usage_json,'$.conservativeEstimateMicros')) END) AS estimate,
-            ROW_NUMBER() OVER (PARTITION BY quota_scope_id,execution_key ORDER BY usage_revision DESC) AS position
-        FROM charges WHERE ${where} AND component = 'model_usage'
+            ${conservativeEstimateJson} AS estimate,
+            ROW_NUMBER() OVER (PARTITION BY quota_scope_id,execution_key,component ORDER BY usage_revision DESC) AS position
+        FROM charges WHERE ${where} AND ${estimatedChargeComponents}
     ) SELECT currency, TOTAL(json_extract(estimate,'$.amountMicros')) AS amount FROM latest
-        WHERE position = 1 AND amount_micros IS NULL AND json_valid(estimate)
-            AND json_extract(estimate,'$.kind') = 'conservative_estimate'
-            AND json_extract(estimate,'$.currency') = currency AND currency GLOB '[A-Z][A-Z][A-Z]' AND currency <> 'XXX'
-            AND json_type(estimate,'$.amountMicros') = 'integer' AND json_extract(estimate,'$.amountMicros') >= 0
+        WHERE position = 1 AND amount_micros IS NULL AND ${validEstimate}
         GROUP BY currency`).all(...values).map(row => ({ currency: String(row.currency), amountMicros: Number(row.amount) }))
         .filter(item => Number.isSafeInteger(item.amountMicros)) : [];
     const unknownModelCharges = query.includeUnknownModelCharges === true && Number(unknownCharges?.count) > 0

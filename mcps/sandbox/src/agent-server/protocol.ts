@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { z } from 'zod';
 import { PROVIDER_RPC_SIGNATURES } from './profiles/rpc-signatures.js';
+import { providerDescriptionSection, providerMethodDetails } from './profiles/profile-description.js';
 import { WORKSPACE_RPC_METHOD_SPECS } from './workspace/rpc-signatures.js';
 import { INPUT_ATTACHMENT_RPC_METHOD_SPECS } from './media/input-rpc.js';
 import { MODULE_RPC_SPECS as CONFIGURATION_RPC_SPECS } from './configuration/rpc-specs.js';
@@ -202,7 +203,7 @@ export const onTerminalEventSchema = z.object({
 
 export const METHOD_SPECS: Record<string, MethodSpec> = {
     'server.info': spec({}, false, 'none', '查看核心版本、实例号(serverInstanceId/pid/startedAt)、能力及分栏运行计数(activeRunCount/pendingApprovalCount/unknownRunCount/pausedRunCount/trackedRunCount)'),
-    'server.describeMethod': spec({ method: identifier }, false, 'none', '只读查看指定RPC方法的参数字段定义与常用多参考图/通知示例'),
+    'server.describeMethod': spec({ method: identifier }, false, 'none', '只读查看RPC参数与常用示例；如有分段说明，按 usage.more 给出的名称查看'),
     'server.readBatch': spec({ requests: z.array(z.unknown()).min(1).max(MAX_READ_BATCH_REQUESTS),
         maxBytes: z.number().int().min(16 * 1024).max(MAX_OBSERVATION_BYTES).optional() }, false, 'none', '有界批量查询明确只读方法，每项独立校验并保留原错误'),
     'server.claimControl': spec({ ...commandFields, scope: z.enum(['server', 'conversation']), conversationId: identifier.optional(), takeover: z.boolean().optional() }, true, 'none', '取得或明确接管控制租约'),
@@ -409,7 +410,13 @@ const METHOD_USAGE_EXAMPLES: Record<string, Record<string, unknown>> = {
         },
     },
     'runs.startInteractive': {
-        note: '按量交互启动（最常用），无需且不可传 budget；如需调高输出上限请通过 conversations.update(options.parameters.maxOutputTokens) 调整（不超过 models.get 公布的上限）。input 支持纯文本或 { text, references: [...] } 多参考图数组。服务端已配 event-hooks.json 时，MCP 发起的 run 默认自动发射 6 态终态/等待事件 sandbox.run.<state>（succeeded / failed / cancelled / paused / outcome_unknown / waiting），无需每次手开；关闭传 onTerminalEvent: { enabled: false }，定向分组传 onTerminalEvent: { enabled: true, topic: "sandbox.run.<自定义>" }。订阅 communication_events(provider="local_event", source={topic_pattern:"sandbox.run.*"}) 时，匹配条件直接写顶层 callerHost 与 callerConversationId（切勿加 payload. 前缀）。',
+        note: '按量交互启动（最常用），无需且不可传 budget；文字模型如需调高输出上限请通过 conversations.update(options.parameters.maxOutputTokens) 调整（不超过 models.get 公布的上限）。input 支持纯文本或 { text, references: [...] } 多参考图数组。服务端已配 event-hooks.json 时，MCP 发起的 run 默认自动发射 6 态终态/等待事件 sandbox.run.<state>（succeeded / failed / cancelled / paused / outcome_unknown / waiting），无需每次手开；关闭传 onTerminalEvent: { enabled: false }，定向分组传 onTerminalEvent: { enabled: true, topic: "sandbox.run.<自定义>" }。订阅 communication_events(provider="local_event", source={topic_pattern:"sandbox.run.*"}) 时，匹配条件直接写顶层 callerHost 与 callerConversationId（切勿加 payload. 前缀）。',
+        openAIImagesExample: {
+            input: { text: '透明背景的纸雕小灯塔' },
+            options: { profileId: '<profileId>', modelId: 'gpt-image-2.6-sunburst', toolsEnabled: false,
+                parameters: { background: 'transparent', output_format: 'png', quality: 'medium', n: 1 } },
+        },
+        imageGuidance: '官方直连 OpenAI 图片模型只发本轮输入，不用文本 maxOutputTokens；编辑须显式附带原图。对话主模型在当次 options 中设置 toolsEnabled: true、tools: [] 和 imageGeneration: {model, action}，另计图片费。',
         example: {
             conversationId: '<cid>',
             clientCommandId: '<unique-cmd-id>',
@@ -438,7 +445,7 @@ const METHOD_USAGE_EXAMPLES: Record<string, Record<string, unknown>> = {
         },
     },
     'models.get': {
-        note: '返回模型完整能力、上下文窗口、最大输出上限(maxOutputTokens)、推理档位与溯源；生图模型含 imageGeneration（maxReferenceImages/recommendedReferenceImages/referenceLimits/imageSizes/aspectRatios/sourceRef）。调高输出上限或选压缩模型前先查此接口确认能力边界。',
+        note: '返回能力、当前目录时效和声明来源。生图模型可查 entry.imageGeneration 的参考图限制、输出格式或比例；目录过期或配置变更先看 catalogGuidance。官方 OpenAI Images 不要求填写文字上下文窗口或 maxOutputTokens。',
         example: { profileId: '<profileId>', modelId: 'gemini-nano-banana-3' },
     },
     'server.getReceipt': {
@@ -451,9 +458,23 @@ const METHOD_USAGE_EXAMPLES: Record<string, Record<string, unknown>> = {
     },
 };
 
-function unwrapZodType(schema: z.ZodTypeAny): { type: string; required: boolean; enumValues?: unknown[]; description?: string } {
+function describeZodConstraints(schema: z.ZodTypeAny): Record<string, number | true> {
+    if (schema instanceof z.ZodString) return {
+        ...(schema.minLength !== null ? { minLength: schema.minLength } : {}),
+        ...(schema.maxLength !== null ? { maxLength: schema.maxLength } : {}),
+    };
+    if (schema instanceof z.ZodNumber) return {
+        ...(schema.isInt ? { integer: true } : {}),
+        ...(schema.minValue !== null ? { min: schema.minValue } : {}),
+        ...(schema.maxValue !== null ? { max: schema.maxValue } : {}),
+    };
+    return {};
+}
+
+function unwrapZodType(schema: z.ZodTypeAny, includeConstraints = false): Record<string, unknown> {
     let current: z.ZodTypeAny = schema;
     let required = true;
+    let nullable = false;
     const description = current.description;
     for (let depth = 0; depth < 6; depth += 1) {
         const def = (current as unknown as { _def?: Record<string, unknown> })._def;
@@ -463,6 +484,7 @@ function unwrapZodType(schema: z.ZodTypeAny): { type: string; required: boolean;
             if (def?.innerType) { current = def.innerType as z.ZodTypeAny; continue; }
         }
         if (typeName === 'ZodNullable' && def?.innerType) {
+            nullable = true;
             current = def.innerType as z.ZodTypeAny;
             continue;
         }
@@ -470,26 +492,31 @@ function unwrapZodType(schema: z.ZodTypeAny): { type: string; required: boolean;
             current = def.schema as z.ZodTypeAny;
             continue;
         }
-        if (typeName === 'ZodEnum' && Array.isArray(def?.values)) {
-            return { type: 'enum', required, enumValues: def.values, ...(description ? { description } : {}) };
-        }
-        if (typeName === 'ZodLiteral') {
-            return { type: 'literal', required, enumValues: [def?.value], ...(description ? { description } : {}) };
-        }
+        const metadata = { ...(description ? { description } : {}),
+            ...(includeConstraints && nullable ? { nullable: true } : {}),
+            ...(includeConstraints ? describeZodConstraints(current) : {}) };
+        if (typeName === 'ZodEnum' && Array.isArray(def?.values)) return { type: 'enum', required, enumValues: def.values, ...metadata };
+        if (typeName === 'ZodLiteral') return { type: 'literal', required, enumValues: [def?.value], ...metadata };
         const short = typeName.startsWith('Zod') ? typeName.slice(3).toLowerCase() : 'unknown';
-        return { type: short, required, ...(description ? { description } : {}) };
+        return { type: short, required, ...metadata };
     }
     return { type: 'unknown', required, ...(description ? { description } : {}) };
 }
 
 export function describeMethodSpec(method: string): Record<string, unknown> {
-    const methodSpec = METHOD_SPECS[method];
+    const section = providerDescriptionSection(method);
+    const targetMethod = section ? method.split('#', 1)[0] : method;
+    const methodSpec = METHOD_SPECS[targetMethod];
     if (!methodSpec) {
         throw new AgentFault('METHOD_NOT_AVAILABLE', '该方法尚未安装或不可用', {
             method,
             availableMethods: Object.keys(METHOD_SPECS),
         });
     }
+    if (section) return { method: targetMethod, section: section.section, writes: methodSpec.writes, scope: methodSpec.scope,
+        description: methodSpec.description, fields: section.fields ?? {},
+        ...(section.definitions ? { definitions: section.definitions } : {}), ...(section.usage ? { usage: section.usage } : {}) };
+    const provider = providerMethodDetails(method);
     const fields: Record<string, unknown> = {};
     let current: z.ZodTypeAny = methodSpec.schema;
     for (let i = 0; i < 4; i += 1) {
@@ -501,16 +528,18 @@ export function describeMethodSpec(method: string): Record<string, unknown> {
     const shape = typeof shapeGetter === 'function' ? shapeGetter() : shapeGetter;
     if (shape && typeof shape === 'object') {
         for (const [key, fieldSchema] of Object.entries(shape)) {
-            fields[key] = unwrapZodType(fieldSchema);
+            fields[key] = { ...unwrapZodType(fieldSchema, Boolean(provider)), ...provider?.fields?.[key],
+                ...(provider && methodSpec.writes && (key === 'controlLeaseId' || key === 'controlEpoch') ? { requiredForWrite: true } : {}) };
         }
     }
-    const extra = METHOD_USAGE_EXAMPLES[method];
+    const extra = provider?.usage ?? METHOD_USAGE_EXAMPLES[method];
     return {
         method,
         writes: methodSpec.writes,
         scope: methodSpec.scope,
         description: methodSpec.description,
         fields,
+        ...(provider?.definitions ? { definitions: provider.definitions } : {}),
         ...(extra ? { usage: extra } : {}),
     };
 }

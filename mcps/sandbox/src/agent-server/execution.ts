@@ -40,6 +40,7 @@ export interface ExecutionPlan {
     maxModelCalls: number;
     maxOutputTokens: number;
     toolNames: readonly string[] | null;
+    imageGeneration?: JsonObject;
 }
 
 export interface PreparedExecutionView {
@@ -64,7 +65,7 @@ export interface ExecutionServices {
         stepId: string; actionId: string; attemptId: string; toolContext: TrustedToolContext;
     }): Promise<ToolResult>;
     renderToolResults?(context: ExecutorContext, plan: ExecutionPlan, view: NativeSendView, results: ToolResult[]): Promise<ToolResult[]>;
-    prepareView?(context: ExecutorContext, plan: ExecutionPlan, input: { tools: FunctionTool[]; transientUserFeedback?: string }): Promise<PreparedExecutionView>;
+    prepareView?(context: ExecutorContext, plan: ExecutionPlan, input: { tools: FunctionTool[]; steering?: JsonValue[]; transientUserFeedback?: string }): Promise<PreparedExecutionView>;
     postStep?(context: ExecutorContext, plan: ExecutionPlan, input: { tools: FunctionTool[] }): Promise<unknown>;
     recordCommittedInput?(input: {
         conversationId: string;
@@ -654,7 +655,7 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                 sampleCompaction();
                 await context.checkpoint('preparing', { actionId: null, attemptId: null, ...(modelCallsUsed > 0 ? { runMetrics: metrics.compactSummary() } : {}) });
                 if (context.signal.aborted) throw new ProviderFault('E_CANCELLED', '执行已取消', { acceptance: 'not_sent' });
-                await context.takeSteering();
+                const steering = await context.takeSteering();
                 const stepId = randomUUID();
                 const actionId = randomUUID();
                 const toolsDisabled = context.conversationOptions.discussionOnly === true || context.conversationOptions.toolsEnabled === false
@@ -666,7 +667,7 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                 toolSchemaHashes = selectedTools.schemaHashes;
                 const prepared = services.prepareView
                     ? await services.prepareView(context, plan, {
-                        tools,
+                        tools, ...(steering.length ? { steering } : {}),
                         ...(pendingFormatCorrection ? { transientUserFeedback: pendingFormatCorrection } : {}),
                     })
                     : await prepareNativeHistory(context, plan, {
@@ -776,7 +777,7 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                 if (!response.complete) return { status: 'outcome_unknown', stopReason: 'PROVIDER_PARTIAL_RESPONSE',
                     effectState: 'unknown', cleanupState: await releaseWithMetrics('fail_fast_soft_drain'),
                     metrics: metrics.snapshot() };
-                if (isRepairableModelFormatMistake(response)) {
+                if (!plan.imageGeneration && isRepairableModelFormatMistake(response)) {
                     const remainingMs = Date.parse(plan.deadlineAt) - Date.now();
                     if (formatRepairAttempts < MAX_FORMAT_REPAIR_ATTEMPTS && modelCallsUsed < plan.maxModelCalls
                         && !context.signal.aborted && (!Number.isFinite(remainingMs) || remainingMs > 2_000)) {

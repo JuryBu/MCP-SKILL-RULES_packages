@@ -27,8 +27,10 @@ import { defaultOutputBudget } from './models/catalog.js';
 import { estimateUnknownChargesWithOfficialReference } from './models/official-pricing-reference.js';
 import { standardImageRates } from './models/google-image-rate.js';
 import { directGoogle } from './models/image-generation.js';
+import { hostedImageTool, isOpenAIImageModel, openAIImageEntry } from './models/openai-images.js';
+import { openAIImageRates } from './models/openai-image-rate.js';
 import { selectRequestedTools } from './models/tool-selection.js';
-import type { NormalizedResponse, ProviderProfile } from './providers/types.js';
+import type { NativeSendView, NormalizedResponse, ProviderProfile } from './providers/types.js';
 import type { BudgetRecord, QuotaLimitDefinition } from './accounting/budget-ledger.js';
 import type { createAgentRuntime, ExecutorContext } from './runtime.js';
 import { ExecutorFailure } from './runtime.js';
@@ -61,6 +63,7 @@ import type { ContextEstimate, ExecutionLease } from './context/contracts.js';
 import type { CoreRestorePort } from './workspace/restore.js';
 import { createWorkspaceServerAdapter } from './workspace/server-adapter.js';
 import { settlementForResponse } from './accounting/settlement.js';
+import { withChargeEvidence } from './accounting/charge-evidence.js';
 import { normalizeRetainedProviderResponse } from './accounting/retained-provider-response.js';
 import { nextProviderUsageRevision, preserveKnownProviderCharges } from './providers/failure-accounting.js';
 import { providerJsonIdentity, providerRawArtifactId } from './storage/raw-projection.js';
@@ -69,7 +72,7 @@ import { isStoppedUnknownWait, reconcileRunCleanup } from './cleanup-reconciliat
 import type { RunCleanupInput } from './cleanup-reconciliation.js';
 import { appendCouncilUser } from '../council/api-input.js';
 import { InputAttachmentService } from './media/input-attachments.js';
-import type { AttachmentModelSelection } from './media/input-types.js';
+import { SERVER_INPUT_VIEW_BYTES, type AttachmentModelSelection } from './media/input-types.js';
 import { convertMcpToolResult, hasMcpToolImages, renderMcpToolResults } from './media/tool-results.js';
 import { INPUT_ATTACHMENT_RPC_METHOD_SPECS, dispatchInputAttachment } from './media/input-rpc.js';
 import { DELEGATION_FUNCTION_SCHEMAS, DelegationTools } from './tools/delegation.js';
@@ -147,7 +150,8 @@ function modalities(view: import('./providers/types.js').NativeSendView): string
             : typeof object.mime_type === 'string' ? object.mime_type
                 : typeof object.media_type === 'string' ? object.media_type : null;
         if (mime) result.add(mime.split('/')[0]);
-        if (object.type === 'image_url' || object.type === 'input_image' || object.type === 'image') result.add('image');
+        if (object.type === 'image_url' || object.type === 'input_image' || object.type === 'image'
+            || object.type === 'image_generation_call') result.add('image');
         if (object.type === 'document' && !mime) result.add('application');
         for (const [name, item] of Object.entries(object)) if (name !== 'data' && name !== 'dataBase64') visit(item, depth + 1);
     };
@@ -483,7 +487,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
         },
         requireIdle: async (conversation, client) => { await options.runtime.assertConversationIdle(conversation.value.conversationId, client, true); },
     });
-    inputAttachments = new InputAttachmentService({ store: options.store, media, limits: { maxViewBytes: 32 * 1024 * 1024 },
+    inputAttachments = new InputAttachmentService({ store: options.store, media, limits: { maxViewBytes: SERVER_INPUT_VIEW_BYTES },
         readNativeSource: async (source, signal) => {
             if (signal?.aborted) throw new AgentFault('E_ATTACHMENT_CANCELLED', '本次原生来源读取已取消，原记录保持原样');
             const branched = await readLifecycleNativeOrigin(options.store, source);
@@ -754,11 +758,43 @@ export async function createAgentServices(options: ServerServiceOptions) {
             }
         }
         const allowDiscovery = !childPlan && !context.continuation && !context.snapshot.resumed && !existingRootBudget && !inheritedBudget;
-        const { catalog, entry } = allowDiscovery
+        const { catalog, entry: stored } = allowDiscovery
             ? await provider.getExecutionModel(profile, modelId, { role: '主模型', signal: context.signal,
                 deadlineAt: typeof context.snapshot.deadlineAt === 'string' ? context.snapshot.deadlineAt : undefined })
             : await provider.models.get(profileId, modelId);
-        const toolNames = selectRequestedTools(context.conversationOptions, profile, entry);
+        const images = openAIImageEntry(profile, stored, Date.now());
+        if (isOpenAIImageModel(profile, modelId)) {
+            if (!images || !planSel.modelId) {
+                throw new AgentFault('E_CAPABILITY_UNKNOWN', '请显式选择当前配置允许的生图模型，并用 models.get 确认 imageGeneration');
+            }
+            if (context.snapshot.parentRunId || context.continuation || context.snapshot.resumed || budget.costMode !== 'metered'
+                || budget.maxOutputTokens !== undefined || profile.dispatchPolicy?.maxCumulativeCost) {
+                throw new AgentFault('BUDGET_UNBOUNDED', 'Images 需要独立的按回执记账请求，不能续发旧请求、设置文本输出上限或保证金额上限');
+            }
+            if (context.conversationOptions.instructions || context.conversationOptions.allowInternalAgents || context.conversationOptions.allowSubagents) {
+                throw new AgentFault('E_PARAMETER_UNSUPPORTED', 'Images 不运行代理或系统指令；请把构图要求直接写入本轮提示词');
+            }
+        }
+        const entry = images ?? stored;
+        const runOptions = context.snapshot.options as Record<string, unknown> | undefined;
+        const firstInput = typeof context.snapshot.initialInputId === 'string' && context.snapshot.initialInputId === context.snapshot.activeInputId;
+        const requested = firstInput ? runOptions?.imageGeneration : undefined;
+        let imageGeneration: JsonObject | undefined;
+        if (requested !== undefined) {
+            if (budget.costMode !== 'metered' || profile.dispatchPolicy?.maxCumulativeCost) {
+                throw new AgentFault('BUDGET_UNBOUNDED', 'Responses 生图需要按回执记账，不能保证金额上限');
+            }
+            if (context.snapshot.parentRunId || context.snapshot.resumed || context.continuation
+                || context.conversationOptions.toolsEnabled !== true || context.conversationOptions.discussionOnly === true
+                || !Array.isArray(context.conversationOptions.tools) || context.conversationOptions.tools.length > 0) {
+                throw new AgentFault('E_PARAMETER_UNSUPPORTED', 'Responses 生图请设置 toolsEnabled: true 和 tools: []，仅限独立请求');
+            }
+            hostedImageTool(profile, modelId, requested);
+            imageGeneration = requested as JsonObject;
+        } else if (context.conversationOptions.imageGeneration != null && runOptions?.imageGeneration === undefined) {
+            throw new AgentFault('E_PARAMETER_UNSUPPORTED', '生图工具只能在 runs.startInteractive 的 options.imageGeneration 中单次开启');
+        }
+        const toolNames = imageGeneration ? [] : selectRequestedTools(context.conversationOptions, profile, entry);
         const requestedMaxOutputTokens = count(budget.maxOutputTokens ?? parameters.maxOutputTokens ?? profile.parameterDefaults.maxOutputTokens,
             defaultOutputBudget(entry, budget.costMode === 'metered' && !childPlan, context.conversationOptions.contextPolicy), '最大输出token');
         const implicitMeteredRoot = !existingRootBudget && !inheritedBudget && !childPlan
@@ -773,7 +809,8 @@ export async function createAgentServices(options: ServerServiceOptions) {
         const quotaLimitId = metered ? undefined : typeof budget.quotaLimitId === 'string' ? budget.quotaLimitId
             : (profile as ProviderProfile & { quotaLimitId?: string | null }).quotaLimitId;
         if (!metered && !quotaLimitId) throw new AgentFault('E_GLOBAL_BUDGET_REQUIRED', '先配置并选择跨全部任务的供应商费用总上限');
-        const standardRate = metered && typeof budget.currency !== 'string' && !entry.pricing.value
+        const standardRate = images ? openAIImageRates(entry.modelId, Date.now())
+            : metered && typeof budget.currency !== 'string' && !entry.pricing.value
             && directGoogle(profile) && entry.routeId === null && !entry.retired && entry.pricing.status === 'unknown'
             ? standardImageRates(entry.modelId, Date.now()) : undefined;
         const currency = typeof budget.currency === 'string'
@@ -806,9 +843,10 @@ export async function createAgentServices(options: ServerServiceOptions) {
             }
         }
         const selected: ExecutionPlan = { profile, adapter: provider.adapterFor(profile.protocol), modelId, rootBudgetId, deadlineAt, allowDiscovery,
-            parameters: { ...parameters, maxOutputTokens: requestMaxOutputTokens }, maxOutputTokens: requestMaxOutputTokens, maxModelCalls, toolNames,
+            parameters: images ? parameters : { ...parameters, maxOutputTokens: requestMaxOutputTokens },
+            maxOutputTokens: requestMaxOutputTokens, maxModelCalls, toolNames, ...(imageGeneration ? { imageGeneration } : {}),
             catalogVersion: catalog.catalogVersion, capabilityVersion: 'catalog-validated-at-send', priceVersion: entry.pricing.value?.priceVersion ?? null };
-        inputSelections.set(selected, { profile, entry, selectionSource: selectedInputSource(context) });
+        inputSelections.set(selected, { profile, entry, selectionSource: selectedInputSource(context), imagesOnly: Boolean(images) });
         return selected;
     };
 
@@ -834,7 +872,19 @@ export async function createAgentServices(options: ServerServiceOptions) {
             });
             return delivery.sent;
         },
-        prepareView: (context, selected, input) => configurationBridge.prepareView(() => contextService.prepareView(context, selected, input)),
+        prepareView: async (context, selected, input) => {
+            const selection = inputSelections.get(selected);
+            if (!selection?.imagesOnly) return configurationBridge.prepareView(() => contextService.prepareView(context, selected, input));
+            const { conversationId } = context.snapshot;
+            const { historyEpoch, appendSeq, viewRevision } = await context.readHistory({ limit: 1, includeValues: false });
+            const inputs = [context.content, ...(input.steering ?? [])];
+            let view: NativeSendView = { protocol: 'openai_responses', input: [], stream: false };
+            for (const content of inputs) {
+                view = await inputAttachments.appendUser(conversationId, view, content, selection, context.signal);
+            }
+            return { view, history: { historyEpoch, appendSeq, viewRevision },
+                attachmentManifestHash: createHash('sha256').update(canonicalJson(inputs)).digest('hex') };
+        },
         recordCommittedInput: input => { contextService.recordCommittedInput(input); },
         readCompactionProgress: conversationId => contextService.getCompactionProgress?.(conversationId) ?? null,
         takeCompactionIntervals: (conversationId, runId, runEpoch) =>
@@ -842,6 +892,13 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 takeCompactionIntervals?: (cid: string, rId: string, rEpoch: number) => Array<{ candidateId: string; startedAt: string; endedAt: string }>;
             }).takeCompactionIntervals?.(conversationId, runId, runEpoch) ?? [],
         prepareRequest: async (context, selected, input) => {
+            if (inputSelections.get(selected)?.imagesOnly) {
+                return provider.prepareRequest({ rootBudgetId: selected.rootBudgetId, profileId: selected.profile.profileId,
+                    modelId: selected.modelId, profileRevision: selected.profile.revision, parameters: selected.parameters,
+                    view: input.view, versions: input.versions, inputModalities: modalities(input.view), outputModalities: ['image'],
+                    inputTokenUpperBound: Buffer.byteLength(canonicalJson(input.view)), inputUpperBoundReliable: false,
+                    maxOutputTokens: selected.maxOutputTokens, deadlineAt: selected.deadlineAt });
+            }
             const { entry } = await provider.models.get(selected.profile.profileId, selected.modelId);
             if (entry.contextWindow.value === null) throw new AgentFault('E_CONTEXT_LIMIT_UNKNOWN', '当前模型缺少可核实的上下文上界');
             const estimate = contextService.readPreparedEstimate({ conversationId: context.snapshot.conversationId,
@@ -854,7 +911,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 ? selected.parameters.responseModalities.map(value => String(value).toLowerCase()) : ['text'];
             const prepared = await provider.prepareRequest({ rootBudgetId: selected.rootBudgetId, profileId: selected.profile.profileId, modelId: selected.modelId,
                 profileRevision: selected.profile.revision,
-                parameters: selected.parameters, view: input.view, versions: input.versions,
+                parameters: selected.parameters, view: input.view, versions: input.versions, imageGeneration: selected.imageGeneration,
                 inputModalities: modalities(input.view), outputModalities, inputTokenUpperBound: estimate.inputTokens,
                 inputUpperBoundReliable: estimate.inputUpperBoundReliable ?? (estimate.confidence !== 'estimated'),
                 maxOutputTokens: selected.maxOutputTokens, deadlineAt: selected.deadlineAt });
@@ -1368,11 +1425,8 @@ export async function createAgentServices(options: ServerServiceOptions) {
                                 retained(reservation.postResponseUpperBound ? 'already_reconciled' : 'retained');
                                 continue;
                             }
-                            const price = snapshot.pricingSnapshot ?? snapshot.price;
                             const result = await accountingPort.execute({ type: 'settle', ...settlement, expectedReservationVersion: reservation.version,
-                                charges: settlement.charges.map(charge => ({ ...charge, usage: { settlement: charge.usage,
-                                    priceSourceRef: price?.sourceRef ?? null, frozenAt: snapshot.frozenAt, snapshotHash: snapshot.snapshotHash,
-                                    basis: charge.kind === 'calculated' ? 'frozen_price_reported_usage' : 'provider_reported_cost' } })) });
+                                charges: settlement.charges.map(charge => withChargeEvidence(snapshot, response, charge)) });
                             const after = await accountingPort.read(stored.attempt.rootBudgetId);
                             const actual = after.reservations.find(item => item.attemptId === attemptId)!;
                             items.push({ attemptId, status: result.replayed ? 'already_reconciled' : 'reconciled',

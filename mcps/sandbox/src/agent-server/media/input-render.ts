@@ -101,7 +101,7 @@ export class InputReferenceRenderer {
         const normalizedMime = normalizeMime(mime);
         validateMediaBytes('image', normalizedMime, { byteLength: bytes.length, sha256: actualHash, padded: true, prefix: bytes.subarray(0, 64), utf8Valid: true, containsNul: false });
         if (selection) this.port.checkModel({ attachmentType: 'image' } as InputAttachmentReference, selection);
-        this.addText(parts, `\n[原图 ${parts.images.length + 1} | ${label} | ${normalizedMime} | SHA256 ${actualHash}]\n`);
+        if (!selection?.imagesOnly) this.addText(parts, `\n[原图 ${parts.images.length + 1} | ${label} | ${normalizedMime} | SHA256 ${actualHash}]\n`);
         parts.images.push({ kind: 'council_image', mime: normalizedMime, dataBase64, sha256: actualHash, byteLength: bytes.length });
     }
 
@@ -136,6 +136,9 @@ export class InputReferenceRenderer {
             const reference = await this.port.get(conversationId, supplied.referenceId);
             if (grantedSha256 !== undefined && reference.sha256 !== grantedSha256) throw new AgentFault('E_REFERENCE_GRANT_STALE', '原件SHA256与已冻结的读取许可不同');
             const range = validateInputReferenceMetadata(supplied, reference, depth > 0);
+            if (selection?.imagesOnly && reference.attachmentType !== 'image') {
+                throw new AgentFault('E_ATTACHMENT_MODALITY_UNSUPPORTED', 'Images 仅接受明确附带的参考图，不发送整段会话或文字附件');
+            }
             if (selection) this.port.checkModel(reference, selection);
             if (reference.attachmentType === 'conversation') {
                 const manifest = await this.port.store.readContent(conversationId, reference.referenceId) as unknown as InputConversationManifest;

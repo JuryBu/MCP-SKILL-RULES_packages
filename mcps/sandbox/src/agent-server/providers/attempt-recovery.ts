@@ -71,6 +71,12 @@ function pureGeneration(snapshot: RequestSnapshot): boolean {
 export function retryDisposition(snapshot: RequestSnapshot, fault: ProviderFault, sawPartial: boolean): 'safe' | 'reserved' | undefined {
     if (sawPartial || failureHasExecutionEvidence(fault) || originalResponseId(fault)) return;
     if (fault.acceptance === 'not_sent' && fault.retryable && fault.code === 'E_TRANSPORT_UNSENT') return 'safe';
+    if (snapshot.profile.protocol === 'openai_responses') {
+        if (/\/images\/(generations|edits)$/.test(snapshot.endpoint)) return;
+        let tools;
+        try { tools = objectValue(JSON.parse(snapshot.body))?.tools; } catch { return; }
+        if (Array.isArray(tools) && tools.some(tool => objectValue(tool)?.type === 'image_generation')) return;
+    }
     const temporary = fault.retryable && temporaryStatus.has(fault.httpStatus ?? 0)
         && ['E_RATE_LIMIT', 'E_PROVIDER_TEMPORARY', 'E_RESULT_UNKNOWN', 'E_RESPONSE_INCOMPLETE'].includes(fault.code);
     if (fault.acceptance === 'rejected' && fault.retryable

@@ -50,7 +50,7 @@ export function isReplayableModelResponse(response: NormalizedResponse): boolean
 export function isRepairableModelFormatMistake(response: NormalizedResponse): boolean {
     if (!response || typeof response !== 'object') return false;
     // Hard zero-side-effect invariant: response must be complete and zero tools authorized
-    if (!response.complete || response.canExecuteTools) return false;
+    if (!response.complete || response.canExecuteTools || response.blocks.some(block => block.type === 'image')) return false;
     const problems = Array.isArray(response.problems) ? response.problems : [];
     if (problems.length > 0) {
         // Every problem must be a pure formatting mistake; never retry E_ROUTE_MISMATCH, E_RESPONSE_INCOMPLETE, E_MEDIA_INVALID, etc.

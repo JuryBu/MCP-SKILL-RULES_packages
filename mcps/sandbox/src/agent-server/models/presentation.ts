@@ -2,6 +2,8 @@ import type { ProviderProfile } from '../providers/types.js';
 import { objectValue } from '../providers/assemble.js';
 import type { ModelEntry } from './catalog.js';
 import { imageGeneration } from './image-generation.js';
+import { describeOpenAIImages, openAIImageEntry } from './openai-images.js';
+import { openAIImageRates } from './openai-image-rate.js';
 import { evidenceFreshness } from './catalog-state.js';
 import { getOfficialReferencePricing } from './official-pricing-reference.js';
 
@@ -17,6 +19,8 @@ export function describeEntry(value: ModelEntry, profile: ProviderProfile | null
         || profile.protocol !== entry.protocol || entry.contextWindow.scope.endpoint !== profile.baseUrl.replace(/\/+$/, '')
         || entry.contextWindow.scope.modelId !== entry.modelId || entry.contextWindow.scope.routeId !== null
         || evidenceFreshness(entry.contextWindow, now) !== 'current') return entry;
+    const images = openAIImageEntry(profile, entry, now);
+    if (images) return { ...images, imageGeneration: describeOpenAIImages(images, now, openAIImageRates(images.modelId, now)) };
     const image = imageGeneration(profile, entry, now);
     if (image) return { ...entry, imageGeneration: image };
     const officialRef = getOfficialReferencePricing(profile, entry.modelId, now);

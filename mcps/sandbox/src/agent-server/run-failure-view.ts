@@ -11,7 +11,8 @@ export async function reconcileRunFailureView(result: RpcResult, ports: {
     const snapshot = objectValue(result.data);
     const failure = objectValue(snapshot?.failure);
     const attemptId = failure?.attemptId;
-    if (!snapshot || failure?.acceptance !== 'not_sent' || typeof attemptId !== 'string'
+    const originalAcceptance = failure?.acceptance;
+    if (!snapshot || !failure || (originalAcceptance !== 'not_sent' && originalAcceptance !== 'rejected') || typeof attemptId !== 'string'
         || typeof snapshot.conversationId !== 'string' || typeof snapshot.runId !== 'string') return result;
     const rootBudgetId = typeof snapshot.rootRunId === 'string' ? snapshot.rootRunId : snapshot.runId;
     const budget = await ports.readBudget(rootBudgetId);
@@ -25,8 +26,8 @@ export async function reconcileRunFailureView(result: RpcResult, ports: {
         || recorded.attempt.snapshot.runId !== snapshot.runId) return result;
     const originalError = objectValue(failure.error);
     return { ...result, data: { ...snapshot, failure: { ...failure, acceptance: 'unknown',
-        error: { ...originalError, mayHaveStarted: true, details: { ...objectValue(originalError?.details),
-            dispatchReconciliation: { source: 'persisted_provider_attempt', originalAcceptance: 'not_sent',
+        error: { ...originalError, mayHaveStarted: true, retryable: false, details: { ...objectValue(originalError?.details), acceptance: 'unknown',
+            dispatchReconciliation: { source: 'persisted_provider_attempt', originalAcceptance,
                 originalMayHaveStarted: originalError?.mayHaveStarted ?? null, dispatched: true,
                 journalState: recorded.state, reservationState: reservation.state } } } } } };
 }

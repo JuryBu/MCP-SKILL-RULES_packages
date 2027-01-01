@@ -4,16 +4,18 @@ import { normalizeAnthropicResponse } from '../providers/anthropic.js';
 import { normalizeChatResponse } from '../providers/compatible-chat.js';
 import { normalizeGeminiResponse } from '../providers/gemini.js';
 import { decodeResponse } from '../providers/http.js';
-import { normalizeResponsesResponse } from '../providers/openai-responses.js';
+import { normalizeRequestedResponse } from '../providers/openai-responses.js';
+import { isOpenAIImagesEndpoint } from './openai-image-usage.js';
+import { normalizeImagesResponse } from '../providers/openai-images.js';
 import { requestProviderResponse } from '../providers/streaming.js';
 import type { NormalizedResponse, ProviderAttempt, ProviderProtocol, RawProviderResponse } from '../providers/types.js';
 import { normalizeProgrokUsage, normalizeScopedProviderUsage } from './usage.js';
 
-const normalizers: Record<ProviderProtocol, (attemptId: string, raw: RawProviderResponse) => NormalizedResponse> = {
+const normalizers: Record<Exclude<ProviderProtocol, 'openai_responses'>, (attemptId: string, raw: RawProviderResponse) => NormalizedResponse> = {
     compatible_chat: normalizeChatResponse,
     progrok: normalizeChatResponse,
     gemini: normalizeGeminiResponse,
-    openai_responses: normalizeResponsesResponse,
+
     anthropic: normalizeAnthropicResponse,
 };
 
@@ -24,7 +26,10 @@ export async function normalizeRetainedProviderResponse(attempt: ProviderAttempt
     const { protocol, routePolicy } = snapshot.profile;
     try {
         const wire = { status: raw.httpStatus, headers: raw.headers ?? {}, body: raw.body };
-        const normalize = normalizers[protocol];
+        const directImages = isOpenAIImagesEndpoint(snapshot);
+        const normalize = protocol === 'openai_responses'
+            ? (id: string, raw: RawProviderResponse) => (directImages ? normalizeImagesResponse : normalizeRequestedResponse)(id, raw, snapshot)
+            : normalizers[protocol];
         let decoded: RawProviderResponse;
         if (raw.stream) {
             if (!snapshot.streaming || raw.stream.protocol !== protocol || raw.stream.complete !== true
@@ -39,7 +44,7 @@ export async function normalizeRetainedProviderResponse(attempt: ProviderAttempt
         }
         if (!decoded.json || canonicalJson(decoded.json) !== canonicalJson(raw.json)) return null;
         const response = normalize(attempt.attemptId, decoded);
-        if (!response.complete || response.problems.length || !response.providerResponseId?.trim()
+        if (!response.complete || response.problems.length || !(response.providerResponseId?.trim() || directImages && response.providerRequestId?.trim())
             || response.modelId !== null && !routePolicy.allowedModels.includes(response.modelId)
             || response.routeId !== null && routePolicy.allowedRoutes.length > 0 && !routePolicy.allowedRoutes.includes(response.routeId)
             || routePolicy.kind === 'pinned_aggregator' && response.routeId === null) return null;

@@ -8,6 +8,32 @@
 
 部署须包含完整 `dist/`、`assets/agent/`、锁定依赖及支持 `node:sqlite` 的 Node 运行时；各供应商和目标终端按实际版本分别验收。
 
+## 生图、编辑与费用
+
+先用 `server.info`、`server.describeMethod` 和 `models.get({profileId, modelId})` 核对本机服务、方法和模型。方法说明里的 `usage.more` 是可继续传给 `server.describeMethod` 的名称，如 `profiles.put#update` 用已有配置演示更新。读取模型时，`catalog.freshness` 表示整个目录是否有效，`entry.imageGeneration` 说明此路由的生图参数。目录过期时，单项人工声明可能仍有效；按 `catalogGuidance`，在有控制权且允许访问供应商时刷新目录再核对。模型出现在目录中，不代表账号已经取得所有预览功能。
+
+Agent 1.22.0 起，使用官方直连 `openai_responses` 配置（`https://api.openai.com/v1`），在配置允许的模型中明确选择 `gpt-image-2.6-sunburst` 或 `gpt-image-2.6-flare`。单次出图用 `runs.startInteractive`，不传 `budget`、`maxOutputTokens` 或文字模型的采样参数。下例是请求中的 `input` 和 `options`；还要沿用当前 `conversationId`、控制租约和本次唯一的 `clientCommandId`。外层 MCP 调用用本机宿主与发起对话的身份。
+
+```json
+{
+  "input": { "text": "一座纸雕小灯塔，背景透明" },
+  "options": {
+    "profileId": "<当前官方直连配置 ID>",
+    "modelId": "gpt-image-2.6-sunburst",
+    "toolsEnabled": false,
+    "parameters": { "background": "transparent", "output_format": "png", "quality": "medium", "n": 1 }
+  }
+}
+```
+
+没有参考图时走 [Images 生成](https://developers.openai.com/api/reference/resources/images/methods/generate)，附图时走 [Images 编辑](https://developers.openai.com/api/reference/resources/images/methods/edit)。这里只发本轮提示和显式附件，不自动附带历史。改上一张图时，用 `conversations.listArtifacts` 查到原图，再用 `conversations.references.prepare`（`kind: "attachment"`、`source` 为原图的 `artifactId`）准备引用。多图按需要的顺序把每个返回的 `referenceId` 放入同一个 `input.references` 数组。最多 16 张 PNG、JPEG 或 WebP，单张内联编码含前缀不超过 20 MiB，同时受整轮附件上限约束。
+
+`parameters` 用接口原名。支持 `quality`、`complexity`、`size`、`background`、`n`、`moderation` 和 `output_format`。透明底只选 PNG 或 WebP；JPEG 和 WebP 可以指定 `output_compression`。GIF 需对应预览权限，可指定 `frame_count` 与 `frame_duration_ms`；不接收 SVG。一次出多张会增加用量；本机单个输出最多 32 MiB，整个 HTTP 回包最多 64 MiB，大图宜分开提交。原图用 `conversations.readArtifact` 分页取回，按字节数和 SHA-256 复核。
+
+需要在文字对话里生图时，选择目录已核实上下文、输出长度和工具能力的官方 Responses 主模型，在当次 `runs.startInteractive` 的 `options` 中显式设置 `"toolsEnabled": true, "tools": [], "imageGeneration": {"model":"gpt-image-2.6-flare","action":"generate","output_format":"png"}`。此时只允许一次[生图工具](https://developers.openai.com/api/reference/resources/responses/methods/create)调用，主模型也计费。普通对话不会自动开启这个工具，流式预览也不当成原图。
+
+两条路径都按用量回执记账，不能承诺金额上限。用 `budgets.get` 核对原任务的计费记录。目录标准价不是账号余额或赠金结算；图片费与文字模型费用分列，缺明细时标成未知或给出独立估算。遇到超时、中断或重复点击，先按原命令、原执行核对回执和原图；结果或费用未确认时不要换编号重发。
+
 ## 脚本与人工入口
 
 ```text

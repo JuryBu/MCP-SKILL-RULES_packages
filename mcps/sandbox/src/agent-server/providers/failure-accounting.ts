@@ -8,14 +8,14 @@ import type { RecordedFailure } from './dispatch.js';
 import type { NormalizedResponse, ProviderAttempt, RawProviderResponse } from './types.js';
 import { responseUsage } from './http.js';
 import { objectValue, stringValue } from './assemble.js';
+import { providerExecutionEvidence } from './execution-evidence.js';
 
 type Settlement = Omit<Extract<AccountingCommand, { type: 'settle' }>, 'type'>;
 
 export function failureHasExecutionEvidence(failure: { usage?: NormalizedUsage; partialResponse?: NormalizedResponse; rawResponse?: RawProviderResponse }): boolean {
-    const raw = failure.rawResponse?.json ?? failure.partialResponse?.raw.json;
     return failure.usage !== undefined || Boolean(failure.partialResponse?.blocks.length || failure.partialResponse?.toolCalls.length)
-        || Boolean(raw && (raw.usage != null || raw.usageMetadata != null
-            || ['output', 'candidates', 'choices'].some(name => Array.isArray(raw[name]) && raw[name].length > 0)));
+        || providerExecutionEvidence(failure.rawResponse?.json).present
+        || providerExecutionEvidence(failure.partialResponse?.raw?.json).present;
 }
 
 export function financialInputTokens(usage: NormalizedUsage): number | null {

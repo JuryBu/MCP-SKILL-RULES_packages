@@ -37,6 +37,7 @@ export function freezeRequest(input: {
     view: NativeSendView; parameters: JsonObject; timeoutMs?: number; deadlineAt: string;
     rootBudgetId?: string;
     pricingSnapshot?: PriceEntry;
+    imageToolPricing?: PriceEntry;
     price?: PriceEntry;
     requirePricingSnapshot?: boolean;
     frozenAt?: string;
@@ -57,8 +58,8 @@ export function freezeRequest(input: {
     const timeoutMs = input.timeoutMs ?? 900_000;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new AgentFault('E_REQUEST_DEADLINE', '请求超时必须为正整数');
     const streaming = input.stream ?? view.stream ?? false;
-    const encoded = adapter.encode({ ...view, stream: streaming }, modelId, input.parameters);
-    if (adapter.protocol === 'openai_responses') encoded.store = profile.remoteRetention === 'allowed';
+    const encoded = adapter.encode({ ...view, stream: streaming }, modelId, input.parameters, profile);
+    if (adapter.protocol === 'openai_responses' && Array.isArray(encoded.input)) encoded.store = profile.remoteRetention === 'allowed';
     if (adapter.protocol === 'compatible_chat' && profile.routePolicy.kind === 'pinned_aggregator') {
         encoded.provider = { only: [profile.routePolicy.provider ?? ''], allow_fallbacks: false, require_parameters: true };
     }
@@ -73,13 +74,15 @@ export function freezeRequest(input: {
     if (input.frozenAt !== undefined && !Number.isFinite(Date.parse(input.frozenAt))) throw new AgentFault('E_REQUEST_IDENTITY', '冻结时间必须为有效ISO时间');
     const frozenAt = input.frozenAt ?? new Date().toISOString();
     if (pricingSnapshot) validatePrice(pricingSnapshot, Date.parse(frozenAt));
+    if (input.imageToolPricing) validatePrice(input.imageToolPricing, Date.parse(frozenAt));
     const fixed = { schemaVersion: 1 as const, ...versions, ...(input.rootBudgetId ? { rootBudgetId: input.rootBudgetId } : {}),
         frozenAt, ...(pricingSnapshot ? { pricingSnapshot } : {}),
+        ...(input.imageToolPricing ? { imageToolPricing: input.imageToolPricing } : {}),
         profile, profileRevision: profile.revision,
         credentialGeneration: profile.credentialGeneration, routePolicyVersion: profile.routePolicy.version, modelId,
         effectiveParameters: input.parameters, adapterVersion: adapter.version, serializerVersion: 'canonical-json-v1' as const,
         ...(streaming ? { streaming: true } : {}),
-        endpoint: adapter.endpoint(profile, modelId, streaming), bodyHash: sha256(body), timeoutMs, deadlineAt: input.deadlineAt };
+        endpoint: adapter.endpoint(profile, modelId, streaming, body), bodyHash: sha256(body), timeoutMs, deadlineAt: input.deadlineAt };
     const owned = { ...immutableJson(fixed), body };
     const fields = { ...owned, snapshotHash: sha256(canonicalJson(owned)) };
     const snapshot = Object.freeze(Object.fromEntries(Object.keys(fields).sort()
@@ -103,7 +106,7 @@ export function verifySnapshot(snapshot: RequestSnapshot, adapter: ProviderAdapt
     const pricingSnapshot = snapshot.pricingSnapshot ?? snapshot.price;
     if (snapshot.adapterVersion !== adapter.version || snapshot.profile.protocol !== adapter.protocol
         || snapshot.bodyHash !== sha256(snapshot.body) || snapshotHash !== sha256(canonicalJson(fixed))
-        || snapshot.endpoint !== adapter.endpoint(snapshot.profile, snapshot.modelId, snapshot.streaming === true)
+        || snapshot.endpoint !== adapter.endpoint(snapshot.profile, snapshot.modelId, snapshot.streaming === true, snapshot.body)
         || snapshot.profileRevision !== snapshot.profile.revision
         || snapshot.credentialGeneration !== snapshot.profile.credentialGeneration
         || snapshot.routePolicyVersion !== snapshot.profile.routePolicy.version

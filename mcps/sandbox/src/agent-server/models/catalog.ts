@@ -13,6 +13,7 @@ import { catalogLayers, composeCatalogEntries, effectiveCatalog } from './catalo
 import type { CatalogSourceScope } from './catalog-layers.js';
 import { normalizeDocumentedMetadata } from './metadata.js';
 import { catalogState } from './catalog-state.js';
+import { openAIImageEntry } from './openai-images.js';
 import { catalogDeclarationGuidance, catalogDiscoveryDisabled, catalogRefreshAfterRecovery, catalogRefreshCommand, formatCatalogLocalTime } from './catalog-guidance.js';
 import { assertCatalogActive, catalogCancellation, catalogTransport } from './catalog-transport.js';
 
@@ -227,6 +228,10 @@ export class ModelCatalog {
         const previous = await this.port.read(profile.profileId);
         if ((previous?.catalogVersion ?? null) !== expectedCatalogVersion) throw new AgentFault('E_CATALOG_CONFLICT', '模型声明所依据的目录版本已变化');
         const current = previous ? effectiveCatalog(previous, this.now()).entries.find(value => value.modelId === entry.modelId && value.routeId === entry.routeId) : undefined;
+        const displayed = current && openAIImageEntry(profile, current, this.now());
+        if (current && displayed && canonicalJson({ ...entry, pricing: current.pricing }) === canonicalJson(displayed)) {
+            entry = { ...current, pricing: entry.pricing };
+        }
         const { pricing: _newPricing, ...newCapabilities } = entry;
         const { pricing: _oldPricing, ...oldCapabilities } = current ?? entry;
         const pricingOnly = current !== undefined && canonicalJson(newCapabilities) === canonicalJson(oldCapabilities);

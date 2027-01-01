@@ -39,7 +39,7 @@ function typedMedia(part: ObjectFields, path: Path, protocol: ProviderProtocol):
         if (type === 'image_generation_call') {
             const format = part.output_format;
             if (format !== undefined && typeof format !== 'string') return { path };
-            const mime = format === undefined ? undefined : `image/${format}`;
+            const mime = format === undefined ? undefined : format.includes('/') ? format : `image/${format}`;
             return { path: [...path, 'result'], encoding: 'base64', data: part.result, mime };
         }
     }

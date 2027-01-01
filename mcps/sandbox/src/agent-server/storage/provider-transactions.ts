@@ -16,6 +16,7 @@ import type { StoredReceipt } from './port.js';
 import { receiptKey, storeKey } from './port.js';
 import { requireSqlContextDispatchFence } from './context-transactions.js';
 import { settlementForResponse } from '../accounting/settlement.js';
+import { withChargeEvidence } from '../accounting/charge-evidence.js';
 import { failureHasExecutionEvidence, failureUsageResponse, nextProviderUsageRevision, preserveKnownProviderCharges, settlementForFailure } from '../providers/failure-accounting.js';
 import { readUsageSummary } from './usage.js';
 import type { UsageQuery, UsageSummary } from './usage.js';
@@ -174,11 +175,8 @@ export class ProviderTransactions {
             const finance = this.accounting.read(attempt.rootBudgetId);
             const settlement = preserveKnownProviderCharges(settlementForResponse({ attempt, response, currency: finance.budget.currency,
                 usageRevision: nextProviderUsageRevision(finance, attempt, response.providerResponseId) }), finance, attempt);
-            const pricingSnapshot = attempt.snapshot.pricingSnapshot ?? attempt.snapshot.price;
-            this.accounting.apply({ type: 'settle', ...settlement, charges: settlement.charges.map(charge => ({ ...charge,
-                usage: { settlement: charge.usage, priceSourceRef: pricingSnapshot?.sourceRef ?? null,
-                    frozenAt: attempt.snapshot.frozenAt, snapshotHash: attempt.snapshot.snapshotHash,
-                    basis: charge.kind === 'calculated' ? 'frozen_price_reported_usage' : 'provider_reported_cost' } })) });
+            this.accounting.apply({ type: 'settle', ...settlement,
+                charges: settlement.charges.map(charge => withChargeEvidence(attempt.snapshot, response, charge)) });
             this.database.prepare('UPDATE attempts SET state = ?,provider_request_id = ?,response_id = ?,usage_hash = ?,updated_at = ? WHERE attempt_id = ?')
                 .run('committed', response.providerRequestId, response.providerResponseId, usage.hash, event.event.occurredAt, attempt.attemptId);
             this.database.prepare('UPDATE provider_attempt_journal SET state = ?,response_object_hash = ?,raw_object_hash = ?,tools_authorized = ?,late_response = ?,updated_at = ? WHERE attempt_id = ?')

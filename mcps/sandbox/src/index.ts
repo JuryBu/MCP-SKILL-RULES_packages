@@ -113,7 +113,9 @@ server.resource(
 
 普通辅助工作继续使用宿主原生子代理和工具；用户指定或任务确需外部API模型时，使用sandbox_agent、sandbox_grok或Council API模式。人工CLI的npm bin名为sandbox_agent，与MCP共用独立Agent Server。此处说明源码接口，已安装能力由server.info和新连接tools/list核对。
 
-sandbox_agent显式传callerHost/callerConversationId/action/params，前两项为外部主调用方身份，params.conversationId为Agent会话。公共schema定义运行参数，action与正式RPC同名。sandbox_grok选择已有protocol=progrok配置，多配置时显式选profileId；创建、更新会话或runs.start可选modelId，查询、交互和取消沿原执行身份。
+sandbox_agent显式传callerHost/callerConversationId/action/params，前两项为外部主调用方身份，params.conversationId为Agent会话。公共schema定义运行参数，action与正式RPC同名；server.describeMethod可查看各方法嵌套字段与最小示例（含profiles.put/models.declare等，usage.more返回如profiles.put#update等补充分页方法名）。Agent Server已运行时，11项纯本地无副作用只读元信息查询（server.info/server.describeMethod/server.tools.list/profiles.list|get|validate/models.list|get/budgets.listLimits|get/conversations.list）由Rust原生直连免启Node冷工、不受黄灯256MB冷桥排队阻塞；红灯/低内存态、服务首次冷起与写/重调用仍严格走256MB接纳闸（可用SANDBOX_AGENT_DIRECT_READ=0强制退回冷桥）。sandbox_grok选择已有protocol=progrok配置，多配置时显式选profileId；创建、更新会话或runs.start可选modelId，查询、交互和取消沿原执行身份。
+
+生图支持Gemini与OpenAI官方Images API：OpenAI官方direct openai_responses配置下白名单内gpt-image-2.6-sunburst/flare无需另配profile、文本窗口或maxOutputTokens，直接走Images API（按回执计费入口用runs.startInteractive且免传budget，正式runs.start只接受有界金额不直接塞costMode）；直生图将模型放options.modelId、设options.toolsEnabled:false、官方snake_case参数放options.parameters（如background:"transparent"、output_format:"png"、quality:"high"|"xhigh"|"max"、size:"1024x1024"、n:1，显式支持xhigh/max不默认提高，亦支持complexity、moderation及webp/jpeg的output_compression）；本轮无附图走generations，明确附带参考图走edits（最多16张、守附件限额，不自动带回历史图），输出原图查artifact（SVG暂拒、GIF需预览权限）；文字主模型（须有完整上下文/工具声明）默认不开启生图工具，需单次生图时仅当次显式传options.imageGeneration（如{model:"gpt-image-2.6-flare",action:"generate",background:"transparent",output_format:"png"}，且须当次同传options.toolsEnabled:true与options.tools:[]，图片费独立待核）；目录过期时models.get/list会返catalogGuidance提示先按原profileId做models.refresh。
 
 普通资料按当前账号已有权限读取，写入限批准根及动作声明的路径，危险动作交主调用方批准。CLI新建默认归档，写入根默认当前工作目录，可重复--write-root。控制文件和凭据由可信核心保护，命令和共享工具遵守同一任务规则；可靠检测命中本机禁止动作时保留错误并暂停，交主调用方处理。
 

@@ -2,6 +2,7 @@ import { AgentFault } from '../protocol.js';
 import type { JsonObject } from '../protocol.js';
 import { objectValue, stringValue } from './assemble.js';
 import { normalizeProgrokUsage, normalizeUsage } from '../accounting/usage.js';
+import { providerExecutionEvidence } from './execution-evidence.js';
 import { ProviderFault } from './types.js';
 import { createProviderNetwork, getErrorTransportTelemetry, ProviderNetworkError } from './network.js';
 import { SANDBOX_AGENT_USER_AGENT } from './request-identity.js';
@@ -375,14 +376,6 @@ function exhaustedQuotaWindow(native: JsonObject | null): boolean {
     });
 }
 
-function hasProviderResult(json: JsonObject | null): boolean {
-    return json !== null && (Boolean(stringValue(json.responseId))
-        || /^(?:resp_|msg_|chatcmpl-)/.test(stringValue(json.id) ?? '')
-        || ['output', 'candidates', 'choices', 'content', 'tool_calls'].some(key => Array.isArray(json[key]) && json[key].length > 0)
-        || ['output_text', 'content'].some(key => Boolean(stringValue(json[key])))
-        || Boolean(objectValue(json.promptFeedback)?.blockReason));
-}
-
 export function decodeResponse(response: HttpResponse, protocol?: ProviderProtocol, endpoint?: string): FullRawProviderResponse {
     let json: JsonObject | null = null;
     try { json = objectValue(JSON.parse(response.body)); } catch {}
@@ -394,7 +387,7 @@ export function decodeResponse(response: HttpResponse, protocol?: ProviderProtoc
         && ['failed', 'incomplete', 'cancelled'].includes(String(json.status)) && Array.isArray(json.output))) return raw;
     if (successStatus && !json) throw new ProviderFault('E_RESPONSE_INCOMPLETE', '供应商未返回完整JSON对象',
         { acceptance: 'accepted', httpStatus, transportPhase: 'response_body', rawResponse: raw });
-    const native = objectValue(json?.error) ?? (json?.type === 'error' ? json : null);
+    const { native, result, usageSource, present: executionEvidence } = providerExecutionEvidence(json);
     const markerSource = native ?? json;
     const markerValues = [markerSource?.code, markerSource?.status, markerSource?.type].map(stringValue)
         .filter((value): value is string => value !== null && /^[A-Za-z0-9_.-]{1,80}$/.test(value));
@@ -408,9 +401,6 @@ export function decodeResponse(response: HttpResponse, protocol?: ProviderProtoc
         ?? Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'retry-after')?.[1]);
     const nativeDelay = protocol === 'gemini' ? geminiRetryDelay(markerSource) : undefined;
     const retryAfterMs = nativeDelay === undefined ? headerDelay : Math.max(headerDelay ?? 0, nativeDelay);
-    const result = objectValue(json?.response) ?? objectValue(native?.response);
-    const usageSource = [json, result, native].find(source => source && (source.usage != null || source.usageMetadata != null));
-    const executionEvidence = Boolean(usageSource || hasProviderResult(json) || hasProviderResult(result) || stringValue(result?.id));
     const ambiguousId = !executionEvidence && Boolean(stringValue(json?.id)?.trim());
     const metadata = objectValue(json?.metadata);
     const goLimit = !executionEvidence && protocol === 'compatible_chat' && httpStatus === 429
@@ -424,7 +414,7 @@ export function decodeResponse(response: HttpResponse, protocol?: ProviderProtoc
     const invalid = [400, 404, 405, 413, 422].includes(httpStatus) || markers.some(marker => INVALID_REQUEST_MARKERS.has(marker));
     const cancelled = [stringValue(json?.status) ?? '', stringValue(result?.status) ?? '', ...markers]
         .some(marker => CANCELLED_MARKERS.has(marker));
-    const capacity = protocol === 'gemini' && httpStatus === 503 && json !== null && geminiCapacityFailure(endpoint, json, native);
+    const capacity = !executionEvidence && protocol === 'gemini' && httpStatus === 503 && json !== null && geminiCapacityFailure(endpoint, json, native);
     const temporary = TEMPORARY_HTTP_STATUSES.has(httpStatus) && !quota && !goLimit && !nativeReason && !auth && !invalid && !cancelled && !ambiguousId;
     const rejected = !executionEvidence && !ambiguousId && native !== null && (goLimit || [400, 401, 402, 403, 404, 405, 410, 413, 422, 451].includes(httpStatus)
         || temporary && (capacity || knownTemporaryRejection(protocol, endpoint, httpStatus, markers, native)));

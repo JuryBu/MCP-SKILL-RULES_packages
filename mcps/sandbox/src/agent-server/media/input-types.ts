@@ -124,7 +124,12 @@ export interface InputReferenceSourceGrant {
     readerConversationId: string;
     sources: readonly { conversationId: string; references: readonly { referenceId: string; sha256: string }[] }[];
 }
-export interface AttachmentModelSelection { profile: ProviderProfile; entry: ModelEntry; selectionSource?: InputReferenceSourceGrant }
+export interface AttachmentModelSelection {
+    profile: ProviderProfile;
+    entry: ModelEntry;
+    selectionSource?: InputReferenceSourceGrant;
+    imagesOnly?: boolean;
+}
 export interface InputAttachmentLimits {
     chunkBytes: number;
     maxSourceBytes: number;
@@ -134,6 +139,8 @@ export interface InputAttachmentLimits {
     maxConversationItems: number;
     maxContentBytes: number;
 }
+
+export const SERVER_INPUT_VIEW_BYTES = 32 * 1024 * 1024;
 
 export const DEFAULT_INPUT_ATTACHMENT_LIMITS: Readonly<InputAttachmentLimits> = Object.freeze({
     chunkBytes: 192 * 1024, maxSourceBytes: 32 * 1024 * 1024, maxTextBytes: 4 * 1024 * 1024,

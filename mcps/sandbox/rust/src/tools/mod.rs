@@ -1,5 +1,6 @@
 //! Sandbox 工具统一路由表与公开 handler 分发入口（由主线唯一维护）。
 
+pub mod agent_direct;
 pub mod batch;
 pub mod codex;
 pub mod exec;
@@ -206,8 +207,16 @@ pub async fn dispatch_tool_call(
         "sandbox_launch" => ctx.launch_manager.handle(arguments, &call_ctx.owner_id).await,
         "sandbox_codex" => ctx.codex_manager.handle(arguments, &call_ctx).await,
         "smart_search" => smart_search::handle(ctx, arguments, &call_ctx).await,
-        "sandbox_council" | "sandbox_agent" | "sandbox_grok" => {
+        "sandbox_council" | "sandbox_grok" => {
             call_cold_bridge(ctx, name, arguments, &call_ctx).await
+        }
+        "sandbox_agent" => {
+            match agent_direct::try_handle(ctx, &arguments, &call_ctx).await {
+                agent_direct::DirectOutcome::Handled(output) => output,
+                agent_direct::DirectOutcome::FallbackToColdBridge => {
+                    call_cold_bridge(ctx, name, arguments, &call_ctx).await
+                }
+            }
         }
         "sandbox_opencode" => {
             if let Some(err) = validate_opencode_owner_id(&arguments) {

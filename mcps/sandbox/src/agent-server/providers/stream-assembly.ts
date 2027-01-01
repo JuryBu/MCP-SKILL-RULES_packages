@@ -37,6 +37,15 @@ function hasNonEmptyString(value: unknown): boolean {
     return typeof value === 'string' && value.length > 0;
 }
 
+function hasFinalResponseImage(item: JsonObject | undefined): item is JsonObject & { result: string } {
+    return item?.status === 'completed' && hasNonEmptyString(item.result);
+}
+
+interface ResponseImageEvidence {
+    id: string;
+    done?: JsonObject;
+}
+
 function hasChatToolDelta(value: unknown): boolean {
     for (const item of arrayObjects(value)) {
         if (hasNonEmptyString(item.id) || hasNonEmptyString(item.name)) return true;
@@ -83,6 +92,10 @@ export class ProviderStreamAssembly {
     private unsupportedDelta = false;
     private readonly argumentDeltas = new Map<number, string>();
     private readonly displayedThoughts = new Map<string, string>();
+    private readonly responseImages = new Map<number, ResponseImageEvidence>();
+    private readonly responseImageIndices = new Map<string, number>();
+    private readonly responseDoneItems = new Map<number, JsonObject>();
+    private responseImageActivity = false;
     private lastSummarySequence = -1;
 
     constructor(readonly protocol: ProviderProtocol) {}
@@ -100,6 +113,7 @@ export class ProviderStreamAssembly {
     accept(eventType: string, event: JsonObject | null): ProviderStreamDelta {
         this.eventCount++;
         if (!event) {
+            if (eventType === '[DONE]' && this.protocol === 'openai_responses' && this.terminal) return {};
             if (eventType !== '[DONE]' || !['compatible_chat', 'progrok'].includes(this.protocol)) throw new Error('Unexpected stream terminator');
             this.terminal = true;
             return displayDelta('', '', true);
@@ -272,27 +286,191 @@ export class ProviderStreamAssembly {
         }).join('');
     }
 
+    private responseImageItem(output: JsonValue[], index: number, item: JsonObject | null, done: boolean): ProviderStreamDelta {
+        this.responseImageActivity = true;
+        const previous = this.responseImages.get(index);
+        const indexed = objectValue(output[index]);
+        const id = stringValue(item?.id);
+        const knownIndex = id ? this.responseImageIndices.get(id) : undefined;
+        if (item?.type !== 'image_generation_call' || !id || id.length > 256
+            || previous && previous.id !== id || knownIndex !== undefined && knownIndex !== index
+            || indexed && (indexed.type !== item.type || indexed.id !== id)) {
+            this.unsupportedDelta = true;
+            return {};
+        }
+        const evidence = previous ?? { id };
+        this.responseImages.set(index, evidence);
+        this.responseImageIndices.set(id, index);
+        if (!done) {
+            if (previous) return {};
+            delete item.result;
+        } else if (evidence.done) {
+            if (evidence.done.status !== item.status
+                || hasFinalResponseImage(evidence.done) && hasFinalResponseImage(item) && evidence.done.result !== item.result) {
+                this.unsupportedDelta = true;
+                return {};
+            }
+            if (hasFinalResponseImage(evidence.done) || !hasFinalResponseImage(item)) return {};
+        }
+        delete item.partial_image_b64;
+        delete item.b64_json;
+        if (done) {
+            evidence.done = item;
+            this.responseDoneItems.set(index, item);
+        }
+        output[index] = item;
+        return displayDelta('', '', true);
+    }
+
+    private repeatedResponseImageIndices(output: JsonValue[]): Set<number> | null {
+        const firstIndices = new Map<string, number>();
+        const repetitions = new Set<number>();
+        for (const [index, value] of output.entries()) {
+            const item = objectValue(value);
+            const id = item?.type === 'image_generation_call' ? stringValue(item.id) : null;
+            if (!item || !id) continue;
+            const firstIndex = firstIndices.get(id);
+            if (firstIndex === undefined) {
+                firstIndices.set(id, index);
+                continue;
+            }
+            const first = objectValue(output[firstIndex])!;
+            if (item.result !== first.result || item.status !== first.status
+                || item.output_format !== undefined && first.output_format !== undefined && item.output_format !== first.output_format) return null;
+            if (first.output_format === undefined && item.output_format !== undefined) {
+                output[firstIndex] = { ...first, output_format: item.output_format };
+            }
+            repetitions.add(index);
+        }
+        return repetitions;
+    }
+
+    private reconcileResponseImages(response: JsonObject): void {
+        if (response.output !== undefined && !Array.isArray(response.output)) {
+            this.unsupportedDelta = true;
+            return;
+        }
+        const native = Array.isArray(response.output) ? [...response.output] : [];
+        if (!native.length) {
+            const observed = Array.isArray(this.data.output) ? [...this.data.output] : [];
+            for (const [index, evidence] of this.responseImages) {
+                const indexed = objectValue(observed[index]);
+                if (indexed && (indexed.type !== 'image_generation_call' || indexed.id !== evidence.id)) {
+                    this.unsupportedDelta = true;
+                    return;
+                }
+                if (evidence.done) observed[index] = evidence.done;
+            }
+            if (this.responseImages.size && observed.length && Array.from(observed).every((item, index) => {
+                const done = this.responseDoneItems.get(index);
+                return done && done === item && (done.type === 'image_generation_call' || done.type === 'message' || done.type === 'reasoning');
+            })) response.output = observed;
+            else this.unsupportedDelta = true;
+            return;
+        }
+        const repetitions = this.repeatedResponseImageIndices(native);
+        if (!repetitions) {
+            this.unsupportedDelta = true;
+            return;
+        }
+        if (arrayObjects(native).some(item => item.type === 'message'
+            && arrayObjects(item.content).some(part => part.type === 'refusal'))) {
+            if (repetitions.size) response.output = native.filter((_item, index) => !repetitions.has(index));
+            return;
+        }
+        const terminalIds = new Set<string>();
+        for (const [index, value] of native.entries()) {
+            if (repetitions.has(index)) continue;
+            const item = objectValue(value);
+            const id = stringValue(item?.id);
+            if (!id) continue;
+            terminalIds.add(id);
+            const observedIndex = this.responseImageIndices.get(id);
+            if (observedIndex === undefined) continue;
+            if (item?.type !== 'image_generation_call') {
+                this.unsupportedDelta = true;
+                continue;
+            }
+            const done = this.responseImages.get(observedIndex)?.done;
+            if (!hasFinalResponseImage(done) || item.status !== 'completed') continue;
+            if (item.result == null) native[index] = { ...done, ...item, result: done.result };
+            else if (item.result !== done.result) this.unsupportedDelta = true;
+        }
+        for (const [index, evidence] of [...this.responseImages].sort(([left], [right]) => left - right)) {
+            if (!hasFinalResponseImage(evidence.done) || terminalIds.has(evidence.id)) continue;
+            if (index === native.length) native.push(evidence.done);
+            else if (repetitions.delete(index)) native[index] = evidence.done;
+            else this.unsupportedDelta = true;
+        }
+        if (!this.unsupportedDelta) response.output = repetitions.size ? native.filter((_item, index) => !repetitions.has(index)) : native;
+    }
+
+    private conflictingLateResponseImages(output: JsonValue[]): boolean {
+        if (!this.repeatedResponseImageIndices([...output])) return true;
+        const accepted = new Map(arrayObjects(this.data.output).filter(item => item.type === 'image_generation_call')
+            .map(item => [stringValue(item.id), item]));
+        return arrayObjects(output).some(item => {
+            const id = stringValue(item.id);
+            return item.type === 'image_generation_call' && Boolean(id) && hasFinalResponseImage(item)
+                && accepted.get(id)?.result !== item.result;
+        });
+    }
+
     private responses(eventType: string, data: JsonObject): ProviderStreamDelta {
         const type = stringValue(data.type) ?? eventType;
         if (type === 'ping' && !objectValue(data.response) && data.output_index === undefined) {
             return { keepAliveOnly: true };
         }
-        if (objectValue(data.response)) {
-            this.data = data.response as JsonObject;
-            if (['response.completed', 'response.failed', 'response.incomplete'].includes(type)) this.terminal = true;
+        if (type.startsWith('response.image_generation_call.') || eventType.startsWith('response.image_generation_call.')) {
+            this.responseImageActivity = true;
+            return {};
+        }
+        const response = objectValue(data.response);
+        if (response) {
+            const terminal = ['response.completed', 'response.failed', 'response.incomplete'].includes(type);
+            this.responseImageActivity ||= arrayObjects(response.output).some(item => item.type === 'image_generation_call');
+            if (this.responseImageActivity) {
+                const responseId = stringValue(response.id);
+                const previousId = this.responseId;
+                if (previousId !== null && responseId !== null && previousId !== responseId) {
+                    this.unsupportedDelta = true;
+                    return {};
+                }
+                if (this.terminal) {
+                    if (terminal && this.data.status !== response.status || type === 'response.completed'
+                        && Array.isArray(response.output) && this.conflictingLateResponseImages(response.output)) this.unsupportedDelta = true;
+                    return {};
+                }
+                if (type === 'response.completed' && response.status !== 'completed') this.unsupportedDelta = true;
+                if (previousId && response.id === undefined) response.id = previousId;
+                if (type === 'response.completed' && response.status === 'completed' && !this.unsupportedDelta) {
+                    this.reconcileResponseImages(response);
+                } else if (!terminal && Array.isArray(this.data.output)
+                    && (response.output === undefined || Array.isArray(response.output) && !response.output.length)) {
+                    response.output = this.data.output;
+                }
+            }
+            this.data = response;
+            if (terminal) this.terminal = true;
             const thought = this.terminal && Array.isArray(this.data.output)
                 ? this.data.output.map((item, index) => this.responseItemThought(item, index)).join('') : '';
             return this.terminal ? displayDelta('', thought, type === 'response.completed' || type === 'response.incomplete') : {};
         }
+        if (this.terminal && this.responseImageActivity) return {};
         const output = (this.data.output ??= []) as JsonValue[];
         if (['response.output_item.added', 'response.output_item.done'].includes(type)) {
             const index = streamIndex(data.output_index);
-            output[index] = data.item ?? {};
             const item = objectValue(data.item);
+            const done = type === 'response.output_item.done';
+            if (item?.type === 'image_generation_call' || this.responseImages.has(index)) {
+                return this.responseImageItem(output, index, item, done);
+            }
+            output[index] = data.item ?? {};
+            if (done && item) this.responseDoneItems.set(index, item);
+            else this.responseDoneItems.delete(index);
             const isToolItem = item?.type === 'function_call' || item?.type === 'custom_tool_call'
-                || item?.type === 'mcp_call' || item?.type === 'image_generation_call';
-            const isDoneContent = type === 'response.output_item.done'
-                && Boolean(item && (isToolItem || (Array.isArray(item.content) && item.content.length > 0)));
+                || item?.type === 'mcp_call';
+            const isDoneContent = done && Boolean(item && (isToolItem || (Array.isArray(item.content) && item.content.length > 0)));
             return displayDelta('', this.responseItemThought(data.item, index), isToolItem || isDoneContent);
         }
         if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_summary_text.done'
@@ -317,6 +495,7 @@ export class ProviderStreamAssembly {
         const index = streamIndex(data.output_index);
         const item = objectValue(output[index]);
         if (!item) throw new Error('Response delta without item');
+        if (item.type === 'image_generation_call') return {};
         if (['response.content_part.added', 'response.content_part.done'].includes(type)) {
             const content = (item.content ??= []) as JsonValue[];
             content[streamIndex(data.content_index)] = data.part ?? {};

@@ -1,5 +1,6 @@
 import { AgentFault, canonicalJson } from '../protocol.js';
 import type { UpperBound, ChargeInput, PostResponseUpperBound } from '../accounting/budget-ledger.js';
+import { imageToolUsageDetailFields } from '../accounting/charge-evidence.js';
 import { sha256 } from './objects.js';
 
 export interface TemporaryFinancialIntent {
@@ -39,6 +40,13 @@ export interface TemporaryFeeUsage {
     cacheReadTokens: number | null;
     cacheWriteTokens: number | null;
     reasoningTokens: number | null;
+    totalTokens?: number | null;
+    inputTextTokens?: number | null;
+    inputImageTokens?: number | null;
+    outputTextTokens?: number | null;
+    outputImageTokens?: number | null;
+    cacheReadTextTokens?: number | null;
+    cacheReadImageTokens?: number | null;
 }
 
 export interface TemporaryFeeCharge extends Omit<ChargeInput, 'usage'> {
@@ -153,16 +161,21 @@ export function validateTemporarySettlement(settlement: TemporaryFeeSettlement):
     if (typeof settlement.complete !== 'boolean' || !Array.isArray(settlement.charges) || settlement.charges.length > 8) {
         throw new AgentFault('TEMPORARY_FINANCE_INVALID', '临时费用结算状态或组件数量无效');
     }
+    const components = new Set<string>();
     for (const charge of settlement.charges) {
         exactFields(charge, ['component', 'amountMicros', 'currency', 'kind', 'usage']);
-        if (charge.component !== 'model_usage' || !['calculated', 'provider_reported'].includes(charge.kind)
+        if (!['model_usage', 'image_generation'].includes(charge.component) || components.has(charge.component)
+            || !['calculated', 'provider_reported'].includes(charge.kind)
             || !/^[A-Z]{3}$/.test(charge.currency) || (charge.amountMicros !== null && (!Number.isSafeInteger(charge.amountMicros) || charge.amountMicros < 0))) {
             throw new AgentFault('TEMPORARY_FINANCE_INVALID', '临时费用组件无效');
         }
+        components.add(charge.component);
         const usage = charge.usage;
         const estimated = usage != null && Object.hasOwn(usage, 'conservativeEstimateMicros');
+        const detailFields = charge.component === 'image_generation' && usage != null
+            ? imageToolUsageDetailFields.filter(field => Object.hasOwn(usage, field)) : [];
         exactFields(usage, ['basis', 'priceFingerprint', 'sourceFingerprint', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens',
-            ...(estimated ? ['conservativeEstimateMicros'] : [])]);
+            ...detailFields, ...(estimated ? ['conservativeEstimateMicros'] : [])]);
         if (estimated && (charge.amountMicros !== null || settlement.complete || usage.basis !== 'incomplete'
             || charge.currency === 'XXX' || !Number.isSafeInteger(usage.conservativeEstimateMicros))) {
             throw new AgentFault('TEMPORARY_FINANCE_INVALID', '临时估算只用于同币种且尚未确定的金额');

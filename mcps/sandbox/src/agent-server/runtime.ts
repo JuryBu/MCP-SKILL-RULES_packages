@@ -77,6 +77,7 @@ export interface RunData extends RunSnapshot {
     queueRevision: number;
     inputOrder: number;
     activeInputId: string | null;
+    initialInputId?: string;
     stopTarget: 'paused' | 'cancelled' | null;
     executorAvailable: boolean;
     resultContentId: string | null;
@@ -677,6 +678,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         if (typeof command.params.callerHost === 'string') run.callerHost = command.params.callerHost;
         if (typeof command.params.callerConversationId === 'string') run.callerConversationId = command.params.callerConversationId;
         const input = createInput(run.conversationId, runId, 'queue', command.params.input, 1, command.params);
+        run.initialInputId = input.record.value.inputId;
         conversation.value.activeRunId = runId;
         conversation.value.runEpoch = run.runEpoch;
         conversation.value.retention.activeRuns = 1;

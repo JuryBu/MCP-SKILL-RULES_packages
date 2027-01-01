@@ -98,6 +98,7 @@ export interface RequestSnapshot extends RequestVersions {
     rootBudgetId?: string;
     frozenAt: string;
     pricingSnapshot?: PriceEntry;
+    imageToolPricing?: PriceEntry;
     price?: PriceEntry;
     profile: ProviderProfile;
     profileRevision: number;
@@ -268,8 +269,8 @@ export interface ProviderAdapter {
     readonly protocol: ProviderProtocol;
     readonly version: string;
     readonly supportsResponseLookup?: boolean;
-    endpoint(profile: ProviderProfile, modelId: string, stream?: boolean): string;
-    encode(view: NativeSendView, modelId: string, parameters: JsonObject): JsonObject;
+    endpoint(profile: ProviderProfile, modelId: string, stream?: boolean, body?: string): string;
+    encode(view: NativeSendView, modelId: string, parameters: JsonObject, profile?: ProviderProfile): JsonObject;
     encodeForMeasurement?(view: NativeSendView, modelId: string, parameters: JsonObject): JsonObject;
     validate(snapshot: RequestSnapshot): void;
     send(attempt: ProviderAttempt, context: SendContext, signal?: AbortSignal): Promise<NormalizedResponse>;
