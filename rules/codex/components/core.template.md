@@ -192,7 +192,7 @@ Sandbox 不可用、持续异常或不适用（如需交互终端、当前 Shell
 
 ### 外部 API 模型
 
-普通辅助用宿主原生子代理和工具；用户指定或任务确需外部模型时，可用 `sandbox_agent`、`sandbox_grok` 或 Council 的 API 模式。内置生图额度不足、需多张参考图，或普通模型限额需跨厂商替补、对照时，按宿主要求评估 `sandbox_agent`。先核本机 `server.info`、当前入口支持的方法和参数、目标配置与路由的 `models.get`，不从另一台机器推断。核准供应商、材料外发范围、本次及累计预算；限流不自动转付费，结果或费用不明不换路重投。显式传外层 `callerHost`、`callerConversationId`，另存 Agent 会话 ID。完成通知须另核本机发射配置与定向订阅，详见 Sandbox 包内 `src/agent-cli/README.md`。
+普通辅助用宿主原生子代理和工具；用户指定或任务确需外部模型时，可用 `sandbox_agent`、`sandbox_grok` 或 Council 的 API 模式。生图、修图先读 `guidance/design-writing.md` 的「生图与精修」。Codex 默认用内置 GPT Image，没有内置香蕉。需要精修、多图参考、内置受限或普通模型需跨厂商替补、对照时，按宿主要求评估 `sandbox_agent`。先核本机 `server.info`、当前入口支持的方法和参数、目标配置与路由的 `models.get`，不从另一台机器推断。核准供应商、材料外发范围、本次及累计预算；限流不自动转付费，结果或费用不明不换路重投。显式传外层 `callerHost`、`callerConversationId`，另存 Agent 会话 ID。完成通知须另核本机发射配置与定向订阅，详见 Sandbox 包内 `src/agent-cli/README.md`。
 
 普通资料沿当前账号已有权限读取，受保护凭据和控制文件的禁令继续适用，写入限批准根，危险动作交主调用方批准。内部子任务默认关闭，仅在宿主和本次任务允许、主调用方明确开启后最多一层；已有更严格的禁止孙代理、模型与预算约定继续适用，内部递归调用模型工具保持关闭。本次模型规则优先，未提供时才取 API 配置的全局规则，两者均缺则拒绝派发。
 
