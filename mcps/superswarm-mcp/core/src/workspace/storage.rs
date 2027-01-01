@@ -13,6 +13,64 @@ use tempfile::NamedTempFile;
 
 pub(super) const CHUNK_BYTES: usize = 256 * 1024;
 pub(super) const FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const BINARY: &str = "application/octet-stream";
+const TEXT_PREFIX: usize = 4096;
+
+fn text_type(path: &str) -> Option<&'static str> {
+    let extension = Path::new(path).extension()?.to_str()?;
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "md" | "markdown" => "text/markdown",
+        "json" => "application/json",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "toml" => "application/toml",
+        "yaml" | "yml" => "application/yaml",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "txt" | "py" | "pyi" | "rs" | "ts" | "tsx" | "jsx" | "sh" | "bash" | "ps1" | "c" | "h"
+        | "cc" | "cpp" | "hpp" | "go" | "java" | "cs" | "rb" | "sql" | "ini" | "log" | "diff"
+        | "patch" | "lean" | "tex" => "text/plain",
+        _ => return None,
+    })
+}
+
+fn looks_textual(bytes: &[u8], partial: bool) -> bool {
+    !bytes
+        .iter()
+        .any(|byte| matches!(*byte, 0..=8 | 11 | 14..=31 | 127))
+        && match std::str::from_utf8(bytes) {
+            Ok(_) => true,
+            Err(error) => partial && error.error_len().is_none(),
+        }
+}
+
+pub(super) fn inline_mime(path: &str, bytes: &[u8]) -> &'static str {
+    text_type(path)
+        .filter(|_| {
+            looks_textual(
+                &bytes[..bytes.len().min(TEXT_PREFIX)],
+                bytes.len() > TEXT_PREFIX,
+            )
+        })
+        .unwrap_or(BINARY)
+}
+
+pub(super) fn file_mime(path: &str, file: &mut File, total: u64) -> Result<&'static str> {
+    let Some(mime) = text_type(path) else {
+        return Ok(BINARY);
+    };
+    let mut prefix = [0; TEXT_PREFIX];
+    let count = total.min(prefix.len() as u64) as usize;
+    file.rewind().context(IO_ERROR)?;
+    file.read_exact(&mut prefix[..count]).context(IO_ERROR)?;
+    Ok(if looks_textual(&prefix[..count], total > count as u64) {
+        mime
+    } else {
+        BINARY
+    })
+}
 
 pub(super) fn number(args: &Value, key: &str) -> Result<u64> {
     args[key]

@@ -41,7 +41,7 @@ fn tool(name: &str, description: &str, input: Value, read_only: bool, destructiv
 
 fn attachment() -> Value {
     json!({"anyOf":[string(4096),{"type":"object",
-        "properties":{"path":{"type":"string"},"rel_path":{"type":"string"},"local_path":{"type":"string"},"alias":{"type":"string"}},
+        "properties":{"path":{"type":"string"},"rel_path":{"type":"string"},"local_path":{"type":"string"},"alias":{"type":"string"},"mime_type":{"type":"string"}},
         "anyOf":[{"required":["path"]},{"required":["local_path"]}]}]})
 }
 
@@ -141,19 +141,19 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "单发/批量。auto 默认 Dot，仅传 mode 用 Gemini。Gemini 仅 task，默认 carbon，禁传 effort；subagent_count 建议 1～10 占一席。Gemini 看图用 attachments（≤10张），不用 workspace_read_image；动态读图用 Dot。默认租期 task 1800s，其余 900s；软截止仅建议。读写沿 allowed_globs，仅设一侧禁另一侧；ro 禁写。",
+            "单发/批量。auto 默认 Dot，仅传 mode 选 Gemini。Gemini 仅 task，默认 carbon，禁 effort；subagent_count 1～10 占一席。Gemini 看图用 attachments（建议≤10张），不用 workspace_read_image；动态读图用 Dot。默认租期 task 1800s，其余 900s；软截止仅建议。读写沿 allowed_globs，仅设一侧禁另一侧；ro 禁写。",
             spawn,
             false,
             false
         ),
         tool(
             "swarm_send",
-            "追加消息；网页续聊只交给原执行器。",
+            "追加。Dot 排队，网页续聊仅原执行器。",
             object(
                 json!({ "task_id": identifier(), "message": string(49152),
                     "attachments": list(attachment(), 0, 64), "idempotency_key": string(160),
                     "delivery_mode": { "type": "string", "enum": ["auto", "steer_only", "reopen_page"], "default": "auto",
-                        "description": "Gemini 已领单：auto 页开或空闲≤300s 随回包，否则续聊；steer_only 仅回包；reopen_page 重开。返 delivery_route、idle_sec。" },
+                        "description": "Gemini 已领：auto 页开或空闲≤300s 随回包，否则续聊；steer_only 仅回包；reopen_page 重开。" },
                 }),
                 &["task_id", "message"]
             ),
@@ -162,12 +162,12 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_collect",
-            "无参查活跃单，recent 查近期。单/组默认 summary。任务、附件翻页用 next_cursor、next_artifact_cursor。正文节选用 result_read 重调，按 next_result_cursor 续读。",
+            "无参查活跃，recent 查近期。单/组默认 summary。任务/附件翻页：next_cursor/next_artifact_cursor。节选用 result_read 重调，按 next_result_cursor 续读。",
             object(
                 json!({ "task_ids": list(json!({}), 1, MAX_BATCH), "iteration_group_id": identifier(),
                     "status_filter": {"type":"string","enum":["active","recent"]},
                     "view": { "type": "string", "enum": ["compact", "summary", "tail", "full"],
-                        "description": "compact 的 enum_columns 按 dictionary 从0取值；其余含实核模型。" },
+                        "description": "compact: enum_columns 从0查 dictionary，steer_delivery 对应行。" },
                     "verify_checksums": {"type":"boolean",
                         "description":"文件默认严校 outbox，workspace 标记；compact 默认不验。true 全严校，false 不验。"},
                     "result_cursor": {"type":"string"},
@@ -182,7 +182,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_release",
-            "取消任务并释放名额；未知结果须先人工核查。主动取消默认不回推，suppress_notification=false 沿用原通知设置。",
+            "取消并释放名额；未知结果先人工核查。默认静默，suppress_notification=false 沿用通知。",
             object(
                 json!({ "task_ids": list(identifier(), 1, MAX_BATCH), "cancel_running": boolean(false),
                     "force_reconcile": boolean(false), "reason": string(1024),

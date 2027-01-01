@@ -14,6 +14,8 @@ mod io_tests;
 mod queued;
 mod recovery;
 mod runtime;
+mod steer;
+pub(crate) use steer::SteerDelivery;
 #[cfg(test)]
 mod tests;
 pub(crate) mod web_recovery;
@@ -440,7 +442,6 @@ fn pending(task: &mut Value, args: &Value, heartbeat: bool) -> Result<Vec<Value>
     let replay = heartbeat && !dot && through.is_some_and(|limit| limit == 0 || ack < limit);
     let after = if replay { ack } else { after };
     task["acknowledged_steer_seq"] = json!(ack);
-    task["steer_lease_generation"] = task["lease_generation"].clone();
     let mut messages: Vec<_> = task["steers"]
         .as_array()
         .into_iter()
@@ -462,6 +463,9 @@ fn pending(task: &mut Value, args: &Value, heartbeat: bool) -> Result<Vec<Value>
         })
         .collect();
     messages.sort_by_key(|message| message["message_seq"].as_u64());
+    if !dot || !messages.is_empty() {
+        task["steer_lease_generation"] = task["lease_generation"].clone();
+    }
     if let Some(last) = messages.last() {
         task["delivered_steer_seq"] =
             json!(delivered.max(last["message_seq"].as_u64().unwrap_or_default()));

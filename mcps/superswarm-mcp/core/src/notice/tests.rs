@@ -97,6 +97,35 @@ fn place_due_at(app: &App, stamp: u64) -> Result<()> {
 }
 
 #[test]
+fn terminal_note_freezes_the_first_delivery_snapshot_and_never_copies_prompts() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let mut record = task();
+    record["lease_generation"] = json!(3);
+    record["steer_lease_generation"] = json!(3);
+    record["steers"] = json!([{"message_seq":3,"prompt":"private-steer-content"}]);
+    record["message_seq"] = json!(3);
+    record["delivered_steer_seq"] = json!(2);
+    record["acknowledged_steer_seq"] = json!(1);
+    app.write(|tx| finish(tx, &record))?;
+    record["delivered_steer_seq"] = json!(3);
+    record["acknowledged_steer_seq"] = json!(3);
+    app.write(|tx| finish(tx, &record))?;
+    let event = app.read(|tx| tx.require("notice-log:completion:test_task"))?;
+    assert_eq!(event["steer_delivery"]["state"], "not_offered");
+    assert_eq!(event["steer_delivery"]["last_acknowledged"], 1);
+    let notice = snapshot(&app)?;
+    let body = transport::message_text(&notice)?;
+    assert!(body.contains("第 2 条已提供但未确认，第 3 条尚未提供"));
+    assert!(body.contains(text(&event["steer_delivery"], "note")?));
+    assert!(!event.to_string().contains("private-steer-content"));
+    assert!(!body.contains("private-steer-content"));
+    let mut old = serde_json::to_value(&notice)?;
+    old.as_object_mut().unwrap().remove("steer_delivery");
+    assert!(!transport::message_text(&serde_json::from_value(old)?)?.contains("追加要求"));
+    Ok(())
+}
+
+#[test]
 fn first_terminal_snapshot_is_atomic_and_idempotent() -> Result<()> {
     let (_directory, app) = crate::test_app()?;
     let failed: Result<()> = app.write(|tx| {

@@ -445,7 +445,7 @@ fn result_entry(request: &Request<'_>, total: u64, checksum: &str, mime: Option<
         "rel_path": request.path,
         "sha256": checksum,
         "total_bytes": total,
-        "mime_type": mime.unwrap_or("application/octet-stream"),
+        "mime_type": mime.unwrap_or(storage::BINARY),
         "target_root": request.root.name(),
     })
 }
@@ -505,6 +505,7 @@ fn install_outbox(
     upload: Option<&Upload>,
     total: u64,
     checksum: &str,
+    infer_mime: Option<&mut Value>,
     effect: IoEffect,
     guard: &impl Fn(IoEffect) -> Result<()>,
 ) -> Result<()> {
@@ -529,6 +530,9 @@ fn install_outbox(
             "ARTIFACT_CONFLICT 产物路径已占用"
         );
         if storage::record(task, Root::Outbox, request.path)?.is_none() {
+            if let Some(mime) = infer_mime {
+                *mime = json!(storage::file_mime(request.path, &mut file, total)?);
+            }
             let upload = upload.context("ARTIFACT_INCOMPLETE")?;
             complete_ranges(upload, total)?;
             let (stage, staged_name) = stage_existing(app, request)?;
@@ -566,6 +570,9 @@ fn install_outbox(
         storage::digest_prefix(&mut file, total, None)? == checksum,
         "ARTIFACT_CHECKSUM_MISMATCH"
     );
+    if let Some(mime) = infer_mime {
+        *mime = json!(storage::file_mime(request.path, &mut file, total)?);
+    }
     drop(file);
     if !sealed {
         guard(effect)?;
@@ -919,6 +926,11 @@ pub(super) fn commit(
                 entry = existing.clone();
             }
             let effect = commit_effect(task, &request, total, &entry)?;
+            let infer_mime = if mime.is_none() && existing.is_none() {
+                Some(&mut entry["mime_type"])
+            } else {
+                None
+            };
             install_outbox(
                 app,
                 tx,
@@ -927,6 +939,7 @@ pub(super) fn commit(
                 upload.as_ref(),
                 total,
                 checksum,
+                infer_mime,
                 effect,
                 guard,
             )?;

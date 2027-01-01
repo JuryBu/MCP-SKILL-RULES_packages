@@ -308,6 +308,8 @@ async fn repeated_send_does_not_append_or_advance_revision() -> Result<()> {
         json!({ "task_id": id, "message": "追加第一条", "idempotency_key": "测试续聊幂等键" });
     let receipt = call(&app, "swarm_send", &args).await?;
     assert_eq!(receipt["message_seq"], 1);
+    assert_eq!(receipt["queued_at_acceptance"], true);
+    assert!(crate::text(&receipt, "delivery_note")?.contains("已排队，尚未交付"));
     assert_eq!(call(&app, "swarm_send", &args).await?, receipt);
     let saved = stored(&app, id)?;
     assert_eq!(

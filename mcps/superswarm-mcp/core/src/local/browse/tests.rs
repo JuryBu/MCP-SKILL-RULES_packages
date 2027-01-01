@@ -55,6 +55,41 @@ fn no_private_fields(output: &Value) {
 }
 
 #[tokio::test]
+async fn recent_and_active_show_only_aligned_dot_delivery_states() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    app.write(|tx| {
+        tx.ensure_slot_alias("dot", "notify")?;
+        tx.ensure_slot_alias("gemini_web", PRIVATE)?;
+        for ordinal in 1..=4 {
+            let mut item = sample(ordinal, "claimed_by_model");
+            if ordinal != 2 {
+                item["slot_id"] = json!("notify");
+                item["provider"] = json!("dot");
+            }
+            item["message_seq"] = json!(1);
+            item["lease_generation"] = json!(1);
+            item["steer_lease_generation"] = json!(1);
+            item["delivered_steer_seq"] = json!(u64::from(ordinal < 4));
+            item["acknowledged_steer_seq"] = json!(u64::from(ordinal == 1));
+            item["steers"] = json!([{"message_seq":1,"prompt":PRIVATE}]);
+            tx.save_task(&item)?;
+        }
+        Ok(())
+    })?;
+    for filter in ["active", "recent"] {
+        let page = list(&app, &json!({"status_filter":filter}), 0).await?;
+        assert_eq!(ids(&page), [id(4), id(3), id(2), id(1)]);
+        assert_eq!(
+            page["steer_delivery"],
+            json!([{"state":"not_offered"},{"state":"offered_unconfirmed"},null,{"state":"confirmed"}])
+        );
+        assert_eq!(page["columns"].as_array().unwrap().len(), 13);
+        no_private_fields(&page);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn active_includes_all_five_phases_and_recent_seek_survives_churn() -> Result<()> {
     let (_temp, app) = test_app()?;
     app.write(|tx| {

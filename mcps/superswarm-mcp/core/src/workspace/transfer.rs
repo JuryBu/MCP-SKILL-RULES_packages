@@ -65,6 +65,10 @@ fn write_input(
             "ARTIFACT_CONFLICT 该附件路径已有不同内容，请指定另一个 rel_path"
         );
     }
+    let mime = match mime {
+        Some(value) => value,
+        None => storage::file_mime(path, source, total)?,
+    };
     let (subdir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let parent = batch.parent(app, tx, id, subdir)?;
     if let Some(mut existing) = paths::file_open(&parent, name, false, false)? {
@@ -128,7 +132,7 @@ fn write_input(
     }
     let mut entry = json!({
         "file_id": uid("file_"), "rel_path": path, "sha256": checksum,
-        "total_bytes": total, "mime_type": mime.unwrap_or("application/octet-stream"),
+        "total_bytes": total, "mime_type": mime,
     });
     if let Some((_, _, source_id, artifact_id)) = origin {
         entry["source_task_id"] = json!(source_id);
@@ -227,7 +231,7 @@ pub fn ingest(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value) -> Res
     }
     let plans = attachments
         .iter()
-        .map(|attachment| -> Result<(&str, Option<&str>)> {
+        .map(|attachment| -> Result<_> {
             let path = match attachment.as_str() {
                 Some(path) => path,
                 None => attachment_field(attachment, "path", "local_path")?
@@ -236,7 +240,7 @@ pub fn ingest(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value) -> Res
             let explicit = attachment_field(attachment, "rel_path", "alias")?
                 .map(paths::relative)
                 .transpose()?;
-            Ok((path, explicit))
+            Ok((path, explicit, storage::mime(attachment)?))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut batch = InputBatch {
@@ -244,7 +248,7 @@ pub fn ingest(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value) -> Res
         destination: None,
     };
     let mut previous = None;
-    for (path, explicit) in plans {
+    for (path, explicit, mime) in plans {
         let (parent, name) = paths::local_file(app, task, path, &mut previous)?;
         let rel_path = explicit.unwrap_or(name.as_str());
         let mut source =
@@ -259,7 +263,7 @@ pub fn ingest(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value) -> Res
             &mut source,
             total,
             &checksum,
-            None,
+            mime,
             None,
         )?;
     }
@@ -376,7 +380,7 @@ fn preflight(task: &Value, args: &Value) -> Result<(Value, Vec<Inline>)> {
                 "ARTIFACT_CHECKSUM_MISMATCH"
             );
         }
-        let mime = storage::mime(artifact)?.unwrap_or("application/octet-stream");
+        let mime = storage::mime(artifact)?.unwrap_or_else(|| storage::inline_mime(path, &body));
         if let Some(existing) = storage::record(&updated, Root::Outbox, path)? {
             ensure!(
                 existing["sha256"] == sum

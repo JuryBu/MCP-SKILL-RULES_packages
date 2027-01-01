@@ -49,6 +49,8 @@ struct Notice {
     terminal: String,
     #[serde(default)]
     stop_reason: Option<crate::lifecycle::StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steer_delivery: Option<crate::lifecycle::SteerDelivery>,
     artifact_count: usize,
     dedupe_key: String,
     request: Option<transport::Target>,
@@ -207,20 +209,21 @@ pub fn finish(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         artifact_bytes,
     )?;
     tx.put(&usage_key, &record)?;
-    journal::enqueue(
-        tx,
-        task_id,
-        &json!({
-            "event_id": dedupe_key,
-            "event": "task_terminal",
-            "task_id": task_id,
-            "revision": revision,
-            "status": terminal,
-            "completed_at": record["completed_at"],
-            "artifact_count": artifact_count,
-            "artifact_total_bytes": artifact_bytes
-        }),
-    )?;
+    let steer_delivery = crate::lifecycle::SteerDelivery::from_task(task);
+    let mut completion = json!({
+        "event_id": dedupe_key,
+        "event": "task_terminal",
+        "task_id": task_id,
+        "revision": revision,
+        "status": terminal,
+        "completed_at": record["completed_at"],
+        "artifact_count": artifact_count,
+        "artifact_total_bytes": artifact_bytes
+    });
+    if let Some(delivery) = steer_delivery {
+        completion["steer_delivery"] = delivery.view();
+    }
+    journal::enqueue(tx, task_id, &completion)?;
 
     if terminal == "cancelled" && task["suppress_terminal_notice"] == true {
         return Ok(());
@@ -239,6 +242,7 @@ pub fn finish(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
             task_id: task_id.to_owned(),
             revision,
             terminal: terminal.to_owned(),
+            steer_delivery,
             stop_reason: crate::lifecycle::StopReason::from_task(task).map(|reason| match reason {
                 crate::lifecycle::StopReason::LeaseExpiredWithArtifacts => {
                     crate::lifecycle::StopReason::LeaseExpired

@@ -541,6 +541,9 @@ pub(super) fn message_text(notice: &Notice) -> Result<String> {
     if let Some(reason) = notice.stop_reason {
         body.push_str(reason.description().1);
     }
+    if let Some(delivery) = notice.steer_delivery {
+        body.push_str(&delivery.note());
+    }
     if notice.artifact_count > 0 {
         body.push_str(&format!(
             "当前有 {} 件产物，逻辑目录为 workspaces/{}/outbox/，请以任务产物清单为准。",

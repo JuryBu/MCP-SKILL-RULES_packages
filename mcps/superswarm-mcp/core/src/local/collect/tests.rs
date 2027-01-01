@@ -180,6 +180,9 @@ async fn compact_paginate_extreme_rows_without_rewriting_identity_or_numbers() -
             let mut task = fixture(index, at);
             task["id"] = json!(id);
             task["revision"] = json!(u64::MAX);
+            task["message_seq"] = json!(1);
+            task["lease_generation"] = json!(1);
+            task["steers"] = json!([{"message_seq":1}]);
             task["lease_expires_at"] = json!(u64::MAX);
             task["last_heartbeat_at"] = json!(u64::MAX);
             task["progress"]["summary"] = json!("😀\"\\\u{0001}".repeat(48));
@@ -201,6 +204,11 @@ async fn compact_paginate_extreme_rows_without_rewriting_identity_or_numbers() -
         assert!((1..ids.len()).contains(&count));
         for row in 0..count {
             assert_eq!(cell(page, row, "task_id"), ids[observed + row].as_str());
+            if observed + row < 6 {
+                assert_eq!(page["steer_delivery"][row]["state"], "not_offered");
+            } else if let Some(states) = page.get("steer_delivery") {
+                assert!(states[row].is_null());
+            }
             assert_eq!(cell(page, row, "revision").as_u64(), Some(u64::MAX));
             assert_eq!(cell(page, row, "idle_sec"), 0);
             assert!(cell(page, row, "lease_remaining_sec").as_u64().unwrap() > 1_800);

@@ -118,6 +118,7 @@ pub(super) fn render(snapshot: &Snapshot, at: u64, envelope: usize) -> Result<(V
                 .map(|hit| &hit.task)
                 .collect()
         },
+        crate::lifecycle::SteerDelivery::compact,
         |output, consumed| {
             if let Some(group) = &snapshot.group {
                 output["iteration_group_id"] = json!(group);
@@ -133,6 +134,7 @@ pub(super) fn pack<'task>(
     at: u64,
     envelope: usize,
     tasks_for_prefix: impl Fn(usize) -> Vec<&'task Value>,
+    delivery_for_task: impl Fn(&Value) -> Value,
     page_metadata: impl Fn(&mut Value, usize),
 ) -> Result<(Value, usize)> {
     for consumed in (usize::from(total > 0)..=total).rev() {
@@ -153,6 +155,13 @@ pub(super) fn pack<'task>(
         });
         if reason_codes.iter().any(|code| !code.is_null()) {
             output["reason_codes"] = json!(reason_codes);
+        }
+        let steer_delivery = tasks
+            .iter()
+            .map(|task| delivery_for_task(task))
+            .collect::<Vec<_>>();
+        if steer_delivery.iter().any(|delivery| !delivery.is_null()) {
+            output["steer_delivery"] = Value::Array(steer_delivery);
         }
         let parallelism = tasks
             .iter()

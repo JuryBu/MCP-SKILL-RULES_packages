@@ -108,8 +108,10 @@ async fn runner_downloads_appended_attachment_with_matching_manifest_size() -> R
     )
     .await?;
     assert_eq!(steer["message_seq"], 1);
+    assert!(steer.get("queued_at_acceptance").is_none());
     let saved = app.read(|tx| tx.require(&format!("task:{task_id}")))?;
     let entry = &saved["steers"][0]["fallback_attachments"][0];
+    assert_eq!(entry["mime_type"], "text/plain");
     assert_eq!(
         entry["total_bytes"],
         saved["inbox_manifest"][0]["total_bytes"]

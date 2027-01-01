@@ -330,6 +330,7 @@ pub(super) fn browse_page(
         at,
         envelope,
         |consumed| tasks[..consumed].iter().map(|(_, task)| task).collect(),
+        |projected| projected["steer_delivery"].clone(),
         |page, consumed| {
             page["status_filter"] = json!(filter);
             page["next_cursor"] = json!(

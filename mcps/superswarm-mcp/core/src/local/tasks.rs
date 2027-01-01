@@ -630,6 +630,7 @@ fn fallback_attachments(task: &Value, previous: &BTreeSet<String>, task_id: &str
             }
             Some(
                 json!({ "file_id": file, "rel_path": entry["rel_path"], "sha256": entry["sha256"],
+                    "mime_type": entry["mime_type"],
                     "total_bytes": entry["total_bytes"],
                     "download_path": format!("/runner/v1/tasks/{task_id}/attachments/{file}"),
                 }),
@@ -806,10 +807,16 @@ pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
         }
         revise(&mut task)?;
         tx.save_task(&task)?;
-        let response = json!({
+        let mut response = json!({
             "ok": true, "task_id": id, "message_seq": sequence, "op_id": operation,
             "delivery_route": route, "idle_sec": idle_sec
         });
+        if task["provider"] == "dot" {
+            response["queued_at_acceptance"] = json!(true);
+            response["delivery_note"] = json!(
+                "受理时已排队，尚未交付。等执行端下次心跳或上报进度时随回包提供；用 swarm_collect 查看最新确认情况。"
+            );
+        }
         remember(tx, key.as_ref(), &response)?;
         Ok(response)
     })

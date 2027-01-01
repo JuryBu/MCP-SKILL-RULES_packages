@@ -157,6 +157,7 @@ fn project(tx: &Tx<'_>, task: &Value, at: u64) -> Result<Value> {
         "id": id, "name": task["name"].as_str(), "provider": provider, "status": status,
         "internal_phase": internal_phase, "progress": {"percent":percent,"summary":summary},
         "revision": task["revision"].as_u64(), "artifact_count": artifact_count,
+        "steer_delivery": lifecycle::SteerDelivery::compact(task),
         "last_heartbeat_at": lifecycle::last_activity_at(task), "lease_expires_at": expires_at,
         "error": {
             "code": classified_error_input(task),

@@ -123,11 +123,8 @@ pub(super) fn task_metadata(
     {
         item["dot_first_report_reroutes"] = json!(recovered);
     }
-    if task["provider"] == "dot" && task["message_seq"].as_u64().unwrap_or(0) > 0 {
-        let offered = task["delivered_steer_seq"].as_u64().unwrap_or(0);
-        let confirmed = task["acknowledged_steer_seq"].as_u64().unwrap_or(0);
-        item["steer_delivery"] = json!({"last_offered":offered,"last_acknowledged":confirmed,
-            "confirmed":task["message_seq"].as_u64()==Some(confirmed)});
+    if let Some(delivery) = crate::lifecycle::SteerDelivery::from_task(task) {
+        item["steer_delivery"] = delivery.view();
     }
     item["usage"] = if summary {
         compact_usage(usage)
