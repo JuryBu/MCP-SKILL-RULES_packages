@@ -239,13 +239,15 @@ sandbox_batch(tasks=[
 4. 大量输出：设 outputMode="tail" + tailLines=10
 5. 只关心成功/失败：设 outputMode="silent"
 6. 编码安全：自动设置 PYTHONIOENCODING=utf-8，中文/emoji 无忧
-7. 调用 Codex CLI：用 sandbox_codex，支持后台模式不阻塞
+7. 仅允许该入口的宿主调用独立 Codex CLI 时使用 sandbox_codex（不适用于仅接收已登记桌面回合的入口）
 8. **输出去重**：连续重复的 stderr/stdout 块自动折叠为 [× N 重复]，节省上下文
 9. **行数限制**：设 maxLines=30 控制输出行数，超过时保留头尾、折叠中间
 10. **外部命令（pip/git/npm 等）**：如遇 PS NativeCommandError，设 language="cmd" 可避免
 11. **PowerShell 兼容性**：PS 5.x 不支持 &&（用 ; 替代），& 需转义或设 language="cmd"
 
 ## sandbox_codex — Codex CLI 专用调用
+
+仅供允许该入口的宿主。独立任务不能使用仅接收已登记桌面回合的入口；codex_route_mismatch 表示任务未启动。运行失败时按 error.classification 区分本机未接纳、上游故障、断线与未知，先查原回执，勿自动重投。
 
 调用 Codex CLI 执行审核/生成/重构等长时间任务。
 

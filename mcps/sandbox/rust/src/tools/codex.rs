@@ -40,6 +40,8 @@ use crate::tools::exec::{
 use crate::tools::ToolCallContext;
 use crate::win_job;
 
+mod route;
+
 const DEFAULT_CODEX_MAX_MEMORY_MB: u64 = 1536;
 const DEFAULT_CODEX_MEMORY_REQUEST_MB: u64 = 384;
 const MAX_CHECK_WAIT_SECONDS: u64 = 45;
@@ -107,6 +109,7 @@ struct CodexTaskMutable {
     stderr_lines: usize,
     delivered: Option<DeliveredOutput>,
     final_text: Option<String>,
+    failure: Option<Value>,
     report_generated: bool,
     report_size: Option<u64>,
     duration_ms: u64,
@@ -795,10 +798,30 @@ impl CodexManager {
 
         // 发现最新修改时间 Codex CLI 目标（在阻塞线程池执行目录扫描，不阻塞 tokio worker）
         let node_fallback = self.config.cold_worker_node_cmd.clone();
-        let target = match tokio::task::spawn_blocking(move || resolve_codex_target(&node_fallback))
-            .await
+        let route_cwd = cwd_path.clone();
+        let route_override = config_overrides.clone();
+        let unambiguous =
+            has_review_target || !prompt.as_deref().is_some_and(|text| text.starts_with('-'));
+        let target = match tokio::task::spawn_blocking(move || {
+            if unambiguous
+                && route::would_misroute(&user_home_dir(), &route_cwd, route_override.as_deref())
+            {
+                return None;
+            }
+            Some(resolve_codex_target(&node_fallback))
+        })
+        .await
         {
-            Ok(t) => t,
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                return ToolCallOutput::business_error(
+                    "codex_route_mismatch",
+                    route::MISMATCH,
+                    false,
+                    Some(route::HINT),
+                    Some(json!({ "commandStarted": false, "mayHaveStarted": false })),
+                );
+            }
             Err(e) => {
                 return ToolCallOutput::business_error(
                     "codex_discovery_failed",
@@ -1044,6 +1067,7 @@ impl CodexManager {
                 stderr_lines: 0,
                 delivered: None,
                 final_text: None,
+                failure: None,
                 report_generated: false,
                 report_size: None,
                 duration_ms: 0,
@@ -1295,7 +1319,19 @@ fn spawn_codex_supervisor(
             CodexTaskStatus::Failed
         };
 
-        let rendered_text = render_finished_markdown(
+        let failure = if task.state.lock().stderr_bytes == stderr_bytes.len() {
+            let tail = &stderr_bytes[stderr_bytes.len().saturating_sub(16384)..];
+            let text = String::from_utf8_lossy(tail);
+            let complete_lines = if tail.len() == stderr_bytes.len() {
+                text.as_ref()
+            } else {
+                text.split_once('\n').map_or("", |(_, rest)| rest)
+            };
+            route::diagnose_exit(exit_code, interrupted, complete_lines)
+        } else {
+            route::diagnose_exit(exit_code, interrupted, "")
+        };
+        let mut rendered_text = render_finished_markdown(
             &task,
             final_status,
             success,
@@ -1310,9 +1346,14 @@ fn spawn_codex_supervisor(
             report_size,
             &delivered,
         );
+        if let Some(message) = failure.as_ref().and_then(|error| error["message"].as_str()) {
+            let end = rendered_text.find('\n').unwrap_or(rendered_text.len());
+            rendered_text.insert_str(end, &format!("\n{message}"));
+        }
 
         {
             let mut st = task.state.lock();
+            st.failure = failure;
             st.status = final_status;
             st.exit_code = exit_code;
             st.killed = killed;
@@ -1571,7 +1612,9 @@ fn build_finished_output(task: &Arc<CodexTask>) -> ToolCallOutput {
         "delivery": delivery_json,
         "artifact": artifact_json,
     });
-    if !ok {
+    if let Some(failure) = &st.failure {
+        sc["error"] = failure.clone();
+    } else if !ok {
         let code = if st.memory_limit_hit {
             "memory_limit_exceeded"
         } else if st.timed_out {

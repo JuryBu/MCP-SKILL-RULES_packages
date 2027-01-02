@@ -7,6 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { killProcessTree } from "../executor.js";
 import { touchActivity, appendTiming, ensureModelVisibleToolResult, buildBusinessToolError, formatElapsed } from "../lifecycle.js";
 import pidusage from "pidusage";
+import { diagnoseExit, routeMismatch, wouldMisroute } from "./codex-route.js";
 import { hasOwnerAccess, newUuid, normalizeOwnerId, ownerMismatchText } from "../owner.js";
 import { acquireResourceLease, serializeResourceAdmissionError, type ManagedResourceLease } from "../resource-admission-runtime.js";
 import {
@@ -64,6 +65,7 @@ interface CodexTask {
     deliveryMode: OutputDeliveryMode;
     outputCollector: OutputDeliveryCollector;
     outputDelivery: OutputDeliveryResult | null;
+    failure?: ReturnType<typeof diagnoseExit>;
     resourceLease: ManagedResourceLease;
     lastCheckTime: number; // 上次 check 的时间戳（节流用）
     resolvers: Array<(result: string) => void>;
@@ -311,6 +313,7 @@ function buildResultText(task: CodexTask): string {
         parts.push(`💀 Codex ${status} | ${elapsed}`);
     } else {
         parts.push(`❌ Codex 执行失败 (exit ${task.exitCode}) | ${elapsed}`);
+        if (task.failure) parts.push(task.failure.message);
     }
 
     // 报告信息
@@ -368,6 +371,21 @@ function buildResultText(task: CodexTask): string {
 
     return parts.join("\n");
 }
+
+function taskReceipt(task: CodexTask, text: string) {
+    const content = [{ type: "text" as const, text }];
+    if (!task.failure) return { content };
+    return {
+        content,
+        structuredContent: {
+            ok: false, taskId: task.id, ownerId: task.ownerId, status: task.status,
+            exitCode: task.exitCode, killed: task.killed, error: task.failure,
+            outputFile: task.outputFile, artifact: task.outputDelivery?.artifact,
+        },
+    };
+}
+
+class CodexRouteMismatch extends Error {}
 
 function checkReport(outputFile: string, baselineSize: number, taskStartTime: number): { generated: boolean; size: number | null } {
     try {
@@ -478,11 +496,7 @@ async function startCodexProcess(params: {
         image, json: jsonMode, outputSchema, enableFeatures, disableFeatures, reviewMode } = params;
     const taskId = generateTaskId();
 
-    const codexTarget = resolveCodexSpawnTarget();
-    const cmdArgs: string[] = [
-        ...codexTarget.argsPrefix,
-        "exec",
-    ];
+    const cmdArgs: string[] = ["exec"];
 
     // exec review 子命令
     if (reviewMode) {
@@ -523,6 +537,14 @@ async function startCodexProcess(params: {
         for (const f of disableFeatures) cmdArgs.push("--disable", validateSimpleCodexValue("disableFeatures", f));
     }
 
+    const hasReviewTarget = reviewMode && (reviewMode.uncommitted || reviewMode.base || reviewMode.commit);
+    const targetCwd = cwd || process.cwd();
+    if ((hasReviewTarget || !prompt.startsWith("-")) && wouldMisroute(path.resolve(targetCwd), configOverrides)) {
+        throw new CodexRouteMismatch(routeMismatch.message);
+    }
+    const codexTarget = resolveCodexSpawnTarget();
+    cmdArgs.unshift(...codexTarget.argsPrefix);
+
     if (outputFile) {
         const outputDir = path.dirname(outputFile);
         if (!fs.existsSync(outputDir)) {
@@ -533,7 +555,6 @@ async function startCodexProcess(params: {
 
     // 自动附加 outputFile 提示到 prompt（减少手动重复）
     // review 模式下如果有 --uncommitted/--base/--commit 则不传 prompt（CLI 互斥）
-    const hasReviewTarget = reviewMode && (reviewMode.uncommitted || reviewMode.base || reviewMode.commit);
     if (!hasReviewTarget) {
         let finalPrompt = prompt;
         if (outputFile) {
@@ -593,7 +614,6 @@ async function startCodexProcess(params: {
         throw new CodexStartCancelledError();
     }
     const startTime = Date.now();
-    const targetCwd = cwd || process.cwd();
     let windowsJobLaunch: ReturnType<typeof createWindowsJobLaunch> = null;
     let proc: ChildProcess;
     try {
@@ -663,7 +683,9 @@ async function startCodexProcess(params: {
         task.stdoutLines += countNewlines(data);
     });
 
+    let stderrTail: Buffer = Buffer.alloc(0);
     proc.stderr?.on("data", (data: Buffer) => {
+        stderrTail = Buffer.concat([stderrTail, data.subarray(-16384)]).subarray(-16384);
         task.stderrBytes += data.length;
         task.stderrLines += countNewlines(data);
     });
@@ -686,7 +708,9 @@ async function startCodexProcess(params: {
                     task.killReason = "memory";
                 }
             }
-            task.exitCode = proc.exitCode ?? task.exitCode;
+            task.exitCode = finalMemory?.commandStarted === false
+                ? null
+                : finalMemory?.childExitCode ?? proc.exitCode ?? task.exitCode;
             if (task.memoryMonitor) clearInterval(task.memoryMonitor);
             if (task.timeoutTimer) clearTimeout(task.timeoutTimer);
             if (task.terminationTimer) clearTimeout(task.terminationTimer);
@@ -705,6 +729,10 @@ async function startCodexProcess(params: {
                 task.resourceLease.release();
             }
 
+            const tail = stderrTail.toString("utf8");
+            const complete = task.stderrBytes === stderrTail.length ? tail : tail.slice((tail.indexOf("\n") + 1) || tail.length);
+            task.failure = diagnoseExit(task.exitCode, task.killed, complete);
+            stderrTail = Buffer.alloc(0);
             const success = task.exitCode === 0 && (!outputFile || checkReport(outputFile, outputFileBaselineSize, startTime).generated);
             task.status = task.killed ? "killed" : (success ? "done" : "failed");
             task.finalized = true;
@@ -944,9 +972,7 @@ v1.8 新增参数：
                         }, startTime);
                     } else {
                         // 已完成，返回完整结果
-                        return appendTiming({
-                            content: [{ type: "text" as const, text: buildResultText(task) }],
-                        }, startTime);
+                        return appendTiming(taskReceipt(task, buildResultText(task)), startTime);
                     }
                 }
 
@@ -954,16 +980,15 @@ v1.8 新增参数：
                 if (action === "wait") {
                     if (task.status !== "running") {
                         // 已经完成了
-                        return appendTiming({
-                            content: [{ type: "text" as const, text: buildResultText(task) }],
-                        }, startTime);
+                        return appendTiming(taskReceipt(task, buildResultText(task)), startTime);
                     }
 
                     const waitResult = await waitForCodexResult(task, extra.signal, false);
 
-                    return appendTiming({
-                        content: [{ type: "text" as const, text: waitResult.resultText }],
-                    }, startTime);
+                    if (waitResult.aborted) {
+                        return appendTiming({ content: [{ type: "text" as const, text: waitResult.resultText }] }, startTime);
+                    }
+                    return appendTiming(taskReceipt(task, waitResult.resultText), startTime);
                 }
 
                 // ── kill: 终止任务 ──
@@ -1050,6 +1075,9 @@ v1.8 新增参数：
                         content: [{ type: "text" as const, text: "⏹️ Codex 调用已取消，任务未启动" }],
                     }, startTime);
                 }
+                if (error instanceof CodexRouteMismatch) {
+                    return ensureModelVisibleToolResult(buildBusinessToolError(routeMismatch));
+                }
                 const admissionError = serializeResourceAdmissionError(error);
                 if (admissionError) {
                     return ensureModelVisibleToolResult({
@@ -1078,9 +1106,7 @@ v1.8 新增参数：
 
             const waitResult = await waitForCodexResult(task, extra.signal, true);
 
-            return appendTiming({
-                content: [{ type: "text" as const, text: waitResult.resultText }],
-            }, startTime);
+            return appendTiming(taskReceipt(task, waitResult.resultText), startTime);
         }
     );
 }
