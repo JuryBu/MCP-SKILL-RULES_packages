@@ -880,6 +880,13 @@ fn is_permanent_board_file_error(code: &str) -> bool {
             | "relay_bundle_entry_too_large"
             | "relay_file_route_denied"
             | "relay_attachment_path_not_allowed"
+            | "relay_attachment_modified"
+            | "bundle_too_large"
+            | "bundle_conflict"
+            | "bundle_access_denied"
+            | "bundle_hash_mismatch"
+            | "bundle_size_mismatch"
+            | "bundle_config_invalid"
     )
 }
 
@@ -1023,15 +1030,14 @@ async fn mark_board_files_sending(
     engine: &CoreEngine,
     files: &[PreparedBoardFileSend],
     peer_mid: &str,
-    now_ms: i64,
-    now_iso: &str,
 ) {
     let items: Vec<(String, String, BoardFileSyncStatus)> = files
         .iter()
         .map(|f| (f.board_id.clone(), f.file_id.clone(), f.queue_status))
         .collect();
     let peer = peer_mid.to_string();
-    let ts = now_iso.to_string();
+    let lease_now_ms = Utc::now().timestamp_millis();
+    let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     engine
         .with_store(move |store| {
             for (board_id, file_id, queue_status) in items {
@@ -1043,7 +1049,7 @@ async fn mark_board_files_sending(
                         expected_status: queue_status,
                         status: BoardFileSyncStatus::Sending,
                         retry_count: None,
-                        next_retry_at: Some(now_ms + BOARD_FILE_SENDING_LEASE_MS),
+                        next_retry_at: Some(lease_now_ms + BOARD_FILE_SENDING_LEASE_MS),
                         last_error: None,
                         now_iso: &ts,
                     },
@@ -1058,8 +1064,6 @@ async fn mark_board_files_backoff_after_send_error(
     files: &[PreparedBoardFileSend],
     peer_mid: &str,
     err_code: &str,
-    now_ms: i64,
-    now_iso: &str,
 ) {
     let items: Vec<(String, String, i64)> = files
         .iter()
@@ -1067,7 +1071,8 @@ async fn mark_board_files_backoff_after_send_error(
         .collect();
     let peer = peer_mid.to_string();
     let code = err_code.to_string();
-    let ts = now_iso.to_string();
+    let failed_now_ms = Utc::now().timestamp_millis();
+    let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     engine
         .with_store(move |store| {
             for (board_id, file_id, queue_retry_count) in items {
@@ -1079,7 +1084,7 @@ async fn mark_board_files_backoff_after_send_error(
                 } else {
                     (
                         BoardFileSyncStatus::Pending,
-                        now_ms + compute_file_retry_backoff_ms(next_retry),
+                        failed_now_ms + compute_file_retry_backoff_ms(next_retry),
                     )
                 };
                 let _ = store.patch_board_file_sync_status(
@@ -1314,13 +1319,15 @@ pub async fn run_board_sync_pass(
             }),
             attachments: outbox_attachments,
         };
-        let (new_status, next_retry, err_code_opt, dead_cleanup) = match bridge.send_frame(req).await {
-            Ok(_) => (BoardOutboxStatus::Unknown, Some(now_ms + 30_000), None, false),
+        let send_outcome = bridge.send_frame(req).await;
+        let finished_ms = Utc::now().timestamp_millis();
+        let (new_status, next_retry, err_code_opt, dead_cleanup) = match send_outcome {
+            Ok(_) => (BoardOutboxStatus::Unknown, Some(finished_ms + 30_000), None, false),
             Err(e) if e.known_unsent && is_permanent_board_file_error(&e.code) => {
                 (BoardOutboxStatus::DeadLetter, Some(0), Some(e.code), true)
             }
-            Err(e) if e.known_unsent => (BoardOutboxStatus::Pending, Some(now_ms + 15_000), Some(e.code), false),
-            Err(e) => (BoardOutboxStatus::Unknown, Some(now_ms + 30_000), Some(e.code), false),
+            Err(e) if e.known_unsent => (BoardOutboxStatus::Pending, Some(finished_ms + 15_000), Some(e.code), false),
+            Err(e) => (BoardOutboxStatus::Unknown, Some(finished_ms + 30_000), Some(e.code), false),
         };
         {
             let lp_id = rec.local_post_id.clone();
@@ -1738,7 +1745,7 @@ pub async fn run_board_sync_pass(
                     original_name: f.attachment_name.clone(),
                 });
             }
-            mark_board_files_sending(engine, &plan.attached_files, &plan.peer_mid, now_ms, &now_iso).await;
+            mark_board_files_sending(engine, &plan.attached_files, &plan.peer_mid).await;
         }
 
         let body = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
@@ -1786,8 +1793,6 @@ pub async fn run_board_sync_pass(
                         &plan.attached_files,
                         &plan.peer_mid,
                         &err.code,
-                        now_ms,
-                        &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                     )
                     .await;
                     // Decouple & degrade immediately to text-only so posts are never blocked by attachment transport failure!
@@ -2047,15 +2052,13 @@ pub async fn run_board_sync_pass(
                 attachments,
             };
 
-            mark_board_files_sending(engine, &packed, peer_mid, now_ms, &now_iso).await;
+            mark_board_files_sending(engine, &packed, peer_mid).await;
             if let Err(err) = bridge.send_frame(req).await {
                 mark_board_files_backoff_after_send_error(
                     engine,
                     &packed,
                     peer_mid,
                     &err.code,
-                    now_ms,
-                    &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                 )
                 .await;
                 // Avoid hammering the peer in a single tick when transport is busy/unavailable
@@ -2088,7 +2091,16 @@ impl RelayBridge for M4RelayBridge {
             }
             transport.send(&req, &cancel).await.map_err(|e| {
                 let unsent = e.known_unsent();
-                EngineError::new(e.code, e.message).with_known_unsent(unsent)
+                let mut err = EngineError::new(e.code, e.message).with_known_unsent(unsent);
+                if let Some(cloud_code) = e.cloud_error_code {
+                    err = err.with_reason_code(cloud_code.clone()).with_details(json!({
+                        "cloud_error_code": cloud_code,
+                        "fallback_error_code": e.fallback_error_code,
+                        "cloud_fallback_exhausted": e.cloud_fallback_exhausted,
+                        "via_cloud_fallback": e.via_cloud_fallback,
+                    }));
+                }
+                err
             })
         })
     }

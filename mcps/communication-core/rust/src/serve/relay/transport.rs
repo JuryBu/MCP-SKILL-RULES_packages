@@ -383,6 +383,30 @@ impl CloudRelayTransport {
             )
             .await
             .map_err(RelayError::before_send)?;
+            if let Some(expected_list) = request
+                .meta
+                .get("__local_expected_attachment_digests")
+                .and_then(Value::as_array)
+            {
+                let entries_match = expected_list.len() == archive.packed.entries.len()
+                    && expected_list
+                        .iter()
+                        .zip(archive.packed.entries.iter())
+                        .all(|(exp, actual)| {
+                            exp.get("bytes").and_then(Value::as_u64) == Some(actual.raw_bytes)
+                                && exp
+                                    .get("sha256")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|h| h.eq_ignore_ascii_case(&actual.sha256))
+                        });
+                if !entries_match {
+                    return Err(RelayError::new(
+                        "relay_attachment_modified",
+                        "attachment content changed between pre-dispatch digest check and bundle packing",
+                    )
+                    .before_send());
+                }
+            }
             self.check_open(cancel)?;
             (attachment_ref, transport_mode, preferred_node) = transmit_attachment(
                 &archive,

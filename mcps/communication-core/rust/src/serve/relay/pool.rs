@@ -752,14 +752,25 @@ impl CloudRelayPool {
         preferred_node: Option<&str>,
         cancel: &CancellationToken,
     ) -> RelayResult<CloudPublishReceipt> {
+        const MULTI_NODE_PRIMARY_IDLE_CAP: Duration = Duration::from_secs(20);
         let inner = self.inner();
         inner.ensure_running(cancel)?;
         let mut exhausted = no_routes();
         let mut attempted = BTreeSet::new();
         let began_at = Instant::now();
-        while let Some((node_id, link)) =
-            inner.next_route(Some(request.total_bytes), preferred_node, &attempted)
-        {
+        let total_budget = request
+            .timeout
+            .unwrap_or_else(|| super::node_conn::transfer_timeout(request.total_bytes));
+        loop {
+            let candidates: Vec<(String, Arc<LiveLink>)> = inner
+                .ranked(Some(request.total_bytes), preferred_node)
+                .into_iter()
+                .filter(|(id, _)| !attempted.contains(id))
+                .collect();
+            let remaining_candidates = candidates.len();
+            let Some((node_id, link)) = candidates.into_iter().next() else {
+                break;
+            };
             let _lease = inner.lease(&link, cancel).await?;
             if !inner.current_route(&node_id, &link, false) {
                 continue;
@@ -768,22 +779,56 @@ impl CloudRelayPool {
             let Some(connection) = link.connection.native() else {
                 continue;
             };
-            let mut request = request.clone();
-            request.timeout = remaining_budget(request.timeout, began_at, "BUNDLE_UPLOAD_TIMEOUT")?;
+            let remaining =
+                remaining_budget(Some(total_budget), began_at, "BUNDLE_UPLOAD_TIMEOUT")?
+                    .expect("total bundle budget is always bounded");
+            let mut attempt_req = request.clone();
+            // Preserve the full remaining transfer deadline so healthy slow uploads of large
+            // bundles (e.g. 64 MiB @ 250 KiB/s) are never cut in half; fail over quickly from
+            // stalled/blackhole nodes via `idle_timeout` across INIT / CHUNK / COMPLETE instead.
+            attempt_req.timeout = Some(remaining);
+            if remaining_candidates >= 2 {
+                let per_node_share = (remaining / (remaining_candidates as u32))
+                    .max(Duration::from_millis(1));
+                let stall_cap = if request.timeout.is_some() {
+                    per_node_share.min(MULTI_NODE_PRIMARY_IDLE_CAP)
+                } else {
+                    MULTI_NODE_PRIMARY_IDLE_CAP.min(remaining)
+                };
+                let effective_idle = request
+                    .idle_timeout
+                    .map_or(stall_cap, |explicit| explicit.min(stall_cap));
+                attempt_req.idle_timeout = Some(effective_idle);
+                attempt_req.complete_timeout = Some(if request.timeout.is_some() {
+                    effective_idle
+                } else {
+                    let complete_share = per_node_share
+                        .clamp(MULTI_NODE_PRIMARY_IDLE_CAP, Duration::from_secs(60))
+                        .min(remaining);
+                    request
+                        .idle_timeout
+                        .map_or(complete_share, |explicit| explicit.min(complete_share))
+                });
+            } else {
+                attempt_req.idle_timeout = request
+                    .idle_timeout
+                    .map(|explicit| explicit.min(remaining));
+                attempt_req.complete_timeout = attempt_req.idle_timeout;
+            }
             link.selected();
             let started_at = Instant::now();
-            match connection.upload_bundle_file(&request, cancel).await {
+            match connection.upload_bundle_file(&attempt_req, cancel).await {
                 Ok(ack) => {
                     link.outcome(true);
                     if ack["skippedUpload"] != true {
-                        link.note_upload(request.total_bytes, started_at.elapsed());
+                        link.note_upload(attempt_req.total_bytes, started_at.elapsed());
                     }
                     return Ok(CloudPublishReceipt { node_id, ack });
                 }
                 Err(error) => {
                     link.outcome(false);
                     link.note_error(&error);
-                    if !may_try_another(&error)
+                    if !is_transient_cloud_bundle_error(&error.code)
                         || cancel.is_cancelled()
                         || inner.cancel.is_cancelled()
                     {
@@ -906,6 +951,34 @@ fn remaining_budget(
         }
         None => Ok(None),
     }
+}
+
+/// Shared strict transient allowlist for pre-envelope cloud bundle upload failover
+/// (`upload_bundle`) and cross-machine retry classification (`messaging.rs`).
+/// Because the business envelope is NOT published until `upload_bundle` returns `Ok`,
+/// switching to another healthy cloud node on transient node/transport/timeout errors (even when
+/// `node_conn/bundles.rs` marks mid-stream or completion-ack timeout `.unknown()`) is idempotent
+/// and cannot duplicate business delivery. Local I/O/integrity errors, protocol mismatches, and
+/// definitive rejections (`BUNDLE_READ_FAILED`, `BUNDLE_HASH_MISMATCH`, `BUNDLE_CONFLICT`,
+/// `BUNDLE_TOO_LARGE`, `INVALID_RESPONSE`, `relay_io`, etc.) are excluded and stop immediately.
+pub(crate) fn is_transient_cloud_bundle_error(code: &str) -> bool {
+    matches!(
+        code,
+        "BUNDLE_UPLOAD_TIMEOUT"
+            | "BUNDLE_UPLOAD_STALLED"
+            | "BUNDLE_INIT_FAILED"
+            | "BUNDLE_FINALIZE_FAILED"
+            | "BUNDLE_IO_ERROR"
+            | "STORAGE_ERROR"
+            | "REQUEST_TIMEOUT"
+            | "CONNECT_TIMEOUT"
+            | "CONNECTION_CLOSED"
+            | "NOT_AUTHENTICATED"
+            | "NODE_BUSY"
+            | "NODE_DRAINING"
+            | "NO_ACTIVE_CLOUD_NODES"
+            | "transport_closed"
+    )
 }
 
 fn may_try_another(error: &RelayError) -> bool {

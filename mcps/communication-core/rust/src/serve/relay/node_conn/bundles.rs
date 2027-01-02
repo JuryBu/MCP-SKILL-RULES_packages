@@ -36,6 +36,7 @@ pub struct BundleUploadRequest {
     pub ttl_sec: u64,
     pub timeout: Option<Duration>,
     pub idle_timeout: Option<Duration>,
+    pub(crate) complete_timeout: Option<Duration>,
 }
 
 impl BundleUploadRequest {
@@ -57,6 +58,7 @@ impl BundleUploadRequest {
             ttl_sec: 172_800,
             timeout: None,
             idle_timeout: None,
+            complete_timeout: None,
         }
     }
 }
@@ -163,7 +165,7 @@ impl CloudNodeConnection {
                 frame_type::BUNDLE_UPLOAD_INIT,
                 frame_type::BUNDLE_COMPLETE,
                 &init,
-                until.min(deadline(Duration::from_secs(60))),
+                until.min(deadline(idle.min(Duration::from_secs(60)))),
                 cancel,
             )
             .await
@@ -239,13 +241,19 @@ impl CloudNodeConnection {
             )
             .unknown());
         }
+        let complete_cap = options
+            .complete_timeout
+            .or(options.idle_timeout)
+            .map_or(Duration::from_secs(180), |limit| {
+                limit.min(Duration::from_secs(180))
+            });
         let completed = self
             .request_json(
                 "bfin",
                 frame_type::BUNDLE_COMPLETE,
                 frame_type::BUNDLE_COMPLETE,
                 &json!({"bundle_id": options.bundle_id, "finish": true}),
-                until.min(deadline(Duration::from_secs(180))),
+                until.min(deadline(complete_cap)),
                 cancel,
             )
             .await
@@ -507,7 +515,7 @@ fn validate_id(id: &str) -> RelayResult<()> {
     Ok(())
 }
 
-fn transfer_timeout(bytes: u64) -> Duration {
+pub(crate) fn transfer_timeout(bytes: u64) -> Duration {
     let seconds = bytes.saturating_add(204_799) / 204_800;
     Duration::from_secs(60 + seconds.min(840))
 }

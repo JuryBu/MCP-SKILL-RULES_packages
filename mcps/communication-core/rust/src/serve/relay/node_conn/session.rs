@@ -312,8 +312,11 @@ impl Session {
             let result = tokio::select! {
                 biased;
                 result = async {
-                    writer.write_all(&outbound.bytes).await?;
-                    writer.flush().await?;
+                    writer
+                        .write_all(&outbound.bytes)
+                        .await
+                        .map_err(|_| connection_closed())?;
+                    writer.flush().await.map_err(|_| connection_closed())?;
                     Ok::<_, RelayError>(())
                 } => result,
                 _ = self.shared.stopped.cancelled() => Err(connection_closed()),

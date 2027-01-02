@@ -116,8 +116,13 @@ pub(super) fn outgoing_payload(
     bundle: Value,
     hint: Option<Value>,
 ) -> Value {
-    let meta = if request.meta.is_object() {
-        request.meta.clone()
+    let meta = if let Some(obj) = request.meta.as_object() {
+        let filtered: serde_json::Map<String, Value> = obj
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__local_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Value::Object(filtered)
     } else {
         json!({})
     };

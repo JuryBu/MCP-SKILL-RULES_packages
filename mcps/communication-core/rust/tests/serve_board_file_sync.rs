@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use chrono::{SecondsFormat, Utc};
 use futures_util::future::BoxFuture;
@@ -32,13 +32,32 @@ use comm_core::serve::store::{
 };
 use tokio_util::sync::CancellationToken;
 
-fn temp_dir(label: &str) -> PathBuf {
+struct BoardTestDir(PathBuf);
+
+impl std::ops::Deref for BoardTestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for BoardTestDir {
+    fn drop(&mut self) {
+        let result = fs::remove_dir_all(&self.0);
+        if !std::thread::panicking() {
+            result.unwrap_or_else(|error| panic!("cannot remove {}: {error}", self.0.display()));
+        }
+    }
+}
+
+fn temp_dir(label: &str) -> BoardTestDir {
     let dir = std::env::temp_dir().join(format!(
         "comm-core-board-files-{label}-{}",
         Uuid::new_v4().simple()
     ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    fs::create_dir(&dir).unwrap();
+    BoardTestDir(dir)
 }
 
 fn build_board_engine(
@@ -87,7 +106,7 @@ fn build_board_engine(
 
 struct LoopbackWire {
     local_machine: String,
-    peer_engine: Arc<CoreEngine>,
+    peer_engine: Weak<CoreEngine>,
     spool_dir: PathBuf,
     fail_attachments: Arc<AtomicBool>,
     tamper_attachments: Arc<AtomicBool>,
@@ -96,11 +115,11 @@ struct LoopbackWire {
 }
 
 impl LoopbackWire {
-    fn new(local_machine: &str, peer_engine: Arc<CoreEngine>, spool_dir: PathBuf) -> Arc<Self> {
+    fn new(local_machine: &str, peer_engine: &Arc<CoreEngine>, spool_dir: PathBuf) -> Arc<Self> {
         fs::create_dir_all(&spool_dir).unwrap();
         Arc::new(Self {
             local_machine: local_machine.to_string(),
-            peer_engine,
+            peer_engine: Arc::downgrade(peer_engine),
             spool_dir,
             fail_attachments: Arc::new(AtomicBool::new(false)),
             tamper_attachments: Arc::new(AtomicBool::new(false)),
@@ -116,7 +135,7 @@ impl RelayBridge for LoopbackWire {
         req: RelaySendRequest,
     ) -> BoxFuture<'static, Result<RelaySendResult, EngineError>> {
         let local_machine = self.local_machine.clone();
-        let peer_engine = Arc::clone(&self.peer_engine);
+        let peer_engine = self.peer_engine.clone();
         let spool_dir = self.spool_dir.clone();
         let fail_att = self.fail_attachments.load(Ordering::SeqCst);
         let tamper_att = self.tamper_attachments.load(Ordering::SeqCst);
@@ -124,6 +143,9 @@ impl RelayBridge for LoopbackWire {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) as u64;
 
         Box::pin(async move {
+            let peer_engine = peer_engine
+                .upgrade()
+                .expect("loopback peer dropped before delivery");
             sent_log.lock().unwrap().push(req.clone());
             if fail_att && !req.attachments.is_empty() {
                 return Err(
@@ -217,9 +239,8 @@ impl RelayBridge for LoopbackWire {
 }
 
 fn setup_pair(
-    label: &str,
+    root: &Path,
 ) -> (
-    PathBuf,
     PathBuf,
     Arc<CoreEngine>,
     Arc<CoreEngine>,
@@ -228,13 +249,12 @@ fn setup_pair(
     StoreIdentity,
     StoreIdentity,
 ) {
-    let root = temp_dir(label);
     let upload_dir = root.join("uploads");
     fs::create_dir_all(&upload_dir).unwrap();
-    let dev = build_board_engine("development", "training", &root, &upload_dir);
-    let train = build_board_engine("training", "development", &root, &upload_dir);
-    let dev_to_train = LoopbackWire::new("development", Arc::clone(&train), root.join("spool-d2t"));
-    let train_to_dev = LoopbackWire::new("training", Arc::clone(&dev), root.join("spool-t2d"));
+    let dev = build_board_engine("development", "training", root, &upload_dir);
+    let train = build_board_engine("training", "development", root, &upload_dir);
+    let dev_to_train = LoopbackWire::new("development", &train, root.join("spool-d2t"));
+    let train_to_dev = LoopbackWire::new("training", &dev, root.join("spool-t2d"));
     dev.attach_relay_bridge(dev_to_train.clone());
     train.attach_relay_bridge(train_to_dev.clone());
 
@@ -250,13 +270,27 @@ fn setup_pair(
         surface: "desktop".to_string(),
         conversation_id: "22222222-2222-4222-8222-222222222222".to_string(),
     };
-    (root, upload_dir, dev, train, dev_to_train, train_to_dev, dev_caller, train_caller)
+    (upload_dir, dev, train, dev_to_train, train_to_dev, dev_caller, train_caller)
+}
+
+#[test]
+fn loopback_wires_do_not_keep_either_store_or_fixture_alive() {
+    let root_path = {
+        let root = temp_dir("lifetime");
+        let (_, dev, train, dev_wire, train_wire, _, _) = setup_pair(&root);
+        drop((dev, train));
+        assert!(dev_wire.peer_engine.upgrade().is_none());
+        assert!(train_wire.peer_engine.upgrade().is_none());
+        root.to_path_buf()
+    };
+    assert!(!root_path.try_exists().unwrap());
 }
 
 #[tokio::test]
 async fn host_post_with_attachment_syncs_and_returns_verified_local_path() {
-    let (root, upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
-        setup_pair("host-happy");
+    let root = temp_dir("host-happy");
+    let (upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
 
@@ -353,14 +387,13 @@ async fn host_post_with_attachment_syncs_and_returns_verified_local_path() {
         "local_path must point inside training state_dir: {train_local_path}"
     );
     assert_eq!(fs::read(train_local_path).unwrap(), payload_bytes);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn bundle_failure_degrades_to_text_and_recovers_via_file_sync_only_queue() {
-    let (root, upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
-        setup_pair("degrade-then-file-sync");
+    let root = temp_dir("degrade-then-file-sync");
+    let (upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
 
@@ -485,14 +518,13 @@ async fn bundle_failure_degrades_to_text_and_recovers_via_file_sync_only_queue()
     // Verify `file_sync_only` did NOT wipe existing members on training mirror
     let train_members = train.lock_store().list_board_members(&board_id, true).unwrap();
     assert_eq!(train_members.len(), 2, "file_sync_only must preserve existing mirror members");
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn client_post_submit_with_attachment_authenticates_stages_and_reconciles() {
-    let (root, upload_dir, dev, train, dev_wire, train_wire, dev_caller, train_caller) =
-        setup_pair("client-submit");
+    let root = temp_dir("client-submit");
+    let (upload_dir, dev, train, dev_wire, train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
 
@@ -608,14 +640,13 @@ async fn client_post_submit_with_attachment_authenticates_stages_and_reconciles(
     assert_eq!(train_f["local_status"], "ready");
     let train_lp = train_f["local_path"].as_str().expect("client mirror must expose local_path after host echo");
     assert_eq!(fs::read(train_lp).unwrap(), client_bytes);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn tampered_sha256_rejected_and_local_only_sync_machines_not_targeted() {
-    let (root, upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
-        setup_pair("negative-security");
+    let root = temp_dir("negative-security");
+    let (upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
 
@@ -711,8 +742,6 @@ async fn tampered_sha256_rejected_and_local_only_sync_machines_not_targeted() {
     let tf2 = &r2["posts"][0]["files"][0];
     assert_eq!(tf2["local_status"], "not_targeted");
     assert!(tf2.get("local_path").is_none());
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -816,14 +845,13 @@ async fn legacy_rel_path_compat_and_false_ready_without_disk_file_guard() {
     // False `ready` missing on host disk -> MUST NOT emit local_path and MUST honestly report `failed` (host has no upstream!)
     assert_eq!(files[1]["local_status"], "failed");
     assert!(files[1].get("local_path").is_none(), "missing file must NEVER emit fake local_path");
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn client_post_submit_tampered_or_unauthorized_leaves_zero_disk_residue() {
-    let (root, upload_dir, dev, train, dev_wire, train_wire, dev_caller, train_caller) =
-        setup_pair("client-negative");
+    let root = temp_dir("client-negative");
+    let (upload_dir, dev, train, dev_wire, train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
 
@@ -934,8 +962,6 @@ async fn client_post_submit_tampered_or_unauthorized_leaves_zero_disk_residue() 
     if dev_files_dir.exists() {
         assert_eq!(fs::read_dir(&dev_files_dir).unwrap().count(), 0, "non-member submit MUST NOT stage any file before auth");
     }
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 struct RecordingPrimaryBackend {
@@ -1197,14 +1223,13 @@ async fn real_fallback_transport_allows_board_delta_storage_and_blocks_private_m
         2,
         "legitimate upload_dir DM attachment must pass through to primary transport"
     );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn post_before_invite_enqueues_durably_and_recovers_after_degrade() {
-    let (root, upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
-        setup_pair("post-before-invite");
+    let root = temp_dir("post-before-invite");
+    let (upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
 
@@ -1301,14 +1326,13 @@ async fn post_before_invite_enqueues_durably_and_recovers_after_degrade() {
     let tf = &read["posts"][0]["files"][0];
     assert_eq!(tf["local_status"], "ready");
     assert_eq!(fs::read(tf["local_path"].as_str().unwrap()).unwrap(), payload);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn multi_file_bundle_splits_over_15_75mib_and_recovers_interrupted_sending() {
-    let (root, upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
-        setup_pair("multi-file-split");
+    let root = temp_dir("multi-file-split");
+    let (upload_dir, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
 
@@ -1448,14 +1472,13 @@ async fn multi_file_bundle_splits_over_15_75mib_and_recovers_interrupted_sending
             BoardFileSyncStatus::Pending
         );
     }
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn idempotency_state_version_zero_archive_forged_rel_path_and_protocol_guards() {
-    let (root, upload_dir, dev, train, dev_wire, train_wire, dev_caller, train_caller) =
-        setup_pair("protocol-guards");
+    let root = temp_dir("protocol-guards");
+    let (upload_dir, dev, train, dev_wire, train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
 
@@ -1718,14 +1741,13 @@ async fn idempotency_state_version_zero_archive_forged_rel_path_and_protocol_gua
     )
     .expect_err("file > 15 MiB must be rejected");
     assert_eq!(huge_err.code, "board_file_too_large");
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn adversarial_r2_authority_poison_memberless_board_post_pending_and_outbox_cleanup() {
-    let (root, upload_dir, dev, train, dev_wire, train_wire, dev_caller, train_caller) =
-        setup_pair("r2-adversarial");
+    let root = temp_dir("r2-adversarial");
+    let (upload_dir, dev, train, dev_wire, train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
     let dev_cd: Mutex<BoardPushCooldownMap> = Mutex::new(HashMap::new());
@@ -1998,14 +2020,13 @@ async fn adversarial_r2_authority_poison_memberless_board_post_pending_and_outbo
         BoardOutboxStatus::RejectedArchived,
         "status='rejected' must NOT shadow error_code='board_archived' (P1-#2)"
     );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn legacy_max1_polluted_active_replica_self_heals_and_preserves_real_archive_guards() {
-    let (root, dev_uploads, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
-        setup_pair("legacy-max1-heal");
+    let root = temp_dir("legacy-max1-heal");
+    let (dev_uploads, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
+        setup_pair(&root);
     let dev_p = dev.config.principals[0].clone();
     let train_p = train.config.principals[0].clone();
 
@@ -2232,6 +2253,4 @@ async fn legacy_max1_polluted_active_replica_self_heals_and_preserves_real_archi
         0
     );
     assert_eq!(train.lock_store().get_board(&board_id).unwrap().unwrap().state_version, 2);
-
-    let _ = fs::remove_dir_all(&root);
 }

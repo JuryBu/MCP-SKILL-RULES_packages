@@ -307,7 +307,15 @@ impl FallbackRelayTransport {
         };
         let sizes = self.attachment_sizes(request).await?;
 
-        if self.try_primary() || self.fallback.is_none() {
+        let fallback_supports_request = self
+            .fallback
+            .as_ref()
+            .is_some_and(|service| !bundle || service.bundles_enabled());
+
+        if self.try_primary()
+            || self.fallback.is_none()
+            || (!fallback_supports_request && self.primary.healthy())
+        {
             self.check_open(cancel)?;
             claim.save(Route::Primary, None)?;
             let result = self
@@ -334,8 +342,10 @@ impl FallbackRelayTransport {
                             error.unknown()
                         });
                     }
-                    lock(&self.schedule).cooldown_until =
-                        Some(Instant::now() + self.policy.cloud_cooldown);
+                    if fallback_supports_request || !self.primary.healthy() {
+                        lock(&self.schedule).cooldown_until =
+                            Some(Instant::now() + self.policy.cloud_cooldown);
+                    }
                     let repeatable = !bundle && idempotent_op(&request.op);
                     if self.fallback.is_none() || (!definite && !repeatable) {
                         if definite {
@@ -443,7 +453,7 @@ impl FallbackRelayTransport {
             return Err(self.exhausted(
                 RelayError::new(
                     "bundle_transport_unavailable",
-                    "QQ fallback bundles are disabled",
+                    format!("QQ fallback bundles are disabled (cloud relay error: {cloud_code})"),
                 )
                 .before_send(),
                 cloud_code,
@@ -1186,12 +1196,25 @@ fn local_error(error: &RelayError) -> bool {
                 | "INVALID_ATTACHMENT"
                 | "ABORT_ERR"
                 | "AbortError"
+                | "CANCELLED"
                 | "ACCESS_PIN_INVALID"
                 | "ACCESS_PIN_REQUIRED"
                 | "ACCESS_TOKEN_INVALID"
+                | "ACCESS_DENIED"
+                | "FORBIDDEN"
+                | "BUNDLE_CONFIG_INVALID"
+                | "BUNDLE_READ_FAILED"
+                | "BUNDLE_SIZE_MISMATCH"
+                | "BUNDLE_HASH_MISMATCH"
+                | "BUNDLE_TOO_LARGE"
+                | "BUNDLE_CONFLICT"
+                | "BUNDLE_ACCESS_DENIED"
+                | "BUNDLE_WRITE_FAILED"
+                | "BUNDLE_DEST_EXISTS"
                 | "transport_closed"
                 | "relay_frame_too_large"
                 | "relay_bundle_too_large"
+                | "relay_attachment_modified"
                 | "relay_invalid_request"
                 | "relay_config_invalid"
                 | "relay_dedupe_conflict"

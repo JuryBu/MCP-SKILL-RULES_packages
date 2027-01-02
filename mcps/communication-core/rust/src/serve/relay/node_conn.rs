@@ -27,6 +27,7 @@ use super::{RelayError, RelayResult};
 use session::{cancelled, definitive_rejection, remote_error, Key, Session};
 
 pub use bundles::{BundleDownloadRequest, BundleDownloadResult, BundleUploadRequest};
+pub(super) use bundles::transfer_timeout;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NodeEndpoint {

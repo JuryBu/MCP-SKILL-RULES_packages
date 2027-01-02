@@ -3335,31 +3335,82 @@ async fn execute_single_delivery(
             .as_ref()
             .map(|b| b.allowed_upload_roots.clone())
             .unwrap_or_default();
-        let mut attachments: Vec<RelayAttachmentRef> = Vec::with_capacity(raw_att_strs.len());
-        for raw_p in &raw_att_strs {
-            // Unified validation across all 4 attachment paths: empty explicit_upload_roots skips
-            // only directory narrowing, NEVER skipping private board storage isolation, UNC/device/
-            // network-drive blocking, symlink rejection, `is_sensitive_path`, or size limits.
-            let opened = match open_validated_regular_file(
-                raw_p,
-                &explicit_upload_roots,
-                &board_private_roots,
-                64 * 1024 * 1024,
-                false,
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    return DeliveryExecOutcome::FailedBeforeSend(
-                        "relay_attachment_path_not_allowed".to_string(),
-                        err.message,
+        let (attachments, current_att_digests) = if raw_att_strs.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let raw_owned = raw_att_strs.clone();
+            let explicit_owned = explicit_upload_roots.clone();
+            let blocked_owned = board_private_roots.to_vec();
+            let prep_res = tokio::task::spawn_blocking(move || {
+                use sha2::{Digest, Sha256};
+                use std::io::Read;
+                let mut atts = Vec::with_capacity(raw_owned.len());
+                let mut digests = Vec::with_capacity(raw_owned.len());
+                let mut buf = vec![0u8; 64 * 1024];
+                for raw_p in &raw_owned {
+                    // Unified validation across all 4 attachment paths: empty explicit_upload_roots skips
+                    // only directory narrowing, NEVER skipping private board storage isolation, UNC/device/
+                    // network-drive blocking, symlink rejection, `is_sensitive_path`, or size limits.
+                    let mut opened = open_validated_regular_file(
+                        raw_p,
+                        &explicit_owned,
+                        &blocked_owned,
+                        64 * 1024 * 1024,
+                        false,
+                    )?;
+                    let mut hasher = Sha256::new();
+                    let mut read_total = 0u64;
+                    loop {
+                        let n = opened.file.read(&mut buf).map_err(|_| {
+                            EngineError::new(
+                                "relay_attachment_path_not_allowed",
+                                "读取跨机附件原件失败",
+                            )
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                        read_total = read_total.saturating_add(n as u64);
+                    }
+                    if read_total != opened.bytes {
+                        return Err(EngineError::new(
+                            "relay_attachment_modified",
+                            "跨机附件在校验期间发生大小变更，已中止发送",
+                        ));
+                    }
+                    let sha_hex = hex::encode(hasher.finalize());
+                    digests.push(json!({
+                        "name": opened.file_name,
+                        "bytes": opened.bytes,
+                        "sha256": sha_hex,
+                    }));
+                    atts.push(RelayAttachmentRef {
+                        file_path: opened.canonical_path,
+                        original_name: opened.file_name,
+                    });
+                }
+                Ok::<(Vec<RelayAttachmentRef>, Vec<Value>), EngineError>((atts, digests))
+            })
+            .await;
+            match prep_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let code = if err.code == "relay_attachment_modified" {
+                        "relay_attachment_modified"
+                    } else {
+                        "relay_attachment_path_not_allowed"
+                    };
+                    return DeliveryExecOutcome::FailedBeforeSend(code.to_string(), err.message);
+                }
+                Err(_) => {
+                    return DeliveryExecOutcome::Busy(
+                        "relay_transport_busy".to_string(),
+                        "跨机附件指纹校验任务被中断，稍后重试".to_string(),
                     );
                 }
-            };
-            attachments.push(RelayAttachmentRef {
-                file_path: opened.canonical_path,
-                original_name: opened.file_name,
-            });
-        }
+            }
+        };
 
         // Use globally unique persistent delivery_id as cross-machine relay dedupe key
         // (avoids collisions when two independent conversations reuse the same caller dedupe_key).
@@ -3420,7 +3471,7 @@ async fn execute_single_delivery(
             reply_origin_message_id = Some(route.origin_message_id);
         }
 
-        let dispatch_record = json!({
+        let mut dispatch_record = json!({
             "request_id": request_id,
             "to_machine": machine_id,
             "members": [{
@@ -3432,24 +3483,81 @@ async fn execute_single_delivery(
             }],
             "remote": {},
         });
+        if !current_att_digests.is_empty() {
+            dispatch_record["attachment_digests"] = json!(current_att_digests);
+        }
+        enum RelayDispatchClaim {
+            Claimed,
+            AlreadyClaimed(String),
+            AttachmentModified,
+        }
         let req_id_stage = request_id.clone();
         let dr_stage = dispatch_record.clone();
         let mid_stage = message_id.to_string();
-        let staged_ok = engine
+        let expected_digests = current_att_digests.clone();
+        let staged_res = engine
             .with_store(move |store| {
-                if store.read_relay_dispatch(&req_id_stage)?.is_none() {
-                    store.stage_relay_dispatch(&dr_stage)?;
-                }
-                store.claim_relay_dispatch(&req_id_stage)?;
-                store.update_message(&mid_stage, &json!({ "relay_request_id": req_id_stage }))?;
-                Ok::<(), crate::serve::store::StoreError>(())
+                store.transaction(|tx| {
+                    if let Some(existing) = tx.read_relay_dispatch(&req_id_stage)? {
+                        let phase = existing["phase"].as_str().unwrap_or("unknown");
+                        if phase != "prepared" {
+                            return Ok(RelayDispatchClaim::AlreadyClaimed(phase.to_string()));
+                        }
+                        if let Some(pinned) = existing
+                            .get("attachment_digests")
+                            .and_then(Value::as_array)
+                        {
+                            if !pinned.is_empty() && pinned != &expected_digests {
+                                return Ok(RelayDispatchClaim::AttachmentModified);
+                            }
+                        }
+                    } else {
+                        tx.stage_relay_dispatch(&dr_stage)?;
+                    }
+                    if tx.claim_relay_dispatch(&req_id_stage)?.is_none() {
+                        let phase = tx
+                            .read_relay_dispatch(&req_id_stage)?
+                            .and_then(|rec| rec["phase"].as_str().map(str::to_string))
+                            .unwrap_or_else(|| "unknown".to_string());
+                        return Ok(RelayDispatchClaim::AlreadyClaimed(phase));
+                    }
+                    if tx
+                        .update_message(&mid_stage, &json!({ "relay_request_id": req_id_stage }))?
+                        .is_none()
+                    {
+                        return Err(crate::serve::store::StoreError::Conflict(
+                            "message_not_found",
+                        ));
+                    }
+                    Ok::<RelayDispatchClaim, crate::serve::store::StoreError>(
+                        RelayDispatchClaim::Claimed,
+                    )
+                })
             })
             .await;
-        if staged_ok.is_err() {
-            return DeliveryExecOutcome::Busy(
-                "relay_transport_busy".to_string(),
-                "跨机发送暂存记录写入失败，稍后重试".to_string(),
-            );
+        match staged_res {
+            Ok(RelayDispatchClaim::Claimed) => {}
+            Ok(RelayDispatchClaim::AlreadyClaimed(phase)) => {
+                return DeliveryExecOutcome::Unknown(
+                    "relay_dispatch_already_claimed".to_string(),
+                    format!(
+                        "跨机暂存记录已处于 {phase} 状态，疑似已发出，已拦截重复出站请先核对原状态"
+                    ),
+                );
+            }
+            Ok(RelayDispatchClaim::AttachmentModified) => {
+                return DeliveryExecOutcome::FailedBeforeSend(
+                    "relay_attachment_modified".to_string(),
+                    "退避重试前检测到本地附件内容已变更，已中止混版重发且未删除源文件，请确认后重新发送"
+                        .to_string(),
+                );
+            }
+            Err(_) => {
+                return DeliveryExecOutcome::Busy(
+                    "relay_transport_busy".to_string(),
+                    "跨机发送暂存记录写入失败，稍后重试".to_string(),
+                );
+            }
         }
 
         let mut relay_meta = json!({
@@ -3495,6 +3603,9 @@ async fn execute_single_delivery(
             }
         }
 
+        if !current_att_digests.is_empty() {
+            relay_meta["__local_expected_attachment_digests"] = json!(current_att_digests);
+        }
         let req = RelaySendRequest {
             target_machine: machine_id.to_string(),
             op: "message".to_string(),
@@ -3547,17 +3658,25 @@ async fn execute_single_delivery(
             Err(e) => {
                 // Trust M4's structured `known_unsent` disposition (never infer pre-send solely from
                 // error codes like `TOMBSTONED` that can occur both locally and post-send on cloud nodes!).
+                let is_transient_cloud_code = |code: &str| {
+                    crate::serve::relay::pool::is_transient_cloud_bundle_error(code)
+                        || matches!(
+                            code,
+                            "relay_transport_busy"
+                                | "relay_rate_limited"
+                                | "qq_onebot_unavailable"
+                                | "NO_FALLBACK_TRANSPORT"
+                                | "POOL_CLOSED"
+                                | "ABORT_ERR"
+                                | "CANCELLED"
+                        )
+                };
                 let is_transient_unsent = e.known_unsent
-                    && matches!(
-                        e.code.as_str(),
-                        "relay_transport_busy"
-                            | "relay_rate_limited"
-                            | "qq_onebot_unavailable"
-                            | "NODE_BUSY"
-                            | "NODE_DRAINING"
-                            | "NO_ACTIVE_CLOUD_NODES"
-                            | "NO_FALLBACK_TRANSPORT"
-                    );
+                    && (is_transient_cloud_code(e.code.as_str())
+                        || (e.code == "bundle_transport_unavailable"
+                            && e.reason_code
+                                .as_deref()
+                                .is_some_and(is_transient_cloud_code)));
                 let is_pre_send = e.known_unsent
                     && !is_transient_unsent
                     && matches!(
@@ -3567,12 +3686,22 @@ async fn execute_single_delivery(
                             | "relay_frame_too_large"
                             | "relay_bundle_too_large"
                             | "relay_attachment_path_not_allowed"
+                            | "relay_attachment_modified"
                             | "relay_dedupe_conflict"
                             | "relay_invalid_request"
                             | "INVALID_ATTACHMENT"
                             | "LAN_BUNDLE_INVALID"
                             | "LAN_BUNDLE_TOO_LARGE"
+                            | "BUNDLE_CONFIG_INVALID"
+                            | "BUNDLE_READ_FAILED"
+                            | "BUNDLE_SIZE_MISMATCH"
+                            | "BUNDLE_HASH_MISMATCH"
                             | "BUNDLE_TOO_LARGE"
+                            | "BUNDLE_CONFLICT"
+                            | "BUNDLE_ACCESS_DENIED"
+                            | "ACCESS_PIN_REQUIRED"
+                            | "ACCESS_DENIED"
+                            | "FORBIDDEN"
                             | "bundle_transport_unavailable"
                             | "ENVELOPE_INVALID"
                             | "TOMBSTONED"
@@ -3583,12 +3712,25 @@ async fn execute_single_delivery(
                     let req_id_retry = request_id.clone();
                     let mut retry_rec = dispatch_record;
                     retry_rec["phase"] = json!("prepared");
-                    engine
+                    let reset_ok = engine
                         .with_store(move |store| {
-                            let _ = store.update_relay_dispatch(&req_id_retry, "submitting", &retry_rec);
+                            store
+                                .update_relay_dispatch(&req_id_retry, "submitting", &retry_rec)
+                                .map(|opt| opt.is_some())
                         })
-                        .await;
-                    DeliveryExecOutcome::Busy(e.code, e.message)
+                        .await
+                        .unwrap_or(false);
+                    if reset_ok {
+                        DeliveryExecOutcome::Busy(e.code, e.message)
+                    } else {
+                        DeliveryExecOutcome::Unknown(
+                            "relay_dispatch_state_unknown".to_string(),
+                            format!(
+                                "跨机未发回退重置暂存状态失败，已按未知结果停止重发: {}",
+                                e.message
+                            ),
+                        )
+                    }
                 } else {
                     let req_id_fail = request_id.clone();
                     let mut failed_rec = dispatch_record;
